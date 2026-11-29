@@ -1,5 +1,26 @@
+import Darwin
 import Foundation
+import SegueAILayer
 import SegueHelperProtocol
+
+/// Paths written when the menu delivers a verified `/bootstrap` bundle.
+public struct HelperBundlePaths: Equatable, Sendable {
+    public var configPath: String
+    public var aiLockExtraPath: String
+
+    public init(configPath: String, aiLockExtraPath: String) {
+        self.configPath = configPath
+        self.aiLockExtraPath = aiLockExtraPath
+    }
+
+    public static func from(helperPaths: HelperPaths) -> HelperBundlePaths {
+        let extra = URL(fileURLWithPath: helperPaths.aiLockPath)
+            .deletingLastPathComponent()
+            .appendingPathComponent("ai-lock.extra.txt")
+            .path
+        return HelperBundlePaths(configPath: helperPaths.configPath, aiLockExtraPath: extra)
+    }
+}
 
 /// Arm, disarm, and status for one helper.
 ///
@@ -32,6 +53,7 @@ public final class HelperSession {
     /// `--requirement` or `--paths-root`. Disarm remains the only way a
     /// production helper stops the kernel, and that path releases the layer.
     private let allowDevVerbs: Bool
+    private let bundlePaths: HelperBundlePaths?
     private let lock = NSLock()
     private var intent: StoredIntent
     private var layerError: String?
@@ -56,7 +78,8 @@ public final class HelperSession {
         reconcileOnInit: Bool = true,
         tunnelTimeout: TimeInterval = 20,
         pollInterval: TimeInterval = 0.25,
-        allowDevVerbs: Bool = false
+        allowDevVerbs: Bool = false,
+        bundlePaths: HelperBundlePaths? = nil
     ) {
         self.store = store
         self.kernel = kernel
@@ -65,6 +88,7 @@ public final class HelperSession {
         self.tunnelTimeout = tunnelTimeout
         self.pollInterval = pollInterval
         self.allowDevVerbs = allowDevVerbs
+        self.bundlePaths = bundlePaths
         intent = (try? store.load()) ?? .disarmed
         kernel.onStateChange = { [weak self] in self?.kernelStateChanged() }
         if reconcileOnInit, intent.armed {
@@ -150,10 +174,154 @@ public final class HelperSession {
             if isArmed() {
                 convergeTowardTunnel()
             }
+        case .installBundle:
+            guard let req = envelope.installBundle else { throw HelperProtocolError.malformed }
+            if let rejection = try validateAndInstallBundle(req) {
+                return rejection
+            }
+            if isArmed() {
+                // Keep the AI lock held across bundle rotation; reload the updated
+                // extra AI list and restart the kernel with the new artifacts.
+                converge { try layer.arm() }
+                kernel.stop()
+                startKernel()
+            }
         case .status, .error:
             throw HelperProtocolError.malformed
         }
         return HelperEnvelope.status(currentStatus())
+    }
+
+    // MARK: - bundle install
+
+    private func validateAndInstallBundle(_ req: InstallBundleRequest) throws -> HelperEnvelope? {
+        guard let bundlePaths else {
+            return HelperEnvelope.failure(
+                code: HelperErrorCode.malformed,
+                message: "bundle installation is not configured"
+            )
+        }
+        let maxKernelConfigBytes = 2 * 1024 * 1024
+        let maxPolicyBundleBytes = 8 * 1024 * 1024
+        let maxTicketBytes = 2048
+
+        let kernelData = Data(req.kernelConfigJSON.utf8)
+        guard !kernelData.isEmpty, kernelData.count <= maxKernelConfigBytes,
+              (try? JSONSerialization.jsonObject(with: kernelData)) as? [String: Any] != nil
+        else {
+            return HelperEnvelope.failure(
+                code: HelperErrorCode.malformed,
+                message: "kernel config is not a valid JSON object"
+            )
+        }
+
+        let policyData = Data(req.policyBundleJSON.utf8)
+        guard !policyData.isEmpty, policyData.count <= maxPolicyBundleBytes,
+              (try? JSONSerialization.jsonObject(with: policyData)) as? [String: Any] != nil
+        else {
+            return HelperEnvelope.failure(
+                code: HelperErrorCode.malformed,
+                message: "policy bundle is not a valid JSON object"
+            )
+        }
+
+        let ticketBytes = req.deviceTicket.utf8.count
+        let ticketValid = !req.deviceTicket.isEmpty &&
+            ticketBytes <= maxTicketBytes &&
+            req.deviceTicket.hasPrefix("SGT1.") &&
+            req.deviceTicket.unicodeScalars.allSatisfy { $0.value >= 0x21 && $0.value <= 0x7e }
+        guard ticketValid else {
+            return HelperEnvelope.failure(
+                code: HelperErrorCode.malformed,
+                message: "device ticket is invalid"
+            )
+        }
+
+        do {
+            _ = try AILockList.parse(req.aiLockExtraText)
+        } catch {
+            return HelperEnvelope.failure(
+                code: HelperErrorCode.malformed,
+                message: "ai lock extra list is malformed"
+            )
+        }
+
+        let configURL = URL(fileURLWithPath: bundlePaths.configPath)
+        let configDir = configURL.deletingLastPathComponent()
+        let extraURL = URL(fileURLWithPath: bundlePaths.aiLockExtraPath)
+        let extraDir = extraURL.deletingLastPathComponent()
+
+        let fm = FileManager.default
+        try fm.createDirectory(at: configDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: extraDir, withIntermediateDirectories: true)
+
+        try Self.writeAtomic(
+            path: configDir.appendingPathComponent("policy.bundle").path,
+            data: policyData,
+            mode: 0o644
+        )
+        try Self.writeAtomic(
+            path: configDir.appendingPathComponent("device.ticket").path,
+            data: Data(req.deviceTicket.utf8),
+            mode: 0o600
+        )
+        try Self.writeAtomic(
+            path: configURL.path,
+            data: kernelData,
+            mode: 0o600
+        )
+        try Self.writeAtomic(
+            path: extraURL.path,
+            data: Data(req.aiLockExtraText.utf8),
+            mode: 0o644
+        )
+        return nil
+    }
+
+    private static func writeAtomic(path: String, data: Data, mode: mode_t) throws {
+        let tmp = "\(path).tmp.\(UUID().uuidString)"
+        let fd = tmp.withCString { cPath in
+            Darwin.open(cPath, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, mode)
+        }
+        guard fd >= 0 else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+        var closed = false
+        defer {
+            if !closed {
+                _ = Darwin.close(fd)
+                _ = tmp.withCString { Darwin.unlink($0) }
+            }
+        }
+        try data.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            var written = 0
+            while written < raw.count {
+                let n = Darwin.write(fd, base.advanced(by: written), raw.count - written)
+                if n < 0 {
+                    if errno == EINTR { continue }
+                    throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+                }
+                written += n
+            }
+        }
+        if Darwin.fchmod(fd, mode) != 0 {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+        if Darwin.fsync(fd) != 0 {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+        if Darwin.close(fd) != 0 {
+            closed = true
+            _ = tmp.withCString { Darwin.unlink($0) }
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+        closed = true
+        if path.withCString({ dst in tmp.withCString { src in Darwin.rename(src, dst) } }) != 0 {
+            let err = Int(errno)
+            _ = tmp.withCString { Darwin.unlink($0) }
+            throw NSError(domain: NSPOSIXErrorDomain, code: err)
+        }
     }
 
     // MARK: - kernel convergence

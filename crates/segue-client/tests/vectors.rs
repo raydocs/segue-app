@@ -787,6 +787,7 @@ fn plan_input(nodes: Vec<CatalogNode>, ai_route: String) -> PrepareInput {
         control_listen: None,
         control_token_file: None,
         fake_ip_state: "fakeip.state".to_owned(),
+        enable_tun: false,
     }
 }
 

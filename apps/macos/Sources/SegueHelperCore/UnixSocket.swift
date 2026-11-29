@@ -16,6 +16,7 @@ public enum LineIOError: Error, Equatable {
 
 public enum LineIO {
     public static let maxBytes = 64 * 1024
+    public static let maxBundleBytes = 12 * 1024 * 1024
 
     public static func readLine(fd: Int32, limit: Int = maxBytes) throws -> Data? {
         var data = Data()

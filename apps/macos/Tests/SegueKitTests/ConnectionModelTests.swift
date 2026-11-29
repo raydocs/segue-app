@@ -390,9 +390,11 @@ final class FakeHelper: HelperControlling, @unchecked Sendable {
     var statusHandler: () async throws -> HelperStatus
     var armHandler: (ArmIntent) async throws -> HelperStatus
     var disarmHandler: (DisarmIntent) async throws -> HelperStatus
+    var installBundleHandler: (InstallBundleRequest) async throws -> HelperStatus
     private let lock = NSLock()
     private var arms: [ArmIntent] = []
     private var disarms: [DisarmIntent] = []
+    private var installedBundles: [InstallBundleRequest] = []
 
     var armIntents: [ArmIntent] {
         lock.lock()
@@ -406,11 +408,18 @@ final class FakeHelper: HelperControlling, @unchecked Sendable {
         return disarms
     }
 
+    var installBundleRequests: [InstallBundleRequest] {
+        lock.lock()
+        defer { lock.unlock() }
+        return installedBundles
+    }
+
     init() {
         let fail: () async throws -> HelperStatus = { throw HelperClientError.transport }
         statusHandler = fail
         armHandler = { _ in throw HelperClientError.transport }
         disarmHandler = { _ in throw HelperClientError.transport }
+        installBundleHandler = { _ in throw HelperClientError.transport }
     }
 
     func readStatus() async throws -> HelperStatus {
@@ -427,6 +436,11 @@ final class FakeHelper: HelperControlling, @unchecked Sendable {
         return try await disarmHandler(intent)
     }
 
+    func installBundle(_ bundle: InstallBundleRequest) async throws -> HelperStatus {
+        recordInstallBundle(bundle)
+        return try await installBundleHandler(bundle)
+    }
+
     private func recordArm(_ intent: ArmIntent) {
         lock.lock()
         arms.append(intent)
@@ -436,6 +450,12 @@ final class FakeHelper: HelperControlling, @unchecked Sendable {
     private func recordDisarm(_ intent: DisarmIntent) {
         lock.lock()
         disarms.append(intent)
+        lock.unlock()
+    }
+
+    private func recordInstallBundle(_ bundle: InstallBundleRequest) {
+        lock.lock()
+        installedBundles.append(bundle)
         lock.unlock()
     }
 }

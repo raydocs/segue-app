@@ -94,7 +94,7 @@ fn worker_generated_artifacts_pass_segue_client_admission_and_prepare() {
         listen: "127.0.0.1:1080".to_owned(),
         dns_listen: "127.0.0.1:5353".to_owned(),
         dns_domestic: vec!["223.5.5.5:53".to_owned()],
-        nodes: installed_catalog.nodes,
+        nodes: installed_catalog.nodes.clone(),
         policy_bundle_path: "/var/db/segue/policy.bundle".to_owned(),
         policy_installed_path: "/var/db/segue/policy.installed".to_owned(),
         public_keys: keys
@@ -106,10 +106,11 @@ fn worker_generated_artifacts_pass_segue_client_admission_and_prepare() {
             })
             .collect(),
         ticket_path: "/var/db/segue/device.ticket".to_owned(),
-        ai_route: installed_catalog.ai_route,
+        ai_route: installed_catalog.ai_route.clone(),
         control_listen: Some("127.0.0.1:9090".to_owned()),
         control_token_file: Some("/var/db/segue/control.token".to_owned()),
         fake_ip_state: "/var/db/segue/fakeip.state".to_owned(),
+        enable_tun: false,
     })
     .expect("prepare kernel config from Worker catalog");
 
@@ -119,4 +120,32 @@ fn worker_generated_artifacts_pass_segue_client_admission_and_prepare() {
     assert_eq!(config["exits"][0]["name"], "la-1");
     assert_eq!(config["segue"]["overseas"]["exit_class"], "overseas");
     assert_eq!(config["segue"]["ai"]["exit_class"], "ai");
+    assert!(config.get("tun").is_none());
+
+    let tun_plan = prepare(&PrepareInput {
+        listen: "127.0.0.1:1080".to_owned(),
+        dns_listen: "127.0.0.1:15353".to_owned(),
+        dns_domestic: vec!["223.5.5.5:53".to_owned()],
+        nodes: installed_catalog.nodes,
+        policy_bundle_path: "policy.bundle".to_owned(),
+        policy_installed_path: "policy.installed".to_owned(),
+        public_keys: keys
+            .policy_public_keys
+            .iter()
+            .map(|k| PolicyKeyRef {
+                key_id: k.key_id,
+                public_key: k.public_key.clone(),
+            })
+            .collect(),
+        ticket_path: "device.ticket".to_owned(),
+        ai_route: installed_catalog.ai_route,
+        control_listen: Some("127.0.0.1:0".to_owned()),
+        control_token_file: Some("control.json".to_owned()),
+        fake_ip_state: "fakeip.state".to_owned(),
+        enable_tun: true,
+    })
+    .expect("prepare kernel config with tun enabled");
+    let tun_config: serde_json::Value =
+        serde_json::from_str(&tun_plan.config_json).expect("valid tun kernel config json");
+    assert_eq!(tun_config["tun"], serde_json::json!({}));
 }

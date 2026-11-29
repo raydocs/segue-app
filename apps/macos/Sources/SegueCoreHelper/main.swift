@@ -40,7 +40,8 @@ private func runHelper() throws {
         layer: AILayerController.live(kernel: supervisor, paths: paths),
         control: control,
         reconcileOnInit: false,
-        allowDevVerbs: paths.devVerbs
+        allowDevVerbs: paths.devVerbs,
+        bundlePaths: HelperBundlePaths.from(helperPaths: paths)
     )
     let server = HelperSocketServer(
         path: paths.socketPath,

@@ -138,7 +138,7 @@ public final class HelperSocketServer {
         guard admit(client) else { return }
         while !isStopped() {
             do {
-                guard let line = try LineIO.readLine(fd: client) else { return }
+                guard let line = try LineIO.readLine(fd: client, limit: LineIO.maxBundleBytes) else { return }
                 try handleLine(client, line)
             } catch LineIOError.timeout, LineIOError.tooLong {
                 try? reply(client, HelperEnvelope.failure(

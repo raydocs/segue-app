@@ -75,4 +75,20 @@ final class CodecTests: XCTestCase {
         XCTAssertEqual(body["ai_layer"] as? String, "not_implemented")
         XCTAssertNil(body["arm"])
     }
+
+    func testInstallBundleRoundTripsAndRedactsTicketInDebugDescription() throws {
+        let req = InstallBundleRequest(
+            kernelConfigJSON: #"{"listen":"127.0.0.1:1080"}"#,
+            policyBundleJSON: #"{"key_id":1,"body":"e30=","sig":"AA=="}"#,
+            deviceTicket: "SGT1.eyJ2IjoxfQ.sig_part_secret",
+            aiLockExtraText: "suffix example.org\n"
+        )
+        XCTAssertFalse(req.debugDescription.contains("sig_part_secret"))
+        XCTAssertTrue(req.debugDescription.contains("<redacted-ticket>"))
+
+        let env = try HelperEnvelope.installBundle(req)
+        let again = try JSONDecoder().decode(HelperEnvelope.self, from: JSONEncoder().encode(env))
+        XCTAssertEqual(again, env)
+        XCTAssertEqual(again.installBundle?.deviceTicket, req.deviceTicket)
+    }
 }

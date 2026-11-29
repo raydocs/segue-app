@@ -22,6 +22,7 @@ public enum DiagnosticsRedactor {
         }
         out = redactKeyedSecrets(out)
         out = redactBearer(out)
+        out = redactTickets(out)
         out = redactHome(out, home: home)
         let peers = peerAddresses.sorted { $0.count > $1.count }
         for peer in peers where peer.count >= 3 && (peer.contains(".") || peer.contains(":")) {
@@ -88,7 +89,7 @@ public enum DiagnosticsRedactor {
     }
 
     private static func redactKeyedSecrets(_ text: String) -> String {
-        let pattern = #"(?i)"(token|authorization|proxy_authorization)"\s*:\s*"(?:\\.|[^"\\])*""#
+        let pattern = #"(?i)"(token|authorization|proxy_authorization|refreshToken|accessToken|ticket|deviceTicket|refresh_token|access_token|device_ticket)"\s*:\s*"(?:\\.|[^"\\])*""#
         return replace(text, pattern: pattern) { match, source in
             let key = source.substring(with: match.range(at: 1))
             return "\"\(key)\":\"<redacted>\""
@@ -99,6 +100,13 @@ public enum DiagnosticsRedactor {
         let pattern = #"(?i)Bearer\s+[A-Za-z0-9._~+/=-]{8,}"#
         return replace(text, pattern: pattern) { _, _ in
             "Bearer <redacted>"
+        }
+    }
+
+    private static func redactTickets(_ text: String) -> String {
+        let pattern = #"SGT1\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+"#
+        return replace(text, pattern: pattern) { _, _ in
+            "<redacted-ticket>"
         }
     }
 

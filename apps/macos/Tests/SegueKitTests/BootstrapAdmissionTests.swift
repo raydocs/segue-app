@@ -1,0 +1,250 @@
+import CryptoKit
+import Foundation
+import XCTest
+
+@testable import SegueKit
+
+final class BootstrapAdmissionTests: XCTestCase {
+    private struct KeysFixture: Decodable {
+        var catalog_public_keys: [CloudTrustedKey]
+        var policy_public_keys: [CloudTrustedKey]
+        var ticket_public_keys: [CloudTrustedKey]
+        var now: UInt64
+        var revoked_device_id: UInt64
+        var active_device_id: UInt64
+        var account_id: UInt64
+    }
+
+    private func vectorsDir() -> URL {
+        URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent() // SegueKitTests
+            .deletingLastPathComponent() // Tests
+            .deletingLastPathComponent() // macos
+            .deletingLastPathComponent() // apps
+            .deletingLastPathComponent() // repo root
+            .appendingPathComponent("crates/segue-client/vectors/cloud", isDirectory: true)
+    }
+
+    private func loadWorkerFixtures() throws -> (BootstrapResponse, KeysFixture, CloudConfiguration) {
+        let dir = vectorsDir()
+        let bootData = try Data(contentsOf: dir.appendingPathComponent("bootstrap.json"))
+        let keysData = try Data(contentsOf: dir.appendingPathComponent("keys.json"))
+        let bootstrap = try JSONDecoder().decode(BootstrapResponse.self, from: bootData)
+        let keys = try JSONDecoder().decode(KeysFixture.self, from: keysData)
+        let config = CloudConfiguration(
+            baseURL: "https://cloud.segue.test",
+            catalogPublicKeys: keys.catalog_public_keys,
+            policyPublicKeys: keys.policy_public_keys,
+            ticketPublicKeys: keys.ticket_public_keys
+        )
+        return (bootstrap, keys, config)
+    }
+
+    func testAdmitsRealWorkerBootstrapFixturesAndPreparesTunKernelConfig() throws {
+        let (bootstrap, keys, config) = try loadWorkerFixtures()
+        let admitted = try BootstrapAdmission.admitAndPrepare(
+            response: bootstrap,
+            serverDateHeaderUnix: keys.now,
+            configuration: config,
+            previousState: BootstrapFloorsState(),
+            expectedDeviceId: keys.active_device_id,
+            nowUnix: keys.now
+        )
+
+        XCTAssertEqual(admitted.catalogRevision, 12)
+        XCTAssertEqual(admitted.policyVersion, 1)
+        XCTAssertEqual(admitted.ticketNotAfter, bootstrap.notAfter)
+        XCTAssertEqual(admitted.deviceTicket, bootstrap.ticket)
+        XCTAssertTrue(admitted.aiLockExtraText.contains("suffix anthropic.com\n"))
+        XCTAssertTrue(admitted.aiLockExtraText.contains("suffix claude.ai\n"))
+        XCTAssertTrue(admitted.aiLockExtraText.contains("cidr 160.79.104.0/23\n"))
+
+        let kernelObj = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: Data(admitted.kernelConfigJSON.utf8)) as? [String: Any]
+        )
+        XCTAssertEqual(kernelObj["listen"] as? String, "127.0.0.1:1080")
+        XCTAssertNotNil(kernelObj["tun"] as? [String: Any])
+        let policyObj = try XCTUnwrap(kernelObj["policy"] as? [String: Any])
+        XCTAssertEqual(policyObj["ai_route"] as? String, "ai")
+        XCTAssertEqual(policyObj["bundle"] as? String, "policy.bundle")
+        let exits = try XCTUnwrap(kernelObj["exits"] as? [[String: Any]])
+        XCTAssertEqual(exits.first?["name"] as? String, "la-1")
+
+        // Installs cleanly into user config folder with device.ticket mode 0600.
+        let tempFolder = FileManager.default.temporaryDirectory
+            .appendingPathComponent("segue-boot-install-\(UUID().uuidString)", isDirectory: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: tempFolder) }
+        let store = BootstrapStateStore(configFolder: tempFolder)
+        try BootstrapAdmission.installToUserFolder(admitted, configFolder: tempFolder, stateStore: store)
+
+        let ticketURL = tempFolder.appendingPathComponent("device.ticket")
+        let attrs = try FileManager.default.attributesOfItem(atPath: ticketURL.path)
+        let mode = (attrs[.posixPermissions] as? NSNumber)?.intValue ?? 0
+        XCTAssertEqual(mode & 0o777, 0o600)
+        XCTAssertEqual(try String(contentsOf: ticketURL, encoding: .utf8), bootstrap.ticket)
+
+        let reloadedState = try store.load()
+        XCTAssertEqual(reloadedState, admitted.nextState)
+
+        // Same bootstrap at same state is idempotent.
+        _ = try BootstrapAdmission.admitAndPrepare(
+            response: bootstrap,
+            serverDateHeaderUnix: keys.now,
+            configuration: config,
+            previousState: reloadedState,
+            expectedDeviceId: keys.active_device_id,
+            nowUnix: keys.now
+        )
+    }
+
+    func testRejectsTamperedSignatureWrongDeviceClockSkewAndRollback() throws {
+        let (bootstrap, keys, config) = try loadWorkerFixtures()
+
+        // Wrong expected device_id -> wrongDevice.
+        XCTAssertThrowsError(try BootstrapAdmission.admitAndPrepare(
+            response: bootstrap,
+            serverDateHeaderUnix: keys.now,
+            configuration: config,
+            previousState: BootstrapFloorsState(),
+            expectedDeviceId: keys.revoked_device_id,
+            nowUnix: keys.now
+        )) { err in
+            XCTAssertEqual(err as? BootstrapAdmissionError, .wrongDevice)
+        }
+
+        // Tampered policy signature -> badSignature.
+        var badSig = bootstrap
+        var sigData = Data(base64Encoded: badSig.policy.sig)!
+        sigData[0] ^= 0x01
+        badSig.policy.sig = sigData.base64EncodedString()
+        XCTAssertThrowsError(try BootstrapAdmission.admitAndPrepare(
+            response: badSig,
+            serverDateHeaderUnix: keys.now,
+            configuration: config,
+            previousState: BootstrapFloorsState(),
+            expectedDeviceId: keys.active_device_id,
+            nowUnix: keys.now
+        )) { err in
+            XCTAssertEqual(err as? BootstrapAdmissionError, .badSignature)
+        }
+
+        // Clock skew: device clock lags behind server time / previous server time -> expired.
+        let skewedState = BootstrapFloorsState(lastServerTime: bootstrap.notAfter + 10)
+        XCTAssertThrowsError(try BootstrapAdmission.admitAndPrepare(
+            response: bootstrap,
+            serverDateHeaderUnix: keys.now,
+            configuration: config,
+            previousState: skewedState,
+            expectedDeviceId: keys.active_device_id,
+            nowUnix: keys.now
+        )) { err in
+            XCTAssertEqual(err as? BootstrapAdmissionError, .expired)
+        }
+
+        // Rollback: catalog floor ahead of response revision -> rollback.
+        let higherCatalogFloor = BootstrapFloorsState(
+            catalogFloor: SequenceFloorRecord(sequence: 99, digest: "abc")
+        )
+        XCTAssertThrowsError(try BootstrapAdmission.admitAndPrepare(
+            response: bootstrap,
+            serverDateHeaderUnix: keys.now,
+            configuration: config,
+            previousState: higherCatalogFloor,
+            expectedDeviceId: keys.active_device_id,
+            nowUnix: keys.now
+        )) { err in
+            XCTAssertEqual(err as? BootstrapAdmissionError, .rollback)
+        }
+
+        // Same revision with different digest -> digestConflict.
+        let conflictCatalogFloor = BootstrapFloorsState(
+            catalogFloor: SequenceFloorRecord(sequence: 12, digest: "different-digest")
+        )
+        XCTAssertThrowsError(try BootstrapAdmission.admitAndPrepare(
+            response: bootstrap,
+            serverDateHeaderUnix: keys.now,
+            configuration: config,
+            previousState: conflictCatalogFloor,
+            expectedDeviceId: keys.active_device_id,
+            nowUnix: keys.now
+        )) { err in
+            XCTAssertEqual(err as? BootstrapAdmissionError, .digestConflict)
+        }
+    }
+
+    func testRejectsPrivateIPAndTrustBypassInCatalog() throws {
+        let (baseBootstrap, keys, baseConfig) = try loadWorkerFixtures()
+        let signingKey = Curve25519.Signing.PrivateKey()
+        let pubB64 = signingKey.publicKey.rawRepresentation.base64EncodedString()
+        let config = CloudConfiguration(
+            baseURL: "https://cloud.segue.test",
+            catalogPublicKeys: [CloudTrustedKey(keyId: 1, publicKey: pubB64)],
+            policyPublicKeys: baseConfig.policyPublicKeys,
+            ticketPublicKeys: baseConfig.ticketPublicKeys
+        )
+
+        func signedCatalog(outbound: [String: Any]) throws -> SignedEnvelopeDTO {
+            let doc: [String: Any] = [
+                "schemaVersion": 1,
+                "revision": 13,
+                "issued_at": keys.now - 10,
+                "expires_at": keys.now + 3600,
+                "ai_route": "ai",
+                "nodes": [[
+                    "id": 7,
+                    "node_id": 7,
+                    "name": "la-1",
+                    "region": "us",
+                    "relay": "198.51.100.4:7443",
+                    "outbound": outbound,
+                    "roles": ["overseas"],
+                ]],
+            ]
+            let bodyData = try JSONSerialization.data(
+                withJSONObject: doc,
+                options: [.sortedKeys, .withoutEscapingSlashes]
+            )
+            var toSign = Data("segue-catalog-v1\0".utf8)
+            toSign.append(bodyData)
+            let sig = try signingKey.signature(for: toSign)
+            return SignedEnvelopeDTO(
+                keyId: 1,
+                body: bodyData.base64EncodedString(),
+                sig: sig.base64EncodedString()
+            )
+        }
+
+        var privateIPBoot = baseBootstrap
+        privateIPBoot.catalog = try signedCatalog(outbound: [
+            "protocol": "vless",
+            "settings": ["address": "10.0.0.5", "port": 443],
+        ])
+        XCTAssertThrowsError(try BootstrapAdmission.admitAndPrepare(
+            response: privateIPBoot,
+            serverDateHeaderUnix: keys.now,
+            configuration: config,
+            previousState: BootstrapFloorsState(),
+            expectedDeviceId: keys.active_device_id,
+            nowUnix: keys.now
+        )) { err in
+            XCTAssertEqual(err as? BootstrapAdmissionError, .nonPublicIP)
+        }
+
+        var trustBypassBoot = baseBootstrap
+        trustBypassBoot.catalog = try signedCatalog(outbound: [
+            "protocol": "vless",
+            "settings": ["address": "203.0.113.10", "port": 443],
+            "allowInsecure": true,
+        ])
+        XCTAssertThrowsError(try BootstrapAdmission.admitAndPrepare(
+            response: trustBypassBoot,
+            serverDateHeaderUnix: keys.now,
+            configuration: config,
+            previousState: BootstrapFloorsState(),
+            expectedDeviceId: keys.active_device_id,
+            nowUnix: keys.now
+        )) { err in
+            XCTAssertEqual(err as? BootstrapAdmissionError, .untrustedOutbound)
+        }
+    }
+}

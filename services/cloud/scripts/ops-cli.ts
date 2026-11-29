@@ -1,0 +1,170 @@
+import fs from 'node:fs';
+import {
+  generateEd25519Keypair,
+  opsPublishCatalog,
+  opsPublishPolicyTwoPhase,
+  opsPutAiList,
+  opsRevokeDevice,
+  opsUpsertUser,
+  type PolicyPreviewInput,
+} from '../src/ops-cli.js';
+
+function parseFlags(args: string[]): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (let i = 0; i < args.length; i += 1) {
+    const raw = args[i];
+    if (!raw || !raw.startsWith('--')) {
+      throw new Error(`Unexpected positional argument: ${raw ?? ''}`);
+    }
+    const key = raw.slice(2);
+    const next = args[i + 1];
+    if (next === undefined || next.startsWith('--')) {
+      out[key] = 'true';
+    } else {
+      out[key] = next;
+      i += 1;
+    }
+  }
+  return out;
+}
+
+function readSecretFlagOrEnv(
+  flags: Record<string, string>,
+  fileFlag: string,
+  envName: string,
+): string {
+  const filePath = flags[fileFlag];
+  if (filePath) {
+    return fs.readFileSync(filePath, 'utf8').trim();
+  }
+  const envVal = process.env[envName];
+  if (envVal && envVal.trim() !== '') {
+    return envVal.trim();
+  }
+  throw new Error(`Missing --${fileFlag} or ${envName}`);
+}
+
+function requireFlag(flags: Record<string, string>, name: string): string {
+  const val = flags[name];
+  if (!val || val.trim() === '') {
+    throw new Error(`Missing required flag --${name}`);
+  }
+  return val.trim();
+}
+
+function usage(): string {
+  return [
+    'Usage: ops <command> [flags]',
+    'Commands:',
+    '  keygen [--out <private-key-path>]',
+    '  upsert-user --url <base> --email <addr> [--status active|pending|disabled] [--plan beta] [--device-limit 2] [--expires-at <unix>|null]',
+    '  put-ai-list --url <base> --file <ai-list.json>',
+    '  publish-catalog --url <base> --file <catalog.json> [--key-id 1] [--key-file <pkcs8.b64>]',
+    '  publish-policy --url <base> --file <policy-preview.json> [--key-id 1] [--key-file <pkcs8.b64>]',
+    '  revoke-device --url <base> --device-id <n>',
+    'Env vars: SEGUE_OPS_TOKEN (or --token-file), SEGUE_OPS_KEY_PKCS8 (or --key-file)',
+  ].join('\n');
+}
+
+export async function runOpsCli(argv: string[]): Promise<string> {
+  const [command, ...rest] = argv;
+  if (!command || command === '--help' || command === '-h') {
+    return usage();
+  }
+  const flags = parseFlags(rest);
+
+  if (command === 'keygen') {
+    const kp = await generateEd25519Keypair();
+    if (flags.out) {
+      fs.writeFileSync(flags.out, `${kp.pkcs8Base64}\n`, { mode: 0o600 });
+      fs.chmodSync(flags.out, 0o600);
+      return JSON.stringify({
+        private_key_file: flags.out,
+        public_key: kp.publicKeyBase64,
+      });
+    }
+    return JSON.stringify({
+      pkcs8_base64: kp.pkcs8Base64,
+      public_key: kp.publicKeyBase64,
+    });
+  }
+
+  const baseUrl = requireFlag(flags, 'url');
+  const opsToken = readSecretFlagOrEnv(flags, 'token-file', 'SEGUE_OPS_TOKEN');
+
+  if (command === 'upsert-user') {
+    const email = requireFlag(flags, 'email');
+    const status = (flags.status ?? 'active') as 'pending' | 'active' | 'disabled';
+    const plan = flags.plan ?? 'beta';
+    const deviceLimit = flags['device-limit'] ? Number(flags['device-limit']) : 2;
+    let expiresAt: number | null | undefined;
+    if (flags['expires-at'] !== undefined) {
+      expiresAt = flags['expires-at'] === 'null' ? null : Number(flags['expires-at']);
+    }
+    const res = await opsUpsertUser({
+      baseUrl,
+      opsToken,
+      email,
+      status,
+      plan,
+      deviceLimit,
+      expiresAt,
+    });
+    return JSON.stringify(res);
+  }
+
+  if (command === 'put-ai-list') {
+    const filePath = requireFlag(flags, 'file');
+    const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8')) as {
+      domains?: string[];
+      cidrs?: string[];
+      processes?: string[];
+    };
+    const res = await opsPutAiList({
+      baseUrl,
+      opsToken,
+      domains: parsed.domains ?? [],
+      cidrs: parsed.cidrs ?? [],
+      processes: parsed.processes ?? [],
+    });
+    return JSON.stringify(res);
+  }
+
+  if (command === 'publish-catalog') {
+    const filePath = requireFlag(flags, 'file');
+    const pkcs8Base64 = readSecretFlagOrEnv(flags, 'key-file', 'SEGUE_OPS_KEY_PKCS8');
+    const keyId = Number(flags['key-id'] ?? '1');
+    const catalog = JSON.parse(fs.readFileSync(filePath, 'utf8')) as Record<string, unknown>;
+    const res = await opsPublishCatalog({
+      baseUrl,
+      opsToken,
+      pkcs8Base64,
+      keyId,
+      catalog,
+    });
+    return JSON.stringify(res);
+  }
+
+  if (command === 'publish-policy') {
+    const filePath = requireFlag(flags, 'file');
+    const pkcs8Base64 = readSecretFlagOrEnv(flags, 'key-file', 'SEGUE_OPS_KEY_PKCS8');
+    const keyId = Number(flags['key-id'] ?? '1');
+    const preview = JSON.parse(fs.readFileSync(filePath, 'utf8')) as PolicyPreviewInput;
+    const res = await opsPublishPolicyTwoPhase({
+      baseUrl,
+      opsToken,
+      pkcs8Base64,
+      keyId,
+      preview,
+    });
+    return JSON.stringify(res);
+  }
+
+  if (command === 'revoke-device') {
+    const deviceId = Number(requireFlag(flags, 'device-id'));
+    const res = await opsRevokeDevice({ baseUrl, opsToken, deviceId });
+    return JSON.stringify(res);
+  }
+
+  throw new Error(`Unknown ops command: ${command}`);
+}

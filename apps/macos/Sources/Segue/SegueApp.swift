@@ -8,6 +8,7 @@ import SwiftUI
 @main
 struct SegueApp: App {
     @StateObject private var model: ConnectionModel
+    @StateObject private var account: AccountSessionModel
 
     init() {
         let folder = SeguePaths.userConfigFolder()
@@ -22,14 +23,23 @@ struct SegueApp: App {
             clock: SystemPollClock(),
             startsPolling: true
         )
+        let cloudConfig = CloudConfiguration.loadOptional(from: folder)
+        let cloudClient = cloudConfig.map { LiveCloudClient(configuration: $0) }
+        let account = AccountSessionModel(
+            configuration: cloudConfig,
+            cloudClient: cloudClient,
+            helper: helper,
+            configFolder: folder
+        )
         _model = StateObject(wrappedValue: model)
+        _account = StateObject(wrappedValue: account)
         RuntimeKeepAlive.hold(SystemEventBridge(model: model))
         NSApplication.shared.setActivationPolicy(.accessory)
     }
 
     var body: some Scene {
         MenuBarExtra {
-            MenuContent(model: model)
+            MenuContent(model: model, account: account)
         } label: {
             Image(systemName: model.showsConnected ? "lock.shield.fill" : "lock.shield")
                 .accessibilityLabel("Segue")
@@ -86,6 +96,9 @@ private final class SystemEventBridge {
 
 private struct MenuContent: View {
     @ObservedObject var model: ConnectionModel
+    @ObservedObject var account: AccountSessionModel
+    @State private var emailInput = ""
+    @State private var codeInput = ""
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -126,25 +139,41 @@ private struct MenuContent: View {
             } else {
                 HStack {
                     Button("Connect") {
-                        Task { await model.connect() }
+                        Task {
+                            if account.isSignedIn && account.needsSyncBeforeConnect() {
+                                _ = await account.syncBootstrap()
+                            }
+                            await model.connect()
+                        }
                     }
                     Button("Disconnect") {
                         Task { await model.disconnect() }
                     }
                 }
-                .disabled(model.isBusy)
+                .disabled(model.isBusy || account.isWorking)
                 Button("Restore network") {
                     model.requestRestoreNetwork()
                 }
-                .disabled(model.isBusy)
+                .disabled(model.isBusy || account.isWorking)
+            }
+            if account.hasCloudConfiguration {
+                Divider()
+                AccountSection(
+                    model: model,
+                    account: account,
+                    emailInput: $emailInput,
+                    codeInput: $codeInput
+                )
             }
             Divider()
             Button("Open config folder") {
                 openConfigFolder()
             }
-            Text("Kernel JSON and the signed bundle go here. No accounts.")
-                .font(.caption2)
-                .foregroundStyle(.secondary)
+            if !account.hasCloudConfiguration {
+                Text("Kernel JSON and the signed bundle go here. No accounts.")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
             Button("Export diagnostics") {
                 exportDiagnostics()
             }
@@ -193,6 +222,86 @@ private struct MenuContent: View {
             NSApp.activate()
         } else {
             NSApp.activate(ignoringOtherApps: true)
+        }
+    }
+}
+
+private struct AccountSection: View {
+    @ObservedObject var model: ConnectionModel
+    @ObservedObject var account: AccountSessionModel
+    @Binding var emailInput: String
+    @Binding var codeInput: String
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            if account.isSignedIn {
+                HStack {
+                    Text(account.userEmail ?? "Signed in")
+                        .font(.caption)
+                        .lineLimit(1)
+                    if let plan = account.planName, !plan.isEmpty {
+                        Text("(\(plan))")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                if account.entitlement != .active {
+                    Text(account.entitlement == .planExpired
+                        ? "Plan expired. Protection stays on."
+                        : "Quota exhausted. Protection stays on.")
+                        .font(.caption2)
+                        .foregroundStyle(.orange)
+                }
+                HStack {
+                    Button("Sync config") {
+                        Task { await account.syncBootstrap() }
+                    }
+                    Button("Sign out") {
+                        Task {
+                            await model.signOut()
+                            account.clearLocalSession()
+                        }
+                    }
+                }
+                .disabled(account.isWorking || model.isBusy)
+            } else if account.challengeId == nil {
+                TextField("Email", text: $emailInput)
+                    .textFieldStyle(.roundedBorder)
+                Button("Send code") {
+                    Task { await account.startEmailSignIn(email: emailInput) }
+                }
+                .disabled(account.isWorking)
+            } else {
+                TextField("6-digit code", text: $codeInput)
+                    .textFieldStyle(.roundedBorder)
+                HStack {
+                    Button("Verify") {
+                        Task {
+                            await account.verifyEmailCode(code: codeInput)
+                            if account.isSignedIn {
+                                codeInput = ""
+                            }
+                        }
+                    }
+                    Button("Cancel") {
+                        codeInput = ""
+                        account.cancelSignInChallenge()
+                    }
+                }
+                .disabled(account.isWorking)
+            }
+            if let status = account.statusMessage {
+                Text(status)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if let error = account.errorMessage {
+                Text(error)
+                    .font(.caption2)
+                    .foregroundStyle(.red)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         }
     }
 }

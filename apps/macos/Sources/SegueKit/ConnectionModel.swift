@@ -157,6 +157,12 @@ public final class ConnectionModel: ObservableObject {
         await disarm(.userDisconnect)
     }
 
+    /// Explicit Sign out. Sends `sign_out`. Only Disconnect, Restore network,
+    /// and Sign out disarm protection.
+    public func signOut() async {
+        await disarm(.signOut)
+    }
+
     /// Shows the confirm step. Does not disarm.
     public func requestRestoreNetwork() {
         restoreNeedsConfirmation = true

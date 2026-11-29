@@ -86,12 +86,41 @@ public struct TunState: Codable, Equatable, Sendable {
     }
 }
 
+public struct KernelExitQuality: Codable, Equatable, Sendable {
+    public var srttMs: UInt64?
+    public var loss: Double
+    public var stalls: UInt64
+
+    enum CodingKeys: String, CodingKey {
+        case srttMs = "srtt_ms"
+        case loss
+        case stalls
+    }
+
+    public init(srttMs: UInt64?, loss: Double, stalls: UInt64) {
+        self.srttMs = srttMs
+        self.loss = loss
+        self.stalls = stalls
+    }
+}
+
+public struct KernelExitInfo: Codable, Equatable, Sendable {
+    public var name: String
+    public var quality: KernelExitQuality?
+
+    public init(name: String, quality: KernelExitQuality? = nil) {
+        self.name = name
+        self.quality = quality
+    }
+}
+
 public struct KernelStatus: Codable, Equatable, Sendable {
     public var state: KernelState
     public var posture: KernelPosture
     public var exitChoice: String
     public var currentExit: String?
     public var exits: [String]
+    public var exitDetails: [KernelExitInfo]
     public var revoked: Bool
     public var controlRefused: [ControlRefusal]
     public var policy: KernelPolicyStatus
@@ -118,17 +147,56 @@ public struct KernelStatus: Codable, Equatable, Sendable {
         revoked: Bool,
         controlRefused: [ControlRefusal],
         policy: KernelPolicyStatus,
-        tun: TunState
+        tun: TunState,
+        exitDetails: [KernelExitInfo]? = nil
     ) {
         self.state = state
         self.posture = posture
         self.exitChoice = exitChoice
         self.currentExit = currentExit
         self.exits = exits
+        self.exitDetails = exitDetails ?? exits.map { KernelExitInfo(name: $0, quality: nil) }
         self.revoked = revoked
         self.controlRefused = controlRefused
         self.policy = policy
         self.tun = tun
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.state = try container.decode(KernelState.self, forKey: .state)
+        self.posture = try container.decode(KernelPosture.self, forKey: .posture)
+        self.exitChoice = try container.decode(String.self, forKey: .exitChoice)
+        self.currentExit = try container.decodeIfPresent(String.self, forKey: .currentExit)
+        if let legacyNames = try? container.decode([String].self, forKey: .exits) {
+            self.exits = legacyNames
+            self.exitDetails = legacyNames.map { KernelExitInfo(name: $0, quality: nil) }
+        } else {
+            let detailed = try container.decode([KernelExitInfo].self, forKey: .exits)
+            self.exitDetails = detailed
+            self.exits = detailed.map(\.name)
+        }
+        self.revoked = try container.decode(Bool.self, forKey: .revoked)
+        self.controlRefused = try container.decode([ControlRefusal].self, forKey: .controlRefused)
+        self.policy = try container.decode(KernelPolicyStatus.self, forKey: .policy)
+        self.tun = try container.decode(TunState.self, forKey: .tun)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(state, forKey: .state)
+        try container.encode(posture, forKey: .posture)
+        try container.encode(exitChoice, forKey: .exitChoice)
+        try container.encode(currentExit, forKey: .currentExit)
+        if exitDetails.allSatisfy({ $0.quality == nil }) && exitDetails.map(\.name) == exits {
+            try container.encode(exits, forKey: .exits)
+        } else {
+            try container.encode(exitDetails, forKey: .exits)
+        }
+        try container.encode(revoked, forKey: .revoked)
+        try container.encode(controlRefused, forKey: .controlRefused)
+        try container.encode(policy, forKey: .policy)
+        try container.encode(tun, forKey: .tun)
     }
 
     /// The menu shows connected only from this snapshot: kernel `state` is

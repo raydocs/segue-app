@@ -47,6 +47,17 @@ final class HelperClientTests: XCTestCase {
             server.received.dropFirst(2).map { $0.disarm?.intent },
             [.userDisconnect, .quit, .signOut]
         )
+
+        let bundle = InstallBundleRequest(
+            kernelConfigJSON: #"{"listen":"127.0.0.1:1080"}"#,
+            policyBundleJSON: #"{"key_id":1,"body":"e30=","sig":"AA=="}"#,
+            deviceTicket: "SGT1.eyJ2IjoxfQ.socket_pair_sig",
+            aiLockExtraText: "suffix example.org\n"
+        )
+        let bundleStatus = try await client.installBundle(bundle)
+        XCTAssertEqual(bundleStatus.generation, 1)
+        XCTAssertEqual(server.received.last?.kind, .installBundle)
+        XCTAssertEqual(server.received.last?.installBundle, bundle)
     }
 
     func testVersionMismatchAndUnauthorized() async throws {

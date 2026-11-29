@@ -102,6 +102,7 @@ public final class AILayerController {
     /// `--ai-lock` file, reread because the matrix writes it after the
     /// helper has already started.
     private let listPath: String?
+    private let extraListPath: String?
     private let pfctlPath: String
     private let lock = NSLock()
     /// Set when a resolver-file write threw. Cleared by a later successful
@@ -127,6 +128,7 @@ public final class AILayerController {
         list: AILockList,
         paths: AILayerPaths,
         listPath: String? = nil,
+        extraListPath: String? = nil,
         pfctlPath: String = SystemPrograms.pfctl
     ) {
         self.commands = commands
@@ -134,6 +136,7 @@ public final class AILayerController {
         self.list = list
         self.paths = paths
         self.listPath = listPath
+        self.extraListPath = extraListPath
         self.pfctlPath = pfctlPath
         self.loadedAnchorRules = nil
     }
@@ -153,6 +156,10 @@ public final class AILayerController {
             .deletingLastPathComponent()
             .appendingPathComponent("dns-snapshot.json")
             .path
+        let extraList = URL(fileURLWithPath: paths.aiLockPath)
+            .deletingLastPathComponent()
+            .appendingPathComponent("ai-lock.extra.txt")
+            .path
         return AILayerController(
             commands: LiveSystemCommands(),
             kernel: kernel,
@@ -165,6 +172,7 @@ public final class AILayerController {
                 guardPort: paths.guardPort
             ),
             listPath: paths.aiLockPath,
+            extraListPath: extraList,
             pfctlPath: paths.pfctlPath
         )
     }
@@ -625,7 +633,25 @@ public final class AILayerController {
             }
             throw AILayerError.io("ai-lock")
         }
-        list = loaded.list
+        var mergedList = loaded.list
+        if let extraListPath, FileManager.default.fileExists(atPath: extraListPath) {
+            let extraLoaded = Self.readList(path: extraListPath)
+            if let extraError = extraLoaded.error {
+                aiListError = extraError
+                if loggedListError != extraError {
+                    loggedListError = extraError
+                    FileHandle.standardError.write(Data(
+                        "segue-core-helper: ai-lock extra list refused (\(extraError))\n".utf8
+                    ))
+                }
+                throw AILayerError.io("ai-lock")
+            }
+            mergedList = try mergedList.merging(
+                suffixes: extraLoaded.list.suffixes,
+                cidrs: extraLoaded.list.cidrs.map(\.text)
+            )
+        }
+        list = mergedList
         aiListError = nil
         loggedListError = nil
     }

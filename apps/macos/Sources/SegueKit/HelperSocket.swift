@@ -19,7 +19,7 @@ public enum HelperSocketFailure: Error, Equatable {
 }
 
 enum HelperLineIO {
-    static let maxBytes = 64 * 1024
+    static let maxBytes = 12 * 1024 * 1024
 
     static func readLine(fd: Int32, limit: Int = maxBytes) throws -> Data? {
         var data = Data()

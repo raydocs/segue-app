@@ -90,6 +90,49 @@ final class KernelStatusDecodingTests: XCTestCase {
         XCTAssertThrowsError(try JSONDecoder().decode(KernelStatus.self, from: data))
     }
 
+    func testStructuredCoreExitsWithQualityDecodeCleanly() throws {
+        let json = #"""
+        {
+          "state": "connected",
+          "posture": "connected",
+          "exit_choice": "auto",
+          "current_exit": "la-1",
+          "exits": [
+            {"name": "la-1", "quality": {"srtt_ms": 42, "loss": 0.0, "stalls": 0}},
+            {"name": "tyo-1", "quality": {"srtt_ms": null, "loss": 0.125, "stalls": 2}}
+          ],
+          "revoked": false,
+          "control_refused": [],
+          "policy": {
+            "source": "signed",
+            "valid": true,
+            "version": 3,
+            "expires_at": 1893456000,
+            "high_water": 3
+          },
+          "tun": {
+            "interface": "utun6",
+            "routes": "installed"
+          }
+        }
+        """#
+        let status = try JSONDecoder().decode(KernelStatus.self, from: Data(json.utf8))
+        XCTAssertEqual(status.exits, ["la-1", "tyo-1"])
+        XCTAssertEqual(status.exitDetails.count, 2)
+        XCTAssertEqual(status.exitDetails[0].name, "la-1")
+        XCTAssertEqual(status.exitDetails[0].quality?.srttMs, 42)
+        XCTAssertEqual(status.exitDetails[1].name, "tyo-1")
+        XCTAssertNil(status.exitDetails[1].quality?.srttMs)
+        XCTAssertEqual(status.exitDetails[1].quality?.stalls, 2)
+        XCTAssertTrue(status.showsConnected)
+
+        let roundTripped = try JSONDecoder().decode(
+            KernelStatus.self,
+            from: JSONEncoder().encode(status)
+        )
+        XCTAssertEqual(roundTripped, status)
+    }
+
     private func fixtureURL(_ name: String) throws -> URL {
         let data = try Fixtures.data(named: name)
         let url = FileManager.default.temporaryDirectory
