@@ -72,7 +72,7 @@ public final class AccountSessionModel: ObservableObject {
         configuration != nil && cloudClient != nil
     }
 
-    public func needsSyncBeforeConnect() -> Bool {
+    public func mustSyncBeforeConnect() -> Bool {
         guard hasCloudConfiguration, isSignedIn else { return false }
         let required = ["kernel.json", "policy.bundle", "device.ticket"]
         for name in required {
@@ -81,7 +81,30 @@ public final class AccountSessionModel: ObservableObject {
             }
         }
         guard let ticketExpiresAt else { return true }
+        return nowProvider() >= ticketExpiresAt
+    }
+
+    public func needsBackgroundRefresh() -> Bool {
+        guard hasCloudConfiguration, isSignedIn else { return false }
+        if mustSyncBeforeConnect() {
+            return true
+        }
+        guard let ticketExpiresAt else { return true }
         return nowProvider() + Self.ticketRefreshMarginSecs >= ticketExpiresAt
+    }
+
+    public func needsSyncBeforeConnect() -> Bool {
+        needsBackgroundRefresh()
+    }
+
+    public func handleTunnelConnected(socksEndpoint: CloudProxyEndpoint?) async {
+        cloudClient?.setTunnelProxy(socksEndpoint)
+        guard isSignedIn, needsBackgroundRefresh(), !isWorking else { return }
+        _ = await syncBootstrap()
+    }
+
+    public func handleTunnelDisconnected() {
+        cloudClient?.setTunnelProxy(nil)
     }
 
     public func startEmailSignIn(email: String) async {

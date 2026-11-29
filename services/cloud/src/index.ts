@@ -13,9 +13,11 @@ import {
 } from './login.js';
 import {
   handleOpsDeleteDevice,
+  handleOpsListHomeLines,
   handleOpsPolicyPreview,
   handleOpsPutAiList,
   handleOpsPutCatalog,
+  handleOpsPutHomeLines,
   handleOpsPutPolicy,
   handleOpsUpsertUser,
 } from './ops.js';
@@ -76,6 +78,12 @@ export function createWorkerHandler(deps: WorkerDeps = {}): ExportedHandler<Env>
         // Operator surface
         if (method === 'PUT' && path === '/api/v1/ops/users') {
           return await handleOpsUpsertUser(request, env, nowSecs);
+        }
+        if (method === 'PUT' && path === '/api/v1/ops/home-lines') {
+          return await handleOpsPutHomeLines(request, env, nowSecs);
+        }
+        if (method === 'GET' && path === '/api/v1/ops/home-lines') {
+          return await handleOpsListHomeLines(request, env);
         }
         if (method === 'PUT' && path === '/api/v1/ops/ai-list') {
           return await handleOpsPutAiList(request, env, nowSecs);

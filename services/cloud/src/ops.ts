@@ -13,9 +13,18 @@ import {
 import { b64Decode, sha256Hex, utf8Decode, utf8Encode } from './crypto.js';
 import { parseTrustedKeys, type Env } from './env.js';
 import { badRequest, conflict } from './errors.js';
+import {
+  DEFAULT_HOME_LINE_MAX_ACCOUNTS,
+  MAX_HOME_LINE_ACCOUNTS,
+  ensureUserHomeLine,
+  isValidHomeLineId,
+  isValidIspLabel,
+  listHomeLinesWithUsage,
+} from './home.js';
 import { ARTIFACT_JSON_LIMIT_BYTES, jsonResponse, readBoundedText, readJsonObject } from './http.js';
 
 const USER_STATUSES = new Set(['pending', 'active', 'disabled']);
+const HOME_LINE_STATUSES = new Set(['active', 'disabled']);
 
 interface CatalogSummaryRow {
   revision: number;
@@ -91,6 +100,32 @@ export async function handleOpsUpsertUser(
     expiresAt = body.expires_at;
   }
 
+  const hasHomeLineField =
+    Object.prototype.hasOwnProperty.call(body, 'home_line_id') && body.home_line_id !== undefined;
+  let explicitHomeLineId: string | null | undefined;
+  if (hasHomeLineField) {
+    if (body.home_line_id === null) {
+      explicitHomeLineId = null;
+    } else if (typeof body.home_line_id === 'string') {
+      const candidate = body.home_line_id.trim();
+      if (!isValidHomeLineId(candidate)) {
+        throw badRequest('INVALID_HOME_LINE', 'home_line_id is malformed');
+      }
+      const lineRow = await env.DB.prepare('SELECT id, status FROM home_lines WHERE id = ?1')
+        .bind(candidate)
+        .first<{ id: string; status: string }>();
+      if (!lineRow || lineRow.status !== 'active') {
+        throw badRequest(
+          'INVALID_HOME_LINE',
+          `home_line_id ${candidate} does not exist or is disabled`,
+        );
+      }
+      explicitHomeLineId = lineRow.id;
+    } else {
+      throw badRequest('INVALID_HOME_LINE', 'home_line_id must be a string or null');
+    }
+  }
+
   await env.DB.prepare(
     `INSERT INTO users (email, status, plan, device_limit, expires_at, created_at, updated_at)
      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)
@@ -104,8 +139,22 @@ export async function handleOpsUpsertUser(
     .bind(email, status, plan, deviceLimit, expiresAt, nowSecs)
     .run();
 
+  if (hasHomeLineField) {
+    await env.DB.prepare('UPDATE users SET home_line_id = ?1, updated_at = ?2 WHERE email = ?3')
+      .bind(explicitHomeLineId ?? null, nowSecs, email)
+      .run();
+  }
+
+  const initialRow = await env.DB.prepare('SELECT id, status FROM users WHERE email = ?1')
+    .bind(email)
+    .first<{ id: number; status: string }>();
+
+  if (initialRow && status === 'active' && (!hasHomeLineField || explicitHomeLineId !== null)) {
+    await ensureUserHomeLine(env.DB, initialRow.id, nowSecs);
+  }
+
   const row = await env.DB.prepare(
-    'SELECT id, email, status, plan, device_limit, expires_at, updated_at FROM users WHERE email = ?1',
+    'SELECT id, email, status, plan, device_limit, expires_at, home_line_id, updated_at FROM users WHERE email = ?1',
   )
     .bind(email)
     .first<{
@@ -115,6 +164,7 @@ export async function handleOpsUpsertUser(
       plan: string;
       device_limit: number;
       expires_at: number | null;
+      home_line_id: string | null;
       updated_at: number;
     }>();
 
@@ -130,6 +180,99 @@ export async function handleOpsUpsertUser(
   }
 
   return jsonResponse(200, { user: row });
+}
+
+export async function handleOpsPutHomeLines(
+  request: Request,
+  env: Env,
+  nowSecs: number,
+): Promise<Response> {
+  await requireStaticBearer(request, env.OPS_AUTH_TOKEN, 'OPS_AUTH_TOKEN');
+  const body = await readJsonObject(request);
+  if (!Array.isArray(body.lines) || body.lines.length > 500) {
+    throw badRequest('INVALID_HOME_LINES', 'lines must be an array (max 500 entries)');
+  }
+
+  const seen = new Set<string>();
+  const normalized: Array<{
+    id: string;
+    isp: string;
+    status: 'active' | 'disabled';
+    maxAccounts: number;
+  }> = [];
+
+  for (let i = 0; i < body.lines.length; i += 1) {
+    const raw = body.lines[i];
+    if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+      throw badRequest('INVALID_HOME_LINES', `lines[${i}] must be an object`);
+    }
+    const obj = raw as Record<string, unknown>;
+    const id = typeof obj.id === 'string' ? obj.id.trim() : '';
+    if (!isValidHomeLineId(id)) {
+      throw badRequest('INVALID_HOME_LINES', `lines[${i}].id must be 1..=64 [A-Za-z0-9._-]`);
+    }
+    if (seen.has(id)) {
+      throw badRequest('INVALID_HOME_LINES', `Duplicate home line id: ${id}`);
+    }
+    seen.add(id);
+
+    const isp = obj.isp === undefined ? 'default' : typeof obj.isp === 'string' ? obj.isp.trim() : '';
+    if (!isValidIspLabel(isp)) {
+      throw badRequest('INVALID_HOME_LINES', `lines[${i}].isp must be 1..=32 [A-Za-z0-9._-]`);
+    }
+
+    const status =
+      obj.status === undefined ? 'active' : typeof obj.status === 'string' ? obj.status.trim() : '';
+    if (!HOME_LINE_STATUSES.has(status)) {
+      throw badRequest('INVALID_HOME_LINES', `lines[${i}].status must be active | disabled`);
+    }
+
+    const maxAccounts =
+      obj.max_accounts === undefined ? DEFAULT_HOME_LINE_MAX_ACCOUNTS : obj.max_accounts;
+    if (
+      typeof maxAccounts !== 'number' ||
+      !Number.isInteger(maxAccounts) ||
+      maxAccounts < 1 ||
+      maxAccounts > MAX_HOME_LINE_ACCOUNTS
+    ) {
+      throw badRequest(
+        'INVALID_HOME_LINES',
+        `lines[${i}].max_accounts must be an integer 1..=${MAX_HOME_LINE_ACCOUNTS}`,
+      );
+    }
+
+    normalized.push({
+      id,
+      isp,
+      status: status as 'active' | 'disabled',
+      maxAccounts,
+    });
+  }
+
+  if (normalized.length > 0) {
+    await env.DB.batch(
+      normalized.map((line) =>
+        env.DB.prepare(
+          `INSERT INTO home_lines (id, isp, status, max_accounts, created_at, updated_at)
+           VALUES (?1, ?2, ?3, ?4, ?5, ?5)
+           ON CONFLICT(id) DO UPDATE SET
+             isp = excluded.isp,
+             status = excluded.status,
+             max_accounts = excluded.max_accounts,
+             updated_at = excluded.updated_at`,
+        ).bind(line.id, line.isp, line.status, line.maxAccounts, nowSecs),
+      ),
+    );
+  }
+
+  const lines = await listHomeLinesWithUsage(env.DB);
+  return jsonResponse(200, { lines });
+}
+
+export async function handleOpsListHomeLines(request: Request, env: Env): Promise<Response> {
+  await requireStaticBearer(request, env.OPS_AUTH_TOKEN, 'OPS_AUTH_TOKEN');
+  const lines = await listHomeLinesWithUsage(env.DB);
+  return jsonResponse(200, { lines });
 }
 
 export async function handleOpsPutAiList(

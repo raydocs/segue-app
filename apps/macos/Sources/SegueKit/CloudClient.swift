@@ -1,3 +1,4 @@
+import CFNetwork
 import Foundation
 
 public protocol CloudControlling: Sendable {
@@ -24,6 +25,12 @@ public protocol CloudControlling: Sendable {
     func fetchMe(accessToken: String) async throws -> MeResponse
 
     func revokeDevice(accessToken: String, deviceId: UInt64) async throws
+
+    func setTunnelProxy(_ endpoint: CloudProxyEndpoint?)
+}
+
+public extension CloudControlling {
+    func setTunnelProxy(_: CloudProxyEndpoint?) {}
 }
 
 private final class CloudRefuseRedirects: NSObject, URLSessionTaskDelegate {
@@ -54,13 +61,21 @@ public final class LiveCloudClient: CloudControlling, @unchecked Sendable {
     public let session: URLSession
     public let clientVersion: String
 
+    private let proxiedSessionFactory: @Sendable (CloudProxyEndpoint) -> URLSession
+    private let stateLock = NSLock()
+    private var preferredBaseIndex: Int = 0
+    private var activeProxy: CloudProxyEndpoint?
+    private var cachedProxiedSession: (endpoint: CloudProxyEndpoint, session: URLSession)?
+
     public init(
         configuration: CloudConfiguration,
         session: URLSession? = nil,
+        proxiedSessionFactory: (@Sendable (CloudProxyEndpoint) -> URLSession)? = nil,
         clientVersion: String = "0.1.0"
     ) {
         self.configuration = configuration
         self.session = session ?? Self.makeSession()
+        self.proxiedSessionFactory = proxiedSessionFactory ?? { Self.makeProxiedSession(proxy: $0) }
         self.clientVersion = clientVersion
     }
 
@@ -80,6 +95,41 @@ public final class LiveCloudClient: CloudControlling, @unchecked Sendable {
             delegate: CloudRefuseRedirects(),
             delegateQueue: nil
         )
+    }
+
+    public static func makeProxiedSession(proxy: CloudProxyEndpoint) -> URLSession {
+        let config = URLSessionConfiguration.ephemeral
+        config.httpCookieAcceptPolicy = .never
+        config.httpShouldSetCookies = false
+        config.httpCookieStorage = nil
+        config.urlCache = nil
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        config.timeoutIntervalForRequest = 30
+        config.timeoutIntervalForResource = 60
+        config.waitsForConnectivity = false
+        config.connectionProxyDictionary = [
+            kCFNetworkProxiesSOCKSEnable as String: 1,
+            kCFNetworkProxiesSOCKSProxy as String: proxy.host,
+            kCFNetworkProxiesSOCKSPort as String: proxy.port,
+        ]
+        return URLSession(
+            configuration: config,
+            delegate: CloudRefuseRedirects(),
+            delegateQueue: nil
+        )
+    }
+
+    public func setTunnelProxy(_ endpoint: CloudProxyEndpoint?) {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        activeProxy = endpoint
+        if let endpoint {
+            if cachedProxiedSession?.endpoint != endpoint {
+                cachedProxiedSession = nil
+            }
+        } else {
+            cachedProxiedSession = nil
+        }
     }
 
     public func startEmailSignIn(
@@ -203,51 +253,97 @@ public final class LiveCloudClient: CloudControlling, @unchecked Sendable {
         body: Data?,
         as type: T.Type
     ) async throws -> (T, UInt64?) {
-        let baseURL = try configuration.validatedBaseURL()
-        guard let url = URL(string: path, relativeTo: baseURL)?.absoluteURL else {
-            throw CloudAPIError.invalidConfiguration("Cloud URL path \(path) is invalid.")
+        let baseURLs = try configuration.validatedBaseURLs()
+        if let bearerToken, !Self.isBearerSafe(bearerToken) {
+            throw CloudAPIError.sessionEnded("MALFORMED_TOKEN")
         }
-        var request = URLRequest(url: url)
-        request.httpMethod = method
-        request.cachePolicy = .reloadIgnoringLocalCacheData
-        request.setValue("application/json", forHTTPHeaderField: "Accept")
-        request.setValue("macos/\(clientVersion)", forHTTPHeaderField: "X-Segue-Client")
-        if let bearerToken {
-            guard Self.isBearerSafe(bearerToken) else {
-                throw CloudAPIError.sessionEnded("MALFORMED_TOKEN")
+
+        let (startIndex, sessionsToTry) = snapshotAttemptPlan(urlCount: baseURLs.count)
+        let orderedIndices = (0..<baseURLs.count).map { (startIndex + $0) % baseURLs.count }
+
+        var lastError: CloudAPIError = .transport
+
+        for activeSession in sessionsToTry {
+            for urlIndex in orderedIndices {
+                let baseURL = baseURLs[urlIndex]
+                guard let url = URL(string: path, relativeTo: baseURL)?.absoluteURL else {
+                    throw CloudAPIError.invalidConfiguration("Cloud URL path \(path) is invalid.")
+                }
+                var request = URLRequest(url: url)
+                request.httpMethod = method
+                request.cachePolicy = .reloadIgnoringLocalCacheData
+                request.setValue("application/json", forHTTPHeaderField: "Accept")
+                request.setValue("macos/\(clientVersion)", forHTTPHeaderField: "X-Segue-Client")
+                if let bearerToken {
+                    request.setValue("Bearer \(bearerToken)", forHTTPHeaderField: "Authorization")
+                }
+                if let body {
+                    request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+                    request.httpBody = body
+                }
+
+                let data: Data
+                let rawResponse: URLResponse
+                do {
+                    (data, rawResponse) = try await activeSession.data(for: request)
+                } catch {
+                    lastError = .transport
+                    continue
+                }
+                guard let http = rawResponse as? HTTPURLResponse else {
+                    lastError = .transport
+                    continue
+                }
+                guard data.count <= Self.maxResponseBytes else {
+                    throw CloudAPIError.responseTooLarge
+                }
+
+                if http.statusCode == 502 || http.statusCode == 503 || http.statusCode == 504 {
+                    lastError = Self.classifyFailure(status: http.statusCode, data: data, response: http)
+                    continue
+                }
+
+                rememberPreferredIndex(urlIndex)
+                let serverDateUnix = Self.parseHTTPDate(http.value(forHTTPHeaderField: "Date"))
+
+                if http.statusCode != 200 {
+                    throw Self.classifyFailure(status: http.statusCode, data: data, response: http)
+                }
+
+                do {
+                    return (try JSONDecoder().decode(type, from: data), serverDateUnix)
+                } catch {
+                    throw CloudAPIError.undecodableResponse
+                }
             }
-            request.setValue("Bearer \(bearerToken)", forHTTPHeaderField: "Authorization")
-        }
-        if let body {
-            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            request.httpBody = body
         }
 
-        let data: Data
-        let rawResponse: URLResponse
-        do {
-            (data, rawResponse) = try await session.data(for: request)
-        } catch {
-            throw CloudAPIError.transport
-        }
-        guard let http = rawResponse as? HTTPURLResponse else {
-            throw CloudAPIError.transport
-        }
-        guard data.count <= Self.maxResponseBytes else {
-            throw CloudAPIError.responseTooLarge
-        }
+        throw lastError
+    }
 
-        let serverDateUnix = Self.parseHTTPDate(http.value(forHTTPHeaderField: "Date"))
-
-        if http.statusCode != 200 {
-            throw Self.classifyFailure(status: http.statusCode, data: data, response: http)
+    private func snapshotAttemptPlan(urlCount: Int) -> (startIndex: Int, sessions: [URLSession]) {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        let startIndex = urlCount > 0 ? (preferredBaseIndex % urlCount) : 0
+        var sessions: [URLSession] = []
+        if let proxy = activeProxy {
+            let proxied: URLSession
+            if let cached = cachedProxiedSession, cached.endpoint == proxy {
+                proxied = cached.session
+            } else {
+                proxied = proxiedSessionFactory(proxy)
+                cachedProxiedSession = (proxy, proxied)
+            }
+            sessions.append(proxied)
         }
+        sessions.append(session)
+        return (startIndex, sessions)
+    }
 
-        do {
-            return (try JSONDecoder().decode(type, from: data), serverDateUnix)
-        } catch {
-            throw CloudAPIError.undecodableResponse
-        }
+    private func rememberPreferredIndex(_ index: Int) {
+        stateLock.lock()
+        preferredBaseIndex = index
+        stateLock.unlock()
     }
 
     private static func classifyFailure(

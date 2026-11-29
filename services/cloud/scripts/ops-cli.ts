@@ -1,11 +1,14 @@
 import fs from 'node:fs';
 import {
   generateEd25519Keypair,
+  opsListHomeLines,
   opsPublishCatalog,
   opsPublishPolicyTwoPhase,
   opsPutAiList,
+  opsPutHomeLines,
   opsRevokeDevice,
   opsUpsertUser,
+  type HomeLineSpec,
   type PolicyPreviewInput,
 } from '../src/ops-cli.js';
 
@@ -57,7 +60,9 @@ function usage(): string {
     'Usage: ops <command> [flags]',
     'Commands:',
     '  keygen [--out <private-key-path>]',
-    '  upsert-user --url <base> --email <addr> [--status active|pending|disabled] [--plan beta] [--device-limit 2] [--expires-at <unix>|null]',
+    '  upsert-user --url <base> --email <addr> [--status active|pending|disabled] [--plan beta] [--device-limit 2] [--expires-at <unix>|null] [--home-line <id>|null]',
+    '  put-home-lines --url <base> --file <home-lines.json>',
+    '  list-home-lines --url <base>',
     '  put-ai-list --url <base> --file <ai-list.json>',
     '  publish-catalog --url <base> --file <catalog.json> [--key-id 1] [--key-file <pkcs8.b64>]',
     '  publish-policy --url <base> --file <policy-preview.json> [--key-id 1] [--key-file <pkcs8.b64>]',
@@ -101,6 +106,10 @@ export async function runOpsCli(argv: string[]): Promise<string> {
     if (flags['expires-at'] !== undefined) {
       expiresAt = flags['expires-at'] === 'null' ? null : Number(flags['expires-at']);
     }
+    let homeLineId: string | null | undefined;
+    if (flags['home-line'] !== undefined) {
+      homeLineId = flags['home-line'] === 'null' ? null : flags['home-line'].trim();
+    }
     const res = await opsUpsertUser({
       baseUrl,
       opsToken,
@@ -109,7 +118,23 @@ export async function runOpsCli(argv: string[]): Promise<string> {
       plan,
       deviceLimit,
       expiresAt,
+      homeLineId,
     });
+    return JSON.stringify(res);
+  }
+
+  if (command === 'put-home-lines') {
+    const filePath = requireFlag(flags, 'file');
+    const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8')) as
+      | HomeLineSpec[]
+      | { lines?: HomeLineSpec[] };
+    const lines = Array.isArray(parsed) ? parsed : (parsed.lines ?? []);
+    const res = await opsPutHomeLines({ baseUrl, opsToken, lines });
+    return JSON.stringify(res);
+  }
+
+  if (command === 'list-home-lines') {
+    const res = await opsListHomeLines({ baseUrl, opsToken });
     return JSON.stringify(res);
   }
 

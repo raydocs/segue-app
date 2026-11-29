@@ -1,0 +1,4 @@
+# Origin Caddyfile (e.g., on fells-api behind WireGuard / Cloudflare / clean edge proxy)
+origin-api.example.com {
+    reverse_proxy 127.0.0.1:8787
+}

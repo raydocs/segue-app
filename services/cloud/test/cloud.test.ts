@@ -533,4 +533,100 @@ describe('segue-cloud Worker e2e', () => {
       }),
     ).rejects.toThrow();
   });
+
+  it('pins one residential home line per account (default 10/line, ISP-balanced) and exports via relay/sync', async () => {
+    await publishSampleCatalogAndPolicy();
+
+    const putLinesRes = await h.req('PUT', '/api/v1/ops/home-lines', {
+      token: h.env.OPS_AUTH_TOKEN,
+      body: {
+        lines: [
+          { id: 'us-home-1', isp: 'att' },
+          { id: 'us-home-2', isp: 'comcast' },
+        ],
+      },
+    });
+    expect(putLinesRes.status).toBe(200);
+    const putLinesJson = (await putLinesRes.json()) as {
+      lines: Array<{ id: string; max_accounts: number; assigned_accounts: number }>;
+    };
+    expect(putLinesJson.lines.map((l) => [l.id, l.max_accounts, l.assigned_accounts])).toEqual([
+      ['us-home-1', 10, 0],
+      ['us-home-2', 10, 0],
+    ]);
+
+    // First 20 active users fill 10 per line across the two ISPs.
+    const accountIds: number[] = [];
+    const linesByAccount: Record<number, string> = {};
+    for (let i = 1; i <= 20; i += 1) {
+      const upRes = await h.req('PUT', '/api/v1/ops/users', {
+        token: h.env.OPS_AUTH_TOKEN,
+        body: { email: `user${i}@example.com`, status: 'active', plan: 'pro', device_limit: 5 },
+      });
+      expect(upRes.status).toBe(200);
+      const { user } = (await upRes.json()) as {
+        user: { id: number; home_line_id: string | null };
+      };
+      expect(user.home_line_id === 'us-home-1' || user.home_line_id === 'us-home-2').toBe(true);
+      accountIds.push(user.id);
+      linesByAccount[user.id] = user.home_line_id!;
+    }
+
+    const listRes = await h.req('GET', '/api/v1/ops/home-lines', { token: h.env.OPS_AUTH_TOKEN });
+    expect(listRes.status).toBe(200);
+    const listJson = (await listRes.json()) as {
+      lines: Array<{ id: string; assigned_accounts: number }>;
+    };
+    expect(listJson.lines.map((l) => [l.id, l.assigned_accounts])).toEqual([
+      ['us-home-1', 10],
+      ['us-home-2', 10],
+    ]);
+
+    // User 1 signs in on two different devices; home_line_id stays sticky to one line & counts as 1 unit.
+    const u1Dev1 = await signIn('user1@example.com', 'inst-u1-mac', 'U1-Mac');
+    const u1Dev2 = await signIn('user1@example.com', 'inst-u1-ios', 'U1-iPhone');
+    expect(u1Dev2.userId).toBe(u1Dev1.userId);
+    expect(u1Dev2.deviceId).not.toBe(u1Dev1.deviceId);
+
+    const meRes = await h.req('GET', '/api/v1/me', { token: u1Dev1.accessToken });
+    expect(meRes.status).toBe(200);
+    const meJson = (await meRes.json()) as {
+      user: { id: number; home_line_id: string };
+      devices: Array<{ device_id: number }>;
+    };
+    expect(meJson.user.home_line_id).toBe(linesByAccount[u1Dev1.userId]);
+    expect(meJson.devices.length).toBe(2);
+
+    // Explicitly re-pin user1 onto the other line? First disable user20 to free 1 slot on that line,
+    // verify disabled user is omitted from relay/sync home_assignments, then re-pin user1.
+    const u20Disable = await h.req('PUT', '/api/v1/ops/users', {
+      token: h.env.OPS_AUTH_TOKEN,
+      body: { email: 'user20@example.com', status: 'disabled', plan: 'pro', device_limit: 5 },
+    });
+    expect(u20Disable.status).toBe(200);
+
+    const otherLine = linesByAccount[u1Dev1.userId] === 'us-home-1' ? 'us-home-2' : 'us-home-1';
+    const repinRes = await h.req('PUT', '/api/v1/ops/users', {
+      token: h.env.OPS_AUTH_TOKEN,
+      body: {
+        email: 'user1@example.com',
+        status: 'active',
+        plan: 'pro',
+        device_limit: 5,
+        home_line_id: otherLine,
+      },
+    });
+    expect(repinRes.status).toBe(200);
+    const repinJson = (await repinRes.json()) as { user: { home_line_id: string } };
+    expect(repinJson.user.home_line_id).toBe(otherLine);
+
+    const syncRes = await h.req('GET', '/api/v1/relay/sync', { token: h.env.RELAY_SYNC_TOKEN });
+    expect(syncRes.status).toBe(200);
+    const syncJson = (await syncRes.json()) as {
+      home_assignments: Record<string, string>;
+    };
+    expect(syncJson.home_assignments[String(u1Dev1.userId)]).toBe(otherLine);
+    expect(syncJson.home_assignments[String(accountIds[19]!)]).toBeUndefined();
+    expect(Object.keys(syncJson.home_assignments).length).toBe(19);
+  });
 });

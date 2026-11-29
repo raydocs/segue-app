@@ -15,11 +15,59 @@ public struct CloudTrustedKey: Codable, Equatable, Sendable {
     }
 }
 
+public struct CloudProxyEndpoint: Equatable, Sendable {
+    public var host: String
+    public var port: Int
+
+    public init(host: String, port: Int) {
+        self.host = host
+        self.port = port
+    }
+
+    public static func fromKernelConfig(
+        in configFolder: URL,
+        fileManager: FileManager = .default
+    ) -> CloudProxyEndpoint? {
+        let kernelURL = configFolder.appendingPathComponent("kernel.json")
+        guard fileManager.fileExists(atPath: kernelURL.path),
+              let data = try? Data(contentsOf: kernelURL),
+              data.count <= 2 * 1024 * 1024,
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        else {
+            return nil
+        }
+        guard let listenRaw = root["listen"] as? String else {
+            return CloudProxyEndpoint(host: "127.0.0.1", port: 1080)
+        }
+        let trimmed = listenRaw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              let colonIdx = trimmed.lastIndex(of: ":")
+        else {
+            return nil
+        }
+        var hostPart = String(trimmed[..<colonIdx])
+        let portStr = String(trimmed[trimmed.index(after: colonIdx)...])
+        if hostPart.hasPrefix("[") && hostPart.hasSuffix("]") {
+            hostPart = String(hostPart.dropFirst().dropLast())
+        }
+        let lowerHost = hostPart.lowercased()
+        let isLoopback = lowerHost == "127.0.0.1" || lowerHost == "::1" || lowerHost == "localhost"
+        guard isLoopback,
+              let port = Int(portStr),
+              (1...65535).contains(port)
+        else {
+            return nil
+        }
+        return CloudProxyEndpoint(host: hostPart, port: port)
+    }
+}
+
 public struct CloudConfiguration: Codable, Equatable, Sendable {
     public static let fileName = "cloud.json"
     public static let defaultDomesticDNS = ["223.5.5.5:53", "119.29.29.29:53"]
 
-    public var baseURL: String
+    public var baseURL: String?
+    public var apiURLs: [String]?
     public var catalogPublicKeys: [CloudTrustedKey]
     public var policyPublicKeys: [CloudTrustedKey]
     public var ticketPublicKeys: [CloudTrustedKey]
@@ -28,6 +76,7 @@ public struct CloudConfiguration: Codable, Equatable, Sendable {
 
     enum CodingKeys: String, CodingKey {
         case baseURL = "base_url"
+        case apiURLs = "api_urls"
         case catalogPublicKeys = "catalog_public_keys"
         case policyPublicKeys = "policy_public_keys"
         case ticketPublicKeys = "ticket_public_keys"
@@ -44,6 +93,25 @@ public struct CloudConfiguration: Codable, Equatable, Sendable {
         allowInsecureLoopback: Bool? = nil
     ) {
         self.baseURL = baseURL
+        self.apiURLs = nil
+        self.catalogPublicKeys = catalogPublicKeys
+        self.policyPublicKeys = policyPublicKeys
+        self.ticketPublicKeys = ticketPublicKeys
+        self.dnsDomestic = dnsDomestic
+        self.allowInsecureLoopback = allowInsecureLoopback
+    }
+
+    public init(
+        apiURLs: [String],
+        baseURL: String? = nil,
+        catalogPublicKeys: [CloudTrustedKey],
+        policyPublicKeys: [CloudTrustedKey],
+        ticketPublicKeys: [CloudTrustedKey],
+        dnsDomestic: [String]? = nil,
+        allowInsecureLoopback: Bool? = nil
+    ) {
+        self.baseURL = baseURL
+        self.apiURLs = apiURLs
         self.catalogPublicKeys = catalogPublicKeys
         self.policyPublicKeys = policyPublicKeys
         self.ticketPublicKeys = ticketPublicKeys
@@ -65,8 +133,31 @@ public struct CloudConfiguration: Codable, Equatable, Sendable {
         return try? JSONDecoder().decode(CloudConfiguration.self, from: data)
     }
 
+    public func validatedBaseURLs() throws -> [URL] {
+        var rawCandidates: [String] = apiURLs ?? []
+        if let baseURL {
+            rawCandidates.append(baseURL)
+        }
+        guard !rawCandidates.isEmpty else {
+            throw CloudAPIError.invalidConfiguration("Cloud api_urls / base_url is missing.")
+        }
+        var seen = Set<String>()
+        var urls: [URL] = []
+        for raw in rawCandidates {
+            let validated = try validateSingleBaseURL(raw)
+            if seen.insert(validated.absoluteString).inserted {
+                urls.append(validated)
+            }
+        }
+        return urls
+    }
+
     public func validatedBaseURL() throws -> URL {
-        let trimmed = baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        try validatedBaseURLs()[0]
+    }
+
+    private func validateSingleBaseURL(_ raw: String) throws -> URL {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty,
               !trimmed.contains("@"),
               !trimmed.contains("#"),
@@ -104,7 +195,13 @@ public struct CloudConfiguration: Codable, Equatable, Sendable {
     }
 
     public var accountKey: String {
-        (try? validatedBaseURL().absoluteString) ?? baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let first = try? validatedBaseURL().absoluteString {
+            return first
+        }
+        if let firstRaw = apiURLs?.first?.trimmingCharacters(in: .whitespacesAndNewlines), !firstRaw.isEmpty {
+            return firstRaw
+        }
+        return baseURL?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "default"
     }
 }
 

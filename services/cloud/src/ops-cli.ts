@@ -98,7 +98,7 @@ export async function signPolicyEnvelope(
 
 async function opsRequestJson<T>(
   opts: OpsClientOptions,
-  method: 'POST' | 'PUT' | 'DELETE',
+  method: 'GET' | 'POST' | 'PUT' | 'DELETE',
   path: string,
   body?: unknown,
 ): Promise<T> {
@@ -150,6 +150,22 @@ async function opsRequestJson<T>(
   return parsed as T;
 }
 
+export interface HomeLineSpec {
+  id: string;
+  isp?: string;
+  status?: 'active' | 'disabled';
+  max_accounts?: number;
+}
+
+export interface HomeLineStatusRow {
+  id: string;
+  isp: string;
+  status: 'active' | 'disabled';
+  max_accounts: number;
+  assigned_accounts: number;
+  updated_at: number;
+}
+
 export async function opsUpsertUser(
   opts: OpsClientOptions & {
     email: string;
@@ -157,6 +173,7 @@ export async function opsUpsertUser(
     plan?: string;
     deviceLimit?: number;
     expiresAt?: number | null;
+    homeLineId?: string | null;
   },
 ): Promise<{ user: Record<string, unknown> }> {
   const payload: Record<string, unknown> = {
@@ -168,7 +185,22 @@ export async function opsUpsertUser(
   if (opts.expiresAt !== undefined) {
     payload.expires_at = opts.expiresAt;
   }
+  if (opts.homeLineId !== undefined) {
+    payload.home_line_id = opts.homeLineId;
+  }
   return opsRequestJson(opts, 'PUT', '/api/v1/ops/users', payload);
+}
+
+export async function opsPutHomeLines(
+  opts: OpsClientOptions & { lines: HomeLineSpec[] },
+): Promise<{ lines: HomeLineStatusRow[] }> {
+  return opsRequestJson(opts, 'PUT', '/api/v1/ops/home-lines', { lines: opts.lines });
+}
+
+export async function opsListHomeLines(
+  opts: OpsClientOptions,
+): Promise<{ lines: HomeLineStatusRow[] }> {
+  return opsRequestJson(opts, 'GET', '/api/v1/ops/home-lines');
 }
 
 export async function opsPutAiList(

@@ -1,0 +1,7 @@
+# Clean edge reverse proxy Caddyfile (e.g., on vm-EHJp2D — never run relay traffic on this IP)
+api-1.example.com {
+    reverse_proxy https://origin-api.example.com {
+        header_up Host origin-api.example.com
+        header_up X-Forwarded-For {remote_host}
+    }
+}

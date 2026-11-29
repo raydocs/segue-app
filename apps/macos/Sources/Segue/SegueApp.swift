@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import Network
 import SegueKit
 import SwiftUI
@@ -140,7 +141,7 @@ private struct MenuContent: View {
                 HStack {
                     Button("Connect") {
                         Task {
-                            if account.isSignedIn && account.needsSyncBeforeConnect() {
+                            if account.isSignedIn && account.mustSyncBeforeConnect() {
                                 _ = await account.syncBootstrap()
                             }
                             await model.connect()
@@ -182,6 +183,18 @@ private struct MenuContent: View {
         .frame(width: 300)
         .onAppear { model.setMenuOpen(true) }
         .onDisappear { model.setMenuOpen(false) }
+        .onReceive(model.$showsConnected.removeDuplicates()) { connected in
+            if connected {
+                let folder = model.configFolder
+                Task {
+                    await account.handleTunnelConnected(
+                        socksEndpoint: CloudProxyEndpoint.fromKernelConfig(in: folder)
+                    )
+                }
+            } else {
+                account.handleTunnelDisconnected()
+            }
+        }
     }
 
     private func openConfigFolder() {

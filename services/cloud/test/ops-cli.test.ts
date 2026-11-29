@@ -8,9 +8,11 @@ import { createWorkerHandler } from '../src/index.js';
 import {
   OpsHttpError,
   generateEd25519Keypair,
+  opsListHomeLines,
   opsPublishCatalog,
   opsPublishPolicyTwoPhase,
   opsPutAiList,
+  opsPutHomeLines,
   opsRevokeDevice,
   opsUpsertUser,
   type FetchLike,
@@ -79,6 +81,20 @@ describe('ops-cli offline key and Worker control-plane flow', () => {
     const baseUrl = 'https://cloud.segue.test';
     const opsToken = env.OPS_AUTH_TOKEN;
 
+    const homeRes = await opsPutHomeLines({
+      baseUrl,
+      opsToken,
+      fetchFn,
+      lines: [
+        { id: 'us-home-1', isp: 'att' },
+        { id: 'us-home-2', isp: 'comcast', max_accounts: 12 },
+      ],
+    });
+    expect(homeRes.lines.length).toBe(2);
+
+    const listedHome = await opsListHomeLines({ baseUrl, opsToken, fetchFn });
+    expect(listedHome.lines.map((l) => l.id)).toEqual(['us-home-1', 'us-home-2']);
+
     const userRes = await opsUpsertUser({
       baseUrl,
       opsToken,
@@ -87,8 +103,10 @@ describe('ops-cli offline key and Worker control-plane flow', () => {
       status: 'active',
       plan: 'beta',
       deviceLimit: 2,
+      homeLineId: 'us-home-2',
     });
     expect(userRes.user.email).toBe('ops-user@example.com');
+    expect(userRes.user.home_line_id).toBe('us-home-2');
 
     const aiRes = await opsPutAiList({
       baseUrl,

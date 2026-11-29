@@ -8,6 +8,7 @@ import {
 } from './crypto.js';
 import { parsePositiveInt, type Env, type WorkerDeps } from './env.js';
 import { badRequest, forbidden, tooManyRequests, unauthorized } from './errors.js';
+import { ensureUserHomeLine } from './home.js';
 import { clientIpOf, jsonResponse, readJsonObject } from './http.js';
 
 const CHALLENGE_TTL_SECS = 600;
@@ -302,6 +303,7 @@ export async function handleEmailVerify(
   }
 
   assertAccountEntitled({ status: user.status, expires_at: user.expires_at }, nowSecs);
+  await ensureUserHomeLine(env.DB, user.id, nowSecs);
 
   // Enrol or refresh active device for (user.id, installationId).
   // Never reuse a revoked numeric device.id because relays keep revoked numeric IDs.

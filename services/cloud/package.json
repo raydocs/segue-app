@@ -5,6 +5,9 @@
   "type": "module",
   "scripts": {
     "typecheck": "tsc --noEmit -p tsconfig.worker.json && tsc --noEmit",
+    "build:node": "tsc -p tsconfig.node.json",
+    "serve": "node scripts/serve-node.mjs",
+    "backup": "node scripts/backup-sqlite.mjs",
     "test": "vitest run",
     "export-contract-fixtures": "node scripts/export-contract-fixtures.mjs",
     "ops": "node scripts/ops-cli.mjs",

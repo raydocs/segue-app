@@ -1,0 +1,47 @@
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { createNodeCloudServer, loadNodeEnvFromProcess } from '../server/node-server.js';
+import { createSqliteD1, resolveCloudRoot, resolveMigrationsDir } from '../server/sqlite-d1.js';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const cloudDir = resolveCloudRoot(__dirname);
+const dbPath = process.env.SQLITE_DB_PATH?.trim() || path.join(cloudDir, 'data/segue-cloud.db');
+const migrationsDir = resolveMigrationsDir(__dirname);
+const host = process.env.HOST?.trim() || '127.0.0.1';
+const port = Number(process.env.PORT?.trim() || '8787');
+const trustProxy = process.env.TRUST_PROXY === '1' || process.env.TRUST_PROXY === 'true';
+
+const db = createSqliteD1(migrationsDir, dbPath);
+const env = loadNodeEnvFromProcess(process.env, db);
+const handle = createNodeCloudServer({ env, db, host, port, trustProxy });
+
+const addr = await handle.listen();
+console.log(
+  JSON.stringify({
+    level: 'info',
+    msg: 'segue-cloud node origin listening',
+    host: addr.address,
+    port: addr.port,
+    db: dbPath,
+  }),
+);
+
+let shuttingDown = false;
+async function shutdown(signal: string): Promise<void> {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  console.log(JSON.stringify({ level: 'info', msg: 'shutting down', signal }));
+  try {
+    await handle.close();
+  } finally {
+    db.close();
+    process.exit(0);
+  }
+}
+
+process.on('SIGINT', () => {
+  void shutdown('SIGINT');
+});
+process.on('SIGTERM', () => {
+  void shutdown('SIGTERM');
+});

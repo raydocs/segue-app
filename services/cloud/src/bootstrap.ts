@@ -2,6 +2,7 @@ import { requireAuth, revokeDeviceById } from './auth.js';
 import { mintDeviceTicket } from './contracts.js';
 import { parsePositiveInt, type Env } from './env.js';
 import { ApiError, forbidden, notFound } from './errors.js';
+import { ensureUserHomeLine } from './home.js';
 import { jsonResponse } from './http.js';
 
 interface CatalogRow {
@@ -22,6 +23,7 @@ export async function handleBootstrap(
   nowSecs: number,
 ): Promise<Response> {
   const ctx = await requireAuth(request, env, nowSecs);
+  await ensureUserHomeLine(env.DB, ctx.user.id, nowSecs);
 
   const catalogRow = await env.DB.prepare(
     'SELECT revision, envelope_json, expires_at FROM managed_catalog WHERE singleton_id = 1',
@@ -104,6 +106,7 @@ export async function handleBootstrap(
 
 export async function handleMe(request: Request, env: Env, nowSecs: number): Promise<Response> {
   const ctx = await requireAuth(request, env, nowSecs);
+  const homeLineId = await ensureUserHomeLine(env.DB, ctx.user.id, nowSecs);
   const devices = await env.DB.prepare(
     `SELECT id AS device_id, name, status, client_platform AS platform,
             installation_id AS install_id, last_seen_at, created_at
@@ -129,6 +132,7 @@ export async function handleMe(request: Request, env: Env, nowSecs: number): Pro
       plan: ctx.user.plan,
       expires_at: ctx.user.expires_at,
       device_limit: ctx.user.device_limit,
+      home_line_id: homeLineId,
     },
     devices: devices.results,
   });

@@ -1,6 +1,7 @@
 import { requireStaticBearer } from './auth.js';
 import { renderRevocationSnapshot } from './contracts.js';
 import { parseTrustedKeys, type Env } from './env.js';
+import { loadActiveHomeAssignments } from './home.js';
 import { jsonResponse, textResponse } from './http.js';
 
 async function loadRevocationSnapshot(
@@ -41,6 +42,7 @@ export async function handleRelaySync(
     env.TICKET_PUBLIC_KEYS_JSON,
     'TICKET_PUBLIC_KEYS_JSON',
   );
+  const homeAssignments = await loadActiveHomeAssignments(env.DB);
 
   return jsonResponse(200, {
     seq: snapshot.seq,
@@ -49,6 +51,7 @@ export async function handleRelaySync(
     revocations_text: snapshot.text,
     policy_version: policyRow?.version ?? null,
     policy_envelope: policyRow ? (JSON.parse(policyRow.envelope_json) as unknown) : null,
+    home_assignments: homeAssignments,
     ticket_public_keys: ticketPublicKeys,
   });
 }

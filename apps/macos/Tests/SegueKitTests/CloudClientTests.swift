@@ -212,6 +212,336 @@ final class CloudClientTests: XCTestCase {
         )
         XCTAssertEqual(try? local.validatedBaseURL().absoluteString, "http://127.0.0.1:8787")
     }
+
+    func testCloudConfigurationDecodesApiURLsDeduplicatesAndValidates() throws {
+        let json = """
+        {
+          "api_urls": ["https://edge1.segue.test/", "https://edge2.segue.test", "https://edge1.segue.test"],
+          "base_url": "https://cf-fallback.segue.test/",
+          "catalog_public_keys": [],
+          "policy_public_keys": [],
+          "ticket_public_keys": []
+        }
+        """
+        let decoded = try JSONDecoder().decode(CloudConfiguration.self, from: Data(json.utf8))
+        let urls = try decoded.validatedBaseURLs()
+        XCTAssertEqual(
+            urls.map(\.absoluteString),
+            [
+                "https://edge1.segue.test",
+                "https://edge2.segue.test",
+                "https://cf-fallback.segue.test",
+            ]
+        )
+        XCTAssertEqual(decoded.accountKey, "https://edge1.segue.test")
+
+        let invalid = CloudConfiguration(
+            apiURLs: ["https://ok.segue.test", "http://insecure.segue.test"],
+            catalogPublicKeys: [],
+            policyPublicKeys: [],
+            ticketPublicKeys: []
+        )
+        XCTAssertThrowsError(try invalid.validatedBaseURLs())
+    }
+
+    func testMultiEntryFailoverPreferredIndexAndAuthoritativeErrors() async throws {
+        addTeardownBlock {
+            StubURLProtocol.setHandler(nil)
+            ProxiedStubURLProtocol.setHandler(nil)
+        }
+
+        final class Trace: @unchecked Sendable {
+            private let lock = NSLock()
+            var hosts: [String] = []
+            func append(_ host: String) {
+                lock.lock()
+                hosts.append(host)
+                lock.unlock()
+            }
+            func all() -> [String] {
+                lock.lock()
+                defer { lock.unlock() }
+                return hosts
+            }
+        }
+
+        let trace = Trace()
+        let config = CloudConfiguration(
+            apiURLs: ["https://edge1.segue.test", "https://edge2.segue.test", "https://edge3.segue.test"],
+            catalogPublicKeys: [],
+            policyPublicKeys: [],
+            ticketPublicKeys: []
+        )
+        let client = LiveCloudClient(
+            configuration: config,
+            session: stubSession(),
+            proxiedSessionFactory: { _ in proxiedStubSession() }
+        )
+
+        StubURLProtocol.setHandler { req in
+            let host = req.url?.host ?? ""
+            trace.append("direct:\(host)")
+            if host == "edge1.segue.test" {
+                throw URLError(.timedOut)
+            }
+            if host == "edge2.segue.test" {
+                return (503, Data(#"{"error":{"code":"UNAVAILABLE","message":"down"}}"#.utf8))
+            }
+            let json = #"{"challengeId":"chal-edge3","expiresIn":600,"expiresAt":1767226205}"#
+            return (200, Data(json.utf8))
+        }
+
+        // Request 1 tries edge1 (transport) -> edge2 (503) -> edge3 (200) and remembers edge3.
+        let res1 = try await client.startEmailSignIn(
+            email: "alice@example.com",
+            deviceName: "Mac",
+            installationId: "inst-1"
+        )
+        XCTAssertEqual(res1.challengeId, "chal-edge3")
+        XCTAssertEqual(
+            trace.all(),
+            ["direct:edge1.segue.test", "direct:edge2.segue.test", "direct:edge3.segue.test"]
+        )
+
+        // Next request starts directly at preferred edge3; authoritative 401 does NOT fail over.
+        StubURLProtocol.setHandler { req in
+            let host = req.url?.host ?? ""
+            trace.append("direct2:\(host)")
+            return (401, Data(#"{"error":{"code":"SESSION_ENDED","message":"ended"}}"#.utf8))
+        }
+        do {
+            _ = try await client.fetchMe(accessToken: "valid-jwt")
+            XCTFail("Expected 401 sessionEnded")
+        } catch let err as CloudAPIError {
+            XCTAssertEqual(err, .sessionEnded("SESSION_ENDED"))
+        }
+        XCTAssertEqual(trace.all().last, "direct2:edge3.segue.test")
+        XCTAssertEqual(trace.all().filter { $0.hasPrefix("direct2:") }.count, 1)
+
+        // When tunnel proxy is enabled, proxied session is tried first; if proxy fails, direct fallback runs.
+        client.setTunnelProxy(CloudProxyEndpoint(host: "127.0.0.1", port: 1080))
+        ProxiedStubURLProtocol.setHandler { req in
+            let host = req.url?.host ?? ""
+            trace.append("proxy:\(host)")
+            let json = #"{"challengeId":"chal-via-proxy","expiresIn":600,"expiresAt":1767226205}"#
+            return (200, Data(json.utf8))
+        }
+        StubURLProtocol.setHandler { _ in
+            trace.append("unexpected-direct")
+            return (500, Data())
+        }
+        let viaProxy = try await client.startEmailSignIn(
+            email: "alice@example.com",
+            deviceName: "Mac",
+            installationId: "inst-1"
+        )
+        XCTAssertEqual(viaProxy.challengeId, "chal-via-proxy")
+        XCTAssertFalse(trace.all().contains("unexpected-direct"))
+
+        ProxiedStubURLProtocol.setHandler { req in
+            let host = req.url?.host ?? ""
+            trace.append("proxy-down:\(host)")
+            throw URLError(.cannotConnectToHost)
+        }
+        StubURLProtocol.setHandler { req in
+            let host = req.url?.host ?? ""
+            trace.append("direct-fallback:\(host)")
+            let json = #"{"challengeId":"chal-direct-fallback","expiresIn":600,"expiresAt":1767226205}"#
+            return (200, Data(json.utf8))
+        }
+        let fallback = try await client.startEmailSignIn(
+            email: "alice@example.com",
+            deviceName: "Mac",
+            installationId: "inst-1"
+        )
+        XCTAssertEqual(fallback.challengeId, "chal-direct-fallback")
+        XCTAssertTrue(trace.all().contains("direct-fallback:edge3.segue.test"))
+    }
+
+    func testNonBlockingConnectAndInBandRefresh() async throws {
+        let dir = vectorsDir()
+        let bootData = try Data(contentsOf: dir.appendingPathComponent("bootstrap.json"))
+        let keysData = try Data(contentsOf: dir.appendingPathComponent("keys.json"))
+        let keys = try JSONDecoder().decode(KeysFixture.self, from: keysData)
+
+        let config = CloudConfiguration(
+            apiURLs: ["https://edge1.segue.test"],
+            catalogPublicKeys: keys.catalog_public_keys,
+            policyPublicKeys: keys.policy_public_keys,
+            ticketPublicKeys: keys.ticket_public_keys
+        )
+
+        final class ProxyTracker: @unchecked Sendable {
+            private let lock = NSLock()
+            var proxyUsed = false
+            func markProxy() {
+                lock.lock()
+                proxyUsed = true
+                lock.unlock()
+            }
+            func wasProxyUsed() -> Bool {
+                lock.lock()
+                defer { lock.unlock() }
+                return proxyUsed
+            }
+        }
+        let tracker = ProxyTracker()
+
+        let tempFolder = FileManager.default.temporaryDirectory
+            .appendingPathComponent("segue-inband-test-\(UUID().uuidString)", isDirectory: true)
+        addTeardownBlock {
+            StubURLProtocol.setHandler(nil)
+            ProxiedStubURLProtocol.setHandler(nil)
+            try? FileManager.default.removeItem(at: tempFolder)
+        }
+
+        let client = LiveCloudClient(
+            configuration: config,
+            session: stubSession(),
+            proxiedSessionFactory: { _ in proxiedStubSession() }
+        )
+        let credStore = InMemoryCredentialStore()
+        try credStore.saveRefreshToken("refresh-initial", accountKey: config.accountKey)
+        let fakeHelper = FakeHelper()
+        fakeHelper.installBundleHandler = { _ in
+            HelperStatus(
+                armed: false,
+                generation: 0,
+                held: false,
+                tunInterface: nil,
+                rulesDigest: "",
+                evidence: StatusEvidence(tcpProofMs: nil, dnsReadback: false),
+                lastError: nil
+            )
+        }
+
+        StubURLProtocol.setHandler { req in
+            let path = req.url?.path ?? ""
+            if path == "/api/v1/auth/refresh" {
+                return (
+                    200,
+                    Data(#"{"accessToken":"jwt-1","refreshToken":"refresh-1","expiresAt":1767229000}"#.utf8)
+                )
+            }
+            if path == "/api/v1/bootstrap" {
+                return (200, bootData)
+            }
+            return (404, Data())
+        }
+
+        let clock = MutableClock(now: keys.now)
+        let model = AccountSessionModel(
+            configuration: config,
+            cloudClient: client,
+            credentialStore: credStore,
+            helper: fakeHelper,
+            configFolder: tempFolder,
+            deviceNameProvider: { "TestMac" },
+            nowProvider: { clock.get() }
+        )
+
+        // Missing artifacts initially -> must sync before connect.
+        XCTAssertTrue(model.mustSyncBeforeConnect())
+        let synced = await model.syncBootstrap()
+        XCTAssertTrue(synced)
+        XCTAssertFalse(model.mustSyncBeforeConnect())
+        XCTAssertFalse(model.needsBackgroundRefresh())
+
+        // Verify CloudProxyEndpoint.fromKernelConfig reads kernel.json listen address.
+        let endpoint = CloudProxyEndpoint.fromKernelConfig(in: tempFolder)
+        XCTAssertEqual(endpoint, CloudProxyEndpoint(host: "127.0.0.1", port: 1080))
+
+        // Inside 1-hour refresh margin BEFORE ticket expiry:
+        // mustSyncBeforeConnect() stays FALSE (non-blocking), while needsBackgroundRefresh() turns TRUE.
+        let expires = try XCTUnwrap(model.ticketExpiresAt)
+        clock.set(expires - 600)
+        XCTAssertFalse(model.mustSyncBeforeConnect())
+        XCTAssertTrue(model.needsBackgroundRefresh())
+
+        // Connecting tunnel routes refresh + bootstrap through proxiedSessionFactory cleanly.
+        ProxiedStubURLProtocol.setHandler { req in
+            tracker.markProxy()
+            let path = req.url?.path ?? ""
+            if path == "/api/v1/auth/refresh" {
+                return (
+                    200,
+                    Data(#"{"accessToken":"jwt-2","refreshToken":"refresh-2","expiresAt":\#(expires + 7200)}"#.utf8)
+                )
+            }
+            if path == "/api/v1/bootstrap" {
+                return (200, bootData)
+            }
+            return (404, Data())
+        }
+        StubURLProtocol.setHandler { _ in
+            throw URLError(.notConnectedToInternet)
+        }
+
+        await model.handleTunnelConnected(socksEndpoint: endpoint)
+        XCTAssertTrue(tracker.wasProxyUsed())
+        XCTAssertEqual(try credStore.loadRefreshToken(accountKey: config.accountKey), "refresh-2")
+        XCTAssertEqual(fakeHelper.installBundleRequests.count, 2)
+    }
+}
+
+private final class ProxiedStubURLProtocol: URLProtocol {
+    typealias Handler = (URLRequest) throws -> (Int, Data)
+    private static let gate = NSLock()
+    private static var handler: Handler?
+
+    static func setHandler(_ handler: Handler?) {
+        gate.lock()
+        self.handler = handler
+        gate.unlock()
+    }
+
+    private static func currentHandler() -> Handler? {
+        gate.lock()
+        defer { gate.unlock() }
+        return handler
+    }
+
+    override class func canInit(with _: URLRequest) -> Bool { true }
+    override class func canInit(with _: URLSessionTask) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        guard let handler = Self.currentHandler() else {
+            client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))
+            return
+        }
+        do {
+            let (status, data) = try handler(request)
+            guard let url = request.url,
+                  let response = HTTPURLResponse(
+                      url: url,
+                      statusCode: status,
+                      httpVersion: "HTTP/1.1",
+                      headerFields: ["Content-Type": "application/json"]
+                  )
+            else {
+                client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))
+                return
+            }
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: data)
+            client?.urlProtocolDidFinishLoading(self)
+        } catch {
+            client?.urlProtocol(self, didFailWithError: error)
+        }
+    }
+
+    override func stopLoading() {}
+}
+
+private func proxiedStubSession() -> URLSession {
+    let config = URLSessionConfiguration.ephemeral
+    config.protocolClasses = [ProxiedStubURLProtocol.self]
+    config.connectionProxyDictionary = [:]
+    config.requestCachePolicy = .reloadIgnoringLocalCacheData
+    config.urlCache = nil
+    config.httpCookieStorage = nil
+    return URLSession(configuration: config)
 }
 
 private final class MutableClock: @unchecked Sendable {
