@@ -1,0 +1,25 @@
+{
+  "note": "Synthetic test-only public keys derived from SHA-256 of fixed fixture labels.",
+  "catalog_public_keys": [
+    {
+      "key_id": 1,
+      "public_key": "WhxaUbgIVTvVRpFc5RbhS0p+3cmrvJ6TFHs4aBHiDQ4="
+    }
+  ],
+  "policy_public_keys": [
+    {
+      "key_id": 1,
+      "public_key": "DZO8PJK9lZ4Zh+8P8rdS3T8qz5JKxjil41/0nc2dfLY="
+    }
+  ],
+  "ticket_public_keys": [
+    {
+      "key_id": 1,
+      "public_key": "Sn68ItDZEjnDTeoGOWBmsShY/7BEBG2zFj6ax2G9qVE="
+    }
+  ],
+  "now": 1767225605,
+  "revoked_device_id": 1,
+  "active_device_id": 2,
+  "account_id": 1
+}

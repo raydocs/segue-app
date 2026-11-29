@@ -1,0 +1,131 @@
+import {
+  handleBootstrap,
+  handleDeleteUserDevice,
+  handleMe,
+} from './bootstrap.js';
+import type { Env, WorkerDeps } from './env.js';
+import { ApiError, notFound } from './errors.js';
+import { errorResponse, jsonResponse } from './http.js';
+import {
+  handleEmailStart,
+  handleEmailVerify,
+  handleRefresh,
+} from './login.js';
+import {
+  handleOpsDeleteDevice,
+  handleOpsPolicyPreview,
+  handleOpsPutAiList,
+  handleOpsPutCatalog,
+  handleOpsPutPolicy,
+  handleOpsUpsertUser,
+} from './ops.js';
+import { handleRelayRevocationsText, handleRelaySync } from './relay.js';
+
+function parsePositiveIdSegment(raw: string): number {
+  if (!/^[1-9][0-9]*$/.test(raw)) {
+    throw new ApiError(400, 'INVALID_ID', 'Device id must be a positive integer');
+  }
+  const parsed = Number(raw);
+  if (!Number.isSafeInteger(parsed) || parsed <= 0) {
+    throw new ApiError(400, 'INVALID_ID', 'Device id is out of range');
+  }
+  return parsed;
+}
+
+export function createWorkerHandler(deps: WorkerDeps = {}): ExportedHandler<Env> {
+  const nowSeconds = deps.nowSeconds ?? (() => Math.floor(Date.now() / 1000));
+
+  return {
+    async fetch(request: Request, env: Env): Promise<Response> {
+      try {
+        const url = new URL(request.url);
+        const path = url.pathname;
+        const method = request.method.toUpperCase();
+        const nowSecs = nowSeconds();
+
+        if (method === 'GET' && path === '/api/v1/health') {
+          return jsonResponse(200, {
+            ok: true,
+            version: '0.1.0',
+            buildSha: env.BUILD_SHA ?? 'dev',
+          });
+        }
+
+        if (method === 'POST' && path === '/api/v1/auth/email/start') {
+          return await handleEmailStart(request, env, deps, nowSecs);
+        }
+        if (method === 'POST' && path === '/api/v1/auth/email/verify') {
+          return await handleEmailVerify(request, env, nowSecs);
+        }
+        if (method === 'POST' && path === '/api/v1/auth/refresh') {
+          return await handleRefresh(request, env, nowSecs);
+        }
+        if (method === 'GET' && path === '/api/v1/bootstrap') {
+          return await handleBootstrap(request, env, nowSecs);
+        }
+        if (method === 'GET' && path === '/api/v1/me') {
+          return await handleMe(request, env, nowSecs);
+        }
+
+        const userDeviceMatch = /^\/api\/v1\/devices\/([^/]+)$/.exec(path);
+        if (method === 'DELETE' && userDeviceMatch?.[1]) {
+          const deviceId = parsePositiveIdSegment(userDeviceMatch[1]);
+          return await handleDeleteUserDevice(request, env, nowSecs, deviceId);
+        }
+
+        // Operator surface
+        if (method === 'PUT' && path === '/api/v1/ops/users') {
+          return await handleOpsUpsertUser(request, env, nowSecs);
+        }
+        if (method === 'PUT' && path === '/api/v1/ops/ai-list') {
+          return await handleOpsPutAiList(request, env, nowSecs);
+        }
+        if (method === 'PUT' && path === '/api/v1/ops/catalog') {
+          return await handleOpsPutCatalog(request, env, nowSecs);
+        }
+        if (method === 'POST' && path === '/api/v1/ops/policy/preview') {
+          return await handleOpsPolicyPreview(request, env, nowSecs);
+        }
+        if (method === 'PUT' && path === '/api/v1/ops/policy') {
+          return await handleOpsPutPolicy(request, env, nowSecs);
+        }
+
+        const opsDeviceMatch = /^\/api\/v1\/ops\/devices\/([^/]+)$/.exec(path);
+        if (method === 'DELETE' && opsDeviceMatch?.[1]) {
+          const deviceId = parsePositiveIdSegment(opsDeviceMatch[1]);
+          return await handleOpsDeleteDevice(request, env, nowSecs, deviceId);
+        }
+
+        // Node relay sync surface
+        if (method === 'GET' && path === '/api/v1/relay/sync') {
+          return await handleRelaySync(request, env, nowSecs);
+        }
+        if (method === 'GET' && path === '/api/v1/relay/revocations') {
+          return await handleRelayRevocationsText(request, env, nowSecs);
+        }
+
+        throw notFound('NOT_FOUND', `No route for ${method} ${path}`);
+      } catch (err) {
+        return errorResponse(err);
+      }
+    },
+
+    async scheduled(_event: ScheduledController, env: Env): Promise<void> {
+      const nowSecs = nowSeconds();
+      const sessionRetentionCutoff = nowSecs - 30 * 24 * 3600;
+      const rateLimitCutoff = nowSecs - 3600;
+      await env.DB.batch([
+        env.DB.prepare('DELETE FROM auth_challenges WHERE expires_at < ?1').bind(nowSecs - 3600),
+        env.DB.prepare(
+          'DELETE FROM sessions WHERE (revoked_at IS NOT NULL AND revoked_at < ?1) OR expires_at < ?1',
+        ).bind(sessionRetentionCutoff),
+        env.DB.prepare('DELETE FROM rate_limits WHERE window_start < ?1').bind(rateLimitCutoff),
+        env.DB.prepare('UPDATE revocation_clock SET updated_at = ?1 WHERE singleton_id = 1').bind(
+          nowSecs,
+        ),
+      ]);
+    },
+  };
+}
+
+export default createWorkerHandler();

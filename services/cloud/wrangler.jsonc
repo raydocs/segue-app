@@ -1,0 +1,29 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "segue-cloud",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-11-29",
+  "observability": {
+    "enabled": true,
+    "traces": {
+      "enabled": true
+    }
+  },
+  "vars": {
+    "TICKET_KEY_ID": "1",
+    "TICKET_TTL_SECS": "43200",
+    "ACCESS_TTL_SECS": "900",
+    "REFRESH_TTL_SECS": "2592000"
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "segue-cloud-db",
+      "database_id": "00000000-0000-0000-0000-000000000000",
+      "migrations_dir": "migrations"
+    }
+  ],
+  "triggers": {
+    "crons": ["*/5 * * * *"]
+  }
+}

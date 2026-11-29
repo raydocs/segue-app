@@ -1,0 +1,23 @@
+{
+  "revision": 12,
+  "server_time": 1767225605,
+  "device": {
+    "device_id": 2,
+    "name": "Active-Mac",
+    "platform": "macos",
+    "install_id": "inst-active"
+  },
+  "catalog": {
+    "key_id": 1,
+    "body": "eyJhaV9yb3V0ZSI6ImFpIiwiZXhwaXJlc19hdCI6MTc2NzMxMjAwMCwiaXNzdWVkX2F0IjoxNzY3MjI1NTkwLCJub2RlcyI6W3siZWdyZXNzX2dyb3VwIjoidXMtd2VzdCIsImlkIjo3LCJuYW1lIjoibGEtMSIsIm5vZGVfaWQiOjcsIm91dGJvdW5kIjp7InByb3RvY29sIjoidmxlc3MiLCJzZXR0aW5ncyI6eyJhZGRyZXNzIjoiMjAzLjAuMTEzLjEwIiwicG9ydCI6NDQzfX0sInJlZ2lvbiI6InVzIiwicmVsYXkiOiIxOTguNTEuMTAwLjQ6NzQ0MyIsInJvbGVzIjpbIm92ZXJzZWFzIl19XSwicmV2aXNpb24iOjEyLCJzY2hlbWFWZXJzaW9uIjoxfQ==",
+    "sig": "CozpHfzLfpPMp7RTTB9Se0wMqRQ9Yc7cmXUhLFivkB37N5CxC3B9/ekjBXtzEKnz9iLjcEYDzir+X8MwDt7UBw=="
+  },
+  "policy": {
+    "key_id": 1,
+    "body": "eyJhaV9jaWRycyI6WyIxNjAuNzkuMTA0LjAvMjMiXSwiYWlfZG9tYWlucyI6WyJhbnRocm9waWMuY29tIiwiY2xhdWRlLmFpIl0sImFpX3Byb2Nlc3NlcyI6W10sImNobnJvdXRlIjpbIjEuMC4xLjAvMjQiXSwiZGVmYXVsdCI6eyJvdXRib3VuZCI6Im92ZXJzZWFzIiwidHlwZSI6InByb3h5In0sImVjaF9wdWJsaWNfbmFtZXMiOlsiY2xvdWRmbGFyZS1lY2guY29tIl0sImV4cGlyZXNfYXQiOjE3Njc0ODQ4MDAsInJ1bGVzIjpbeyJhY3Rpb24iOnsidHlwZSI6ImRpcmVjdCJ9LCJpcF9jaWRyIjoiMTAuMC4wLjAvOCJ9LHsiYWN0aW9uIjp7Im91dGJvdW5kIjoib3ZlcnNlYXMiLCJ0eXBlIjoicHJveHkifSwiZG9tYWluX3N1ZmZpeCI6Imdvb2dsZS5jb20ifV0sInZlcnNpb24iOjF9",
+    "sig": "IAdZZovZ1m8lhGP5azLRdesutCCwOzR+bHAQUzu2u++kg/k4T5tUDf7jPKZ41uYJ2as+QJwf2MuvtxgXtR1/Bw=="
+  },
+  "ticket": "SGT1.eyJ2IjoxLCJrZXlfaWQiOjEsImRldmljZV9pZCI6MiwiYWNjb3VudF9pZCI6MSwicGxhbiI6ImJldGEiLCJleGl0X2NsYXNzZXMiOlsib3ZlcnNlYXMiLCJhaSJdLCJhaV9hbmNob3Jfbm9kZV9pZCI6MCwibm90X2JlZm9yZSI6MTc2NzIyNTYwNSwibm90X2FmdGVyIjoxNzY3MjY4ODA1fQ.pfdbJf_dbXsxXVWpdI9-jjIlfRg1jqw_4DIuKaCQSVeXTh_ekF_Emu6vIoCQjQiZlXodW5V7rllEDH5H8J6mCw",
+  "not_before": 1767225605,
+  "not_after": 1767268805
+}
