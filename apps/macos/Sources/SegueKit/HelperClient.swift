@@ -17,6 +17,13 @@ public protocol HelperControlling: Sendable {
     func arm(_ intent: ArmIntent) async throws -> HelperStatus
     func disarm(_ intent: DisarmIntent) async throws -> HelperStatus
     func installBundle(_ bundle: InstallBundleRequest) async throws -> HelperStatus
+    func selectExit(_ exit: String) async throws -> HelperStatus
+}
+
+public extension HelperControlling {
+    func selectExit(_: String) async throws -> HelperStatus {
+        throw HelperClientError.rejected(code: "unsupported")
+    }
 }
 
 /// Arm body for an explicit Connect. The helper owns the kernel JSON; the
@@ -63,6 +70,10 @@ public final class HelperClient: HelperControlling, @unchecked Sendable {
 
     public func installBundle(_ bundle: InstallBundleRequest) async throws -> HelperStatus {
         try await lane.roundTrip(try HelperEnvelope.installBundle(bundle))
+    }
+
+    public func selectExit(_ exit: String) async throws -> HelperStatus {
+        try await lane.roundTrip(try HelperEnvelope.selectExit(SelectExitRequest(exit: exit)))
     }
 
     private actor Lane {
@@ -113,7 +124,7 @@ public final class HelperClient: HelperControlling, @unchecked Sendable {
                 throw HelperClientError.malformed
             }
             throw HelperClientError.rejected(code: code)
-        case .arm, .disarm, .statusRead, .kernelPause, .installBundle:
+        case .arm, .disarm, .statusRead, .kernelPause, .installBundle, .selectExit:
             throw HelperClientError.malformed
         }
     }

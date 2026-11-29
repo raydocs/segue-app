@@ -13,8 +13,14 @@ struct SegueApp: App {
 
     init() {
         let folder = SeguePaths.userConfigFolder()
-        let client = ResolvingKernelControlClient(tokenFile: SeguePaths.defaultTokenFile())
         let helper = HelperClient.connectedToHelperSocket()
+        let client: any ControlClient
+        if let overridePath = ProcessInfo.processInfo.environment["SEGUE_CONTROL_TOKEN_FILE"],
+           !overridePath.isEmpty {
+            client = ResolvingKernelControlClient(tokenFile: URL(fileURLWithPath: overridePath))
+        } else {
+            client = HelperBackedControlClient(helper: helper)
+        }
         let release = ReleaseClient.connectedToReleaseSocket()
         let model = ConnectionModel(
             client: client,
@@ -24,7 +30,7 @@ struct SegueApp: App {
             clock: SystemPollClock(),
             startsPolling: true
         )
-        let cloudConfig = CloudConfiguration.loadOptional(from: folder)
+        let cloudConfig = CloudConfiguration.loadOptional(from: folder, bundle: .main)
         let cloudClient = cloudConfig.map { LiveCloudClient(configuration: $0) }
         let account = AccountSessionModel(
             configuration: cloudConfig,
@@ -157,6 +163,10 @@ private struct MenuContent: View {
                 }
                 .disabled(model.isBusy || account.isWorking)
             }
+            if !model.availableExits.isEmpty {
+                Divider()
+                ExitSection(model: model, account: account)
+            }
             if account.hasCloudConfiguration {
                 Divider()
                 AccountSection(
@@ -236,6 +246,71 @@ private struct MenuContent: View {
         } else {
             NSApp.activate(ignoringOtherApps: true)
         }
+    }
+}
+
+private struct ExitSection: View {
+    @ObservedObject var model: ConnectionModel
+    @ObservedObject var account: AccountSessionModel
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack {
+                Text("Exit")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Spacer()
+                if let active = model.currentExitName, !active.isEmpty {
+                    Text(active)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            Button {
+                Task { await model.selectExit("auto") }
+            } label: {
+                HStack {
+                    Image(systemName: model.selectedExitChoice == "auto" ? "checkmark" : "circle")
+                        .font(.caption2)
+                        .frame(width: 12)
+                    Text("Auto")
+                        .font(.caption)
+                    Spacer()
+                }
+            }
+            .buttonStyle(.plain)
+            ForEach(model.availableExits, id: \.name) { exit in
+                Button {
+                    Task { await model.selectExit(exit.name) }
+                } label: {
+                    HStack {
+                        Image(systemName: indicatorSymbol(for: exit.name))
+                            .font(.caption2)
+                            .frame(width: 12)
+                        Text(exit.name)
+                            .font(.caption)
+                        Spacer()
+                        if let ms = exit.quality?.srttMs {
+                            Text("\(ms) ms")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .disabled(model.isBusy || account.isWorking)
+    }
+
+    private func indicatorSymbol(for exitName: String) -> String {
+        if model.selectedExitChoice == exitName {
+            return "checkmark"
+        }
+        if model.selectedExitChoice == "auto" && model.currentExitName == exitName {
+            return "smallcircle.filled.circle"
+        }
+        return "circle"
     }
 }
 

@@ -301,6 +301,85 @@ final class ConnectionModelTests: XCTestCase {
         return (model, helper)
     }
 
+    func testHelperBackedControlClientAndExitSelection() async throws {
+        let disconnectedHelper = HelperStatus(
+            armed: false,
+            generation: 1,
+            held: false,
+            tunInterface: nil,
+            rulesDigest: "",
+            evidence: StatusEvidence(tcpProofMs: nil, dnsReadback: false),
+            lastError: nil,
+            aiLayer: AILayerState.system,
+            helper: HelperProcessReport(state: "running"),
+            kernel: KernelReport(state: "stopped", pid: nil, lastExit: nil)
+        )
+        let kernelJSONAuto = #"""
+        {"state":"connected","posture":"connected","exit_choice":"auto","current_exit":"sjc-cs-reality","exits":[{"name":"sjc-cs-reality","quality":{"loss":0.0,"srtt_ms":24,"stalls":0}},{"name":"sjc-cs-hy2","quality":{"loss":0.0,"srtt_ms":25,"stalls":0}}],"revoked":false,"control_refused":[],"policy":{"source":"signed","valid":true,"version":1,"expires_at":1800000000,"high_water":1},"tun":{"interface":"utun4","routes":"installed"}}
+        """#
+        let kernelJSONHy2 = kernelJSONAuto
+            .replacingOccurrences(of: #""exit_choice":"auto""#, with: #""exit_choice":"sjc-cs-hy2""#)
+            .replacingOccurrences(of: #""current_exit":"sjc-cs-reality""#, with: #""current_exit":"sjc-cs-hy2""#)
+
+        let helper = FakeHelper()
+        let armedStatus = HelperStatus(
+            armed: true,
+            generation: 2,
+            held: true,
+            tunInterface: "utun4",
+            rulesDigest: "",
+            evidence: StatusEvidence(tcpProofMs: nil, dnsReadback: true),
+            lastError: nil,
+            aiLayer: AILayerState.tunnel,
+            helper: HelperProcessReport(state: "running"),
+            kernel: KernelReport(state: "running", pid: 42, lastExit: nil),
+            kernelStatusJSON: kernelJSONAuto
+        )
+        helper.statusHandler = { disconnectedHelper }
+        helper.armHandler = { _ in
+            helper.statusHandler = { armedStatus }
+            return armedStatus
+        }
+        helper.selectHandler = { exitName in
+            XCTAssertEqual(exitName, "sjc-cs-hy2")
+            var switched = armedStatus
+            switched.kernelStatusJSON = kernelJSONHy2
+            helper.statusHandler = { switched }
+            return switched
+        }
+        helper.disarmHandler = { _ in
+            helper.statusHandler = { disconnectedHelper }
+            return disconnectedHelper
+        }
+
+        let folder = URL(fileURLWithPath: home, isDirectory: true)
+            .appendingPathComponent("Library/Application Support/Segue", isDirectory: true)
+        let model = ConnectionModel(
+            client: HelperBackedControlClient(helper: helper, connectPollAttempts: 2, connectPollDelayNs: 0),
+            configFolder: folder,
+            homePath: home,
+            helper: helper
+        )
+
+        await model.refresh()
+        XCTAssertFalse(model.showsConnected)
+        XCTAssertEqual(model.statusLine, "Not connected.")
+
+        await model.connect()
+        XCTAssertTrue(model.showsConnected)
+        XCTAssertEqual(model.availableExits.map(\.name), ["sjc-cs-reality", "sjc-cs-hy2"])
+        XCTAssertEqual(model.selectedExitChoice, "auto")
+        XCTAssertEqual(model.currentExitName, "sjc-cs-reality")
+
+        await model.selectExit("sjc-cs-hy2")
+        XCTAssertEqual(model.selectedExitChoice, "sjc-cs-hy2")
+        XCTAssertEqual(model.currentExitName, "sjc-cs-hy2")
+        XCTAssertNil(model.lastError)
+
+        await model.disconnect()
+        XCTAssertFalse(model.showsConnected)
+    }
+
     private func makeModel(
         client: FakeControlClient,
         helper: FakeHelper? = nil,
@@ -391,6 +470,7 @@ final class FakeHelper: HelperControlling, @unchecked Sendable {
     var armHandler: (ArmIntent) async throws -> HelperStatus
     var disarmHandler: (DisarmIntent) async throws -> HelperStatus
     var installBundleHandler: (InstallBundleRequest) async throws -> HelperStatus
+    var selectHandler: (String) async throws -> HelperStatus = { _ in throw HelperClientError.transport }
     private let lock = NSLock()
     private var arms: [ArmIntent] = []
     private var disarms: [DisarmIntent] = []
@@ -439,6 +519,10 @@ final class FakeHelper: HelperControlling, @unchecked Sendable {
     func installBundle(_ bundle: InstallBundleRequest) async throws -> HelperStatus {
         recordInstallBundle(bundle)
         return try await installBundleHandler(bundle)
+    }
+
+    func selectExit(_ exit: String) async throws -> HelperStatus {
+        try await selectHandler(exit)
     }
 
     private func recordArm(_ intent: ArmIntent) {

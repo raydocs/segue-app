@@ -58,6 +58,11 @@ final class HelperClientTests: XCTestCase {
         XCTAssertEqual(bundleStatus.generation, 1)
         XCTAssertEqual(server.received.last?.kind, .installBundle)
         XCTAssertEqual(server.received.last?.installBundle, bundle)
+
+        let exitStatus = try await client.selectExit("sjc-cs-hy2")
+        XCTAssertEqual(exitStatus.generation, 1)
+        XCTAssertEqual(server.received.last?.kind, .selectExit)
+        XCTAssertEqual(server.received.last?.selectExit?.exit, "sjc-cs-hy2")
     }
 
     func testVersionMismatchAndUnauthorized() async throws {

@@ -487,4 +487,32 @@ final class HelperSessionKernelTests: XCTestCase {
         XCTAssertNotNil(commands.files[resolverDir + "/builtin-ai.example"], "built-in AI suffix must remain locked")
         XCTAssertNotNil(commands.files[resolverDir + "/bundle-ai.example"], "bundle AI suffix must be locked too")
     }
+
+    func testStatusReadIncludesKernelStatusJSONAndSelectExitRoutesToControl() throws {
+        let rig = try KernelRig()
+        rig.control.status = KernelControlStatus(
+            state: "connected", tunInterface: "utun4", routes: "installed"
+        )
+        rig.control.statusJSON = #"{"state":"connected","exit_choice":"auto","current_exit":"sjc-cs-reality"}"#
+        _ = try rig.session.handle(rig.armEnvelope())
+
+        let statusReply = try rig.session.handle(HelperEnvelope.statusRead())
+        XCTAssertEqual(statusReply.status?.kernelStatusJSON, rig.control.statusJSON)
+
+        rig.control.selectExitHandler = { exitName in
+            #"{"state":"connected","exit_choice":"\#(exitName)","current_exit":"\#(exitName)"}"#
+        }
+        let selectReply = try rig.session.handle(
+            try HelperEnvelope.selectExit(SelectExitRequest(exit: "sjc-cs-hy2"))
+        )
+        XCTAssertEqual(selectReply.kind, .status)
+        XCTAssertEqual(rig.control.selectedExits, ["sjc-cs-hy2"])
+        XCTAssertTrue(selectReply.status?.kernelStatusJSON?.contains(#""exit_choice":"sjc-cs-hy2""#) ?? false)
+
+        let badSelect = try rig.session.handle(
+            try HelperEnvelope.selectExit(SelectExitRequest(exit: "../bad exit"))
+        )
+        XCTAssertEqual(badSelect.kind, .error)
+        XCTAssertEqual(badSelect.error?.code, HelperErrorCode.malformed)
+    }
 }

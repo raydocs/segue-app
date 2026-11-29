@@ -63,6 +63,9 @@ public final class ConnectionModel: ObservableObject {
     @Published public private(set) var notice: String?
     @Published public private(set) var helperAvailability: HelperAvailability
     @Published public private(set) var restoreNeedsConfirmation: Bool
+    @Published public private(set) var availableExits: [KernelExitInfo]
+    @Published public private(set) var selectedExitChoice: String
+    @Published public private(set) var currentExitName: String?
 
     public let configFolder: URL
 
@@ -116,6 +119,9 @@ public final class ConnectionModel: ObservableObject {
         notice = nil
         helperAvailability = .unknown
         restoreNeedsConfirmation = false
+        availableExits = []
+        selectedExitChoice = "auto"
+        currentExitName = nil
         if startsPolling {
             restartPolling(refreshNow: true)
         }
@@ -161,6 +167,28 @@ public final class ConnectionModel: ObservableObject {
     /// and Sign out disarm protection.
     public func signOut() async {
         await disarm(.signOut)
+    }
+
+    /// Selects `"auto"` or a catalog exit name through the control client.
+    public func selectExit(_ exit: String) async {
+        guard begin() else {
+            return
+        }
+        defer { isBusy = false }
+        let serial = beginRead()
+        do {
+            let kernel = try await client.selectExit(exit)
+            guard serial == readSerial else {
+                return
+            }
+            apply(kernel: kernel)
+            lastError = nil
+        } catch {
+            guard serial == readSerial else {
+                return
+            }
+            note(error)
+        }
     }
 
     /// Shows the confirm step. Does not disarm.
@@ -486,6 +514,9 @@ public final class ConnectionModel: ObservableObject {
 
     private func apply(kernel: KernelStatus) {
         latestKernel = kernel
+        availableExits = kernel.exitDetails
+        selectedExitChoice = kernel.exitChoice
+        currentExitName = kernel.currentExit
         recompute()
         remember()
     }

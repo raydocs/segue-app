@@ -482,6 +482,40 @@ final class CloudClientTests: XCTestCase {
         XCTAssertEqual(try credStore.loadRefreshToken(accountKey: config.accountKey), "refresh-2")
         XCTAssertEqual(fakeHelper.installBundleRequests.count, 2)
     }
+
+    func testCloudConfigurationLoadsBundleFallbackAndPrefersUserFolder() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("segue-bundle-cfg-\(UUID().uuidString)", isDirectory: true)
+        let userDir = root.appendingPathComponent("user", isDirectory: true)
+        let appBundleDir = root.appendingPathComponent("Test.bundle", isDirectory: true)
+        let resourcesDir = appBundleDir.appendingPathComponent("Contents/Resources", isDirectory: true)
+        try FileManager.default.createDirectory(at: userDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: resourcesDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let plist = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+        <plist version="1.0"><dict><key>CFBundleIdentifier</key><string>test.bundle</string></dict></plist>
+        """
+        try Data(plist.utf8).write(to: appBundleDir.appendingPathComponent("Contents/Info.plist"))
+
+        let bundledJSON = """
+        {"api_urls":["https://bundled.segue.test"],"catalog_public_keys":[],"policy_public_keys":[],"ticket_public_keys":[]}
+        """
+        try Data(bundledJSON.utf8).write(to: resourcesDir.appendingPathComponent("cloud.json"))
+
+        let bundle = try XCTUnwrap(Bundle(url: appBundleDir))
+        let fromBundle = CloudConfiguration.loadOptional(from: userDir, bundle: bundle)
+        XCTAssertEqual(fromBundle?.apiURLs, ["https://bundled.segue.test"])
+
+        let overrideJSON = """
+        {"api_urls":["https://user-override.segue.test"],"catalog_public_keys":[],"policy_public_keys":[],"ticket_public_keys":[]}
+        """
+        try Data(overrideJSON.utf8).write(to: userDir.appendingPathComponent("cloud.json"))
+        let fromUser = CloudConfiguration.loadOptional(from: userDir, bundle: bundle)
+        XCTAssertEqual(fromUser?.apiURLs, ["https://user-override.segue.test"])
+    }
 }
 
 private final class ProxiedStubURLProtocol: URLProtocol {

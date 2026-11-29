@@ -186,10 +186,37 @@ public final class HelperSession {
                 kernel.stop()
                 startKernel()
             }
+        case .selectExit:
+            guard let req = envelope.selectExit else { throw HelperProtocolError.malformed }
+            guard Self.isValidExitName(req.exit) else {
+                return HelperEnvelope.failure(
+                    code: HelperErrorCode.malformed,
+                    message: "invalid exit name"
+                )
+            }
+            guard let updatedJSON = control?.selectExit(req.exit) else {
+                return HelperEnvelope.failure(
+                    code: "exit_select_failed",
+                    message: "could not switch exit"
+                )
+            }
+            if isArmed() {
+                convergeTowardTunnel()
+            }
+            return HelperEnvelope.status(currentStatus(overrideKernelStatusJSON: updatedJSON))
         case .status, .error:
             throw HelperProtocolError.malformed
         }
         return HelperEnvelope.status(currentStatus())
+    }
+
+    private static func isValidExitName(_ raw: String) -> Bool {
+        guard raw == "auto" || (1...32).contains(raw.count) else { return false }
+        return raw.unicodeScalars.allSatisfy { s in
+            (s.value >= 0x61 && s.value <= 0x7a) ||
+                (s.value >= 0x30 && s.value <= 0x39) ||
+                s == "-"
+        }
     }
 
     // MARK: - bundle install
@@ -468,12 +495,13 @@ public final class HelperSession {
         lock.unlock()
     }
 
-    private func currentStatus() -> HelperStatus {
+    private func currentStatus(overrideKernelStatusJSON: String? = nil) -> HelperStatus {
         lock.lock()
         let intent = self.intent
         let layerError = self.layerError
         lock.unlock()
         let kernelSnap = kernel.snapshot()
+        let kernelJSON = overrideKernelStatusJSON ?? (intent.armed ? control?.readStatusJSON() : nil)
         let observed = (try? layer.observe()) ?? .unknown
         let lastError = layerError ?? (kernelSnap.state == "kernel_failed" ? "kernel_failed" : nil)
         let held = intent.armed && (observed.anchorLoaded || observed.namesHeld)
@@ -508,7 +536,8 @@ public final class HelperSession {
             resolverFilesPresent: observed.resolverFilesPresent,
             guardListening: observed.guardListening,
             dnsMode: dnsMode,
-            aiListError: intent.armed ? layer.listError() : nil
+            aiListError: intent.armed ? layer.listError() : nil,
+            kernelStatusJSON: kernelJSON
         )
     }
 }

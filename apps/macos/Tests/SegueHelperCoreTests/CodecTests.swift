@@ -91,4 +91,36 @@ final class CodecTests: XCTestCase {
         XCTAssertEqual(again, env)
         XCTAssertEqual(again.installBundle?.deviceTicket, req.deviceTicket)
     }
+
+    func testSelectExitAndKernelStatusJSONRoundTrip() throws {
+        let req = SelectExitRequest(exit: "sjc-cs-hy2")
+        let env = try HelperEnvelope.selectExit(req)
+        let decoded = try JSONDecoder().decode(HelperEnvelope.self, from: JSONEncoder().encode(env))
+        XCTAssertEqual(decoded, env)
+        XCTAssertEqual(decoded.kind, .selectExit)
+        XCTAssertEqual(decoded.selectExit?.exit, "sjc-cs-hy2")
+
+        XCTAssertThrowsError(try JSONDecoder().decode(
+            HelperEnvelope.self,
+            from: Data(#"{"version":1,"kind":"select_exit"}"#.utf8)
+        )) { err in
+            XCTAssertEqual(err as? HelperProtocolError, .malformed)
+        }
+
+        let status = HelperEnvelope.status(HelperStatus(
+            armed: true,
+            generation: 2,
+            held: true,
+            tunInterface: "utun4",
+            rulesDigest: "",
+            evidence: StatusEvidence(tcpProofMs: nil, dnsReadback: true),
+            lastError: nil,
+            kernelStatusJSON: #"{"state":"connected"}"#
+        ))
+        let statusAgain = try JSONDecoder().decode(
+            HelperEnvelope.self,
+            from: JSONEncoder().encode(status)
+        )
+        XCTAssertEqual(statusAgain.status?.kernelStatusJSON, #"{"state":"connected"}"#)
+    }
 }

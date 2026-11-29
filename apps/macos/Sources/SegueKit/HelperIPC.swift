@@ -16,6 +16,7 @@ public typealias ArmEvidence = SegueHelperProtocol.ArmEvidence
 public typealias ArmIntent = SegueHelperProtocol.ArmIntent
 public typealias DisarmIntent = SegueHelperProtocol.DisarmIntent
 public typealias InstallBundleRequest = SegueHelperProtocol.InstallBundleRequest
+public typealias SelectExitRequest = SegueHelperProtocol.SelectExitRequest
 public typealias StatusEvidence = SegueHelperProtocol.StatusEvidence
 public typealias HelperProcessReport = SegueHelperProtocol.HelperProcessReport
 public typealias KernelReport = SegueHelperProtocol.KernelReport

@@ -53,8 +53,24 @@ public enum HelperMessageKind: String, Codable, Equatable, Sendable {
     /// ticket, and optional AI lock extra list atomically into the helper's
     /// config directory without ever disarming an active AI lock.
     case installBundle = "install_bundle"
+    case selectExit = "select_exit"
     case status
     case error
+}
+
+public struct SelectExitRequest: Codable, Equatable, Sendable {
+    public let schemaVersion: Int
+    public let exit: String
+
+    enum CodingKeys: String, CodingKey {
+        case schemaVersion
+        case exit
+    }
+
+    public init(exit: String) {
+        self.schemaVersion = HelperProtocolVersion.current
+        self.exit = exit
+    }
 }
 
 public struct InstallBundleRequest: Codable, Equatable, Sendable, CustomDebugStringConvertible {
@@ -259,6 +275,9 @@ public struct HelperStatus: Codable, Equatable, Sendable {
     /// Set while armed when the AI list file is missing or does not parse.
     /// A failed list is not installed as an empty one.
     public var aiListError: String?
+    /// Raw JSON from the kernel control API (`GET /v1/status`), proxied by
+    /// the helper so the non-root menu never has to read root's `control.json`.
+    public var kernelStatusJSON: String?
 
     enum CodingKeys: String, CodingKey {
         case armed
@@ -276,6 +295,7 @@ public struct HelperStatus: Codable, Equatable, Sendable {
         case guardListening = "guard_listening"
         case dnsMode = "dns_mode"
         case aiListError = "ai_list_error"
+        case kernelStatusJSON = "kernel_status_json"
     }
 
     public init(
@@ -293,7 +313,8 @@ public struct HelperStatus: Codable, Equatable, Sendable {
         resolverFilesPresent: Bool? = nil,
         guardListening: Bool? = nil,
         dnsMode: String? = nil,
-        aiListError: String? = nil
+        aiListError: String? = nil,
+        kernelStatusJSON: String? = nil
     ) {
         self.armed = armed
         self.generation = generation
@@ -310,6 +331,7 @@ public struct HelperStatus: Codable, Equatable, Sendable {
         self.guardListening = guardListening
         self.dnsMode = dnsMode
         self.aiListError = aiListError
+        self.kernelStatusJSON = kernelStatusJSON
     }
 }
 
@@ -321,6 +343,7 @@ public struct HelperEnvelope: Codable, Equatable, Sendable {
     public let arm: ArmIntent?
     public let disarm: DisarmIntent?
     public let installBundle: InstallBundleRequest?
+    public let selectExit: SelectExitRequest?
     public let status: HelperStatus?
     public let error: HelperErrorBody?
 
@@ -332,6 +355,7 @@ public struct HelperEnvelope: Codable, Equatable, Sendable {
             arm: body,
             disarm: nil,
             installBundle: nil,
+            selectExit: nil,
             status: nil,
             error: nil
         )
@@ -345,6 +369,7 @@ public struct HelperEnvelope: Codable, Equatable, Sendable {
             arm: nil,
             disarm: body,
             installBundle: nil,
+            selectExit: nil,
             status: nil,
             error: nil
         )
@@ -358,6 +383,21 @@ public struct HelperEnvelope: Codable, Equatable, Sendable {
             arm: nil,
             disarm: nil,
             installBundle: body,
+            selectExit: nil,
+            status: nil,
+            error: nil
+        )
+    }
+
+    public static func selectExit(_ body: SelectExitRequest) throws -> HelperEnvelope {
+        try checkSchema(body.schemaVersion)
+        return HelperEnvelope(
+            version: HelperProtocolVersion.current,
+            kind: .selectExit,
+            arm: nil,
+            disarm: nil,
+            installBundle: nil,
+            selectExit: body,
             status: nil,
             error: nil
         )
@@ -370,6 +410,7 @@ public struct HelperEnvelope: Codable, Equatable, Sendable {
             arm: nil,
             disarm: nil,
             installBundle: nil,
+            selectExit: nil,
             status: body,
             error: nil
         )
@@ -382,6 +423,7 @@ public struct HelperEnvelope: Codable, Equatable, Sendable {
             arm: nil,
             disarm: nil,
             installBundle: nil,
+            selectExit: nil,
             status: nil,
             error: nil
         )
@@ -394,6 +436,7 @@ public struct HelperEnvelope: Codable, Equatable, Sendable {
             arm: nil,
             disarm: nil,
             installBundle: nil,
+            selectExit: nil,
             status: nil,
             error: HelperErrorBody(code: code, message: message)
         )
@@ -412,6 +455,10 @@ public struct HelperEnvelope: Codable, Equatable, Sendable {
             InstallBundleRequest.self,
             forKey: .installBundle
         )
+        let selectExit = try container.decodeIfPresent(
+            SelectExitRequest.self,
+            forKey: .selectExit
+        )
         let status = try container.decodeIfPresent(HelperStatus.self, forKey: .status)
         let error = try container.decodeIfPresent(HelperErrorBody.self, forKey: .error)
         if let arm, arm.schemaVersion != HelperProtocolVersion.current {
@@ -423,12 +470,16 @@ public struct HelperEnvelope: Codable, Equatable, Sendable {
         if let installBundle, installBundle.schemaVersion != HelperProtocolVersion.current {
             throw HelperProtocolError.unsupportedVersion(installBundle.schemaVersion)
         }
+        if let selectExit, selectExit.schemaVersion != HelperProtocolVersion.current {
+            throw HelperProtocolError.unsupportedVersion(selectExit.schemaVersion)
+        }
         let envelope = HelperEnvelope(
             version: version,
             kind: kind,
             arm: arm,
             disarm: disarm,
             installBundle: installBundle,
+            selectExit: selectExit,
             status: status,
             error: error
         )
@@ -448,6 +499,7 @@ public struct HelperEnvelope: Codable, Equatable, Sendable {
         try container.encodeIfPresent(arm, forKey: .arm)
         try container.encodeIfPresent(disarm, forKey: .disarm)
         try container.encodeIfPresent(installBundle, forKey: .installBundle)
+        try container.encodeIfPresent(selectExit, forKey: .selectExit)
         try container.encodeIfPresent(status, forKey: .status)
         try container.encodeIfPresent(error, forKey: .error)
     }
@@ -458,6 +510,7 @@ public struct HelperEnvelope: Codable, Equatable, Sendable {
         arm: ArmIntent?,
         disarm: DisarmIntent?,
         installBundle: InstallBundleRequest?,
+        selectExit: SelectExitRequest?,
         status: HelperStatus?,
         error: HelperErrorBody?
     ) {
@@ -466,6 +519,7 @@ public struct HelperEnvelope: Codable, Equatable, Sendable {
         self.arm = arm
         self.disarm = disarm
         self.installBundle = installBundle
+        self.selectExit = selectExit
         self.status = status
         self.error = error
     }
@@ -473,17 +527,19 @@ public struct HelperEnvelope: Codable, Equatable, Sendable {
     private var shapeIsValid: Bool {
         switch kind {
         case .arm:
-            return arm != nil && disarm == nil && installBundle == nil && status == nil && error == nil
+            return arm != nil && disarm == nil && installBundle == nil && selectExit == nil && status == nil && error == nil
         case .disarm:
-            return disarm != nil && arm == nil && installBundle == nil && status == nil && error == nil
+            return disarm != nil && arm == nil && installBundle == nil && selectExit == nil && status == nil && error == nil
         case .installBundle:
-            return installBundle != nil && arm == nil && disarm == nil && status == nil && error == nil
+            return installBundle != nil && arm == nil && disarm == nil && selectExit == nil && status == nil && error == nil
+        case .selectExit:
+            return selectExit != nil && arm == nil && disarm == nil && installBundle == nil && status == nil && error == nil
         case .status:
-            return status != nil && arm == nil && disarm == nil && installBundle == nil && error == nil
+            return status != nil && arm == nil && disarm == nil && installBundle == nil && selectExit == nil && error == nil
         case .statusRead, .kernelPause:
-            return arm == nil && disarm == nil && installBundle == nil && status == nil && error == nil
+            return arm == nil && disarm == nil && installBundle == nil && selectExit == nil && status == nil && error == nil
         case .error:
-            return error != nil && arm == nil && disarm == nil && installBundle == nil && status == nil
+            return error != nil && arm == nil && disarm == nil && installBundle == nil && selectExit == nil && status == nil
         }
     }
 
@@ -499,6 +555,7 @@ public struct HelperEnvelope: Codable, Equatable, Sendable {
         case arm
         case disarm
         case installBundle = "install_bundle"
+        case selectExit = "select_exit"
         case status
         case error
     }

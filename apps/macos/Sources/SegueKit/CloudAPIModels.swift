@@ -121,9 +121,23 @@ public struct CloudConfiguration: Codable, Equatable, Sendable {
 
     public static func loadOptional(
         from configFolder: URL,
+        bundle: Bundle? = nil,
         fileManager: FileManager = .default
     ) -> CloudConfiguration? {
-        let url = configFolder.appendingPathComponent(fileName)
+        let userURL = configFolder.appendingPathComponent(fileName)
+        if let decoded = decodeOptional(at: userURL, fileManager: fileManager) {
+            return decoded
+        }
+        if let bundleURL = bundle?.url(forResource: "cloud", withExtension: "json") {
+            return decodeOptional(at: bundleURL, fileManager: fileManager)
+        }
+        return nil
+    }
+
+    private static func decodeOptional(
+        at url: URL,
+        fileManager: FileManager
+    ) -> CloudConfiguration? {
         guard fileManager.fileExists(atPath: url.path),
               let data = try? Data(contentsOf: url),
               data.count <= 256 * 1024
