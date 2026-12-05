@@ -9,6 +9,7 @@ usage() {
   cat <<'EOF'
 usage:
   install-helper.sh --dry-run
+  install-helper.sh --uninstall --dry-run   # preview the cleanup, no root needed
   sudo install-helper.sh --apply [--app <Segue.app>] [--uid <uid>] [--dev-requirement <req>]
   sudo install-helper.sh --uninstall
 EOF
@@ -18,12 +19,16 @@ MODE=""
 APP_PATH=""
 TARGET_UID="${SUDO_UID:-}"
 DEV_REQUIREMENT=""
+# `--uninstall --dry-run` (either order) previews the cleanup, never the
+# install, and never touches the system.
+DRY_RUN=0
+UNINSTALL=0
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --dry-run) MODE="dry-run"; shift ;;
+    --dry-run) MODE="dry-run"; DRY_RUN=1; shift ;;
     --apply) MODE="apply"; shift ;;
-    --uninstall) MODE="uninstall"; shift ;;
+    --uninstall) MODE="uninstall"; UNINSTALL=1; shift ;;
     --app) APP_PATH="${2:?}"; shift 2 ;;
     --uid) TARGET_UID="${2:?}"; shift 2 ;;
     --dev-requirement) DEV_REQUIREMENT="${2:?}"; shift 2 ;;
@@ -50,6 +55,7 @@ KERNEL_DST="/Library/PrivilegedHelperTools/segue-kernel"
 UID_DST="/Library/PrivilegedHelperTools/segue.allowed-uid"
 SUPPORT_DIR="/Library/Application Support/Segue"
 AILOCK_DST="$SUPPORT_DIR/ai-lock.txt"
+KERNEL_PID_DST="$SUPPORT_DIR/kernel/kernel.pid"
 PLIST_DST="/Library/LaunchDaemons/com.segue.core-helper.plist"
 RELEASE_PLIST_DST="/Library/LaunchDaemons/com.segue.release.plist"
 
@@ -78,7 +84,17 @@ else
   AILOCK_SRC="${AILOCK_SRC:-$ROOT/apps/macos/.build/dist/Segue.app/Contents/Resources/ai-lock.txt}"
 fi
 
-if [[ "$MODE" == "dry-run" ]]; then
+if [[ "$DRY_RUN" == "1" ]]; then
+  # --uninstall is destructive: preview the cleanup only, never the install.
+  if [[ "$UNINSTALL" == "1" ]]; then
+    echo "launchctl bootout system/com.segue.core-helper || true"
+    echo "launchctl bootout system/com.segue.release || true"
+    echo "stop segue-kernel if $KERNEL_PID_DST verifies as segue-kernel (SIGTERM, then SIGKILL); else pkill -x segue-kernel"
+    echo "pfctl -a segue.ailock -F all 2>/dev/null || true"
+    echo "remove /etc/resolver/* whose first line is '# managed by segue.ailock' (foreign files kept)"
+    echo "rm -f $PLIST_DST $RELEASE_PLIST_DST $HELPER_DST $RELEASE_DST $KERNEL_DST $UID_DST"
+    exit 0
+  fi
   echo "copy $HELPER_SRC -> $HELPER_DST"
   echo "chmod 755 $HELPER_DST"
   echo "copy $PLIST_SRC -> $PLIST_DST"
@@ -105,11 +121,43 @@ if [[ "$(id -u)" -ne 0 ]]; then
   exit 1
 fi
 
-if [[ "$MODE" == "uninstall" ]]; then
+if [[ "$MODE" == "uninstall" ]] && [[ "$DRY_RUN" != "1" ]]; then
   launchctl bootout system/com.segue.core-helper 2>/dev/null || true
   launchctl bootout system/com.segue.release 2>/dev/null || true
+
+  # A kernel the helper left running still owns the utun default routes and
+  # fails the user's names closed. Only a PID verified as segue-kernel is
+  # signalled; a bare `pkill -x` is the last resort when no PID file exists.
+  if [[ -f "$KERNEL_PID_DST" ]]; then
+    KERNEL_PID="$(tr -dc '0-9' < "$KERNEL_PID_DST" || true)"
+    if [[ -n "$KERNEL_PID" ]] && kill -0 "$KERNEL_PID" 2>/dev/null \
+        && [[ "$(ps -p "$KERNEL_PID" -o comm= 2>/dev/null)" == *segue-kernel* ]]; then
+      kill -TERM "$KERNEL_PID" 2>/dev/null || true
+      for _ in 1 2 3 4 5 6 7 8 9 10; do
+        kill -0 "$KERNEL_PID" 2>/dev/null || break
+        sleep 0.1
+      done
+      kill -KILL "$KERNEL_PID" 2>/dev/null || true
+    fi
+    rm -f "$KERNEL_PID_DST"
+  fi
+  pkill -x segue-kernel 2>/dev/null || true
+
+  # The anchor and the marked resolver files outlive the daemons; leaving
+  # them behind would keep DNS and AI names pointed at a listener that no
+  # longer exists. Remove only files Segue wrote.
+  pfctl -a segue.ailock -F all 2>/dev/null || true
+  if [[ -d /etc/resolver ]]; then
+    for f in /etc/resolver/*; do
+      [[ -f "$f" ]] || continue
+      if [[ "$(head -n 1 "$f" 2>/dev/null || true)" == "# managed by segue.ailock" ]]; then
+        rm -f "$f"
+      fi
+    done
+  fi
+
   rm -f "$PLIST_DST" "$RELEASE_PLIST_DST" "$HELPER_DST" "$RELEASE_DST" "$KERNEL_DST" "$UID_DST"
-  echo "Uninstalled Segue launchd helpers."
+  echo "Uninstalled Segue launchd helpers, stopped segue-kernel, flushed segue.ailock, removed Segue resolver files."
   exit 0
 fi
 

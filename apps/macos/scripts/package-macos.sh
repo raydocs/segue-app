@@ -151,12 +151,15 @@ if [[ "$SIGN_ID" == "-" ]]; then
 else
   # Sign nested helpers individually first, then outer app with hardened runtime
   # for Developer ID distribution (or standard dev identity without runtime if dev cert).
+  # `notarytool` rejects a Developer ID signature without a secure timestamp,
+  # so Developer ID builds get `--timestamp`; the ad-hoc branch above keeps
+  # `--sign -` (which cannot be timestamped).
   for helper in "$APP_PATH/Contents/Helpers/"*; do
     if [[ -f "$helper" ]]; then
-      codesign --force --options runtime --timestamp=none --sign "$SIGN_ID" "$helper"
+      codesign --force --options runtime --timestamp --sign "$SIGN_ID" "$helper"
     fi
   done
-  codesign --force --options runtime --timestamp=none --sign "$SIGN_ID" "$APP_PATH"
+  codesign --force --options runtime --timestamp --sign "$SIGN_ID" "$APP_PATH"
 fi
 
 codesign --verify --deep --strict --verbose=2 "$APP_PATH"

@@ -12,6 +12,10 @@ public struct ReleasePaths: Equatable, Sendable {
     public var snapshotPath: String
     public var resolverDirectory: String
     public var allowedUIDFile: String
+    /// The supervisor's PID file, `<stateDir>/kernel.pid`. Restore reads it
+    /// to stop a `segue-kernel` the helper left behind; only a live process
+    /// whose executable name matches is signalled.
+    public var kernelPIDPath: String
     /// Empty means the production Developer ID requirement. A non-empty value
     /// is the requirement text the daemon evaluates instead — the throwaway
     /// VM matrix passes an `identifier` requirement for its ad-hoc ctl.
@@ -24,6 +28,7 @@ public struct ReleasePaths: Equatable, Sendable {
         snapshotPath: String,
         resolverDirectory: String,
         allowedUIDFile: String,
+        kernelPIDPath: String = HelperPaths.production.stateDir + "/kernel.pid",
         requirement: String = ""
     ) {
         self.socketPath = socketPath
@@ -31,6 +36,7 @@ public struct ReleasePaths: Equatable, Sendable {
         self.snapshotPath = snapshotPath
         self.resolverDirectory = resolverDirectory
         self.allowedUIDFile = allowedUIDFile
+        self.kernelPIDPath = kernelPIDPath
         self.requirement = requirement
     }
 
@@ -42,7 +48,8 @@ public struct ReleasePaths: Equatable, Sendable {
             .appendingPathComponent("dns-snapshot.json")
             .path,
         resolverDirectory: ResolverFiles.resolverDirectory,
-        allowedUIDFile: HelperPaths.production.allowedUIDFile
+        allowedUIDFile: HelperPaths.production.allowedUIDFile,
+        kernelPIDPath: HelperPaths.production.stateDir + "/kernel.pid"
     )
 
     /// `arguments` includes argv0. Unknown tokens are skipped.
@@ -66,6 +73,8 @@ public struct ReleasePaths: Equatable, Sendable {
                 if let next { paths.resolverDirectory = next; index += 1 }
             case "--allowed-uids":
                 if let next { paths.allowedUIDFile = next; index += 1 }
+            case "--kernel-pid":
+                if let next { paths.kernelPIDPath = next; index += 1 }
             case "--requirement":
                 if let next { paths.requirement = next; index += 1 }
             default:

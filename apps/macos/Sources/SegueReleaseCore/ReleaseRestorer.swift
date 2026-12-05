@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import SegueAILayer
 import SegueHelperCore
@@ -6,6 +7,7 @@ import SegueHelperProtocol
 /// Steps that did not prove themselves. Collected, never overwritten; any
 /// entry keeps the outcome `partial`.
 enum ReleaseFailure {
+    static let kernelStop = "kernel_stop_failed"
     static let anchorRead = "anchor_read_failed"
     static let anchorFlush = "anchor_flush_failed"
     static let resolverRead = "resolver_read_failed"
@@ -27,30 +29,45 @@ struct ReleaseDNSOutcome {
 }
 
 /// The one verb. Clears what the helper wrote, without asking the helper:
-/// the PF anchor, marked `/etc/resolver` files, the DNS snapshot (after
-/// restoring it), and the persisted arm intent. Every step is best effort;
-/// the reply is a read-back of what is actually still there, so a repeated
-/// `restore` finishes the job instead of assuming it. Idempotent by design:
-/// on a clean machine it writes nothing.
+/// a lingering `segue-kernel`, the PF anchor, marked `/etc/resolver` files,
+/// the DNS snapshot (after restoring it), and the persisted arm intent.
+/// Every step is best effort; the reply is a read-back of what is actually
+/// still there, so a repeated `restore` finishes the job instead of
+/// assuming it. Idempotent by design: on a clean machine it writes nothing.
 ///
 /// The helper's own disarm keeps names held while DNS moves back; this
 /// escape hatch does not. The user asked for the network back, so the anchor
 /// and the pinning files go first and the saved resolvers follow
 /// (`docs/design/macos.md` §3, "Restore network, helper paused").
 public final class ReleaseRestorer {
+    /// Stops a kernel the helper left running. Returns true only when no
+    /// live `segue-kernel` remains. Injectable so tests never touch a real
+    /// process; the default assumes there is nothing to stop.
+    public typealias KernelStop = () -> Bool
+
     private let commands: SystemCommands
     private let paths: ReleasePaths
+    private let stopKernel: KernelStop
     private let lock = NSLock()
 
-    init(commands: SystemCommands, paths: ReleasePaths) {
+    init(
+        commands: SystemCommands,
+        paths: ReleasePaths,
+        stopKernel: @escaping KernelStop = { true }
+    ) {
         self.commands = commands
         self.paths = paths
+        self.stopKernel = stopKernel
     }
 
-    /// Production wiring. Talks to pfctl, networksetup, and the real
-    /// filesystem. Tests must not call this.
+    /// Production wiring. Talks to pfctl, networksetup, the real filesystem,
+    /// and real kernel processes. Tests must not call this.
     public static func live(paths: ReleasePaths) -> ReleaseRestorer {
-        ReleaseRestorer(commands: LiveSystemCommands(), paths: paths)
+        ReleaseRestorer(
+            commands: LiveSystemCommands(),
+            paths: paths,
+            stopKernel: { ReleaseKernelStop.stop(pidPath: paths.kernelPIDPath) }
+        )
     }
 
     public func restore() -> ReleaseReport {
@@ -58,6 +75,12 @@ public final class ReleaseRestorer {
         defer { lock.unlock() }
         var failures: [String] = []
 
+        // A kernel the helper left running still owns the utun default
+        // routes; flushing the anchor and clearing intent would leave those
+        // blackholing traffic. Stop it first, and say so if it would not go.
+        if !stopKernel() {
+            failures.append(ReleaseFailure.kernelStop)
+        }
         flushAnchorIfNeeded(&failures)
         let removed = removeMarkedResolverFiles(&failures)
         let dns = restoreSnapshot(&failures)
@@ -308,5 +331,71 @@ public final class ReleaseRestorer {
     private func unique(_ failures: [String]) -> [String] {
         var seen: Set<String> = []
         return failures.filter { seen.insert($0).inserted }
+    }
+}
+
+/// The live kernel stop behind `ReleaseRestorer.live`. A leftover
+/// `segue-kernel` still owns the utun routes after the helper dies, so
+/// restore terminates it before anything else can pretend the machine is
+/// clean. Only the PID in the supervisor's file is touched, and only while
+/// its executable name is `segue-kernel`: a stale PID after a reboot may
+/// belong to an unrelated process, and that one is left alone.
+enum ReleaseKernelStop {
+    static let processName = "segue-kernel"
+    /// SIGTERM first — the kernel catches it and tears the tun down — then
+    /// SIGKILL if it will not go.
+    static let termGrace: TimeInterval = 2
+    static let killGrace: TimeInterval = 1
+
+    static func stop(
+        pidPath: String,
+        probe: (Int32, String) -> Bool = KernelSupervisor.probeExternalProcess,
+        signal: (Int32, Int32) -> Int32 = { Darwin.kill($0, $1) },
+        sleep: (TimeInterval) -> Void = { Thread.sleep(forTimeInterval: $0) }
+    ) -> Bool {
+        guard let pid = readPIDFile(pidPath) else {
+            // No PID file: the supervisor is not holding a child here.
+            return true
+        }
+        guard probe(pid, processName) else {
+            // Stale PID (or a renamed process): clear it, never signal it.
+            try? FileManager.default.removeItem(atPath: pidPath)
+            return true
+        }
+        _ = signal(pid, SIGTERM)
+        if waitUntilGone(pid, probe: probe, sleep: sleep, timeout: termGrace) {
+            try? FileManager.default.removeItem(atPath: pidPath)
+            return true
+        }
+        _ = signal(pid, SIGKILL)
+        let gone = waitUntilGone(pid, probe: probe, sleep: sleep, timeout: killGrace)
+        if gone {
+            try? FileManager.default.removeItem(atPath: pidPath)
+        }
+        return gone
+    }
+
+    private static func waitUntilGone(
+        _ pid: Int32,
+        probe: (Int32, String) -> Bool,
+        sleep: (TimeInterval) -> Void,
+        timeout: TimeInterval
+    ) -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            if !probe(pid, processName) { return true }
+            sleep(0.05)
+        }
+        return !probe(pid, processName)
+    }
+
+    /// Same file shape `KernelSupervisor` writes: one decimal PID and a
+    /// newline. Anything else is not a PID and is treated as absent.
+    static func readPIDFile(_ path: String) -> Int32? {
+        guard let text = try? String(contentsOfFile: path, encoding: .utf8),
+              let pid = Int32(text.trimmingCharacters(in: .whitespacesAndNewlines)),
+              pid > 0
+        else { return nil }
+        return pid
     }
 }

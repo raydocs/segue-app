@@ -221,7 +221,9 @@ func decodeReleaseEnvelope(_ data: Data) throws -> ReleaseEnvelope {
     try JSONDecoder().decode(ReleaseEnvelope.self, from: data)
 }
 
-/// A daemon wired to the recording fake, on a temp socket.
+/// A daemon wired to the recording fake, on a temp socket. `stopKernel` is
+/// injectable so no test ever signals a real process; the default claims the
+/// kernel is already gone.
 final class ReleaseHarness {
     let directory: URL
     let socketPath: String
@@ -232,7 +234,7 @@ final class ReleaseHarness {
     let server: ReleaseSocketServer
     let paths: ReleasePaths
 
-    init() throws {
+    init(stopKernel: @escaping ReleaseRestorer.KernelStop = { true }) throws {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("r-\(UUID().uuidString.prefix(8))", isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -247,9 +249,10 @@ final class ReleaseHarness {
             intentPath: intentPath,
             snapshotPath: directory.appendingPathComponent("dns-snapshot.json").path,
             resolverDirectory: directory.appendingPathComponent("resolver").path,
-            allowedUIDFile: directory.appendingPathComponent("segue.allowed-uid").path
+            allowedUIDFile: directory.appendingPathComponent("segue.allowed-uid").path,
+            kernelPIDPath: directory.appendingPathComponent("kernel.pid").path
         )
-        let restorer = ReleaseRestorer(commands: commands, paths: paths)
+        let restorer = ReleaseRestorer(commands: commands, paths: paths, stopKernel: stopKernel)
         let peers = StaticReleasePeers()
         peers.set(PeerIdentity(uid: getuid(), codeSigningSatisfied: true))
         let server = ReleaseSocketServer(

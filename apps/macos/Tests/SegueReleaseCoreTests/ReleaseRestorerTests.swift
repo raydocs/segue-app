@@ -128,6 +128,120 @@ final class ReleaseRestorerTests: XCTestCase {
         XCTAssertTrue(report.intentCleared)
     }
 
+    func testRestoreStopsTheKernelBeforeClearing() throws {
+        var stops = 0
+        var invocationsAtStop: [String] = []
+        var commands: RecordingReleaseCommands!
+        let harness = try ReleaseHarness(stopKernel: {
+            stops += 1
+            invocationsAtStop = commands.invocations
+            return true
+        })
+        defer { harness.stop() }
+        commands = harness.commands
+        try ArmedState.install(harness.commands, paths: harness.paths)
+
+        let report = harness.restorer.restore()
+
+        XCTAssertEqual(stops, 1)
+        // The kernel stop is the first step: nothing has been flushed yet.
+        XCTAssertFalse(invocationsAtStop.contains { $0.contains("-F all") })
+        XCTAssertEqual(report.outcome, ReleaseOutcome.restored)
+        XCTAssertTrue(report.failures.isEmpty)
+    }
+
+    func testFailedKernelStopIsReportedAndKeepsOutcomePartial() throws {
+        let harness = try ReleaseHarness(stopKernel: { false })
+        defer { harness.stop() }
+        try ArmedState.install(harness.commands, paths: harness.paths)
+
+        let report = harness.restorer.restore()
+
+        XCTAssertEqual(report.outcome, ReleaseOutcome.partial)
+        XCTAssertTrue(report.failures.contains(ReleaseFailure.kernelStop))
+        // The rest of the escape hatch still ran: a socket that refuses to
+        // go must not keep the anchor and the resolver files in place.
+        XCTAssertFalse(report.anchorLoaded)
+        XCTAssertEqual(report.resolverFilesRemaining, [])
+        XCTAssertTrue(report.intentCleared)
+    }
+
+    func testRestoreRunsNoRootCommandsForKernelStopWhenNothingToStop() throws {
+        let harness = try ReleaseHarness()
+        defer { harness.stop() }
+        // The default fake overrides process control entirely: no signal,
+        // no pkill, nothing that would need root in a test.
+        _ = harness.restorer.restore()
+        XCTAssertFalse(harness.commands.invocations.contains { $0.contains("kill") })
+        XCTAssertFalse(harness.commands.invocations.contains { $0.contains("launchctl") })
+    }
+
+    func testKernelStopSignalsOnlyTheVerifiedPID() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("k-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let pidPath = directory.appendingPathComponent("kernel.pid").path
+        try "4242\n".write(toFile: pidPath, atomically: true, encoding: .utf8)
+
+        var signals: [Int32] = []
+        var alive = true
+        let stopped = ReleaseKernelStop.stop(
+            pidPath: pidPath,
+            probe: { pid, name in pid == 4242 && name == "segue-kernel" && alive },
+            signal: { pid, sig in signals.append(sig); alive = false; return 0 },
+            sleep: { _ in }
+        )
+
+        XCTAssertTrue(stopped)
+        XCTAssertEqual(signals, [SIGTERM])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: pidPath))
+    }
+
+    func testKernelStopNeverSignalsAStalePID() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("k-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let pidPath = directory.appendingPathComponent("kernel.pid").path
+        try "4243\n".write(toFile: pidPath, atomically: true, encoding: .utf8)
+
+        var signals: [Int32] = []
+        let stopped = ReleaseKernelStop.stop(
+            pidPath: pidPath,
+            // The PID is alive but belongs to some other process.
+            probe: { _, _ in false },
+            signal: { _, sig in signals.append(sig); return 0 },
+            sleep: { _ in }
+        )
+
+        XCTAssertTrue(stopped)
+        XCTAssertTrue(signals.isEmpty)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: pidPath))
+    }
+
+    func testKernelStopEscalatesToSIGKILL() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("k-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let pidPath = directory.appendingPathComponent("kernel.pid").path
+        try "4244\n".write(toFile: pidPath, atomically: true, encoding: .utf8)
+
+        var signals: [Int32] = []
+        let stopped = ReleaseKernelStop.stop(
+            pidPath: pidPath,
+            probe: { _, _ in true },
+            signal: { _, sig in signals.append(sig); return 0 },
+            sleep: { _ in }
+        )
+
+        XCTAssertFalse(stopped)
+        XCTAssertEqual(signals, [SIGTERM, SIGKILL])
+        // It would not die; the PID file stays for the next restore to retry.
+        XCTAssertTrue(FileManager.default.fileExists(atPath: pidPath))
+    }
+
     func testMissingServicesInSnapshotAreReportedNotRestored() throws {
         let harness = try ReleaseHarness()
         defer { harness.stop() }
