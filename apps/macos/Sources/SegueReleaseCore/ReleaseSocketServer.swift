@@ -159,11 +159,13 @@ public final class ReleaseSocketServer {
         _ = setsockopt(client, SOL_SOCKET, SO_NOSIGPIPE, &nosig, socklen_t(MemoryLayout.size(ofValue: nosig)))
         setReceiveTimeout(client, seconds: 3)
         guard admit(client) else { return }
+        let reader = BufferedSocketLineReader(fd: client)
         while !isStopped() {
             do {
-                guard let line = try LineIO.readLine(fd: client) else { return }
+                guard let line = try reader.readLine(limit: LineIO.maxBytes) else { return }
                 try handleLine(client, line)
-            } catch LineIOError.timeout, LineIOError.tooLong {
+            } catch BufferedLineSocketIOError.timeout, BufferedLineSocketIOError.tooLong,
+                    LineIOError.timeout, LineIOError.tooLong {
                 try? reply(client, ReleaseEnvelope.failure(
                     code: ReleaseErrorCode.malformed,
                     message: "request was empty, too long, or stalled"

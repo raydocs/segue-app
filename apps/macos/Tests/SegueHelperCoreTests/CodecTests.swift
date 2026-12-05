@@ -1,8 +1,78 @@
+import Darwin
 import Foundation
+import SegueHelperCore
 import SegueHelperProtocol
 import XCTest
 
 final class CodecTests: XCTestCase {
+    func testBufferedReaderHandlesMultiMegabyteLine() throws {
+        let (readFD, writeFD) = try makeSocketPair()
+        defer { closePair(readFD, writeFD) }
+        let payload = Data(repeating: 0x61, count: 2 * 1024 * 1024)
+        let writer = Thread {
+            try? BufferedLineSocketIO.writeLine(fd: writeFD, payload)
+        }
+        writer.start()
+        let reader = BufferedSocketLineReader(fd: readFD)
+        let line = try XCTUnwrap(try reader.readLine(limit: 4 * 1024 * 1024))
+        XCTAssertEqual(line, payload)
+    }
+
+    func testBufferedReaderKeepsBytesAfterNewline() throws {
+        let (readFD, writeFD) = try makeSocketPair()
+        defer { _ = Darwin.close(readFD) }
+        try BufferedLineSocketIO.writeAll(writeFD, Data("first\r\nsecond\nthird".utf8))
+        _ = Darwin.close(writeFD)
+        let reader = BufferedSocketLineReader(fd: readFD)
+        XCTAssertEqual(try reader.readLine(limit: 64), Data("first".utf8))
+        XCTAssertEqual(try reader.readLine(limit: 64), Data("second".utf8))
+        XCTAssertEqual(try reader.readLine(limit: 64), Data("third".utf8))
+        XCTAssertNil(try reader.readLine(limit: 64))
+    }
+
+    func testBufferedReaderLimitAndEOF() throws {
+        let (readFD, writeFD) = try makeSocketPair()
+        defer { closePair(readFD, writeFD) }
+        try BufferedLineSocketIO.writeAll(writeFD, Data("12345\n".utf8))
+        let reader = BufferedSocketLineReader(fd: readFD)
+        XCTAssertThrowsError(try reader.readLine(limit: 4)) { error in
+            XCTAssertEqual(error as? BufferedLineSocketIOError, .tooLong)
+        }
+
+        let (emptyRead, emptyWrite) = try makeSocketPair()
+        defer { closePair(emptyRead, emptyWrite) }
+        _ = Darwin.close(emptyWrite)
+        XCTAssertNil(try BufferedSocketLineReader(fd: emptyRead).readLine())
+    }
+
+    func testLineIODelegatesToBufferedIO() throws {
+        let (readFD, writeFD) = try makeSocketPair()
+        defer { closePair(readFD, writeFD) }
+        let writer = Thread {
+            try? LineIO.writeLine(fd: writeFD, payload: Data(repeating: 0x62, count: 1_000_000))
+        }
+        writer.start()
+        XCTAssertEqual(try LineIO.readLine(fd: readFD, limit: LineIO.maxBundleBytes)?.count, 1_000_000)
+    }
+
+    private func makeSocketPair() throws -> (Int32, Int32) {
+        var fds = [Int32](repeating: -1, count: 2)
+        let result = fds.withUnsafeMutableBufferPointer { buffer in
+            Darwin.socketpair(AF_UNIX, SOCK_STREAM, 0, buffer.baseAddress)
+        }
+        guard result == 0 else { throw POSIXError(.EIO) }
+        for fd in fds {
+            var noSignal: Int32 = 1
+            _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSignal, socklen_t(MemoryLayout.size(ofValue: noSignal)))
+        }
+        return (fds[0], fds[1])
+    }
+
+    private func closePair(_ first: Int32, _ second: Int32) {
+        _ = Darwin.close(first)
+        _ = Darwin.close(second)
+    }
+
     func testFixtureRoundTrips() throws {
         for name in ["helper-arm", "helper-disarm", "helper-status", "helper-status-read"] {
             let data = try HelperFixtures.data(name)
