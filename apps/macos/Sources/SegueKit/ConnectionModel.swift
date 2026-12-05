@@ -213,31 +213,36 @@ public final class ConnectionModel: ObservableObject {
     }
 
     /// Explicit Sign out. Sends `sign_out`. Only Disconnect, Restore network,
-    /// and Sign out disarm protection.
-    public func signOut() async {
+    /// and Sign out disarm protection. Returns whether disarm succeeded.
+    @discardableResult
+    public func signOut() async -> Bool {
         await disarm(.signOut)
     }
 
     /// Ask the kernel to switch exits (or `"auto"`). Applies the read-back; a
-    /// failure leaves the previous read-back intact.
-    public func selectExit(_ exit: String) async {
+    /// failure leaves the previous read-back intact. Returns `true` when the
+    /// switch completed without error.
+    @discardableResult
+    public func selectExit(_ exit: String) async -> Bool {
         guard begin() else {
-            return
+            return false
         }
         defer { isBusy = false }
         let serial = beginRead()
         do {
             let kernel = try await client.selectExit(exit)
             guard serial == readSerial else {
-                return
+                return false
             }
             apply(kernel: kernel)
             lastError = nil
+            return true
         } catch {
             guard serial == readSerial else {
-                return
+                return false
             }
             note(error)
+            return false
         }
     }
 
@@ -376,9 +381,10 @@ public final class ConnectionModel: ObservableObject {
         return "This app and the helper do not speak the same protocol. Update them together."
     }
 
-    private func disarm(_ reason: DisarmReason) async {
+    @discardableResult
+    private func disarm(_ reason: DisarmReason) async -> Bool {
         guard begin() else {
-            return
+            return false
         }
         defer { isBusy = false }
         let serial = beginRead()
@@ -388,7 +394,7 @@ public final class ConnectionModel: ObservableObject {
                 let intent = DisarmIntent(generation: generation, intent: reason)
                 let status = try await helper.disarm(intent)
                 guard serial == readSerial else {
-                    return
+                    return false
                 }
                 helperAvailability = .ready
                 mismatchedVersion = nil
@@ -396,15 +402,17 @@ public final class ConnectionModel: ObservableObject {
             }
             let kernel = try await client.disconnect()
             guard serial == readSerial else {
-                return
+                return false
             }
             apply(kernel: kernel)
             lastError = nil
+            return true
         } catch {
             guard serial == readSerial else {
-                return
+                return false
             }
             note(error)
+            return false
         }
     }
 
@@ -469,6 +477,10 @@ public final class ConnectionModel: ObservableObject {
         let report = try await release.restore()
         guard serial == readSerial else {
             return
+        }
+        if report.outcome == ReleaseOutcome.restored {
+            latestHelper = nil
+            recompute()
         }
         present(notice: report.outcome == ReleaseOutcome.restored
             ? Self.networkRestoredNotice

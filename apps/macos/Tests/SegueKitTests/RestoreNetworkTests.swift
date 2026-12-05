@@ -26,6 +26,8 @@ final class RestoreNetworkTests: XCTestCase {
         XCTAssertEqual(parts.model.notice, ConnectionModel.networkRestoredNotice)
         XCTAssertNil(parts.model.lastError)
         XCTAssertFalse(parts.model.showsConnected)
+        XCTAssertFalse(parts.model.helperArmed)
+        XCTAssertFalse(parts.model.isGuarding)
         XCTAssertFalse(parts.model.isBusy)
         XCTAssertFalse(parts.model.restoreNeedsConfirmation)
         // The kernel is disconnected either way.
@@ -234,10 +236,14 @@ private final class RestoreControlClient: ControlClient, @unchecked Sendable {
     }
 
     func disconnect() async throws -> KernelStatus {
+        recordDisconnect()
+        return try await disconnectHandler()
+    }
+
+    private func recordDisconnect() {
         lock.lock()
         disconnects += 1
         lock.unlock()
-        return try await disconnectHandler()
     }
 
     func selectExit(_ exit: String) async throws -> KernelStatus {
@@ -272,10 +278,14 @@ private final class FakeRelease: ReleaseControlling, @unchecked Sendable {
     }
 
     func restore() async throws -> ReleaseReport {
+        recordRestore()
+        return try await restoreHandler()
+    }
+
+    private func recordRestore() {
         lock.lock()
         calls += 1
         lock.unlock()
-        return try await restoreHandler()
     }
 }
 

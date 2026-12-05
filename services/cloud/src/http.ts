@@ -1,7 +1,7 @@
 import { ApiError, badRequest } from './errors.js';
 
 export const SMALL_JSON_LIMIT_BYTES = 64 * 1024;
-export const ARTIFACT_JSON_LIMIT_BYTES = 1024 * 1024;
+export const ARTIFACT_JSON_LIMIT_BYTES = 10 * 1024 * 1024;
 
 export function jsonResponse(
   status: number,

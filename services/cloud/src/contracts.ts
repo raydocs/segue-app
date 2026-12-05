@@ -123,7 +123,7 @@ export function isValidPlan(name: string): boolean {
   return /^[A-Za-z0-9_-]{0,32}$/.test(name);
 }
 
-/** Matches `segue_policy::canonical_domain`. */
+/** Matches macOS `BootstrapAdmission`/`AILockList` hostname label syntax. */
 export function canonicalDomain(raw: string): string | null {
   const withoutTrailingDot = raw.endsWith('.') ? raw.slice(0, -1) : raw;
   const lowered = withoutTrailingDot.toLowerCase();
@@ -132,7 +132,13 @@ export function canonicalDomain(raw: string): string | null {
   }
   const labels = lowered.split('.');
   for (const label of labels) {
-    if (label.length === 0 || label.length > 63 || !/^[a-z0-9_-]+$/.test(label)) {
+    if (
+      label.length === 0 ||
+      label.length > 63 ||
+      label.startsWith('-') ||
+      label.endsWith('-') ||
+      !/^[a-z0-9-]+$/.test(label)
+    ) {
       return null;
     }
   }
@@ -272,16 +278,33 @@ export function isValidRelayAddr(raw: string): boolean {
   return port >= 1 && port <= 65535;
 }
 
+function wordsHostBitsAreZero(words: number[], bitsPerWord: number, prefix: number): boolean {
+  for (let i = 0; i < words.length; i += 1) {
+    const bitBase = i * bitsPerWord;
+    const w = words[i] ?? 0;
+    if (bitBase >= prefix) {
+      if (w !== 0) return false;
+    } else if (bitBase + bitsPerWord > prefix) {
+      const hostBits = bitBase + bitsPerWord - prefix;
+      const mask = (1 << hostBits) - 1;
+      if ((w & mask) !== 0) return false;
+    }
+  }
+  return true;
+}
+
 export function isValidCidr(raw: string): boolean {
   const parts = raw.split('/');
-  if (parts.length > 2) return false;
+  if (parts.length !== 2) return false;
   const addr = parseIpAddr(parts[0] ?? '');
   if (!addr) return false;
-  if (parts.length === 1) return true;
   const pText = parts[1] ?? '';
   if (!/^(0|[1-9][0-9]*)$/.test(pText)) return false;
   const p = Number(pText);
-  return addr.kind === 'v4' ? p >= 0 && p <= 32 : p >= 0 && p <= 128;
+  if (addr.kind === 'v4') {
+    return p >= 0 && p <= 32 && wordsHostBitsAreZero(addr.octets, 8, p);
+  }
+  return p >= 0 && p <= 128 && wordsHostBitsAreZero(addr.segments, 16, p);
 }
 
 export async function openSignedEnvelope(

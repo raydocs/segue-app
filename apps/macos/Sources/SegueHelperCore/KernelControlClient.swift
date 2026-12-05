@@ -70,8 +70,8 @@ public final class LiveKernelControlClient: KernelControlClient {
         guard let bodyData = try? JSONSerialization.data(withJSONObject: ["exit": exit]) else {
             return nil
         }
-        // Keep well below the 3s helper unix-socket timeout while allowing live probe.
-        let exitTimeout = min(max(timeout, 2), 2.5)
+        // Keep well below the 8s helper unix-socket timeout while allowing live probe.
+        let exitTimeout = min(max(timeout, 2), 6.0)
         return callRaw(
             method: "POST",
             path: "/v1/exit",

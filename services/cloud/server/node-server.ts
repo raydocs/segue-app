@@ -5,7 +5,7 @@ import type { Env, WorkerDeps } from '../src/env.js';
 import { createWorkerHandler } from '../src/index.js';
 import type { SqliteD1Database } from './sqlite-d1.js';
 
-const MAX_HTTP_BODY_BYTES = 2 * 1024 * 1024;
+const MAX_HTTP_BODY_BYTES = 10 * 1024 * 1024;
 const DEFAULT_CRON_INTERVAL_MS = 5 * 60 * 1000;
 
 function readEnvOrFile(

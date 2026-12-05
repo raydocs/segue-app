@@ -1,0 +1,5 @@
+macOS app, helper, cloud & CI hardening:
+- Serialize `HelperSession` intent/layer/kernel state transitions (`transitionLock`) so background convergence/watcher ticks cannot re-arm PF/DNS after `disarm`, and align `HelperSocket` (8s) and `KernelControlClient` `selectExit` (6s) timeouts with kernel stop/probe durations.
+- Clear stale `latestHelper` state in `ConnectionModel.restoreViaRelease` when recovery succeeds; make `signOut` and `selectExit` report success to callers so `SeguePopoverView` aborts connect if bootstrap sync fails, avoids wiping local credentials on failed sign-out, suppresses false exit-switch toasts, and hides retry next to restore confirmation.
+- Eliminate Swift 6 `NSLock` async warnings in `RestoreNetworkTests` and the unused-result warning in `HelperSessionKernelTests`.
+- Align `services/cloud` payload limits (10 MiB) and CIDR/domain validation with `MAX_POLICY_BYTES` and macOS `BootstrapAdmission`, sanitize `deploy/` examples to RFC 5737 documentation IPs, and add `pnpm build:node` + `bash -n apps/macos/scripts/*.sh` to CI.

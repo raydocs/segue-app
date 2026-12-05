@@ -1,8 +1,10 @@
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { ARTIFACT_JSON_LIMIT_BYTES } from '../src/http.js';
 import {
   CATALOG_SIG_CONTEXT,
+  MAX_POLICY_BYTES,
   POLICY_SIG_CONTEXT,
   canonicalDomain,
   isPublicLiteralIp,
@@ -154,6 +156,8 @@ describe('contracts and primitives', () => {
     expect(canonicalDomain('Chat.OpenAI.com.')).toBe('chat.openai.com');
     expect(canonicalDomain('.openai.com')).toBeNull();
     expect(canonicalDomain('bad domain.com')).toBeNull();
+    expect(canonicalDomain('bad_label.example.com')).toBeNull();
+    expect(canonicalDomain('-bad.example.com')).toBeNull();
 
     expect(isPublicLiteralIp('203.0.113.10')).toBe(true);
     expect(isPublicLiteralIp('192.0.2.1')).toBe(true);
@@ -167,8 +171,13 @@ describe('contracts and primitives', () => {
 
     expect(isValidCidr('1.0.1.0/24')).toBe(true);
     expect(isValidCidr('2001:db8::/32')).toBe(true);
+    expect(isValidCidr('192.0.2.128/25')).toBe(true);
     expect(isValidCidr('1.0.1.0/33')).toBe(false);
     expect(isValidCidr('01.0.0.0/8')).toBe(false);
+    expect(isValidCidr('1.2.3.4')).toBe(false);
+    expect(isValidCidr('1.2.3.4/24')).toBe(false);
+    expect(isValidCidr('2001:db8::1/32')).toBe(false);
+    expect(ARTIFACT_JSON_LIMIT_BYTES).toBeGreaterThanOrEqual(MAX_POLICY_BYTES);
 
     expect(renderRevocationSnapshot(4, 1767225600, [9, 2, 9])).toBe(
       'seq 4\nsynced_at 1767225600\n2\n9\nend 2\n',

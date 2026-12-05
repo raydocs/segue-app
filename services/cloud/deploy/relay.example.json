@@ -22,13 +22,13 @@
   "home_lines": [
     {
       "id": "us-home-01",
-      "server": "198.145.82.76:1080",
-      "isp": "cogent-isp",
+      "server": "198.51.100.10:1080",
+      "isp": "residential-a",
       "credentials_file": "/etc/segue-relay/home-01.cred"
     },
     {
       "id": "us-home-02",
-      "server": "204.252.117.233:1080",
+      "server": "203.0.113.10:1080",
       "isp": "residential-b",
       "credentials_file": "/etc/segue-relay/home-02.cred"
     }

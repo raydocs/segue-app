@@ -55,6 +55,11 @@ public final class HelperSession {
     private let allowDevVerbs: Bool
     private let bundlePaths: HelperBundlePaths?
     private let lock = NSLock()
+    /// Serializes intent/layer/kernel state transitions (`arm`, `disarm`,
+    /// `installBundle` restart, `reloadIntentFromDisk`, `convergeTowardTunnel`)
+    /// so a background `pollTunnel`, `kernelStateChanged`, or `intentWatch`
+    /// tick can never re-arm PF/DNS after `disarm` clears intent.
+    private let transitionLock = NSRecursiveLock()
     private var intent: StoredIntent
     private var layerError: String?
     private var convergingTunnel = false
@@ -136,6 +141,8 @@ public final class HelperSession {
         switch envelope.kind {
         case .arm:
             guard let arm = envelope.arm else { throw HelperProtocolError.malformed }
+            transitionLock.lock()
+            defer { transitionLock.unlock() }
             try remember(StoredIntent(
                 armed: true,
                 generation: arm.generation,
@@ -145,6 +152,8 @@ public final class HelperSession {
             startKernel()
         case .disarm:
             guard let disarm = envelope.disarm else { throw HelperProtocolError.malformed }
+            transitionLock.lock()
+            defer { transitionLock.unlock() }
             try remember(StoredIntent(
                 armed: false,
                 generation: disarm.generation,
@@ -176,6 +185,8 @@ public final class HelperSession {
             }
         case .installBundle:
             guard let req = envelope.installBundle else { throw HelperProtocolError.malformed }
+            transitionLock.lock()
+            defer { transitionLock.unlock() }
             if let rejection = try validateAndInstallBundle(req) {
                 return rejection
             }
@@ -370,6 +381,8 @@ public final class HelperSession {
     /// Never called with a clear intent — a release only ever follows the
     /// disarm envelope.
     private func convergeTowardTunnel() {
+        transitionLock.lock()
+        defer { transitionLock.unlock() }
         guard isArmed() else { return }
         converge { try layer.kernelChanged() }
     }
@@ -440,6 +453,8 @@ public final class HelperSession {
     /// we already applied: persist it (no-op when the bytes match), install
     /// the layer, and start the kernel. `start` leaves a live child alone.
     private func reloadIntentFromDisk() {
+        transitionLock.lock()
+        defer { transitionLock.unlock() }
         guard let loaded = try? store.load(), loaded.armed else { return }
         lock.lock()
         let previous = intent

@@ -21,6 +21,7 @@ struct SeguePopoverView: View {
     @State private var pendingThemeToast: String?
     @State private var emailInput = ""
     @State private var codeInput = ""
+    @State private var powerActionInFlight = false
 
     private var theme: MantaMaterialTheme {
         MantaMaterialTheme(rawValue: materialThemeRaw) ?? .pearl
@@ -190,7 +191,7 @@ struct SeguePopoverView: View {
                 Spacer(minLength: 4)
                 SeguePowerSwitch(
                     isOn: switchIsOn,
-                    isDisabled: model.isBusy || account.isWorking || helperUnavailable || model.restoreNeedsConfirmation,
+                    isDisabled: model.isBusy || account.isWorking || powerActionInFlight || helperUnavailable || model.restoreNeedsConfirmation,
                     isDark: isDark,
                     material: material
                 ) {
@@ -261,13 +262,15 @@ struct SeguePopoverView: View {
 
                     Button("退出登录") {
                         Task {
-                            await model.signOut()
-                            account.clearLocalSession()
+                            let disarmed = await model.signOut()
+                            if disarmed || (!model.helperArmed && !model.showsConnected) {
+                                account.clearLocalSession()
+                            }
                         }
                     }
                     .buttonStyle(SegueSecondaryButtonStyle(fill: surfaceFill, hairline: hairlineColor))
                 }
-                .disabled(account.isWorking || model.isBusy)
+                .disabled(account.isWorking || model.isBusy || powerActionInFlight)
             } else if account.challengeId == nil {
                 Text("账号登录")
                     .font(.system(size: 11))
@@ -465,8 +468,8 @@ struct SeguePopoverView: View {
             guard canSwitchExits, id != model.exitChoice else { return }
             motion.triggerSwoop(toast: id == "auto" ? "正在切换至自动优选…" : "正在滑切至 \(id)…")
             Task {
-                await model.selectExit(id)
-                if model.lastError != nil {
+                let switched = await model.selectExit(id)
+                if !switched || model.lastError != nil {
                     motion.clearToast()
                 } else {
                     motion.showToast(id == "auto" ? "已切换至自动优选" : "已切换至 \(id)")
@@ -745,7 +748,7 @@ struct SeguePopoverView: View {
                     .foregroundStyle(dangerColor)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            if canOfferDirectReconnect || helperUnavailable || canOfferDirectEmergencyRestore {
+            if canOfferDirectReconnect || (helperUnavailable && !model.restoreNeedsConfirmation) || canOfferDirectEmergencyRestore {
                 HStack(spacing: 6) {
                     if canOfferDirectReconnect {
                         Button("重新连接") {
@@ -763,7 +766,7 @@ struct SeguePopoverView: View {
                         )
                         .disabled(model.isBusy)
                     }
-                    if helperUnavailable {
+                    if helperUnavailable && !model.restoreNeedsConfirmation {
                         Button("重新检测") {
                             Task {
                                 await model.refresh()
@@ -1344,16 +1347,20 @@ struct SeguePopoverView: View {
     // MARK: - Actions
 
     private func handlePowerToggle() {
-        guard !model.isBusy, !account.isWorking else { return }
+        guard !model.isBusy, !account.isWorking, !powerActionInFlight else { return }
         if switchIsOn {
+            powerActionInFlight = true
             Task {
+                defer { powerActionInFlight = false }
                 await model.disconnect()
             }
         } else {
+            powerActionInFlight = true
             motion.triggerSwoop()
             Task {
+                defer { powerActionInFlight = false }
                 if account.isSignedIn && account.mustSyncBeforeConnect() {
-                    _ = await account.syncBootstrap()
+                    guard await account.syncBootstrap() else { return }
                 }
                 await model.connect()
             }

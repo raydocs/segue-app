@@ -96,7 +96,7 @@ public final class UnixHelperSocket: HelperSocket, @unchecked Sendable {
             &noSignal,
             socklen_t(MemoryLayout.size(ofValue: noSignal))
         )
-        setTimeout(fd, seconds: 3)
+        setTimeout(fd, seconds: 8)
         try connect(fd, path: path)
         try HelperLineIO.writeLine(fd: fd, request)
         guard let line = try HelperLineIO.readLine(fd: fd) else {

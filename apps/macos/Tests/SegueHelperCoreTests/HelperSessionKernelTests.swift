@@ -368,7 +368,7 @@ final class HelperSessionKernelTests: XCTestCase {
             return false
         })
         try Data("31338\n".utf8).write(to: URL(fileURLWithPath: rig.pidFile))
-        try rig.session.handle(rig.armEnvelope())
+        _ = try rig.session.handle(rig.armEnvelope())
         XCTAssertEqual(probes, 1, "the stale pid was probed once and dropped")
         XCTAssertEqual(rig.launcher.procs.count, 1)
         let rewritten = try String(contentsOfFile: rig.pidFile, encoding: .utf8)
