@@ -1,0 +1,85 @@
+# `segue-cloud`: the Segue control plane
+
+TypeScript control plane for Segue: accounts, devices, catalog/policy
+publication, device tickets, home-line assignment and the relay revocation
+feed. The wire contract it emits is verified against `crates/segue-client`
+(see [Contract parity](#contract-parity)).
+
+Design: [`docs/design/segue-cloud-mvp.md`](../../docs/design/segue-cloud-mvp.md).
+
+## One handler set, two runtimes
+
+Every route lives in `src/` as a D1-compatible handler. Two entry points load
+the same handlers:
+
+| Runtime | Entry point | Database | Status |
+| --- | --- | --- | --- |
+| **Node + SQLite (WAL)** | `server/node-server.ts` (`scripts/serve-node.ts`) | `node:sqlite` through a D1 shim (`server/sqlite-d1.ts`) | **Canonical production origin.** This is what `deploy/segue-cloud.service` runs and what the contract fixtures are exported from. |
+| Cloudflare Worker | `src/index.ts` | D1 (`wrangler.jsonc`) | Same handlers, D1 storage. Kept for the eventual edge deployment; not the MVP's origin. |
+
+The Node origin serves exactly the Worker's `fetch` handler
+(`createWorkerHandler`) over `node:http`, plus the 5-minute `scheduled` job as a
+timer. Keeping one handler set means a route cannot drift between the two
+runtimes: `pnpm typecheck` compiles `src/` twice (Worker types, then Node
+types) and `pnpm test` runs the e2e suite against the Worker handler on the
+SQLite shim.
+
+`server/sqlite-d1.ts` sets `PRAGMA journal_mode = WAL` and checkpoints with
+`wal_checkpoint(TRUNCATE)` on shutdown, so an on-disk `.db` plus its `-wal` are
+the durable state; `scripts/backup-sqlite.ts` takes a consistent snapshot with
+`VACUUM INTO`.
+
+## Layout
+
+```
+src/        handlers shared by both runtimes (routing, auth, ops, relay, ...)
+server/     Node origin: node:http server + D1-over-node:sqlite shim
+scripts/    serve / backup / ops-cli / export-contract-fixtures (.ts + .mjs wrappers)
+migrations/ D1-dialect SQL, applied by the SQLite shim and by wrangler
+test/       vitest: Worker e2e, Node origin WAL/backup, ops CLI
+deploy/     systemd unit, Caddyfiles, env example
+```
+
+## Develop
+
+Node 24 and pnpm 10+ (the lockfile is v9; CI pins pnpm 10 and Node 24).
+
+```sh
+cd services/cloud
+pnpm install --frozen-lockfile
+pnpm typecheck        # tsc Worker project, then the Node project
+pnpm test             # vitest
+pnpm serve            # Node + SQLite origin (compiles to a temp dir unless dist-node exists)
+pnpm build:node       # dist-node/, as deploy/segue-cloud.service expects
+pnpm ops --help       # operator CLI (keygen, publish catalog/policy, revoke device)
+```
+
+The Node origin reads `HOST`, `PORT`, `SQLITE_DB_PATH`, secrets and public-key
+lists from the process environment or `*_FILE` paths; see `deploy/env.example`.
+
+## Contract parity
+
+`scripts/export-contract-fixtures.ts` drives the real Worker handler over
+SQLite D1 with deterministic synthetic Ed25519 keys, then writes the exact wire
+bytes it would serve:
+
+```
+bootstrap.json  catalog.envelope.json  policy.envelope.json
+device.ticket   revocations.txt        keys.json
+```
+
+into `crates/segue-client/vectors/cloud/`, where
+`crates/segue-client/tests/cloud_contract.rs` admits the catalog and policy,
+validates the `SGT1` ticket, and prepares a kernel config from them. The CI
+`cloud` job regenerates the fixtures into a temp dir and `diff`s them against
+the committed vectors, so a handler change that alters served bytes fails
+before the Rust contract test can do anything else. Regenerate deliberately
+after an intended wire change:
+
+```sh
+pnpm export-contract-fixtures            # writes crates/segue-client/vectors/cloud
+pnpm export-contract-fixtures <dir>      # writes elsewhere (CI uses this)
+```
+
+The keys in `keys.json` are derived from fixed labels (`SHA-256` seeds) — test
+fixtures only, never used in a deployment.
