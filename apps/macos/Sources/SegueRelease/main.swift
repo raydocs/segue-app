@@ -12,9 +12,11 @@ do {
 
 /// Root release daemon, the escape hatch of `docs/design/macos.md` §3. It
 /// listens on its own socket, checks the peer the same way the helper does,
-/// and answers `restore` by clearing the anchor, the marked resolver files,
-/// the DNS snapshot, and the arm intent. It never talks to the helper, so a
-/// stuck helper cannot delay it.
+/// and answers `restore` by stopping a `segue-kernel` the helper left
+/// running, then clearing the anchor, the marked resolver files, the DNS
+/// snapshot, and the arm intent. It never talks to the helper, so a stuck
+/// helper cannot delay it. The kernel's PID file is `--kernel-pid`, default
+/// `HelperPaths.production.stateDir + "/kernel.pid"`.
 private func runReleaseDaemon() throws {
     let paths = ReleasePaths.parse(CommandLine.arguments)
     let uidText = (try? String(contentsOfFile: paths.allowedUIDFile, encoding: .utf8)) ?? ""
