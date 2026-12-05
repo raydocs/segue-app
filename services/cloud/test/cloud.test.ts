@@ -1,6 +1,7 @@
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { requireActiveSession, requireAuth } from '../src/auth.js';
 import { ARTIFACT_JSON_LIMIT_BYTES } from '../src/http.js';
 import {
   CATALOG_SIG_CONTEXT,
@@ -637,5 +638,53 @@ describe('segue-cloud Worker e2e', () => {
     expect(syncJson.home_assignments[String(u1Dev1.userId)]).toBe(otherLine);
     expect(syncJson.home_assignments[String(accountIds[19]!)]).toBeUndefined();
     expect(Object.keys(syncJson.home_assignments).length).toBe(19);
+  });
+
+  it('requireActiveSession accepts plan-expired sessions while requireAuth rejects them', async () => {
+    const h = await createHarness();
+    const expiredAt = h.now + 3600;
+    const up = await h.req('PUT', '/api/v1/ops/users', {
+      token: h.env.OPS_AUTH_TOKEN,
+      body: {
+        email: 'expired-session@example.com',
+        status: 'active',
+        plan: 'pro',
+        device_limit: 5,
+        expires_at: expiredAt,
+      },
+    });
+    expect(up.status).toBe(200);
+
+    const start = await h.req('POST', '/api/v1/auth/email/start', {
+      body: { email: 'expired-session@example.com', installationId: 'inst-exp', deviceName: 'Mac' },
+    });
+    const { challengeId } = (await start.json()) as { challengeId: string };
+    const verify = await h.req('POST', '/api/v1/auth/email/verify', {
+      body: { challengeId, code: h.mails.at(-1)!.code, installationId: 'inst-exp', deviceName: 'Mac' },
+    });
+    expect(verify.status).toBe(200);
+    const { accessToken } = (await verify.json()) as { accessToken: string };
+
+    // Advance past plan expiry (but keep JWT active with a fresh check within ACCESS_TTL_SECS or check after expiry while signing? Actually ACCESS_TTL=900, so set expires_at to h.now + 60 and advance h.now by 120)
+    await h.req('PUT', '/api/v1/ops/users', {
+      token: h.env.OPS_AUTH_TOKEN,
+      body: {
+        email: 'expired-session@example.com',
+        status: 'active',
+        plan: 'pro',
+        device_limit: 5,
+        expires_at: h.now + 60,
+      },
+    });
+    h.setNow(h.now + 120);
+
+    const req = new Request('https://cloud.example.test/api/v1/auth/logout', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${accessToken}` },
+    });
+    const ctx = await requireActiveSession(req, h.env, h.now);
+    expect(ctx.user.email).toBe('expired-session@example.com');
+    await expect(requireAuth(req, h.env, h.now)).rejects.toMatchObject({ status: 403, code: 'PLAN_EXPIRED' });
+    h.db.close();
   });
 });

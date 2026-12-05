@@ -78,7 +78,7 @@ export function assertAccountEntitled(
   }
 }
 
-export async function requireAuth(
+export async function requireActiveSession(
   request: Request,
   env: Env,
   nowSecs: number,
@@ -124,7 +124,6 @@ export async function requireAuth(
   if (row.device_status !== 'active') {
     throw unauthorized('DEVICE_REVOKED', 'This device has been revoked');
   }
-  assertAccountEntitled({ status: row.user_status, expires_at: row.user_expires_at }, nowSecs);
 
   return {
     sessionId: row.session_id,
@@ -144,6 +143,16 @@ export async function requireAuth(
       status: row.device_status,
     },
   };
+}
+
+export async function requireAuth(
+  request: Request,
+  env: Env,
+  nowSecs: number,
+): Promise<AuthContext> {
+  const ctx = await requireActiveSession(request, env, nowSecs);
+  assertAccountEntitled({ status: ctx.user.status, expires_at: ctx.user.expires_at }, nowSecs);
+  return ctx;
 }
 
 /**
