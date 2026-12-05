@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import SegueHelperProtocol
 
 /// One request, one reply, on the helper's unix socket.
 ///
@@ -21,66 +22,37 @@ public enum HelperSocketFailure: Error, Equatable {
 enum HelperLineIO {
     static let maxBytes = 12 * 1024 * 1024
 
+    /// One transaction per socket value, so a stateless read never loses a
+    /// pipelined line: nothing can follow on these descriptors.
     static func readLine(fd: Int32, limit: Int = maxBytes) throws -> Data? {
-        var data = Data()
-        var byte: UInt8 = 0
-        while true {
-            let count = Darwin.read(fd, &byte, 1)
-            if count == 0 {
-                if data.isEmpty {
-                    return nil
-                }
-                return data
-            }
-            if count < 0 {
-                if errno == EINTR {
-                    continue
-                }
-                if errno == EAGAIN || errno == EWOULDBLOCK || errno == ETIMEDOUT {
-                    throw HelperSocketFailure.timedOut
-                }
-                throw HelperSocketFailure.failed
-            }
-            if byte == 0x0A {
-                if data.last == 0x0D {
-                    data.removeLast()
-                }
-                return data
-            }
-            if data.count >= limit {
-                throw HelperSocketFailure.failed
-            }
-            data.append(byte)
+        do {
+            return try BufferedLineSocketIO.readSingleLine(fd: fd, limit: limit)
+        } catch BufferedLineSocketIOError.timeout {
+            throw HelperSocketFailure.timedOut
+        } catch BufferedLineSocketIOError.closed {
+            throw HelperSocketFailure.closed
+        } catch {
+            throw HelperSocketFailure.failed
         }
     }
 
     static func writeLine(fd: Int32, _ payload: Data) throws {
-        var bytes = payload
-        if bytes.last != 0x0A {
-            bytes.append(0x0A)
+        do {
+            try BufferedLineSocketIO.writeLine(fd: fd, payload)
+        } catch BufferedLineSocketIOError.closed {
+            throw HelperSocketFailure.closed
+        } catch {
+            throw HelperSocketFailure.failed
         }
-        try writeAll(fd, bytes)
     }
 
     static func writeAll(_ fd: Int32, _ data: Data) throws {
-        try data.withUnsafeBytes { raw in
-            guard let base = raw.baseAddress else {
-                return
-            }
-            var sent = 0
-            while sent < raw.count {
-                let count = Darwin.write(fd, base.advanced(by: sent), raw.count - sent)
-                if count < 0 {
-                    if errno == EINTR {
-                        continue
-                    }
-                    throw HelperSocketFailure.failed
-                }
-                if count == 0 {
-                    throw HelperSocketFailure.closed
-                }
-                sent += count
-            }
+        do {
+            try BufferedLineSocketIO.writeAll(fd, data)
+        } catch BufferedLineSocketIOError.closed {
+            throw HelperSocketFailure.closed
+        } catch {
+            throw HelperSocketFailure.failed
         }
     }
 }
