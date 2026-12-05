@@ -104,9 +104,11 @@ public struct KernelExitQuality: Codable, Equatable, Sendable {
     }
 }
 
-public struct KernelExitInfo: Codable, Equatable, Sendable {
+public struct KernelExitInfo: Codable, Equatable, Sendable, Identifiable {
     public var name: String
     public var quality: KernelExitQuality?
+
+    public var id: String { name }
 
     public init(name: String, quality: KernelExitQuality? = nil) {
         self.name = name
@@ -154,8 +156,13 @@ public struct KernelStatus: Codable, Equatable, Sendable {
         self.posture = posture
         self.exitChoice = exitChoice
         self.currentExit = currentExit
-        self.exits = exits
-        self.exitDetails = exitDetails ?? exits.map { KernelExitInfo(name: $0, quality: nil) }
+        if let exitDetails {
+            self.exitDetails = exitDetails
+            self.exits = exits.isEmpty ? exitDetails.map(\.name) : exits
+        } else {
+            self.exits = exits
+            self.exitDetails = exits.map { KernelExitInfo(name: $0, quality: nil) }
+        }
         self.revoked = revoked
         self.controlRefused = controlRefused
         self.policy = policy
@@ -164,22 +171,22 @@ public struct KernelStatus: Codable, Equatable, Sendable {
 
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
-        self.state = try container.decode(KernelState.self, forKey: .state)
-        self.posture = try container.decode(KernelPosture.self, forKey: .posture)
-        self.exitChoice = try container.decode(String.self, forKey: .exitChoice)
-        self.currentExit = try container.decodeIfPresent(String.self, forKey: .currentExit)
-        if let legacyNames = try? container.decode([String].self, forKey: .exits) {
-            self.exits = legacyNames
-            self.exitDetails = legacyNames.map { KernelExitInfo(name: $0, quality: nil) }
+        state = try container.decode(KernelState.self, forKey: .state)
+        posture = try container.decode(KernelPosture.self, forKey: .posture)
+        exitChoice = try container.decode(String.self, forKey: .exitChoice)
+        currentExit = try container.decodeIfPresent(String.self, forKey: .currentExit)
+        if let detailed = try? container.decode([KernelExitInfo].self, forKey: .exits) {
+            exitDetails = detailed
+            exits = detailed.map(\.name)
         } else {
-            let detailed = try container.decode([KernelExitInfo].self, forKey: .exits)
-            self.exitDetails = detailed
-            self.exits = detailed.map(\.name)
+            let names = try container.decode([String].self, forKey: .exits)
+            exits = names
+            exitDetails = names.map { KernelExitInfo(name: $0, quality: nil) }
         }
-        self.revoked = try container.decode(Bool.self, forKey: .revoked)
-        self.controlRefused = try container.decode([ControlRefusal].self, forKey: .controlRefused)
-        self.policy = try container.decode(KernelPolicyStatus.self, forKey: .policy)
-        self.tun = try container.decode(TunState.self, forKey: .tun)
+        revoked = try container.decode(Bool.self, forKey: .revoked)
+        controlRefused = try container.decode([ControlRefusal].self, forKey: .controlRefused)
+        policy = try container.decode(KernelPolicyStatus.self, forKey: .policy)
+        tun = try container.decode(TunState.self, forKey: .tun)
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -188,10 +195,10 @@ public struct KernelStatus: Codable, Equatable, Sendable {
         try container.encode(posture, forKey: .posture)
         try container.encode(exitChoice, forKey: .exitChoice)
         try container.encode(currentExit, forKey: .currentExit)
-        if exitDetails.allSatisfy({ $0.quality == nil }) && exitDetails.map(\.name) == exits {
-            try container.encode(exits, forKey: .exits)
-        } else {
+        if exitDetails.contains(where: { $0.quality != nil }) {
             try container.encode(exitDetails, forKey: .exits)
+        } else {
+            try container.encode(exits, forKey: .exits)
         }
         try container.encode(revoked, forKey: .revoked)
         try container.encode(controlRefused, forKey: .controlRefused)
