@@ -97,6 +97,42 @@ final class BootstrapAdmissionTests: XCTestCase {
         )
     }
 
+    /// The account model writes artifacts, hands the bundle to the helper,
+    /// and only then advances the floors. `saveState: false` must leave the
+    /// disk state untouched so a failed helper install cannot split-brain.
+    func testInstallWithoutSaveLeavesTheFloorsOnDiskAlone() throws {
+        let (bootstrap, keys, config) = try loadWorkerFixtures()
+        let admitted = try BootstrapAdmission.admitAndPrepare(
+            response: bootstrap,
+            serverDateHeaderUnix: keys.now,
+            configuration: config,
+            previousState: BootstrapFloorsState(),
+            expectedDeviceId: keys.active_device_id,
+            nowUnix: keys.now
+        )
+        let tempFolder = FileManager.default.temporaryDirectory
+            .appendingPathComponent("segue-boot-nosave-\(UUID().uuidString)", isDirectory: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: tempFolder) }
+        let store = BootstrapStateStore(configFolder: tempFolder)
+
+        try BootstrapAdmission.installToUserFolder(
+            admitted,
+            configFolder: tempFolder,
+            stateStore: store,
+            saveState: false
+        )
+        // Artifacts are on disk...
+        XCTAssertTrue(FileManager.default.fileExists(
+            atPath: tempFolder.appendingPathComponent("device.ticket").path
+        ))
+        // ...but the floors did not move: a missing file loads the empty state.
+        XCTAssertEqual(try store.load(), BootstrapFloorsState())
+
+        // The caller records the floors itself once the helper accepts.
+        try store.save(admitted.nextState)
+        XCTAssertEqual(try store.load(), admitted.nextState)
+    }
+
     func testRejectsTamperedSignatureWrongDeviceClockSkewAndRollback() throws {
         let (bootstrap, keys, config) = try loadWorkerFixtures()
 

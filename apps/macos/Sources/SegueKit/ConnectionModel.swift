@@ -512,7 +512,28 @@ public final class ConnectionModel: ObservableObject {
     private func pollRefresh() async {
         let serial = beginRead()
         let helperOK = await readHelper(serial: serial)
-        let kernelOK = await readKernel(serial: serial)
+        guard serial == readSerial else {
+            return
+        }
+        var kernelOK = false
+        if helperOK, let status = latestHelper,
+           let decoded = Self.decodeKernelStatus(status.kernelStatusJSON) {
+            // `helper.readStatus()` already carried the kernel's `/v1/status`
+            // body (`kernelStatusJSON`). Decode that one snapshot instead of
+            // asking the helper for it a second time through the client.
+            apply(kernel: decoded)
+            kernelOK = true
+        } else if helperOK, let status = latestHelper, !status.armed,
+                  client is HelperBackedControlClient {
+            // Disarmed with no kernel JSON: a helper-backed client would only
+            // re-read the same helper status and answer the placeholder.
+            apply(kernel: Self.placeholderKernel)
+            kernelOK = true
+        } else {
+            // No helper, an older helper that omits `kernelStatusJSON`, or a
+            // client that is not helper-backed (loopback HTTP, test fakes).
+            kernelOK = await readKernel(serial: serial)
+        }
         guard serial == readSerial else {
             return
         }
@@ -520,6 +541,33 @@ public final class ConnectionModel: ObservableObject {
             lastError = nil
         }
     }
+
+    private static func decodeKernelStatus(_ json: String?) -> KernelStatus? {
+        guard let json, !json.isEmpty else {
+            return nil
+        }
+        return try? JSONDecoder().decode(KernelStatus.self, from: Data(json.utf8))
+    }
+
+    /// What the helper-backed client reports while disarmed and the helper
+    /// carries no kernel body. Mirrors `HelperBackedControlClient`.
+    private static let placeholderKernel = KernelStatus(
+        state: .disconnected,
+        posture: .disconnected,
+        exitChoice: "auto",
+        currentExit: nil,
+        exits: [],
+        revoked: false,
+        controlRefused: [],
+        policy: KernelPolicyStatus(
+            source: .signed,
+            valid: false,
+            version: nil,
+            expiresAt: nil,
+            highWater: 0
+        ),
+        tun: TunState(interfaceName: nil, routes: .absent)
+    )
 
     private func readHelper(serial: Int) async -> Bool {
         guard let helper else {

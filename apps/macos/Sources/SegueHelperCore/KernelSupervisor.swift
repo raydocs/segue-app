@@ -142,8 +142,30 @@ public struct KernelSnapshot: Equatable, Sendable {
     }
 }
 
+/// One snapshot plus the raw `GET /v1/status` body that produced it. Both
+/// come from a single control-API read, so a status reply does not ask the
+/// kernel twice for the same bytes.
+public struct KernelSnapshotReadback: Equatable, Sendable {
+    public var snapshot: KernelSnapshot
+    public var statusJSON: String?
+
+    public init(snapshot: KernelSnapshot, statusJSON: String? = nil) {
+        self.snapshot = snapshot
+        self.statusJSON = statusJSON
+    }
+}
+
 public protocol KernelSupervising: AnyObject {
     func snapshot() -> KernelSnapshot
+    /// Snapshot and the raw status body from one read. Supervisors that do
+    /// not proxy the body answer `snapshot()` with no JSON.
+    func snapshotWithStatusJSON() -> KernelSnapshotReadback
+}
+
+public extension KernelSupervising {
+    func snapshotWithStatusJSON() -> KernelSnapshotReadback {
+        KernelSnapshotReadback(snapshot: snapshot())
+    }
 }
 
 /// The session's handle on the kernel: the read-back plus the lifecycle.
@@ -234,6 +256,14 @@ public final class KernelSupervisor: KernelControlling {
     }
 
     public func snapshot() -> KernelSnapshot {
+        snapshotWithStatusJSON().snapshot
+    }
+
+    /// One `GET /v1/status` feeds both the snapshot and the raw body the
+    /// helper proxies to the menu, so a status reply never sends the same
+    /// request twice. A body that will not parse falls back to the parsed
+    /// read (a second request only on that failure).
+    public func snapshotWithStatusJSON() -> KernelSnapshotReadback {
         lock.lock()
         defer { lock.unlock() }
         let pid: Int32?
@@ -244,8 +274,11 @@ public final class KernelSupervisor: KernelControlling {
         }
         var tunInterface: String?
         var dnsAddress: String?
+        var statusJSON: String?
         if case .running = phase, let control {
-            if let status = control.readStatus() {
+            statusJSON = control.readStatusJSON()
+            let parsed = statusJSON.flatMap(Self.parseControlStatus)
+            if let status = parsed ?? control.readStatus() {
                 tunInterface = status.tunInterface
                 // The kernel answers DNS as soon as it boots, but the
                 // carrier is what makes that resolver the one armed names
@@ -257,14 +290,26 @@ public final class KernelSupervisor: KernelControlling {
         if case .kernelFailed = phase {
             lastStderr = Self.redactedStderrTail(stderrCapturePath)
         }
-        return KernelSnapshot(
-            state: phase.stateName,
-            pid: pid,
-            lastExit: lastExit?.stateName,
-            lastStderr: lastStderr,
-            tunInterface: tunInterface,
-            dnsAddress: dnsAddress
+        return KernelSnapshotReadback(
+            snapshot: KernelSnapshot(
+                state: phase.stateName,
+                pid: pid,
+                lastExit: lastExit?.stateName,
+                lastStderr: lastStderr,
+                tunInterface: tunInterface,
+                dnsAddress: dnsAddress
+            ),
+            statusJSON: statusJSON
         )
+    }
+
+    /// Parse a raw `/v1/status` body with the same parser the live client
+    /// uses. Nil for a body that is not a JSON object naming `state`.
+    static func parseControlStatus(_ json: String) -> KernelControlStatus? {
+        guard let data = json.data(using: .utf8),
+              let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+        else { return nil }
+        return LiveKernelControlClient.parseStatus(object)
     }
 
     /// An explicit start clears a previous `kernel_failed` and the budget.

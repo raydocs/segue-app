@@ -488,6 +488,47 @@ final class ConnectionModelTests: XCTestCase {
         XCTAssertEqual(model.lastError, "Couldn't reach the kernel on this Mac.")
     }
 
+    /// `helper.readStatus()` already carries the kernel's `/v1/status` body.
+    /// A refresh decodes that body instead of asking the control client,
+    /// so a poll with a helper is one round-trip, not two.
+    func testPollDecodesKernelStatusJSONWithoutASecondRead() async throws {
+        var connected = try Fixtures.status("status-connected")
+        connected.revoked = false
+        let json = String(decoding: try JSONEncoder().encode(connected), as: UTF8.self)
+
+        let fake = FakeControlClient()
+        fake.statusHandler = { throw KernelControlError.transport }
+        let helper = FakeHelper()
+        var status = Self.helperStatus(armed: true, utun: true)
+        status.kernelStatusJSON = json
+        helper.statusHandler = { status }
+        let model = makeModel(client: fake, helper: helper)
+
+        await model.refresh()
+        XCTAssertTrue(model.showsConnected, "the helper body supplied the kernel readback")
+        XCTAssertEqual(model.currentExit, "ny")
+        XCTAssertNil(model.lastError)
+        XCTAssertEqual(fake.statusCalls, 0, "the helper body skipped the second control read")
+    }
+
+    /// An older helper omits `kernelStatusJSON`. The poll keeps its direct
+    /// control read so the readback still arrives.
+    func testPollFallsBackToTheControlReadWhenTheHelperOmitsTheBody() async throws {
+        var connected = try Fixtures.status("status-connected")
+        connected.revoked = false
+        let fake = FakeControlClient()
+        fake.statusHandler = { connected }
+        let helper = FakeHelper()
+        let up = Self.helperStatus(armed: true, utun: true)
+        helper.statusHandler = { up }
+        let model = makeModel(client: fake, helper: helper)
+
+        await model.refresh()
+        XCTAssertTrue(model.showsConnected)
+        XCTAssertEqual(model.currentExit, "ny")
+        XCTAssertEqual(fake.statusCalls, 1, "no body: the poll still reads the control API")
+    }
+
     private func makeModel(
         client: FakeControlClient,
         helper: FakeHelper? = nil,
@@ -530,11 +571,18 @@ final class FakeControlClient: ControlClient, @unchecked Sendable {
     var refreshHandler: (() async throws -> KernelStatus)?
     private let lock = NSLock()
     private var connects = 0
+    private var statusReads = 0
 
     var connectCalls: Int {
         lock.lock()
         defer { lock.unlock() }
         return connects
+    }
+
+    var statusCalls: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return statusReads
     }
 
     init() {
@@ -546,6 +594,7 @@ final class FakeControlClient: ControlClient, @unchecked Sendable {
     }
 
     func status() async throws -> KernelStatus {
+        noteStatusRead()
         if let refreshHandler {
             return try await refreshHandler()
         }
@@ -561,6 +610,12 @@ final class FakeControlClient: ControlClient, @unchecked Sendable {
     private func noteConnect() {
         lock.lock()
         connects += 1
+        lock.unlock()
+    }
+
+    private func noteStatusRead() {
+        lock.lock()
+        statusReads += 1
         lock.unlock()
     }
 

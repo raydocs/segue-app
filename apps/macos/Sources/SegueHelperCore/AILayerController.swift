@@ -121,6 +121,25 @@ public final class AILayerController {
     /// rendered body is the key. `flushAnchor` clears it. Nothing else
     /// writes this anchor.
     private var loadedAnchorRules: String?
+    /// What the last successful install converged to. A `status_read` every
+    /// 2 s re-enters `kernelChanged`; when the target has not moved this
+    /// skips the whole install, so steady state runs no `pfctl` at all.
+    private var convergedTarget: ConvergeTarget?
+    /// Last answer to `pfctl -sr`, and when it was read. `observe` reuses it
+    /// for a short window so the 2 s status poll does not fork pfctl; a
+    /// transition (arm, kernel change, flush) seeds it from what the write
+    /// just did.
+    private var anchorLoadedCache: Bool?
+    private var anchorCheckedAt: Date?
+    private let now: () -> Date
+    /// Re-read `pfctl -sr` when the cached answer is older than this.
+    static let anchorCacheTTL: TimeInterval = 30
+
+    private struct ConvergeTarget: Equatable {
+        var utun: String?
+        var port: UInt16
+        var list: AILockList
+    }
 
     init(
         commands: SystemCommands,
@@ -129,7 +148,8 @@ public final class AILayerController {
         paths: AILayerPaths,
         listPath: String? = nil,
         extraListPath: String? = nil,
-        pfctlPath: String = SystemPrograms.pfctl
+        pfctlPath: String = SystemPrograms.pfctl,
+        now: @escaping () -> Date = Date.init
     ) {
         self.commands = commands
         self.kernel = kernel
@@ -139,6 +159,7 @@ public final class AILayerController {
         self.extraListPath = extraListPath
         self.pfctlPath = pfctlPath
         self.loadedAnchorRules = nil
+        self.now = now
     }
 
     /// The list-file failure from the last install, if it did not parse.
@@ -220,6 +241,20 @@ public final class AILayerController {
         try refreshList()
         let snap = kernel.snapshot()
         let utun = Self.utunName(snap.tunInterface)
+        let kernelPort = allowTunnelDNS ? Self.kernelDNSPort(snap.dnsAddress) : nil
+        let port = kernelPort ?? paths.guardPort
+        let target = ConvergeTarget(utun: utun, port: port, list: list)
+        // Steady state: a 2 s status_read re-enters here through
+        // `kernelChanged`, but nothing the layer installs has moved. Skip
+        // the whole install so no pfctl runs; `observe` still re-reads
+        // `pfctl -sr` after `anchorCacheTTL`.
+        if target == convergedTarget, loadedAnchorRules != nil, !resolverWriteFailed,
+           commands.guardIsListening(), commands.fileExists(paths.pfConfPath) {
+            return
+        }
+        // A partial install must retry on the next converge, even if it
+        // stops on the same target.
+        convergedTarget = nil
         var anchorError: Error?
         do {
             try ensureHook()
@@ -227,8 +262,6 @@ public final class AILayerController {
         } catch {
             anchorError = error
         }
-        let kernelPort = allowTunnelDNS ? Self.kernelDNSPort(snap.dnsAddress) : nil
-        let port = kernelPort ?? paths.guardPort
         // The guard listener stays up for the whole arm, so moving names
         // back onto its port is only a file replace. Start it first when
         // that is the port we are about to publish: a closed port fails
@@ -249,10 +282,16 @@ public final class AILayerController {
         try restoreLegacySnapshot()
         if let listenerError { throw listenerError }
         if let anchorError { throw anchorError }
+        convergedTarget = target
     }
 
     /// Caller holds `lock`.
     private func release() throws {
+        // A release is dismantling the target, so the next install must run
+        // in full even when it converges on the same tuple. Without this the
+        // recovery `install` below would skip its work and leave names
+        // removed (more closed than before, but not the prior state).
+        convergedTarget = nil
         do {
             // Legacy snapshot first, while the files still hold names.
             try restoreLegacySnapshot()
@@ -305,16 +344,27 @@ public final class AILayerController {
             stdin: rules
         )
         loadedAnchorRules = rules
+        // The write just loaded rules; `observe` can trust that until the
+        // cache expires instead of forking `pfctl -sr` right away.
+        anchorLoadedCache = true
+        anchorCheckedAt = now()
     }
 
     private func flushAnchor() throws {
         loadedAnchorRules = nil
-        guard try anchorIsLoaded() else { return }
+        convergedTarget = nil
+        guard try anchorIsLoaded() else {
+            anchorLoadedCache = false
+            anchorCheckedAt = now()
+            return
+        }
         _ = try runChecked(
             program: pfctlPath,
             arguments: ["-a", PFAnchorRenderer.anchorName, "-F", "all"],
             stdin: nil
         )
+        anchorLoadedCache = false
+        anchorCheckedAt = now()
     }
 
     private func anchorIsLoaded() throws -> Bool {
@@ -326,6 +376,22 @@ public final class AILayerController {
             stdin: nil
         )
         return SystemText.anchorHasRules(output.stdout)
+    }
+
+    /// Caller holds `lock`. `pfctl -sr` through a short-lived cache so the
+    /// 2 s status poll does not fork pfctl on every pass. A transition that
+    /// just wrote the anchor seeds the cache from the write.
+    private func cachedAnchorIsLoaded() throws -> Bool {
+        let fresh = anchorLoadedCache.map { _ in
+            now().timeIntervalSince(anchorCheckedAt ?? .distantPast) < Self.anchorCacheTTL
+        } ?? false
+        if fresh, let cached = anchorLoadedCache {
+            return cached
+        }
+        let loaded = try anchorIsLoaded()
+        anchorLoadedCache = loaded
+        anchorCheckedAt = now()
+        return loaded
     }
 
     /// Replace each suffix file in place. `writeTextFile` is an atomic
@@ -462,7 +528,7 @@ public final class AILayerController {
     }
 
     private func inspect() throws -> AILayerObservation {
-        let anchor = try anchorIsLoaded()
+        let anchor = try cachedAnchorIsLoaded()
         let hold = classifyHold()
         let listening = commands.guardIsListening()
         let clean = hold.aiLayer == AILayerState.tunnel || hold.aiLayer == AILayerState.guardMode

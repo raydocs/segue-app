@@ -209,11 +209,17 @@ public final class AccountSessionModel: ObservableObject {
                 expectedDeviceId: expectedDeviceId,
                 nowUnix: nowProvider()
             )
+            // Artifacts land first, but the floors state stays where it was
+            // until the helper has the same bundle. If `installBundle` throws,
+            // disk state must not have advanced past what the helper holds;
+            // otherwise the next sync's floor check accepts a state the
+            // helper never received.
             try BootstrapAdmission.installToUserFolder(
                 admitted,
                 configFolder: configFolder,
                 stateStore: stateStore,
-                fileManager: fileManager
+                fileManager: fileManager,
+                saveState: false
             )
             if let helper {
                 let req = InstallBundleRequest(
@@ -224,6 +230,9 @@ public final class AccountSessionModel: ObservableObject {
                 )
                 _ = try await helper.installBundle(req)
             }
+            // Helper accepted the bundle (or there is no helper to sync):
+            // only now is it safe to record the new floors.
+            try stateStore.save(admitted.nextState, fileManager: fileManager)
             activeDeviceId = bootstrap.device.deviceId
             lastSyncRevision = admitted.catalogRevision
             lastPolicyVersion = admitted.policyVersion

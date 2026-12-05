@@ -500,8 +500,15 @@ public final class HelperSession {
         let intent = self.intent
         let layerError = self.layerError
         lock.unlock()
-        let kernelSnap = kernel.snapshot()
-        let kernelJSON = overrideKernelStatusJSON ?? (intent.armed ? control?.readStatusJSON() : nil)
+        // One `/v1/status` read feeds both the snapshot fields and the raw
+        // body proxied to the menu, instead of two requests for the same
+        // bytes. An armed intent without a body still falls back to a
+        // standalone read for older supervisors/clients.
+        let readback = kernel.snapshotWithStatusJSON()
+        let kernelSnap = readback.snapshot
+        let kernelJSON = overrideKernelStatusJSON
+            ?? readback.statusJSON
+            ?? (intent.armed ? control?.readStatusJSON() : nil)
         let observed = (try? layer.observe()) ?? .unknown
         let lastError = layerError ?? (kernelSnap.state == "kernel_failed" ? "kernel_failed" : nil)
         let held = intent.armed && (observed.anchorLoaded || observed.namesHeld)

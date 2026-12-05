@@ -280,11 +280,17 @@ public enum BootstrapAdmission {
         )
     }
 
+    /// Writes the user-folder artifacts. `saveState: false` leaves the
+    /// floors state on disk untouched so a caller that still has to hand
+    /// the bundle to the helper can advance the state only after that
+    /// succeeds; it must then call `stateStore.save(bundle.nextState, …)`
+    /// itself. The default is `true` for callers that install in one step.
     public static func installToUserFolder(
         _ bundle: AdmittedBootstrapBundle,
         configFolder: URL,
         stateStore: BootstrapStateStore,
-        fileManager: FileManager = .default
+        fileManager: FileManager = .default,
+        saveState: Bool = true
     ) throws {
         try fileManager.createDirectory(at: configFolder, withIntermediateDirectories: true)
         try writeAtomicFile(
@@ -307,7 +313,9 @@ public enum BootstrapAdmission {
             data: Data(bundle.aiLockExtraText.utf8),
             mode: 0o644
         )
-        try stateStore.save(bundle.nextState, fileManager: fileManager)
+        if saveState {
+            try stateStore.save(bundle.nextState, fileManager: fileManager)
+        }
     }
 
     // MARK: - envelope & crypto

@@ -123,10 +123,18 @@ final class FakeControlClient: KernelControlClient {
     var selectedExits: [String] = []
     var selectExitHandler: ((String) -> String?)?
     private(set) var connectCalls = 0
+    private(set) var readStatusCalls = 0
+    private(set) var readStatusJSONCalls = 0
 
-    func readStatus() -> KernelControlStatus? { status }
+    func readStatus() -> KernelControlStatus? {
+        readStatusCalls += 1
+        return status
+    }
 
-    func readStatusJSON() -> String? { statusJSON }
+    func readStatusJSON() -> String? {
+        readStatusJSONCalls += 1
+        return statusJSON
+    }
 
     func selectExit(_ exit: String) -> String? {
         selectedExits.append(exit)

@@ -515,4 +515,40 @@ final class HelperSessionKernelTests: XCTestCase {
         XCTAssertEqual(badSelect.kind, .error)
         XCTAssertEqual(badSelect.error?.code, HelperErrorCode.malformed)
     }
+
+    func testSteadyStateStatusReadSkipsRedundantPfctlAndParsedStatusFallback() throws {
+        let rig = try KernelRig()
+        rig.control.status = KernelControlStatus(
+            state: "connected", tunInterface: "utun4", routes: "installed"
+        )
+        rig.control.statusJSON = #"{"state":"connected","tun":{"interface":"utun4","routes":"installed"}}"#
+        _ = try rig.session.handle(rig.armEnvelope())
+
+        // Seed steady-state convergence with one poll, then snapshot baseline counters.
+        _ = try rig.session.handle(HelperEnvelope.statusRead())
+        let invocationsBefore = rig.commands.invocations.count
+        let readCallsBefore = rig.control.readStatusCalls
+        let jsonCallsBefore = rig.control.readStatusJSONCalls
+
+        let poll1 = try rig.session.handle(HelperEnvelope.statusRead())
+        let poll2 = try rig.session.handle(HelperEnvelope.statusRead())
+        XCTAssertEqual(poll1.status?.held, true)
+        XCTAssertEqual(poll2.status?.held, true)
+
+        let newInvocations = Array(rig.commands.invocations.dropFirst(invocationsBefore))
+        XCTAssertFalse(
+            newInvocations.contains(where: { $0.contains("pfctl") }),
+            "steady-state status_read should not fork pfctl: \(newInvocations)"
+        )
+        XCTAssertEqual(
+            rig.control.readStatusCalls,
+            readCallsBefore,
+            "currentStatus must parse raw statusJSON instead of issuing a parsed readStatus() fallback"
+        )
+        XCTAssertLessThanOrEqual(
+            rig.control.readStatusJSONCalls - jsonCallsBefore,
+            6,
+            "two status_read polls must not issue extra /v1/status fallbacks inside currentStatus"
+        )
+    }
 }
