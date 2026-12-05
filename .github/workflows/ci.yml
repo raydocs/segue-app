@@ -79,8 +79,13 @@ jobs:
           sudo xcode-select -s "$newest/Contents/Developer"
           xcodebuild -version
           swift --version
-      - name: Check macOS scripts syntax
-        run: bash -n apps/macos/scripts/*.sh
+      - name: Check macOS scripts syntax and Swift 6.3 compat
+        run: |
+          bash -n apps/macos/scripts/*.sh
+          python3 apps/macos/scripts/check-swift-compat.py --self-test
+          python3 apps/macos/scripts/check-swift-compat.py
+          python3 scripts/check-repo-hygiene.py --self-test
+          python3 scripts/check-repo-hygiene.py
       - name: Build and test
         run: cd apps/macos && swift build && swift test
 
@@ -95,8 +100,13 @@ jobs:
       - uses: actions/checkout@v4
       - name: Toolchain
         run: xcodebuild -version && swift --version
-      - name: Check macOS scripts syntax
-        run: bash -n apps/macos/scripts/*.sh
+      - name: Check macOS scripts syntax and Swift 6.3 compat
+        run: |
+          bash -n apps/macos/scripts/*.sh
+          python3 apps/macos/scripts/check-swift-compat.py --self-test
+          python3 apps/macos/scripts/check-swift-compat.py
+          python3 scripts/check-repo-hygiene.py --self-test
+          python3 scripts/check-repo-hygiene.py
       - name: Build and test
         run: cd apps/macos && swift build && swift test
 
