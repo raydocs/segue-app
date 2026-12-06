@@ -516,6 +516,116 @@ final class CloudClientTests: XCTestCase {
         let fromUser = CloudConfiguration.loadOptional(from: userDir, bundle: bundle)
         XCTAssertEqual(fromUser?.apiURLs, ["https://user-override.segue.test"])
     }
+
+    func testServerLogoutRevokesAndClearsLocalSession() async throws {
+        let dir = vectorsDir()
+        let bootData = try Data(contentsOf: dir.appendingPathComponent("bootstrap.json"))
+        let keysData = try Data(contentsOf: dir.appendingPathComponent("keys.json"))
+        let keys = try JSONDecoder().decode(KeysFixture.self, from: keysData)
+
+        let config = CloudConfiguration(
+            baseURL: "https://cloud.segue.test",
+            catalogPublicKeys: keys.catalog_public_keys,
+            policyPublicKeys: keys.policy_public_keys,
+            ticketPublicKeys: keys.ticket_public_keys
+        )
+        let client = LiveCloudClient(configuration: config, session: stubSession())
+        let credStore = InMemoryCredentialStore()
+        let tempFolder = FileManager.default.temporaryDirectory
+            .appendingPathComponent("segue-cloud-logout-test-\(UUID().uuidString)", isDirectory: true)
+        addTeardownBlock {
+            StubURLProtocol.setHandler(nil)
+            try? FileManager.default.removeItem(at: tempFolder)
+        }
+
+        final class LogoutRecorder: @unchecked Sendable {
+            private let lock = NSLock()
+            var calledPaths: [String] = []
+            var failLogout = false
+
+            func record(_ path: String) {
+                lock.lock()
+                calledPaths.append(path)
+                lock.unlock()
+            }
+
+            func shouldFailLogout() -> Bool {
+                lock.lock()
+                defer { lock.unlock() }
+                return failLogout
+            }
+
+            func setFailLogout(_ fail: Bool) {
+                lock.lock()
+                failLogout = fail
+                lock.unlock()
+            }
+
+            func paths() -> [String] {
+                lock.lock()
+                defer { lock.unlock() }
+                return calledPaths
+            }
+        }
+
+        let recorder = LogoutRecorder()
+        StubURLProtocol.setHandler { req in
+            let path = req.url?.path ?? ""
+            recorder.record(path)
+            if path == "/api/v1/auth/email/start" {
+                let json = #"{"challengeId":"chg-lo","expiresIn":600,"expiresAt":\#(keys.now + 600)}"#
+                return (200, Data(json.utf8))
+            }
+            if path == "/api/v1/auth/email/verify" {
+                let json = """
+                {
+                  "accessToken": "jwt-lo-1",
+                  "refreshToken": "ref-lo-1",
+                  "expiresAt": \(keys.now + 900),
+                  "user": {"id": 1, "email": "logout@segue.test", "plan": "beta", "expires_at": null, "device_limit": 2},
+                  "device": {"device_id": \(keys.active_device_id), "name": "Mac", "platform": "macos", "install_id": "inst-active"}
+                }
+                """
+                return (200, Data(json.utf8))
+            }
+            if path == "/api/v1/bootstrap" {
+                return (200, bootData)
+            }
+            if path == "/api/v1/auth/logout" {
+                if recorder.shouldFailLogout() {
+                    return (503, Data(#"{"error":{"code":"UNAVAILABLE","message":"down"}}"#.utf8))
+                }
+                return (200, Data(#"{"ok":true,"deviceId":\#(keys.active_device_id),"revocationSeq":2}"#.utf8))
+            }
+            return (404, Data(#"{"error":{"code":"NOT_FOUND","message":"not found"}}"#.utf8))
+        }
+
+        let model = AccountSessionModel(
+            configuration: config,
+            cloudClient: client,
+            credentialStore: credStore,
+            helper: nil,
+            configFolder: tempFolder,
+            nowProvider: { keys.now }
+        )
+        await model.startEmailSignIn(email: "logout@segue.test")
+        await model.verifyEmailCode(code: "123456")
+        XCTAssertTrue(model.isSignedIn)
+
+        await model.signOutFromServerAndClearLocal()
+        XCTAssertTrue(recorder.paths().contains("/api/v1/auth/logout"))
+        XCTAssertFalse(model.isSignedIn)
+        XCTAssertNil(try credStore.loadRefreshToken(accountKey: config.accountKey))
+
+        // Offline/failing logout still wipes local credentials.
+        await model.startEmailSignIn(email: "logout@segue.test")
+        await model.verifyEmailCode(code: "123456")
+        XCTAssertTrue(model.isSignedIn)
+        recorder.setFailLogout(true)
+        await model.signOutFromServerAndClearLocal()
+        XCTAssertFalse(model.isSignedIn)
+        XCTAssertNil(try credStore.loadRefreshToken(accountKey: config.accountKey))
+    }
 }
 
 private final class ProxiedStubURLProtocol: URLProtocol {

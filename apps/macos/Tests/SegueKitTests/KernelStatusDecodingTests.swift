@@ -155,6 +155,57 @@ final class KernelStatusDecodingTests: XCTestCase {
         XCTAssertEqual(roundTripped, status)
     }
 
+    func testStatusWithMovesAndWarmPoolFieldsDecodesCleanly() throws {
+        let json = #"""
+        {
+          "state": "connected",
+          "posture": "connected",
+          "exit_choice": "auto",
+          "current_exit": "la-1",
+          "exits": [
+            {"name": "la-1", "quality": {"srtt_ms": 28, "loss": 0.0, "stalls": 0}}
+          ],
+          "revoked": false,
+          "control_refused": [],
+          "policy": {
+            "source": "signed",
+            "valid": true,
+            "version": 4,
+            "expires_at": 1893456000,
+            "high_water": 4
+          },
+          "tun": {
+            "interface": "utun6",
+            "routes": "installed"
+          },
+          "moves": {
+            "stall": 0,
+            "hold": 0,
+            "relay_stall": 0,
+            "closed": 0,
+            "io": 0,
+            "reject": 0,
+            "attach": 0,
+            "slow_path": 1,
+            "swaps": 0,
+            "promotions": 0,
+            "resumes": 1
+          },
+          "warm_pool": {
+            "hits": 3,
+            "misses": 1,
+            "parked": 4,
+            "expired": 0,
+            "replenish_started": 2,
+            "replenish_ok": 2
+          }
+        }
+        """#
+        let status = try JSONDecoder().decode(KernelStatus.self, from: Data(json.utf8))
+        XCTAssertTrue(status.showsConnected)
+        XCTAssertEqual(status.currentExit, "la-1")
+    }
+
     private func fixtureURL(_ name: String) throws -> URL {
         let data = try Fixtures.data(named: name)
         let url = FileManager.default.temporaryDirectory

@@ -256,8 +256,19 @@ public final class AccountSessionModel: ObservableObject {
         }
     }
 
+    /// Best-effort server-side session revocation followed by local token wipe.
+    /// Offline or server errors never block completing local sign-out.
+    public func signOutFromServerAndClearLocal() async {
+        if let configuration, let client = cloudClient {
+            if let token = try? await validAccessToken(configuration: configuration, client: client) {
+                try? await client.logout(accessToken: token)
+            }
+        }
+        clearLocalSession()
+    }
+
     /// Clears stored local credentials/in-memory session tokens cleanly without disarming.
-    /// Explicit sign-out calls `ConnectionModel.signOut()` + `clearLocalSession()`.
+    /// Explicit sign-out calls `ConnectionModel.signOut()` + `signOutFromServerAndClearLocal()`.
     public func clearLocalSession() {
         accessToken = nil
         accessExpiresAt = 0

@@ -264,7 +264,7 @@ struct SeguePopoverView: View {
                         Task {
                             let disarmed = await model.signOut()
                             if disarmed || (!model.helperArmed && !model.showsConnected) {
-                                account.clearLocalSession()
+                                await account.signOutFromServerAndClearLocal()
                             }
                         }
                     }

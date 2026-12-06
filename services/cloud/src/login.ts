@@ -1,4 +1,9 @@
-import { assertAccountEntitled, refreshTokenDigest, revokeDeviceById } from './auth.js';
+import {
+  assertAccountEntitled,
+  refreshTokenDigest,
+  requireActiveSession,
+  revokeDeviceById,
+} from './auth.js';
 import {
   hmacSha256Hex,
   randomOtpCode,
@@ -520,5 +525,19 @@ export async function handleRefresh(
     accessToken,
     refreshToken: nextRefreshToken,
     expiresAt: accessExp,
+  });
+}
+
+export async function handleLogout(
+  request: Request,
+  env: Env,
+  nowSecs: number,
+): Promise<Response> {
+  const ctx = await requireActiveSession(request, env, nowSecs);
+  const revoked = await revokeDeviceById(env.DB, ctx.device.id, nowSecs);
+  return jsonResponse(200, {
+    ok: true,
+    deviceId: revoked.deviceId,
+    revocationSeq: revoked.seq,
   });
 }

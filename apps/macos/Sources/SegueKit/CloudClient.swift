@@ -26,10 +26,13 @@ public protocol CloudControlling: Sendable {
 
     func revokeDevice(accessToken: String, deviceId: UInt64) async throws
 
+    func logout(accessToken: String) async throws
+
     func setTunnelProxy(_ endpoint: CloudProxyEndpoint?)
 }
 
 public extension CloudControlling {
+    func logout(accessToken _: String) async throws {}
     func setTunnelProxy(_: CloudProxyEndpoint?) {}
 }
 
@@ -242,6 +245,17 @@ public final class LiveCloudClient: CloudControlling, @unchecked Sendable {
             path: "/api/v1/devices/\(deviceId)",
             bearerToken: accessToken,
             body: nil,
+            as: OkBody.self
+        )
+    }
+
+    public func logout(accessToken: String) async throws {
+        struct OkBody: Decodable {}
+        _ = try await perform(
+            method: "POST",
+            path: "/api/v1/auth/logout",
+            bearerToken: accessToken,
+            body: Data("{}".utf8),
             as: OkBody.self
         )
     }

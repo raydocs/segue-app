@@ -9,6 +9,7 @@ import { errorResponse, jsonResponse } from './http.js';
 import {
   handleEmailStart,
   handleEmailVerify,
+  handleLogout,
   handleRefresh,
 } from './login.js';
 import {
@@ -61,6 +62,9 @@ export function createWorkerHandler(deps: WorkerDeps = {}): ExportedHandler<Env>
         }
         if (method === 'POST' && path === '/api/v1/auth/refresh') {
           return await handleRefresh(request, env, nowSecs);
+        }
+        if (method === 'POST' && path === '/api/v1/auth/logout') {
+          return await handleLogout(request, env, nowSecs);
         }
         if (method === 'GET' && path === '/api/v1/bootstrap') {
           return await handleBootstrap(request, env, nowSecs);

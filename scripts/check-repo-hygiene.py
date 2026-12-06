@@ -14,6 +14,7 @@ PRIVATE_KEY_RE = re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-
 GPL_RE = re.compile(r"\bGNU General Public License\b|GPL-3\.0")
 FORBIDDEN_REF_RE = re.compile(r"/Volumes/dev/(?:ref/apps/)?tono\b|\btono-next\b")
 IPV4_RE = re.compile(r"\b(\d{1,3}(?:\.\d{1,3}){3})\b")
+SCRIPT_DOC_REF_RE = re.compile(r"(?<![A-Za-z0-9_./-])(docs/[A-Za-z0-9_./-]+\.(?:md|json|txt))")
 
 RFC5737_NETS = [
     ipaddress.ip_network("192.0.2.0/24"),
@@ -76,6 +77,19 @@ def check_agents_contract(repo_root: pathlib.Path, tracked: list[str], text: str
     return errs
 
 
+def check_script_doc_refs(repo_root: pathlib.Path, rel_path: str, text: str) -> list[str]:
+    if rel_path == "scripts/check-repo-hygiene.py" or rel_path.startswith("scripts/tests/"):
+        return []
+    if not rel_path.startswith((".github/", "scripts/")):
+        return []
+    errs: list[str] = []
+    for i, line in enumerate(text.splitlines(), 1):
+        for ref in SCRIPT_DOC_REF_RE.findall(line):
+            if not (repo_root / ref).exists():
+                errs.append(f"{rel_path}:{i}: broken doc reference `{ref}`")
+    return errs
+
+
 def run_self_test() -> None:
     assert scan_text("apps/macos/Sources/Foo.swift", 'let p = "/Users/alice/dev"')
     assert scan_text("services/cloud/deploy/relay.example.json", '{"server":"8.8.8.8:443"}')
@@ -86,6 +100,7 @@ def run_self_test() -> None:
     assert any("2048-byte bloat cap" in e for e in check_agents_contract(repo_root, [], "x" * 2049))
     assert any("broken referenced doc path" in e for e in check_agents_contract(repo_root, [], "see `docs/does-not-exist-xyz.md`"))
     assert any("must not be tracked" in e for e in check_agents_contract(repo_root, [".bees/rules.md"], "# ok"))
+    assert any("broken doc reference" in e for e in check_script_doc_refs(repo_root, ".github/workflows/ci.yml", 'cat docs/does-not-exist-xyz.md'))
 
 
 def main(argv: list[str]) -> int:
@@ -106,6 +121,7 @@ def main(argv: list[str]) -> int:
         except UnicodeDecodeError:
             continue
         errs.extend(scan_text(rel, text))
+        errs.extend(check_script_doc_refs(repo_root, rel, text))
         if rel == "AGENTS.md":
             errs.extend(check_agents_contract(repo_root, tracked, text))
 

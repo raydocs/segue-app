@@ -685,6 +685,59 @@ describe('segue-cloud Worker e2e', () => {
     const ctx = await requireActiveSession(req, h.env, h.now);
     expect(ctx.user.email).toBe('expired-session@example.com');
     await expect(requireAuth(req, h.env, h.now)).rejects.toMatchObject({ status: 403, code: 'PLAN_EXPIRED' });
+
+    // Plan-expired user can still call POST /api/v1/auth/logout and revoke their device/session.
+    const expiredLogoutRes = await h.req('POST', '/api/v1/auth/logout', { token: accessToken });
+    expect(expiredLogoutRes.status).toBe(200);
+    const expiredLogoutJson = (await expiredLogoutRes.json()) as {
+      ok: boolean;
+      deviceId: number;
+      revocationSeq: number;
+    };
+    expect(expiredLogoutJson.ok).toBe(true);
+    expect(expiredLogoutJson.revocationSeq).toBeGreaterThanOrEqual(1);
+    await expect(requireActiveSession(req, h.env, h.now)).rejects.toMatchObject({
+      status: 401,
+      code: 'SESSION_ENDED',
+    });
+
+    // Active user logout revokes device & session and invalidates both /me and /auth/refresh.
+    await h.req('PUT', '/api/v1/ops/users', {
+      token: h.env.OPS_AUTH_TOKEN,
+      body: {
+        email: 'active-logout@example.com',
+        status: 'active',
+        plan: 'pro',
+        device_limit: 5,
+      },
+    });
+    const activeStart = await h.req('POST', '/api/v1/auth/email/start', {
+      body: { email: 'active-logout@example.com', installationId: 'inst-act', deviceName: 'Mac' },
+    });
+    const activeChallenge = ((await activeStart.json()) as { challengeId: string }).challengeId;
+    const activeVerify = await h.req('POST', '/api/v1/auth/email/verify', {
+      body: {
+        challengeId: activeChallenge,
+        code: h.mails.at(-1)!.code,
+        installationId: 'inst-act',
+        deviceName: 'Mac',
+      },
+    });
+    expect(activeVerify.status).toBe(200);
+    const activeTokens = (await activeVerify.json()) as {
+      accessToken: string;
+      refreshToken: string;
+    };
+    const logoutRes = await h.req('POST', '/api/v1/auth/logout', {
+      token: activeTokens.accessToken,
+    });
+    expect(logoutRes.status).toBe(200);
+    const meAfter = await h.req('GET', '/api/v1/me', { token: activeTokens.accessToken });
+    expect(meAfter.status).toBe(401);
+    const refreshAfter = await h.req('POST', '/api/v1/auth/refresh', {
+      body: { refreshToken: activeTokens.refreshToken, installationId: 'inst-act' },
+    });
+    expect(refreshAfter.status).toBe(401);
     h.db.close();
   });
 });
