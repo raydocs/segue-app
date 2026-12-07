@@ -539,9 +539,15 @@ final class CloudClientTests: XCTestCase {
         }
 
         final class LogoutRecorder: @unchecked Sendable {
+            enum LogoutFailure {
+                case none
+                case server
+                case offline
+            }
+
             private let lock = NSLock()
             var calledPaths: [String] = []
-            var failLogout = false
+            var failure: LogoutFailure = .none
 
             func record(_ path: String) {
                 lock.lock()
@@ -549,15 +555,15 @@ final class CloudClientTests: XCTestCase {
                 lock.unlock()
             }
 
-            func shouldFailLogout() -> Bool {
+            func logoutFailure() -> LogoutFailure {
                 lock.lock()
                 defer { lock.unlock() }
-                return failLogout
+                return failure
             }
 
-            func setFailLogout(_ fail: Bool) {
+            func setFailure(_ failure: LogoutFailure) {
                 lock.lock()
-                failLogout = fail
+                self.failure = failure
                 lock.unlock()
             }
 
@@ -592,39 +598,74 @@ final class CloudClientTests: XCTestCase {
                 return (200, bootData)
             }
             if path == "/api/v1/auth/logout" {
-                if recorder.shouldFailLogout() {
+                switch recorder.logoutFailure() {
+                case .server:
                     return (503, Data(#"{"error":{"code":"UNAVAILABLE","message":"down"}}"#.utf8))
+                case .offline:
+                    throw URLError(.cannotConnectToHost)
+                case .none:
+                    return (200, Data(#"{"ok":true,"device_id":\#(keys.active_device_id),"revocation_seq":2}"#.utf8))
                 }
-                return (200, Data(#"{"ok":true,"deviceId":\#(keys.active_device_id),"revocationSeq":2}"#.utf8))
+            }
+            if path == "/api/v1/auth/refresh" {
+                return (403, Data(#"{"error":{"code":"PLAN_EXPIRED","message":"expired"}}"#.utf8))
             }
             return (404, Data(#"{"error":{"code":"NOT_FOUND","message":"not found"}}"#.utf8))
         }
 
+        try FileManager.default.createDirectory(at: tempFolder, withIntermediateDirectories: true)
+        let ticketURL = tempFolder.appendingPathComponent("device.ticket")
+        try Data("ticket".utf8).write(to: ticketURL)
+
+        var now = keys.now
         let model = AccountSessionModel(
             configuration: config,
             cloudClient: client,
             credentialStore: credStore,
             helper: nil,
             configFolder: tempFolder,
-            nowProvider: { keys.now }
+            nowProvider: { now }
         )
         await model.startEmailSignIn(email: "logout@segue.test")
         await model.verifyEmailCode(code: "123456")
         XCTAssertTrue(model.isSignedIn)
 
-        await model.signOutFromServerAndClearLocal()
+        // Access token is already expired. Logout must use the refresh token and must not refresh.
+        now = keys.now + 10_000
+        let revoked = await model.signOutFromServerAndClearLocal()
+        XCTAssertEqual(revoked, .revoked)
         XCTAssertTrue(recorder.paths().contains("/api/v1/auth/logout"))
+        XCTAssertFalse(recorder.paths().contains("/api/v1/auth/refresh"))
         XCTAssertFalse(model.isSignedIn)
         XCTAssertNil(try credStore.loadRefreshToken(accountKey: config.accountKey))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: ticketURL.path))
 
-        // Offline/failing logout still wipes local credentials.
+        // A reachable server error keeps the local session so the user can retry.
+        now = keys.now
+        try Data("ticket".utf8).write(to: ticketURL)
         await model.startEmailSignIn(email: "logout@segue.test")
         await model.verifyEmailCode(code: "123456")
         XCTAssertTrue(model.isSignedIn)
-        recorder.setFailLogout(true)
-        await model.signOutFromServerAndClearLocal()
+        recorder.setFailure(.server)
+        let rejected = await model.signOutFromServerAndClearLocal()
+        XCTAssertEqual(rejected, .rejected)
+        XCTAssertTrue(model.isSignedIn)
+        XCTAssertNotNil(try credStore.loadRefreshToken(accountKey: config.accountKey))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: ticketURL.path))
+
+        // Unreachable cloud queues the refresh token and clears the signed-in session.
+        recorder.setFailure(.offline)
+        let queued = await model.signOutFromServerAndClearLocal()
+        XCTAssertEqual(queued, .queuedOffline)
         XCTAssertFalse(model.isSignedIn)
         XCTAssertNil(try credStore.loadRefreshToken(accountKey: config.accountKey))
+        XCTAssertNotNil(try credStore.loadPendingServerLogout(accountKey: config.accountKey))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: ticketURL.path))
+
+        recorder.setFailure(.none)
+        let retried = await model.retryPendingServerLogout()
+        XCTAssertEqual(retried, .revoked)
+        XCTAssertNil(try credStore.loadPendingServerLogout(accountKey: config.accountKey))
     }
 }
 

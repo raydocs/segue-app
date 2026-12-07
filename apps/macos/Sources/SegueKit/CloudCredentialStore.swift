@@ -6,6 +6,16 @@ public enum CredentialStoreError: Error, Equatable, Sendable {
     case encoding
 }
 
+public struct PendingServerLogout: Codable, Equatable, Sendable {
+    public var refreshToken: String
+    public var installationId: String
+
+    public init(refreshToken: String, installationId: String) {
+        self.refreshToken = refreshToken
+        self.installationId = installationId
+    }
+}
+
 /// Persistent credential and installation identity port.
 /// Access tokens stay in memory only; refresh tokens live here.
 public protocol CloudCredentialStore: Sendable {
@@ -13,6 +23,9 @@ public protocol CloudCredentialStore: Sendable {
     func saveRefreshToken(_ token: String, accountKey: String) throws
     func deleteRefreshToken(accountKey: String) throws
     func loadOrCreateInstallationId(accountKey: String) throws -> String
+    func loadPendingServerLogout(accountKey: String) throws -> PendingServerLogout?
+    func savePendingServerLogout(_ pending: PendingServerLogout, accountKey: String) throws
+    func deletePendingServerLogout(accountKey: String) throws
 }
 
 /// macOS Keychain store for refresh tokens and stable per-cloud installation IDs.
@@ -46,6 +59,30 @@ public final class KeychainCredentialStore: CloudCredentialStore, @unchecked Sen
             try writeString(fresh, account: itemAccount)
             return fresh
         }
+    }
+
+    public func loadPendingServerLogout(accountKey: String) throws -> PendingServerLogout? {
+        try withLock {
+            guard let raw = try readString(account: "pending-logout:\(accountKey)") else {
+                return nil
+            }
+            guard let data = raw.data(using: .utf8) else {
+                throw CredentialStoreError.encoding
+            }
+            return try JSONDecoder().decode(PendingServerLogout.self, from: data)
+        }
+    }
+
+    public func savePendingServerLogout(_ pending: PendingServerLogout, accountKey: String) throws {
+        let data = try JSONEncoder().encode(pending)
+        guard let raw = String(data: data, encoding: .utf8) else {
+            throw CredentialStoreError.encoding
+        }
+        try withLock { try writeString(raw, account: "pending-logout:\(accountKey)") }
+    }
+
+    public func deletePendingServerLogout(accountKey: String) throws {
+        try withLock { try deleteItem(account: "pending-logout:\(accountKey)") }
     }
 
     private func withLock<T>(_ body: () throws -> T) throws -> T {
@@ -121,6 +158,7 @@ public final class InMemoryCredentialStore: CloudCredentialStore, @unchecked Sen
     private let lock = NSLock()
     private var refreshTokens: [String: String] = [:]
     private var installIds: [String: String] = [:]
+    private var pendingLogouts: [String: PendingServerLogout] = [:]
 
     public init() {}
 
@@ -145,6 +183,18 @@ public final class InMemoryCredentialStore: CloudCredentialStore, @unchecked Sen
             installIds[accountKey] = fresh
             return fresh
         }
+    }
+
+    public func loadPendingServerLogout(accountKey: String) throws -> PendingServerLogout? {
+        withLock { pendingLogouts[accountKey] }
+    }
+
+    public func savePendingServerLogout(_ pending: PendingServerLogout, accountKey: String) throws {
+        withLock { pendingLogouts[accountKey] = pending }
+    }
+
+    public func deletePendingServerLogout(accountKey: String) throws {
+        _ = withLock { pendingLogouts.removeValue(forKey: accountKey) }
     }
 
     private func withLock<T>(_ body: () -> T) -> T {

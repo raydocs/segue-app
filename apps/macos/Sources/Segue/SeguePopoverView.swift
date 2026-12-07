@@ -82,6 +82,11 @@ struct SeguePopoverView: View {
         .onAppear {
             isMenuOpen = true
             model.setMenuOpen(true)
+            Task {
+                if await account.retryPendingServerLogout() == .revoked {
+                    _ = await model.signOut()
+                }
+            }
         }
         .onDisappear {
             isMenuOpen = false
@@ -262,9 +267,9 @@ struct SeguePopoverView: View {
 
                     Button("退出登录") {
                         Task {
-                            let disarmed = await model.signOut()
-                            if disarmed || (!model.helperArmed && !model.showsConnected) {
-                                await account.signOutFromServerAndClearLocal()
+                            let outcome = await account.signOutFromServerAndClearLocal()
+                            if outcome == .revoked {
+                                _ = await model.signOut()
                             }
                         }
                     }
@@ -1359,6 +1364,10 @@ struct SeguePopoverView: View {
             motion.triggerSwoop()
             Task {
                 defer { powerActionInFlight = false }
+                if account.hasCloudConfiguration && !account.isSignedIn {
+                    account.noteSignInRequiredForConnect()
+                    return
+                }
                 if account.isSignedIn && account.mustSyncBeforeConnect() {
                     guard await account.syncBootstrap() else { return }
                 }

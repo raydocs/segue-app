@@ -1,6 +1,17 @@
 import Combine
 import Foundation
 
+public enum ServerLogoutOutcome: Equatable, Sendable {
+    /// Nothing was waiting to be revoked.
+    case idle
+    /// The server session is dead (this call, or it was already gone). Local state is cleared.
+    case revoked
+    /// The cloud could not be reached. The refresh token is queued and the signed-in session is cleared.
+    case queuedOffline
+    /// The server answered and refused. Local credentials stay so the user can retry.
+    case rejected
+}
+
 @MainActor
 public final class AccountSessionModel: ObservableObject {
     public static let ticketRefreshMarginSecs: UInt64 = 3600
@@ -157,6 +168,7 @@ public final class AccountSessionModel: ObservableObject {
                 clientVersion: nil
             )
             try credentialStore.saveRefreshToken(verify.refreshToken, accountKey: configuration.accountKey)
+            try? credentialStore.deletePendingServerLogout(accountKey: configuration.accountKey)
             accessToken = verify.accessToken
             accessExpiresAt = verify.expiresAt
             activeDeviceId = verify.device.deviceId
@@ -256,19 +268,64 @@ public final class AccountSessionModel: ObservableObject {
         }
     }
 
-    /// Best-effort server-side session revocation followed by local token wipe.
-    /// Offline or server errors never block completing local sign-out.
-    public func signOutFromServerAndClearLocal() async {
-        if let configuration, let client = cloudClient {
-            if let token = try? await validAccessToken(configuration: configuration, client: client) {
-                try? await client.logout(accessToken: token)
+    /// Revoke the server session, then clear local credentials.
+    /// Uses the refresh token so a restarted app and a plan-expired account can still revoke.
+    /// Does not disarm protection; the caller disarms only after `.revoked`.
+    @discardableResult
+    public func signOutFromServerAndClearLocal() async -> ServerLogoutOutcome {
+        if let configuration,
+           let pending = try? credentialStore.loadPendingServerLogout(accountKey: configuration.accountKey) {
+            let current = try? credentialStore.loadRefreshToken(accountKey: configuration.accountKey)
+            if current == nil || current == pending.refreshToken {
+                return await performServerLogout(
+                    refreshToken: pending.refreshToken,
+                    installationId: pending.installationId
+                )
             }
+            try? credentialStore.deletePendingServerLogout(accountKey: configuration.accountKey)
+        }
+        guard let configuration, cloudClient != nil else {
+            clearLocalSession()
+            return .revoked
+        }
+        if let refresh = try? credentialStore.loadRefreshToken(accountKey: configuration.accountKey),
+           let install = try? credentialStore.loadOrCreateInstallationId(accountKey: configuration.accountKey) {
+            return await performServerLogout(refreshToken: refresh, installationId: install)
+        }
+        if let token = accessToken, nowProvider() < accessExpiresAt, let client = cloudClient {
+            return await performAccessTokenLogout(token, client: client)
         }
         clearLocalSession()
+        return .revoked
+    }
+
+    /// Retries a logout that was queued because the cloud was unreachable.
+    /// Returns `.idle` when nothing is queued, or when a newer sign-in replaced it.
+    @discardableResult
+    public func retryPendingServerLogout() async -> ServerLogoutOutcome {
+        guard let configuration,
+              let pending = try? credentialStore.loadPendingServerLogout(accountKey: configuration.accountKey)
+        else {
+            return .idle
+        }
+        if let current = try? credentialStore.loadRefreshToken(accountKey: configuration.accountKey),
+           current != pending.refreshToken {
+            try? credentialStore.deletePendingServerLogout(accountKey: configuration.accountKey)
+            return .idle
+        }
+        return await performServerLogout(
+            refreshToken: pending.refreshToken,
+            installationId: pending.installationId
+        )
+    }
+
+    public func noteSignInRequiredForConnect() {
+        errorMessage = "Sign in before connecting."
     }
 
     /// Clears stored local credentials/in-memory session tokens cleanly without disarming.
-    /// Explicit sign-out calls `ConnectionModel.signOut()` + `signOutFromServerAndClearLocal()`.
+    /// Does not drop a queued server logout. Deletes the on-disk device ticket so a
+    /// signed-out app cannot connect with the previous credential.
     public func clearLocalSession() {
         accessToken = nil
         accessExpiresAt = 0
@@ -285,6 +342,102 @@ public final class AccountSessionModel: ObservableObject {
         if let configuration {
             try? credentialStore.deleteRefreshToken(accountKey: configuration.accountKey)
         }
+        let ticketURL = configFolder.appendingPathComponent("device.ticket")
+        if fileManager.fileExists(atPath: ticketURL.path) {
+            try? fileManager.removeItem(at: ticketURL)
+        }
+    }
+
+    private func performServerLogout(
+        refreshToken: String,
+        installationId: String
+    ) async -> ServerLogoutOutcome {
+        guard let client = cloudClient else {
+            try? credentialStore.deletePendingServerLogout(accountKey: configuration?.accountKey ?? "")
+            clearLocalSession()
+            return .revoked
+        }
+        do {
+            try await client.logout(refreshToken: refreshToken, installationId: installationId)
+            if let configuration {
+                try? credentialStore.deletePendingServerLogout(accountKey: configuration.accountKey)
+            }
+            clearLocalSession()
+            return .revoked
+        } catch let err as CloudAPIError {
+            return finishLogout(err, refreshToken: refreshToken, installationId: installationId)
+        } catch {
+            return queueUnreachableLogout(refreshToken: refreshToken, installationId: installationId)
+        }
+    }
+
+    private func performAccessTokenLogout(
+        _ token: String,
+        client: any CloudControlling
+    ) async -> ServerLogoutOutcome {
+        do {
+            try await client.logout(accessToken: token)
+            clearLocalSession()
+            return .revoked
+        } catch let err as CloudAPIError {
+            switch err {
+            case .sessionEnded:
+                clearLocalSession()
+                return .revoked
+            case .transport:
+                clearLocalSession()
+                statusMessage = "Couldn't reach the cloud. This device had no refresh token to retry logout. Protection stays on."
+                return .queuedOffline
+            case .planExpired:
+                errorMessage = err.userMessage
+                return .rejected
+            default:
+                errorMessage = err.userMessage
+                return .rejected
+            }
+        } catch {
+            clearLocalSession()
+            statusMessage = "Couldn't reach the cloud. This device had no refresh token to retry logout. Protection stays on."
+            return .queuedOffline
+        }
+    }
+
+    private func finishLogout(
+        _ error: CloudAPIError,
+        refreshToken: String,
+        installationId: String
+    ) -> ServerLogoutOutcome {
+        switch error {
+        case .sessionEnded:
+            if let configuration {
+                try? credentialStore.deletePendingServerLogout(accountKey: configuration.accountKey)
+            }
+            clearLocalSession()
+            return .revoked
+        case .transport:
+            return queueUnreachableLogout(refreshToken: refreshToken, installationId: installationId)
+        case .planExpired:
+            errorMessage = error.userMessage
+            return .rejected
+        default:
+            errorMessage = error.userMessage
+            return .rejected
+        }
+    }
+
+    private func queueUnreachableLogout(
+        refreshToken: String,
+        installationId: String
+    ) -> ServerLogoutOutcome {
+        if let configuration {
+            try? credentialStore.savePendingServerLogout(
+                PendingServerLogout(refreshToken: refreshToken, installationId: installationId),
+                accountKey: configuration.accountKey
+            )
+        }
+        clearLocalSession()
+        statusMessage = "Couldn't reach the cloud. Sign-out will finish when it is reachable. Protection stays on."
+        return .queuedOffline
     }
 
     private func validAccessToken(

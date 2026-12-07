@@ -28,11 +28,28 @@ public protocol CloudControlling: Sendable {
 
     func logout(accessToken: String) async throws
 
+    func logout(refreshToken: String, installationId: String) async throws
+
     func setTunnelProxy(_ endpoint: CloudProxyEndpoint?)
 }
 
 public extension CloudControlling {
-    func logout(accessToken _: String) async throws {}
+    func logout(accessToken _: String) async throws {
+        throw CloudAPIError.http(
+            status: 501,
+            code: "LOGOUT_NOT_IMPLEMENTED",
+            message: "logout(accessToken:) is not implemented"
+        )
+    }
+
+    func logout(refreshToken _: String, installationId _: String) async throws {
+        throw CloudAPIError.http(
+            status: 501,
+            code: "LOGOUT_NOT_IMPLEMENTED",
+            message: "logout(refreshToken:installationId:) is not implemented"
+        )
+    }
+
     func setTunnelProxy(_: CloudProxyEndpoint?) {}
 }
 
@@ -256,6 +273,25 @@ public final class LiveCloudClient: CloudControlling, @unchecked Sendable {
             path: "/api/v1/auth/logout",
             bearerToken: accessToken,
             body: Data("{}".utf8),
+            as: OkBody.self
+        )
+    }
+
+    public func logout(refreshToken: String, installationId: String) async throws {
+        struct Body: Encodable {
+            var refreshToken: String
+            var installationId: String
+        }
+        struct OkBody: Decodable {}
+        let body = try JSONEncoder().encode(Body(
+            refreshToken: refreshToken,
+            installationId: installationId
+        ))
+        _ = try await perform(
+            method: "POST",
+            path: "/api/v1/auth/logout",
+            bearerToken: nil,
+            body: body,
             as: OkBody.self
         )
     }
