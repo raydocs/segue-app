@@ -51,21 +51,7 @@ class SqliteD1PreparedStatement {
   }
 
   async run<T = Record<string, unknown>>(): Promise<D1Result<T>> {
-    const stmt = this.db.prepare(this.sql);
-    const info = stmt.run(...this.params);
-    return {
-      results: [],
-      success: true,
-      meta: {
-        duration: 0,
-        size_after: 0,
-        rows_read: 0,
-        rows_written: Number(info.changes),
-        last_row_id: Number(info.lastInsertRowid),
-        changed_db: Number(info.changes) > 0,
-        changes: Number(info.changes),
-      },
-    };
+    return this.execSyncStatement() as D1Result<T>;
   }
 
   async all<T = Record<string, unknown>>(): Promise<D1Result<T>> {
@@ -98,8 +84,7 @@ class SqliteD1PreparedStatement {
 
   execSyncStatement(): D1Result {
     const stmt = this.db.prepare(this.sql);
-    const trimmed = this.sql.trimStart().toUpperCase();
-    if (trimmed.startsWith('SELECT')) {
+    if (statementReturnsRows(this.sql)) {
       const rows = stmt.all(...this.params) as Record<string, unknown>[];
       return {
         results: rows.map((r) => ({ ...r })),
@@ -108,10 +93,10 @@ class SqliteD1PreparedStatement {
           duration: 0,
           size_after: 0,
           rows_read: rows.length,
-          rows_written: 0,
+          rows_written: rows.length,
           last_row_id: 0,
-          changed_db: false,
-          changes: 0,
+          changed_db: rows.length > 0,
+          changes: rows.length,
         },
       };
     }
@@ -130,6 +115,11 @@ class SqliteD1PreparedStatement {
       },
     };
   }
+}
+
+function statementReturnsRows(sql: string): boolean {
+  if (/\bRETURNING\b/i.test(sql)) return true;
+  return /^\s*SELECT\b/i.test(sql);
 }
 
 export class SqliteD1Database {

@@ -4,13 +4,36 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
 import { runSqliteBackup } from '../scripts/backup-sqlite.js';
-import { createNodeCloudServer, loadNodeEnvFromProcess } from '../server/node-server.js';
+import {
+  createNodeCloudServer,
+  loadNodeEnvFromProcess,
+  peerIsTrustedProxy,
+  sanitizeInboundHeaders,
+} from '../server/node-server.js';
 import { createSqliteD1 } from '../server/sqlite-d1.js';
 import { CATALOG_SIG_CONTEXT, POLICY_SIG_CONTEXT, signEnvelope } from '../src/contracts.js';
 import { canonicalJson, generateEd25519Keypair, utf8Encode } from '../src/crypto.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const migrationsDir = path.resolve(__dirname, '../migrations');
+
+describe('proxy header trust', () => {
+  it('forwards CF-Connecting-IP only from a trusted peer', () => {
+    const raw = new Headers({
+      'cf-connecting-ip': '203.0.113.9',
+      'x-forwarded-for': '198.51.100.7, 203.0.113.4',
+    });
+    const untrusted = sanitizeInboundHeaders(raw, '10.1.2.3', true, ['127.0.0.1/32']);
+    expect(untrusted.get('cf-connecting-ip')).toBeNull();
+    expect(untrusted.get('x-forwarded-for')).toBe('10.1.2.3');
+
+    const trusted = sanitizeInboundHeaders(raw, '127.0.0.1', true, ['127.0.0.1/32']);
+    expect(trusted.get('cf-connecting-ip')).toBe('203.0.113.9');
+    expect(trusted.has('x-forwarded-for')).toBe(false);
+    expect(peerIsTrustedProxy('::ffff:127.0.0.1', ['127.0.0.1/32'])).toBe(true);
+    expect(peerIsTrustedProxy('10.1.2.3', ['127.0.0.1/32'])).toBe(false);
+  });
+});
 
 describe('Node + SQLite WAL origin server', () => {
   const cleanups: Array<() => Promise<void> | void> = [];

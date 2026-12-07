@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import http, { type IncomingMessage, type ServerResponse } from 'node:http';
-import type { AddressInfo } from 'node:net';
+import net, { type AddressInfo } from 'node:net';
 import type { Env, WorkerDeps } from '../src/env.js';
 import { createWorkerHandler } from '../src/index.js';
 import type { SqliteD1Database } from './sqlite-d1.js';
@@ -109,7 +109,75 @@ function readBoundedRequestBody(req: IncomingMessage, maxBytes: number): Promise
   });
 }
 
-function buildHeaders(req: IncomingMessage, trustProxy: boolean): Headers {
+export function parseTrustedProxyCidrs(raw: string | undefined): string[] {
+  if (!raw || raw.trim() === '') return [];
+  return raw
+    .split(',')
+    .map((part) => part.trim())
+    .filter((part) => part !== '');
+}
+
+function normalizePeer(peer: string): string {
+  const zoneStripped = peer.split('%')[0] ?? peer;
+  return zoneStripped.startsWith('::ffff:') ? zoneStripped.slice('::ffff:'.length) : zoneStripped;
+}
+
+export function peerIsTrustedProxy(peer: string, cidrs: string[]): boolean {
+  if (cidrs.length === 0) return false;
+  const block = new net.BlockList();
+  for (const cidr of cidrs) {
+    const slash = cidr.lastIndexOf('/');
+    const addr = slash === -1 ? cidr : cidr.slice(0, slash);
+    const prefix = slash === -1 ? null : Number(cidr.slice(slash + 1));
+    const familyNum = net.isIP(addr);
+    if (familyNum === 0 || (prefix !== null && (!Number.isInteger(prefix) || prefix < 0))) {
+      throw new Error(`Invalid TRUSTED_PROXY_CIDRS entry: ${cidr}`);
+    }
+    const family = familyNum === 6 ? 'ipv6' : 'ipv4';
+    if (prefix === null) {
+      block.addAddress(addr, family);
+    } else {
+      block.addSubnet(addr, prefix, family);
+    }
+  }
+  const normalized = normalizePeer(peer);
+  const familyNum = net.isIP(normalized);
+  if (familyNum === 0) return false;
+  return block.check(normalized, familyNum === 6 ? 'ipv6' : 'ipv4');
+}
+
+/**
+ * Drop client-supplied forwarding headers unless TRUST_PROXY is on and the
+ * TCP peer is in the trusted proxy list. Workers never use this path:
+ * Cloudflare overwrites CF-Connecting-IP before the Worker runs.
+ */
+export function sanitizeInboundHeaders(
+  raw: Headers,
+  peer: string,
+  trustProxy: boolean,
+  trustedProxyCidrs: string[],
+): Headers {
+  const headers = new Headers(raw);
+  const forwardedCf = headers.get('cf-connecting-ip');
+  const forwardedFor = headers.get('x-forwarded-for');
+  headers.delete('cf-connecting-ip');
+  headers.delete('x-forwarded-for');
+  const trustForwarded = trustProxy && peerIsTrustedProxy(peer, trustedProxyCidrs);
+  if (trustForwarded && forwardedCf && forwardedCf.trim() !== '') {
+    headers.set('cf-connecting-ip', forwardedCf.trim());
+  } else if (trustForwarded && forwardedFor && forwardedFor.trim() !== '') {
+    headers.set('x-forwarded-for', forwardedFor.trim());
+  } else {
+    headers.set('x-forwarded-for', normalizePeer(peer));
+  }
+  return headers;
+}
+
+function buildHeaders(
+  req: IncomingMessage,
+  trustProxy: boolean,
+  trustedProxyCidrs: string[],
+): Headers {
   const headers = new Headers();
   for (const [k, v] of Object.entries(req.headers)) {
     if (v === undefined) continue;
@@ -120,13 +188,7 @@ function buildHeaders(req: IncomingMessage, trustProxy: boolean): Headers {
     }
   }
   const peer = req.socket.remoteAddress ?? 'unknown';
-  if (!trustProxy) {
-    headers.delete('cf-connecting-ip');
-    headers.set('x-forwarded-for', peer);
-  } else if (!headers.has('cf-connecting-ip') && !headers.has('x-forwarded-for')) {
-    headers.set('x-forwarded-for', peer);
-  }
-  return headers;
+  return sanitizeInboundHeaders(headers, peer, trustProxy, trustedProxyCidrs);
 }
 
 export interface NodeCloudServerOptions {
@@ -135,6 +197,7 @@ export interface NodeCloudServerOptions {
   host?: string;
   port?: number;
   trustProxy?: boolean;
+  trustedProxyCidrs?: string[];
   deps?: WorkerDeps;
   cronIntervalMs?: number;
 }
@@ -151,6 +214,7 @@ export function createNodeCloudServer(options: NodeCloudServerOptions): NodeClou
   const host = options.host ?? '127.0.0.1';
   const port = options.port ?? 8787;
   const trustProxy = options.trustProxy ?? false;
+  const trustedProxyCidrs = options.trustedProxyCidrs ?? [];
   const cronIntervalMs = options.cronIntervalMs ?? DEFAULT_CRON_INTERVAL_MS;
 
   const execCtx = {
@@ -166,7 +230,7 @@ export function createNodeCloudServer(options: NodeCloudServerOptions): NodeClou
         const normalizedPath = rawUrl === '/healthz' ? '/api/v1/health' : rawUrl;
         const hostHeader = req.headers.host ?? `${host}:${port}`;
         const url = `http://${hostHeader}${normalizedPath.startsWith('/') ? normalizedPath : `/${normalizedPath}`}`;
-        const headers = buildHeaders(req, trustProxy);
+        const headers = buildHeaders(req, trustProxy, trustedProxyCidrs);
 
         let body: Uint8Array | undefined;
         if (method !== 'GET' && method !== 'HEAD') {

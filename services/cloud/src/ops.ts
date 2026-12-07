@@ -92,12 +92,16 @@ export async function handleOpsUpsertUser(
   if (typeof deviceLimit !== 'number' || !Number.isInteger(deviceLimit) || deviceLimit < 1 || deviceLimit > 25) {
     throw badRequest('INVALID_DEVICE_LIMIT', 'device_limit must be an integer 1..=25');
   }
+  const hasExpiresField = Object.prototype.hasOwnProperty.call(body, 'expires_at');
   let expiresAt: number | null = null;
-  if (body.expires_at !== undefined && body.expires_at !== null) {
-    if (!isNonNegInt(body.expires_at)) {
+  if (hasExpiresField) {
+    if (body.expires_at === null) {
+      expiresAt = null;
+    } else if (!isNonNegInt(body.expires_at)) {
       throw badRequest('INVALID_EXPIRY', 'expires_at must be a non-negative integer or null');
+    } else {
+      expiresAt = body.expires_at;
     }
-    expiresAt = body.expires_at;
   }
 
   const hasHomeLineField =
@@ -133,10 +137,10 @@ export async function handleOpsUpsertUser(
        status = excluded.status,
        plan = excluded.plan,
        device_limit = excluded.device_limit,
-       expires_at = excluded.expires_at,
+       expires_at = CASE WHEN ?7 = 1 THEN excluded.expires_at ELSE users.expires_at END,
        updated_at = excluded.updated_at`,
   )
-    .bind(email, status, plan, deviceLimit, expiresAt, nowSecs)
+    .bind(email, status, plan, deviceLimit, expiresAt, nowSecs, hasExpiresField ? 1 : 0)
     .run();
 
   if (hasHomeLineField) {

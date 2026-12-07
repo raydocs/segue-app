@@ -109,13 +109,22 @@ export async function readJsonObject(
 }
 
 export function clientIpOf(request: Request): string {
+  // Workers set CF-Connecting-IP and overwrite any client-supplied value.
+  // Node only forwards that header, or X-Forwarded-For, after the TCP peer
+  // is confirmed to be a trusted proxy. The rightmost XFF hop is the one
+  // appended closest to us; the leftmost hop is client-controlled.
   const cfIp = request.headers.get('cf-connecting-ip');
   if (cfIp && cfIp.trim() !== '') {
     return cfIp.trim();
   }
   const xff = request.headers.get('x-forwarded-for');
   if (xff && xff.trim() !== '') {
-    return xff.split(',')[0]?.trim() ?? 'unknown';
+    const parts = xff
+      .split(',')
+      .map((part) => part.trim())
+      .filter((part) => part !== '');
+    const last = parts[parts.length - 1];
+    if (last) return last;
   }
   return 'unknown';
 }

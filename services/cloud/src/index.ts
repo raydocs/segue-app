@@ -126,15 +126,14 @@ export function createWorkerHandler(deps: WorkerDeps = {}): ExportedHandler<Env>
       const nowSecs = nowSeconds();
       const sessionRetentionCutoff = nowSecs - 30 * 24 * 3600;
       const rateLimitCutoff = nowSecs - 3600;
+      // revocation_clock.seq advances only inside revoke transactions. A cron
+      // heartbeat bump would make every relay reload an unchanged snapshot.
       await env.DB.batch([
         env.DB.prepare('DELETE FROM auth_challenges WHERE expires_at < ?1').bind(nowSecs - 3600),
         env.DB.prepare(
           'DELETE FROM sessions WHERE (revoked_at IS NOT NULL AND revoked_at < ?1) OR expires_at < ?1',
         ).bind(sessionRetentionCutoff),
         env.DB.prepare('DELETE FROM rate_limits WHERE window_start < ?1').bind(rateLimitCutoff),
-        env.DB.prepare('UPDATE revocation_clock SET updated_at = ?1 WHERE singleton_id = 1').bind(
-          nowSecs,
-        ),
       ]);
     },
   };

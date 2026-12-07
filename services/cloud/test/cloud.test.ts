@@ -2,7 +2,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { requireActiveSession, requireAuth } from '../src/auth.js';
-import { ARTIFACT_JSON_LIMIT_BYTES } from '../src/http.js';
+import { ARTIFACT_JSON_LIMIT_BYTES, clientIpOf } from '../src/http.js';
 import {
   CATALOG_SIG_CONTEXT,
   MAX_POLICY_BYTES,
@@ -641,7 +641,6 @@ describe('segue-cloud Worker e2e', () => {
   });
 
   it('requireActiveSession accepts plan-expired sessions while requireAuth rejects them', async () => {
-    const h = await createHarness();
     const expiredAt = h.now + 3600;
     const up = await h.req('PUT', '/api/v1/ops/users', {
       token: h.env.OPS_AUTH_TOKEN,
@@ -687,15 +686,19 @@ describe('segue-cloud Worker e2e', () => {
     await expect(requireAuth(req, h.env, h.now)).rejects.toMatchObject({ status: 403, code: 'PLAN_EXPIRED' });
 
     // Plan-expired user can still call POST /api/v1/auth/logout and revoke their device/session.
+    const clockBefore = await h.env.DB.prepare(
+      'SELECT seq FROM revocation_clock WHERE singleton_id = 1',
+    ).first<{ seq: number }>();
     const expiredLogoutRes = await h.req('POST', '/api/v1/auth/logout', { token: accessToken });
     expect(expiredLogoutRes.status).toBe(200);
     const expiredLogoutJson = (await expiredLogoutRes.json()) as {
       ok: boolean;
-      deviceId: number;
-      revocationSeq: number;
+      device_id: number;
+      revocation_seq: number;
     };
     expect(expiredLogoutJson.ok).toBe(true);
-    expect(expiredLogoutJson.revocationSeq).toBeGreaterThanOrEqual(1);
+    expect(expiredLogoutJson.device_id).toBe(ctx.device.id);
+    expect(expiredLogoutJson.revocation_seq).toBe((clockBefore?.seq ?? 0) + 1);
     await expect(requireActiveSession(req, h.env, h.now)).rejects.toMatchObject({
       status: 401,
       code: 'SESSION_ENDED',
@@ -728,16 +731,202 @@ describe('segue-cloud Worker e2e', () => {
       accessToken: string;
       refreshToken: string;
     };
+    const other = await signIn('active-logout@example.com', 'inst-act-2', 'Mac-2');
+    const clockActive = await h.env.DB.prepare(
+      'SELECT seq FROM revocation_clock WHERE singleton_id = 1',
+    ).first<{ seq: number }>();
     const logoutRes = await h.req('POST', '/api/v1/auth/logout', {
       token: activeTokens.accessToken,
     });
     expect(logoutRes.status).toBe(200);
+    const logoutJson = (await logoutRes.json()) as { device_id: number; revocation_seq: number };
+    expect(logoutJson.device_id).not.toBe(other.deviceId);
+    expect(logoutJson.revocation_seq).toBe((clockActive?.seq ?? 0) + 1);
     const meAfter = await h.req('GET', '/api/v1/me', { token: activeTokens.accessToken });
     expect(meAfter.status).toBe(401);
     const refreshAfter = await h.req('POST', '/api/v1/auth/refresh', {
       body: { refreshToken: activeTokens.refreshToken, installationId: 'inst-act' },
     });
     expect(refreshAfter.status).toBe(401);
+    const otherMe = await h.req('GET', '/api/v1/me', { token: other.accessToken });
+    expect(otherMe.status).toBe(200);
+    const relay = await h.req('GET', '/api/v1/relay/revocations', { token: h.env.RELAY_SYNC_TOKEN });
+    expect(relay.status).toBe(200);
+    const relayText = await relay.text();
+    expect(relayText).toContain(`${logoutJson.device_id}\n`);
+    expect(relayText.startsWith(`seq ${logoutJson.revocation_seq}\n`)).toBe(true);
+
+    // After the access JWT is gone, the refresh token still revokes a plan-expired device.
+    const lateUser = await h.req('PUT', '/api/v1/ops/users', {
+      token: h.env.OPS_AUTH_TOKEN,
+      body: {
+        email: 'late-logout@example.com',
+        status: 'active',
+        plan: 'pro',
+        device_limit: 2,
+        expires_at: h.now + 30,
+      },
+    });
+    expect(lateUser.status).toBe(200);
+    const late = await signIn('late-logout@example.com', 'inst-late', 'Mac');
+    h.setNow(h.now + 120);
+    const lateRefresh = await h.req('POST', '/api/v1/auth/refresh', {
+      body: { refreshToken: late.refreshToken, installationId: 'inst-late' },
+    });
+    expect(lateRefresh.status).toBe(403);
+    const lateLogout = await h.req('POST', '/api/v1/auth/logout', {
+      body: { refreshToken: late.refreshToken, installationId: 'inst-late' },
+    });
+    expect(lateLogout.status).toBe(200);
+    const lateDevice = await h.env.DB.prepare('SELECT status FROM devices WHERE id = ?1')
+      .bind(late.deviceId)
+      .first<{ status: string }>();
+    expect(lateDevice?.status).toBe('revoked');
+  });
+
+  it('limits a burst of email starts and keeps the device cap under concurrent sign-in', async () => {
+    const h = await createHarness();
+    await h.req('PUT', '/api/v1/ops/users', {
+      token: h.env.OPS_AUTH_TOKEN,
+      body: { email: 'burst@example.com', status: 'active', plan: 'beta', device_limit: 2 },
+    });
+    const burst = await Promise.all(
+      Array.from({ length: 20 }, () =>
+        h.req('POST', '/api/v1/auth/email/start', {
+          body: { email: 'burst@example.com', installationId: 'inst-burst', deviceName: 'Mac' },
+        }),
+      ),
+    );
+    const statuses = burst.map((res) => res.status);
+    const ok = statuses.filter((status) => status === 200).length;
+    const limited = statuses.filter((status) => status === 429).length;
+    expect(ok).toBe(5);
+    expect(limited).toBe(15);
+    expect(h.mails.length).toBe(5);
+
+    await h.env.DB.prepare('DELETE FROM rate_limits').run();
+    await h.env.DB.prepare('DELETE FROM auth_challenges').run();
+    const challenges: Array<{ challengeId: string; code: string; installationId: string }> = [];
+    for (let i = 0; i < 6; i += 1) {
+      await h.env.DB.prepare('DELETE FROM rate_limits').run();
+      const installationId = `inst-cap-${i}`;
+      const start = await h.req('POST', '/api/v1/auth/email/start', {
+        body: { email: 'burst@example.com', installationId, deviceName: `Mac-${i}` },
+      });
+      expect(start.status).toBe(200);
+      const { challengeId } = (await start.json()) as { challengeId: string };
+      challenges.push({ challengeId, code: h.mails.at(-1)!.code, installationId });
+    }
+    const verifies = await Promise.all(
+      challenges.map((item) =>
+        h.req('POST', '/api/v1/auth/email/verify', {
+          body: {
+            challengeId: item.challengeId,
+            code: item.code,
+            installationId: item.installationId,
+            deviceName: 'Mac',
+          },
+        }),
+      ),
+    );
+    expect(verifies.every((res) => res.status === 200)).toBe(true);
+    const active = await h.env.DB.prepare(
+      "SELECT COUNT(*) AS cnt FROM devices WHERE status = 'active'",
+    ).first<{ cnt: number }>();
+    expect(active?.cnt).toBe(2);
     h.db.close();
+  });
+
+  it('revokes the previous refresh token on re-login and the session family on replay', async () => {
+    await h.req('PUT', '/api/v1/ops/users', {
+      token: h.env.OPS_AUTH_TOKEN,
+      body: { email: 'replay@example.com', status: 'active', plan: 'beta', device_limit: 2 },
+    });
+    const first = await signIn('replay@example.com', 'inst-replay', 'Mac');
+    const second = await signIn('replay@example.com', 'inst-replay', 'Mac');
+    expect(second.deviceId).toBe(first.deviceId);
+    const oldRefresh = await h.req('POST', '/api/v1/auth/refresh', {
+      body: { refreshToken: first.refreshToken, installationId: 'inst-replay' },
+    });
+    expect(oldRefresh.status).toBe(401);
+
+    const rotated = await h.req('POST', '/api/v1/auth/refresh', {
+      body: { refreshToken: second.refreshToken, installationId: 'inst-replay' },
+    });
+    expect(rotated.status).toBe(200);
+    const rotatedBody = (await rotated.json()) as { accessToken: string; refreshToken: string };
+
+    const withinGrace = await h.req('POST', '/api/v1/auth/refresh', {
+      body: { refreshToken: second.refreshToken, installationId: 'inst-replay' },
+    });
+    expect(withinGrace.status).toBe(401);
+    const stillAlive = await h.req('GET', '/api/v1/me', { token: rotatedBody.accessToken });
+    expect(stillAlive.status).toBe(200);
+
+    h.setNow(h.now + 31);
+    const replay = await h.req('POST', '/api/v1/auth/refresh', {
+      body: { refreshToken: second.refreshToken, installationId: 'inst-replay' },
+    });
+    expect(replay.status).toBe(401);
+    const replayBody = (await replay.json()) as { error: { code: string } };
+    expect(replayBody.error.code).toBe('REFRESH_REUSED');
+    const familyDead = await h.req('POST', '/api/v1/auth/refresh', {
+      body: { refreshToken: rotatedBody.refreshToken, installationId: 'inst-replay' },
+    });
+    expect(familyDead.status).toBe(401);
+    const device = await h.env.DB.prepare('SELECT status FROM devices WHERE id = ?1')
+      .bind(second.deviceId)
+      .first<{ status: string }>();
+    expect(device?.status).toBe('revoked');
+  });
+
+  it('keeps expires_at when an ops upsert omits it', async () => {
+    const h = await createHarness();
+    const created = await h.req('PUT', '/api/v1/ops/users', {
+      token: h.env.OPS_AUTH_TOKEN,
+      body: {
+        email: 'expiry@example.com',
+        status: 'active',
+        plan: 'beta',
+        device_limit: 2,
+        expires_at: h.now + 5000,
+      },
+    });
+    expect(created.status).toBe(200);
+    const updated = await h.req('PUT', '/api/v1/ops/users', {
+      token: h.env.OPS_AUTH_TOKEN,
+      body: { email: 'expiry@example.com', status: 'active', plan: 'pro', device_limit: 3 },
+    });
+    expect(updated.status).toBe(200);
+    const kept = (await updated.json()) as { user: { expires_at: number | null; plan: string } };
+    expect(kept.user.plan).toBe('pro');
+    expect(kept.user.expires_at).toBe(h.now + 5000);
+    const cleared = await h.req('PUT', '/api/v1/ops/users', {
+      token: h.env.OPS_AUTH_TOKEN,
+      body: {
+        email: 'expiry@example.com',
+        status: 'active',
+        plan: 'pro',
+        device_limit: 3,
+        expires_at: null,
+      },
+    });
+    const clearedBody = (await cleared.json()) as { user: { expires_at: number | null } };
+    expect(clearedBody.user.expires_at).toBeNull();
+    h.db.close();
+  });
+
+  it('reads the client address from CF-Connecting-IP or the rightmost forwarded hop', () => {
+    const cf = new Request('https://cloud.example.test/api/v1/auth/email/start', {
+      headers: {
+        'cf-connecting-ip': '192.0.2.9',
+        'x-forwarded-for': '203.0.113.5, 198.51.100.8',
+      },
+    });
+    expect(clientIpOf(cf)).toBe('192.0.2.9');
+    const forwarded = new Request('https://cloud.example.test/api/v1/auth/email/start', {
+      headers: { 'x-forwarded-for': '203.0.113.5, 198.51.100.8' },
+    });
+    expect(clientIpOf(forwarded)).toBe('198.51.100.8');
   });
 });

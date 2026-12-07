@@ -1,6 +1,10 @@
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { createNodeCloudServer, loadNodeEnvFromProcess } from '../server/node-server.js';
+import {
+  createNodeCloudServer,
+  loadNodeEnvFromProcess,
+  parseTrustedProxyCidrs,
+} from '../server/node-server.js';
 import { createSqliteD1, resolveCloudRoot, resolveMigrationsDir } from '../server/sqlite-d1.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -10,10 +14,11 @@ const migrationsDir = resolveMigrationsDir(__dirname);
 const host = process.env.HOST?.trim() || '127.0.0.1';
 const port = Number(process.env.PORT?.trim() || '8787');
 const trustProxy = process.env.TRUST_PROXY === '1' || process.env.TRUST_PROXY === 'true';
+const trustedProxyCidrs = parseTrustedProxyCidrs(process.env.TRUSTED_PROXY_CIDRS);
 
 const db = createSqliteD1(migrationsDir, dbPath);
 const env = loadNodeEnvFromProcess(process.env, db);
-const handle = createNodeCloudServer({ env, db, host, port, trustProxy });
+const handle = createNodeCloudServer({ env, db, host, port, trustProxy, trustedProxyCidrs });
 
 const addr = await handle.listen();
 console.log(

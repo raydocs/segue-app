@@ -175,35 +175,47 @@ export async function revokeDeviceById(
     const clock = await db
       .prepare('SELECT seq FROM revocation_clock WHERE singleton_id = 1')
       .first<{ seq: number }>();
+    if (!clock || !Number.isInteger(clock.seq)) {
+      throw new Error('revocation_clock row is missing');
+    }
     return {
       deviceId,
       newlyRevoked: false,
-      seq: clock?.seq ?? 1,
+      seq: clock.seq,
     };
   }
 
-  await db.batch([
+  // Device update, clock bump, session/ticket cleanup, and the seq read commit together.
+  // changes() sees the device update, so a lost race does not bump seq twice.
+  const results = await db.batch([
     db
-      .prepare("UPDATE devices SET status = 'revoked', updated_at = ?1 WHERE id = ?2")
+      .prepare(
+        "UPDATE devices SET status = 'revoked', updated_at = ?1 WHERE id = ?2 AND status = 'active'",
+      )
       .bind(nowSecs, deviceId),
+    db
+      .prepare(
+        `UPDATE revocation_clock
+         SET seq = seq + 1, updated_at = ?1
+         WHERE singleton_id = 1 AND changes() > 0`,
+      )
+      .bind(nowSecs),
     db
       .prepare('UPDATE sessions SET revoked_at = ?1 WHERE device_id = ?2 AND revoked_at IS NULL')
       .bind(nowSecs, deviceId),
     db.prepare('DELETE FROM issued_tickets WHERE device_id = ?1').bind(deviceId),
-    db
-      .prepare(
-        'UPDATE revocation_clock SET seq = seq + 1, updated_at = ?1 WHERE singleton_id = 1',
-      )
-      .bind(nowSecs),
+    db.prepare('SELECT seq FROM revocation_clock WHERE singleton_id = 1'),
   ]);
-
-  const clock = await db
-    .prepare('SELECT seq FROM revocation_clock WHERE singleton_id = 1')
-    .first<{ seq: number }>();
+  const seqRow = results[4]?.results?.[0] as { seq?: number } | undefined;
+  const seq = seqRow?.seq;
+  if (!Number.isInteger(seq)) {
+    throw new Error('revocation_clock row is missing');
+  }
+  const deviceChanges = results[0]?.meta?.changes ?? 0;
   return {
     deviceId,
-    newlyRevoked: true,
-    seq: clock?.seq ?? 1,
+    newlyRevoked: deviceChanges > 0,
+    seq: seq as number,
   };
 }
 
