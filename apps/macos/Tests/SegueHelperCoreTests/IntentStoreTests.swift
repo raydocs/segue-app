@@ -46,6 +46,16 @@ final class HelperPathsTests: XCTestCase {
             HelperPaths.production.controlTokenPath,
             "/Library/Application Support/Segue/kernel/control.json"
         )
+        // Binaries and the built-in list come from `bin/current`, which an
+        // update swaps by one rename; the allowed-uid file is not in `bin`.
+        let current = "/Library/Application Support/Segue/bin/current"
+        XCTAssertEqual(HelperPaths.productionBinDirectory, current)
+        XCTAssertEqual(HelperPaths.production.kernelPath, current + "/segue-kernel")
+        XCTAssertEqual(HelperPaths.production.aiLockPath, current + "/ai-lock.txt")
+        XCTAssertEqual(
+            HelperPaths.production.allowedUIDFile,
+            "/Library/Application Support/Segue/allowed-uid"
+        )
     }
 
     func testParseOverridesFlags() {
