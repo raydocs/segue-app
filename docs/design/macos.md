@@ -1,33 +1,83 @@
 # Segue macOS app
 
-Status: design, 2026-11-17. First platform to ship. The product is the owner's.
+Status: design, revised 2026-12-08 for the Tono merge. First platform to
+ship. The product is the owner's.
 The core scenario is Claude Code, Codex, ChatGPT and Claude desktop on a Mac
 on a censored network. The headline is the AI lock: AI traffic leaves only
 through the connected IDC exit, and other traffic keeps working. This is not
 a block-everything kill switch (`docs/design/ai-lock.md`).
 
-Tono is the same owner's product. Its macOS helper, PF rules, DNS restore,
-release daemon and update transaction are copied, not rewritten. Paths below
-are from the read-only clone `/Volumes/dev/ref/apps/tono` at `006984ae`, unless
-they start with `crates/`, `platform/` or `docs/` (this repo). Other apps are
-the clones named in `docs/research/apps/kill-switch-survey.md`.
+Tono is the same owner's product, and Segue replaces it. Segue is the
+product; Tono's users move to it (§8). Segue keeps the helper, AI lock and
+release daemon already in `apps/macos`, which were written fresh for this
+repository, and takes only ideas from Tono, never its code. Tono file names
+below (`KillSwitchPF.swift` and so on) are Tono's, cited for the lesson
+they taught; nothing here is a copy. Other apps are the clones named in
+`docs/research/kill-switch-survey.md`.
 
 The beta is a notarized Developer ID app the owner can hand out. It is not an
 App Store app, and it does not wait on the mobile FFI kernel mode
-(`docs/design/ffi-kernel-embedding.md` stages 2–7) or on a control plane.
+(`docs/design/ffi-kernel-embedding.md` stages 2–7).
 
-## What is copied
+## Rules
 
-| | |
+Each rule removes a state that one of Tono's update and recovery bugs
+needed, so no guard has to catch it later. Every rule has a test that fails
+when it breaks (stage 1, §6).
+
+1. **Only a user action clears intent:** Disconnect, Restore network, or
+   Sign out. No watchdog, timer, startup step, crash, update or failed
+   request writes `armed=false`. A watchdog may stop the kernel and nothing
+   else. (Tono's Core-down watchdog released the kill switch in the middle
+   of an update.)
+2. **No process owns protection.** The AI layer is kernel state: the PF
+   anchor and the `/etc/resolver` files, tied to the intent file. A helper
+   that starts reads the intent file and converges. Replacing the helper
+   hands nothing over. (Tono's update executor failed when the protection
+   it expected to inherit had been released.)
+3. **Segue never writes system proxy settings or per-service DNS.** With
+   nothing of its own there, it never has to decide whether a setting is
+   its own. (Tono judged a loopback system proxy "ours" from a `/var/run`
+   config that is gone after reboot, and then refused recovery for as long
+   as another tool's proxy stayed set.)
+4. **Nothing stores a "verified" flag.** Every status field is read from the
+   system when someone asks. (Tono recorded a disconnect as verified without
+   proof.)
+5. **Every daemon writes the stage and an allowlisted reason code of its last
+   failure** to a root-owned file before it exits, and launchd output goes to
+   a log file, never `/dev/null`. Diagnostics export both. (Tono's executor
+   failure reason was never recorded.)
+6. **Each refusal code maps to one action in the UI, and a button is shown
+   only when the current read-back says its action can succeed.** (Tono told
+   the user to repeat a button that could not succeed.)
+7. **An update consumes nothing.** A downgrade is refused by comparing with
+   the installed build, so reinstalling or retrying the same build always
+   works. (A consumed release sequence blocked reinstalling the same Tono
+   version.)
+8. **An update never gates helper IPC.** (Tono's pending-update gate blocked
+   the updated app from reconnecting.)
+9. **No direct rule may cover an AI name or AI CIDR**, whether it comes from
+   the user or the catalog. "Cover" means a domain rule equal to, a parent
+   of, or a child of an AI suffix, or a CIDR that overlaps an AI CIDR. The
+   policy compiler refuses such a rule, and `segue-client` refuses a bundle
+   that carries one, so a bad publish cannot reach a Mac. A catch-all
+   direct rule is allowed only after the AI tier. (The leak the owner
+   reported in Tono started with user-added direct rules.)
+
+## What comes from Tono
+
+| Tono part | In Segue |
 | --- | --- |
-| **Lift, rename only** | `tooling/scripts/core-helper/` PF hook and label rules (`KillSwitchPF.swift` `hookedMainConfiguration`, per-rule `label`), DNS snapshot/restore (`ProtectedDNSManager.swift`), peer check (`tooling/scripts/helper-shared/PeerAuthorization.swift`), socket server and session generation (`SocketServer.swift`), power gate (`HelperPower.swift`), release daemon (`ReleaseWorker.swift`), protocol-version build gate (`apps/macos/Tono/Core/HelperProtocolVersion.swift` plus `tooling/scripts/build-core-helper.sh`), install script shape (`HelperManager.swift` `installScript` / `osascript`). The pure XCTest files that pin those contracts. |
-| **Lift, then change behaviour** | `CoreManager.swift` (exec `segue-kernel`, not sing-box). `KillSwitchPF.renderRules` (today ends in `block drop out quick all`; the steady state becomes the AI-scoped renderer already in `renderAIHomeRules`). `SelectiveFailOpen.swift` (suffix list, sinkhole target; drop the hard-coded Anthropic prefixes). `KillSwitchManager` startup (decision 035 does not re-arm; Segue re-arms the narrow layer only). |
-| **New** | utun + route install inside `segue-kernel run` (the binary today is SOCKS + DNS only, `crates/segue-kernel/src/main.rs:78-163`). A helper DNS listener that answers armed AI names with empty NOERROR. One menu-bar window. A diagnostics zip. |
-| **Not in the beta** | sing-box, mihomo, tailscale (`apps/macos/Tono/Resources/`). Sea-scene views. Account, catalog, Cloudflare worker client. Sparkle (already not on Tono's active path). The native update transaction (stage 6, after someone is using the beta). Per-app filters. `SMAppService.daemon` as the installer. |
-
-`docs/research/apps/tono-and-segue-app-suite.md` §5 said not to copy Tono's
-code. That was a licence guess. The owner has since said Tono is theirs and
-to reuse it. This document follows that.
+| Update transaction (`UpdateTransaction`, `UpdateExecutor`, `UpdateStorage`, `UpdatePackage`, `UpdateRuntime`) and the app's updater and recovery screens | Dropped. §4's symlink swap replaces it. |
+| Socket server and HTTP layer | Dropped. `HelperSocketServer` exists. |
+| Kill-switch manager and PF renderer | Dropped; Segue has no block-everything mode. Kept as lessons: one `label` per rule, no `load anchor … from` in `pf.conf`, and kill states only for the armed CIDRs. |
+| Protected DNS manager | Dropped (rule 3). Migration only reads per-service DNS. |
+| Selective fail-open layer | Dropped. Its 25 AI suffixes join the built-in list (§2). |
+| Core manager, release worker | Already rewritten as `KernelSupervisor` and `segue-release`. |
+| Sleep/wake gate | Ported only if the VM sleep row fails. |
+| Peer check, `osascript` install script | Same checks and shape, written fresh (`PeerAuthorization.swift`, `install-helper.sh`). |
+| Account client and email sign-in | Same flow, written fresh (`CloudClient`, `AccountSessionModel`). |
+| Routing modes, config pipeline, subscriptions, system proxy, views, telemetry, uploaders, crash reporter, sing-box, mihomo, tailscale | Dropped. |
 
 ## 1. Tunnel host
 
@@ -37,11 +87,11 @@ Three ways to hold a packet path on macOS:
 | --- | --- | --- | --- |
 | Who ships it | Proton Mac: `NEProvider.startSystemExtensionMode()` in `proton-ios-mac-app` `apps/macos/ProTUN-Extension-Desktop/main.swift:40`. sing-box standalone: `Variant.useSystemExtension = true` in `sing-box-for-apple/SFM.System/StandaloneApplicationDelegate.swift:9`, provider in `SystemExtension/PacketTunnelProvider.swift`. | WireGuard: `PacketTunnelProvider: NEPacketTunnelProvider` in `wireguard-apple/Sources/WireGuardNetworkExtension/PacketTunnelProvider.swift:8`, no kill switch. sing-box also builds this shape (`Extension/PacketTunnelProvider.swift`). | Mullvad desktop: LaunchDaemon `net.mullvad.daemon` (`mullvadvpn-app/dist-assets/uninstall_macos.sh:32`), userspace tun via `gotatun::open_tun` (`talpid-wireguard/src/lib.rs:482`, `talpid-wireguard/src/gotatun/mod.rs:265`), pf anchor `"mullvad"` (`talpid-core/src/firewall/macos.rs:24`). Tono: LaunchDaemon, sing-box opens the tun, helper owns PF. |
 | AI lock while our process is dead | Extension death removes the tunnel routes. `includeAllNetworks` then blocks **everything** (Proton sets it from `WireguardConfigurator.swift:94-98` in that clone). A split route for AI prefixes just disappears, and AI goes direct. Proton's extra layer is `NEFilterPacketProvider`, and it drops packets that are not for the tunnel (`ProTUNPacketFilterProvider.swift:25-27`) — again everything, not AI only. | Same route behaviour, and a sandboxed appex cannot install PF or a LaunchDaemon. No way to leave an AI-only hold behind. | utun and its routes die with the process, so ordinary traffic falls back to the physical network. PF rules and `/etc/resolver` files are kernel state and survive the process. That is the only one of the three that can drop AI and pass everything else while Segue is dead. |
-| App quit | NE stops unless on-demand reconnects it. Proton's always-on zero-peer tunnel does **not** re-arm at boot (`WireguardConfigurator.swift:307` sets `isOnDemandEnabled = false`; see `docs/research/apps/kill-switch-survey.md` §5). | Same. | Helper is `KeepAlive` + `RunAtLoad` (`apps/macos/Tono/Resources/tono-core-helper.plist:16-19`). Quit stops the kernel and keeps the narrow hold (Tono decision `docs/decisions/073-2026-10-07-normal-quit-retains-ai-floor.md`). |
-| Crash | System extension is restarted by sysextd only if the OS still wants the tunnel. There is no separate AI hold. | Same, plus jetsam. The ~50 MB cap is documented for the iOS tunnel (`tono` `apps/ios/PacketTunnel/PacketTunnelProvider.swift:204-205`). Neither Proton's nor sing-box's macOS provider sets a budget; a root process has no NE cap. | launchd restarts the helper. PF and resolver files stay. Tono's idle loop releases a **full** block after ~30 s (`KillSwitchManager.swift` as cited in `docs/research/apps/kill-switch-survey.md` §5); Segue must not release the narrow layer on that timer. |
+| App quit | NE stops unless on-demand reconnects it. Proton's always-on zero-peer tunnel does **not** re-arm at boot (`WireguardConfigurator.swift:307` sets `isOnDemandEnabled = false`; see `docs/research/kill-switch-survey.md` §5). | Same. | Helper is `KeepAlive` + `RunAtLoad` (`apps/macos/Tono/Resources/tono-core-helper.plist:16-19`). Quit stops the kernel and keeps the narrow hold (Tono decision `docs/decisions/073-2026-10-07-normal-quit-retains-ai-floor.md`). |
+| Crash | System extension is restarted by sysextd only if the OS still wants the tunnel. There is no separate AI hold. | Same, plus jetsam. The ~50 MB cap is documented for the iOS tunnel (`tono` `apps/ios/PacketTunnel/PacketTunnelProvider.swift:204-205`). Neither Proton's nor sing-box's macOS provider sets a budget; a root process has no NE cap. | launchd restarts the helper. PF and resolver files stay. Tono's idle loop releases a **full** block after ~30 s (`KillSwitchManager.swift` as cited in `docs/research/kill-switch-survey.md` §5); Segue must not release the narrow layer on that timer. |
 | Reboot | No macOS product in the survey blocks before launchd. Mullvad documents the window (`mullvadvpn-app/docs/known-issues.md:45-70`). | Same. | Helper starts at load. Tono **refuses** to re-arm a full block (`docs/decisions/035-2026-09-30-boot-does-not-rearm-kill-switch.md`) because a leftover block is an unrequested lockdown. A narrow AI layer is safe to re-arm from persisted intent. See §2. |
-| Sleep / network change | NE gets `NWPath` updates inside the provider. | Same. | Lift `HelperPower.swift`. The utun's routes vanish if the interface does; the AI layer does not. On wake the helper reads the kernel control API and reconnects, and does not clear intent. |
-| Update | Replacing a system extension needs another user approval and drops the tunnel for the swap. | App Store delivers it; still drops the tunnel. | Tono's root transaction replaces app, helper and core while a private executor keeps the obligation (`apps/macos/NATIVE_UPDATE_V1.md`). Not in the first beta (§4). |
+| Sleep / network change | NE gets `NWPath` updates inside the provider. | Same. | Segue does not port Tono's sleep/wake gate unless the VM sleep row fails. The utun's routes vanish if the interface does; the AI layer does not. On wake the helper reads the kernel control API and reconnects, and does not clear intent. |
+| Update | Replacing a system extension needs another user approval and drops the tunnel for the swap. | App Store delivers it; still drops the tunnel. | One symlink rename swaps helper, kernel and release daemon (§4). The AI layer stays in PF and `/etc/resolver` across it; nothing is handed over. |
 | Install | System Settings approval, Developer ID, notarization. Not accepted by the Mac App Store. sing-box's standalone build **also** registers a root helper (`HelperServiceManager.swift:10-22`, `SMAppService.daemon`) for neighbour-table / NAT work, not for the tunnel. | App Store, or Developer ID with a one-time VPN approval. Least friction. Cannot do the lock. | One administrator password via `osascript` (`HelperManager.swift:300-310`), then Login Items "Allow in the Background" (`SMAppService.statusForLegacyPlist`, `HelperManager.swift:725-728`). Same friction Tono and Mullvad already ship. |
 | Entitlements | Network Extension system-extension entitlement, `packet-tunnel-provider`. Filter needs a second extension (Proton's packet filter). | App-extension Network Extension entitlement. Sandbox. | No Network Extension entitlement. Hardened runtime, no `com.apple.security.get-task-allow` (the peer requirement rejects it: `PeerAuthorization.swift:30-47`). Developer ID + notarization. |
 | Memory | No 50 MB jetsam in these macOS providers. The process is still a NE the OS can kill, and sing-box keeps an OOM reporter (`Library/Shared/OOMReportManager.swift`). | The iOS cap is real; macOS appex limits are tighter than a normal process and are not something to bet the kernel on. | Ordinary root process. `segue-kernel`'s budget (`docs/design/ffi-kernel-embedding.md` §5.2, ~17 MiB before TLS) is irrelevant as a cap. |
@@ -84,16 +134,12 @@ Two different layers, both owned by the helper, neither of them
    cannot collapse rules (`HelperProtocolVersion.swift:52-63` is the bug that
    taught that). No `user` match: the kernel reaches the IDC exit by IP, never
    by dialling an AI address (`renderAIHomeRules`, `KillSwitchPF.swift:625-649`).
-   The CIDR list is the kernel's list: built-in `crates/segue-kernel/data/ai-lock.txt`
-   plus the signed bundle's `ai_cidrs`. The built-in file ships **no** CIDRs
-   on purpose (CDN ranges are shared; OpenAI's published ranges are egress,
-   not destinations). Until a bundle adds a prefix, this anchor blocks
-   nothing and the DNS guard is the whole OS lock. Do not copy Tono's
-   hard-coded `160.79.104.0/23` (`SelectiveFailOpen.swift:14-15`, decision
-   `docs/decisions/036-2026-09-30-crash-hang-releases-then-ai-layer.md`). The
-   kernel authors rejected inventing it (`ai-lock.txt` TODO: `api.anthropic.com`
-   is behind a CDN). A bundle may add a prefix later; the renderer must not
-   grow a second list.
+   The CIDR list is the kernel's list: the 3 CIDRs in segue-core's
+   built-in `crates/segue-kernel/data/ai-lock.txt` (`160.79.104.0/23`,
+   `153.61.224.0/22`, `2607:6bc0::/48`) plus the signed bundle's
+   `ai_cidrs`. The bundle can only add; it cannot remove a built-in entry.
+   Shared CDN ranges stay out (OpenAI's published ranges are egress, not
+   destinations). The renderer must not grow a second list.
 
 2. **DNS guard.** Not a machine-wide resolver. `networksetup -setdnsservers`
    cannot carry a port, and the kernel's DNS listens on `127.0.0.1:15353`
@@ -103,12 +149,18 @@ Two different layers, both owned by the helper, neither of them
    DNS at all. Other names keep whatever the system already uses.
    - While intent is armed, every suffix has an `/etc/resolver/<suffix>` file
      (`resolver(5)`): `nameserver 127.0.0.1` and `port <n>`. Armed names take
-     that listener; other names never see it. Suffixes are the built-in list
-     in `ai-lock.txt` (anthropic.com, claude.ai, claude.com, openai.com,
-     chatgpt.com, oaistatic.com, oaiusercontent.com) plus bundle `ai_domains`.
-     Not Tono's longer `SelectiveFailOpen.suffixes` (that file adds x.ai,
-     grok, perplexity, Aliyun). Those are a product choice; the kernel list
-     is the one the lock already promises.
+     that listener; other names never see it. The built-in list is the
+     union of segue-core's `ai-lock.txt` (42 suffixes: Anthropic, OpenAI,
+     Cursor, xAI, GitHub Copilot, Gemini) and the 25 AI names the owner
+     chose from Tono. Twelve of Tono's names are already in the 42. The
+     other 13 are added: `anthropic.ai`, `claude.app`, `claude.site`,
+     `clau.de`, `claudestudio.com`, `claudemcpclient.com`, `grok.x.com`
+     (already covered by `x.ai`), `perplexity.ai`, `perplexity.com`,
+     `pplx.ai`, `dashscope-intl.aliyuncs.com`, `dashscope-us.aliyuncs.com`,
+     `maas.aliyuncs.com`. The signed bundle's `ai_domains` also carries
+     Tono's 25 from day one. The bundle can only add names; a Mac without a
+     bundle still holds the whole built-in list. Rule 9 keeps every direct
+     rule off all of these names.
    - Tunnel up: the port is the kernel's DNS listen port, read from
      `dns.listen` in the kernel.json the helper owns, and published on the
      kernel snapshot only while `GET /v1/status` reports a connected carrier.
@@ -122,9 +174,11 @@ Two different layers, both owned by the helper, neither of them
      and AAAA and does not recurse. Switching ports is an atomic rename of
      each file (`write` then replace). A suffix is never unlinked to change
      its port, so there is no instant with no file.
-   - A per-service DNS snapshot is not created on tunnel-up. If one is left
-     over from an older helper, it is restored only after the resolver files
-     are in place, so the cleanup cannot open armed names.
+   - Per-service DNS is never written (rule 3). The legacy snapshot
+     restore from an unshipped early helper is deleted in stage 1.
+   - Every file Segue writes starts with `# managed by segue.ailock`.
+     Segue removes only files that carry that marker, so a file another
+     tool wrote for the same suffix is never deleted by a Segue disarm.
    - A failed write does not report `system` while armed. Status stays
      `ai_layer=degraded` (and `dns_mode` `kernel` or `guard`) and the helper
      retries. `dns_mode` is `kernel` when every file names the live kernel
@@ -143,17 +197,14 @@ depend on the listener being up.
 **Arm.** The app sends arm over the socket. The helper persists intent, then
 installs the anchor and the resolver files, then starts `segue-kernel`. A
 lost arm reply keeps the intent (Tono: `KillSwitchService.arm`'s failure
-path; `docs/research/apps/tono-and-segue-app-suite.md` §6 item 12). The
+path; `docs/research/tono-and-segue-app-suite.md` §6 item 12). The
 kernel being down is not a reason to clear intent.
 
 **Disarm.** Only an explicit user action: Disconnect, or Restore network.
-The helper clears intent, restores any legacy per-service DNS snapshot while
-the resolver files still hold names, deletes those files, then flushes the
-anchor. A lost disarm reply is not a release; the app shows the helper's
+The helper clears intent, deletes its marked resolver files, then
+flushes the anchor. A lost disarm reply is not a release; the app shows the helper's
 read-back. Restore network is the release daemon (§3), so a stuck helper
-cannot trap the user. Order is Tono's: names are released only after the
-saved servers are back, and the anchor is flushed only after that
-(`docs/research/apps/kill-switch-survey.md` §8).
+cannot trap the user. Names are released before the anchor is flushed.
 
 **Reboot.** `ai-lock.md` says do not re-arm a leftover block across reboot
 unless the user asked. Persisted intent **is** the user asking, and the
@@ -180,7 +231,7 @@ list (empty today).
 | Connected | kernel fake-IP via `/etc/resolver` (port on the kernel listener), IDC exit. System DNS for other names is unchanged | through the utun, IDC exit, not a different egress group | inside the utun: QUIC refused, SNI sniffed (`docs/design/ai-lock.md`). DoH to 1.1.1.1 is encrypted; the follow-up is AI only if SNI or a CIDR matches | kernel policy, direct or overseas. Works |
 | Reconnecting / Error, kernel still alive | resolver files go back to the guard port unless the control API still reports connected with a DNS port. AI names are empty NOERROR, not system DNS | PF still drops off-utun | kernel refuses; QUIC still dropped on the home route | kernel `Wait` then refuse; the utun still holds the default route so "works" means "held", not "direct" |
 | Reconnecting / Error, kernel dead | same as armed, tunnel not up | same | not held | utun is gone, so direct |
-| Update swap (stage 6) | AI layer stays | AI layer stays | not held | direct while the utun is down |
+| Update swap (§4) | AI layer stays | AI layer stays | not held | direct while the utun is down |
 | Safe Mode | resolver files still redirect AI names | anchor not loaded, so not dropped | not held | works |
 
 The awkward row is "kernel alive but reconnecting": ordinary traffic is
@@ -212,7 +263,7 @@ should be the kernel's own `WAIT_DEADLINE`, not a second policy.
   per-address kill, `HelperProtocolVersion.swift:29-33`), not `pfctl -F states`.
 - PF does not match a code signature. A `user` clause is not an app
   boundary (`docs/decisions/086-2026-10-10-h1f5-control-window.md`, cited from
-  `docs/research/apps/kill-switch-survey.md` §8).
+  `docs/research/kill-switch-survey.md` §8).
 
 **Per-app, not in v1.** Proton's packet filter does not know the source app;
 the callback is interface, direction and bytes
@@ -236,7 +287,7 @@ segue-core-helper  root LaunchDaemon, KeepAlive
 segue-kernel       root child; utun, default route, DNS, loopback control API
     ^
     |  /var/run/segue-release.sock   (only Restore network)
-segue-release      second root LaunchDaemon, lifted from ReleaseWorker.swift
+segue-release      second root LaunchDaemon; Restore network without the helper
 ```
 
 The app is not the protection authority. It can ask the helper to arm or
@@ -247,7 +298,7 @@ disarm. It cannot flush PF itself. Killing the app does not clear intent
 network, "open the config folder", export diagnostics. Do not port
 `apps/macos/Tono/Views/Sea*`. Status text comes from the helper's read-back,
 not from a local "I called connect" flag (Tono's
-`TunnelConfirmation` rule, `docs/research/apps/tono-and-segue-app-suite.md`
+`TunnelConfirmation` rule, `docs/research/tono-and-segue-app-suite.md`
 §6 item 4). Connected means the kernel's control snapshot says `connected`
 **and** the helper sees the utun.
 
@@ -296,7 +347,9 @@ only thing the app writes, and the helper accepts only that path
 | --- | --- | --- | --- |
 | `ai-lock.intent` | helper | yes; this is the re-arm bit | yes |
 | `pf.segue.conf` and the anchor rules | helper | the file yes, the loaded anchor no (decision 034) | yes |
-| `protected-dns.json` | helper | yes, until restore read-back | yes, after read-back |
+| `bin/<build>/` and the `bin/current` symlink | installer, `segue-update` | yes | no |
+| `update/plan.json`, `update/result.json` | helper, `segue-update` | yes; deleting them is always safe | no |
+| `<daemon>.last-failure` (stage, code, time) | each daemon | yes | no |
 | `/etc/resolver/<suffix>` | helper | yes, including Safe Mode | yes |
 | `pf.reference` (the `pfctl -E` token) | helper | bound to the boot, as Tono's | yes |
 | kernel fake-IP journal, control token | kernel, in the helper's runtime dir | journal yes, token no | token no; journal kept so addresses are not reused |
@@ -313,29 +366,49 @@ send to.
 
 ## 4. Updater
 
-**Not Sparkle, and not in the first beta.**
+**One symlink rename, not a transaction.** Sparkle and
+`SMAppService.daemon` cannot replace a root helper. Tono's transaction could,
+by handing the protection obligation to a private executor; that handover
+is where its watchdog race, its consumed sequence and its blocked reconnect
+lived. Under rule 2 there is nothing to hand over, so Segue does not need it.
 
-Sparkle remnants in Tono (`Tono/Info.plist`, `Package.resolved`,
-`Resources/Sparkle-LICENSE.txt`) are not the installer.
-`NATIVE_UPDATE_V1.md` replaced it because a user-level updater cannot
-replace a root helper, cannot keep a protection obligation across the swap,
-and cannot stop an old mapped binary from adopting the new one
-(`UpdatePackage.sameCode`, dynamic `SecCodeCheckValidity`). Segue has the
-same constraint the moment the helper exists.
+Every privileged binary (helper, kernel, release daemon, `segue-update`)
+lives in `/Library/Application Support/Segue/bin/<build>/`, and
+`bin/current` is a symlink. The LaunchDaemon plists name `bin/current/…`.
+Moving to a new build is one `rename(2)` of that symlink, so the installed
+set is always entirely old or entirely new.
 
-The first beta is a notarized DMG the owner distributes by hand. The helper
-install runs on first launch. Shipping the transaction before anyone has
-the app is how Tono's release gates slipped
-(`docs/research/apps/tono-and-segue-app-suite.md` §6 avoid item 11).
+1. The app reads the release feed, downloads `Segue-<build>.zip` to the
+   user's cache, and sends its path to the helper with `update_stage`.
+2. The helper copies the zip into root-owned `update/<build>/`. It checks
+   the code signature of every binary and of the app (team, identifiers, no
+   `get-task-allow`) and the feed's sha256. It refuses a build below the
+   installed one or below the feed's `minimumBuild`; the same build is
+   accepted (rule 7). It writes `update/plan.json` and loads a one-shot job,
+   `com.raydocs.segue.update`, that runs the **installed** `segue-update`,
+   so a broken new updater cannot strand the machine.
+3. `segue-update` writes `update/result.json` before and after each step:
+   boot out the helper and release daemon (the kernel exits with them; the
+   AI layer stays in PF and `/etc/resolver`), place `bin/<new>`, swap
+   `current`, swap `/Applications/Segue.app` the same way, bootstrap the
+   daemons. It then waits up to 60 s for the new helper's `status_read` to
+   report the new build and an AI layer that matches the intent file.
+4. If that read-back fails, it points `current` back, restores the app,
+   bootstraps the old daemons, and records the failed stage and code
+   (rule 5). After a power cut, the job's `RunAtLoad` reruns the same check
+   at boot and commits or rolls back by what `current` points at.
 
-Stage 6 lifts `UpdateTransaction.swift`, `UpdateExecutor.swift`,
-`UpdateStorage.swift` and the app side (`AppState+NativeUpdate.swift`,
-`NativeUpdateDownload.swift`) once the helper's paths have stopped moving.
-Same properties, still required then: a private copy of the old helper
-performs the replace, consumption is a single durable grant,
-`releaseSequence` only goes up, and a failed update keeps the AI layer
-instead of clearing it. The release daemon stays out of that transaction so
-Restore network still works mid-update (`ReleaseWorker.swift:1-16`).
+`plan.json` and `result.json` never gate anything, including helper IPC
+(rule 8); deleting them is always safe. The DMG installer uses the same
+primitive, so a manual reinstall always works with no recovery step first.
+While the daemons are swapped, AI names fail and other traffic is direct
+(the "Update swap" row in §2). `segue-release` stays outside the swap's
+critical path, so Restore network works if an update hangs.
+
+**Release feed.** `services/cloud` serves `{build, version, url, sha256,
+minimumBuild}` signed with the policy bundle's Ed25519 envelope. Updates
+install when the user clicks; automatic install waits until the updater has
+run for a month.
 
 ## 5. Tests on the Mac mini
 
@@ -360,14 +433,12 @@ a test that touches `/etc`, `pfctl` or launchd does not belong there.
 - `bash -n` / a small shell test that the install script refuses a helper
   whose code requirement does not match, without running it as root
   (Tono's `HelperInstallScriptTests`).
-- A fixture test that the suffix list the helper embeds equals
-  `crates/segue-kernel/data/ai-lock.txt` plus an empty CIDR set. Drift fails
-  the build. The kernel crate's posture tests stay where they are.
+- A fixture test that the helper's built-in list contains every suffix and
+  CIDR in `crates/segue-kernel/data/ai-lock.txt` plus Tono's 25 names.
+  Drift fails the build. The kernel crate's posture tests stay where they are.
 
 **Not on this runner.** A VM (Tart or UTM on the same mini, a different
-user, admin) runs the privileged self-test the way Tono documents
-`sudo … --update-self-test` (`NATIVE_UPDATE_V1.md` "Production-bound
-verification"). Nightly, not per PR. It is allowed to touch PF, resolver
+user, admin) runs the privileged matrix below. Nightly, not per PR. It is allowed to touch PF, resolver
 files and launchd because it is a throwaway volume.
 
 That VM runs the AI-lock matrix against packet fixtures, not against live
@@ -382,6 +453,9 @@ vendor networks:
 | Reboot with intent armed | before the GUI opens, resolver files and the anchor are back; no `block drop all` |
 | Reboot with intent clear | no resolver files, empty anchor |
 | Restore network, helper paused in `sleep` | the release daemon clears files and the anchor |
+| Update, killed at each `segue-update` step, and a power cut mid-swap | ends on one whole build; intent unchanged; AI layer matches intent; `result.json` names the stage |
+| Same build installed twice, and again after a failed update | both succeed (rule 7) |
+| Tono migration: clean, armed, stuck ledger, foreign loopback proxy (§8) | ends online; Tono's ledger byte-identical; no Tono label loaded |
 | Hard-coded DoH and QUIC to an unlisted IP | **expected leak**, asserted so nobody "fixes" the test by claiming the lock |
 
 Sleep, Safe Mode and a real notarized signature are manual on that VM, once,
@@ -389,50 +463,94 @@ before a beta is handed out. They are not CI.
 
 ## 6. Stages
 
-Each stage is one PR-sized branch, testable on the mini without the later
-ones. Sizes are one person, and they assume the copy in stage 0 is actually
-a copy. They are estimates.
+Each stage is one PR into `feat/segue-rebuild`. Stages 1 to 3 run in
+parallel lanes and do not touch each other's files. Stages 4 to 6 wait for
+them. Sizes are one person, estimated.
 
 | | What | Done when | Size |
 | --- | --- | --- | --- |
-| 0 | Copy the helper, the release daemon, `HelperManager`, the peer check and the pure tests into `apps/macos` in this repo. Rename bundle id, labels, sockets, paths, anchor. Delete sing-box, mihomo, tailscale, sea views, account client. `CoreManager.start` refuses, so nothing opens a tun yet. | `xcodebuild test` green on the mini. A renamed helper binary exists. No user-facing app beyond a window that says the helper is not installed. | 3–5 days |
-| 1 | `segue-kernel run` opens a utun, installs the default route, excludes the exit, binds direct dials to the physical NIC, reports the interface name on the control API. `CoreManager` execs it. No PF yet. | A dev Mac routes through the fixture exit while the process lives, and the route is gone when it dies. Unit test for route arguments; the utun itself is the VM. | 1–2 weeks |
-| 2 | AI layer: intent file, `renderAIHomeRules`-shaped anchor, helper DNS listener, `/etc/resolver` files, snapshot/restore lifted from `ProtectedDNSManager`, quit keeps intent, Restore clears it, watchdog exits a stuck kernel instead of releasing the layer. Startup re-arms the narrow layer only. | §2 table encoded as tests is green. VM matrix rows "armed", "kill kernel", "restore" pass. | 1 week |
-| 3 | Menu bar: connect, status from helper read-back, restore, config folder, diagnostics zip. Config is a kernel JSON and a signed bundle on disk. No accounts. | The owner can connect to an exit they already have, kill the app, and watch a non-AI site load while an armed name does not resolve. | 1 week |
-| 4 | Developer ID, notarize, staple, DMG. Helper install prompt. This is the beta. | A machine that has never seen the app installs from the DMG, prompts once, and passes the stage-3 check. | 3–5 days |
-| 5 | VM nightly: the rest of the matrix, including reboot and the release daemon against a paused helper. | Nightly is red on a real leak and green on the expected DoH/QUIC leak. | 3–5 days, overlaps 4 |
-| 6 | Lift the native update transaction. Not before a beta is in someone's hands. | A signed update replaces app + helper + kernel, keeps the AI layer across the swap, and rolls back without clearing intent. | 2+ weeks |
+| 0 | This document: rules, Tono verdicts, updater, migration, stages. | Merged. | 1 day |
+| 1 | Helper rules (lane L1, helper, release and AI-layer sources and tests). A test per rule 1, 2, 4, 5, 8. Durable last-failure files. Kernel-reconnect watchdog at the kernel's `WAIT_DEADLINE` (12 s) that stops the kernel and never touches intent. Delete the legacy per-service DNS restore. | Tests green; VM matrix still green. | 3 days |
+| 2 | Versioned install and DMG (lane L2, scripts, plists, `HelperPaths`, `Package.swift`). `bin/<build>` plus `bin/current`; launchd output to log files; Developer ID, notarization, DMG. | A Mac that has never seen Segue installs with one prompt; installing the same DMG twice is a no-op. Owner beta. | 4 days |
+| 3 | Policy and cloud (lane L3, `segue-client`, `services/cloud`, `AILockList.swift`). The built-in AI list as the union of segue-core's 42 suffixes and 3 CIDRs with Tono's 25 names; rule 9 in the compiler and in bundle admission; the release feed endpoint. | A bundle with a direct rule over an AI name or CIDR is refused at publish and on the Mac. | 4 days |
+| 4 | App: refusal-code-to-action map (rule 6), update button, migration screen. | The owner uses it daily. | 1 week |
+| 5 | Tono migration (§8) and `segue-update` (§4). | VM rows for updates and migration pass. | 2.5 weeks |
+| 6 | Move Tono customers: owner's Macs, then tianqin0414, then everyone. Tono's control plane serves until the last macOS user has moved. | No active Tono macOS installs. | ongoing |
 
-Out of this list, on purpose: control-plane sign-in, per-app filter, system
-extension, App Store, Sparkle, `SMAppService.daemon`, Windows, mobile FFI
-kernel mode.
+Out of this list, on purpose: per-app filter, system extension, App Store,
+Sparkle, `SMAppService.daemon`, Windows, mobile FFI kernel mode, billing.
 
-## 7. Open questions
+## 7. Decisions
 
-Defaults are what the stages above assume. A different answer changes the
-stage, not the recommendation in §1.
+Settled by the owner, 2026-12-08:
 
-1. **Where does the app live?** Default: `apps/macos` in this repo until the
-   beta is out. A `segue-apple` repo costs a second CI and an artifact hop
-   the beta does not need.
-2. **Re-arm across reboot?** Default: yes, the narrow layer only, from
-   `ai-lock.intent`. Never a full block. This is the reading of
-   `ai-lock.md` ("unless the user asked") that matches a persisted on-switch.
-3. **Beta without accounts?** Default: yes. A kernel JSON and a signed
-   policy bundle in the config folder. The control plane is not on the Mac
-   critical path.
-4. **Ship `160.79.104.0/23`?** Default: no, unless that prefix is in the
-   signed bundle. The kernel list does not have it.
-5. **Full tunnel while healthy?** Default: yes. Split-tunnel would make the
-   in-kernel lock blind to DoH and to QUIC toward real IPs.
-6. **Which Developer ID team and bundle id?** Default: bundle id
-   `com.raydocs.segue`, and the same team Tono's requirement uses
-   (`PeerAuthorization.swift:47`, OU `YY57758GS7`) if that cert is still
-   the owner's. The requirement string is new either way; a Debug build
-   with `get-task-allow` will be refused, as Tono's is.
-7. **Installer API?** Default: Tono's `osascript` script, with
-   `SMAppService.statusForLegacyPlist` only to explain "Allow in the
-   Background". Not `SMAppService.daemon`.
+1. **AI lock only.** Tono's block-everything modes (Stable, Three-tier) do
+   not come over.
+2. **Separate app.** Segue ships as its own DMG, not through Tono's updater.
+3. **Tono.app** is offered for the Trash during migration, on the user's
+   click. Tono's data folder and ledger stay.
+4. **Accounts.** Tono accounts (email, expiry, device limit; no sessions or
+   devices) are imported into `segue-cloud`.
+5. **Exits.** The catalog points at Tono's existing VLESS REALITY nodes
+   during the move if `segue-kernel` dials them unchanged; otherwise
+   `segue-relay` runs on those hosts first.
+6. **AI names.** Tono's 25 join segue-core's built-in list from day one, and the signed bundle carries them too. The bundle can only add (§2).
+7. **Updates** install on click; automatic after a month.
+8. **No final Tono release** announcing the move; users are told by email.
+   Whether Tono's macOS appcast is pulled back to 0.0.88 is the owner's
+   call and is not part of this plan.
+
+Still as before: re-arm the narrow layer across reboot from
+`ai-lock.intent`, never a full block; full tunnel while healthy; bundle id
+`com.raydocs.segue` and team `YY57758GS7`; install with the `osascript`
+script, reading `SMAppService.statusForLegacyPlist` only to explain "Allow
+in the Background".
+
+## 8. Moving Tono users
+
+A Mac may still have Tono's three LaunchDaemons
+(`com.raydocs.tono.core-helper`, `.release`, `.update-executor`), its
+`pf.conf` hook and anchors, `/etc/resolver/<suffix>` files containing
+`nameserver 192.0.2.1`, blackhole routes for Tono's Anthropic prefixes, a
+DNS snapshot, and a pending update ledger in
+`/Library/Application Support/Tono/Updates`. Both helpers write the same
+resolver files, so they cannot run at once. Segue settles this once, inside
+its install prompt, using Tono's own recovery commands. It never writes
+into Tono's directory.
+
+1. **Survey**, read-only: loaded Tono labels, whether the executor process
+   runs, the ledger's `execution` and `phase`, loaded `tono` anchors,
+   Tono-content resolver files, per-service DNS, system proxies.
+2. **Wait** if a Tono update is running (executor alive, or the ledger says
+   `replacing` or `rollingBack`). Segue's helper installs but refuses to arm
+   with `tono_active`, and the app says Tono is finishing an update.
+3. **Hand off to Tono.** No pending attempt: `tono-core-helper
+   --emergency-reset`, which releases PF, restores DNS, removes Tono's AI
+   layer and hook, and removes its daemons. A pending attempt (such as a
+   stuck `consumed / installationUncertain` ledger): `--emergency-disarm`,
+   which releases the network before the retire step a proxy check can
+   refuse, and keeps the ledger. Then `launchctl bootout` and
+   `launchctl disable` all three Tono labels; `disable` persists across
+   reboots.
+4. **Check by observation.** Arm only when no `tono` anchor is loaded, no
+   Tono-content resolver file remains and no Tono label is loaded. If Tono's
+   tool reports `refused` or `dnsRestoreFailed`, leave Tono exactly as it
+   was, do not arm, and show Tono's reason. The user is no worse off.
+5. **Clean up by content** only if Tono's binary is gone: anchors named
+   `com.raydocs.tono*`, Tono hook lines in `pf.conf`, resolver files whose
+   whole body is `nameserver 192.0.2.1`, and the two blackhole routes.
+   Ownership never comes from a config file that may have vanished.
+6. **Leave other apps' settings to the user.** A loopback system proxy or
+   loopback per-service DNS with nothing listening is broken for every app;
+   Segue shows the port and offers a button the user presses to turn it
+   off. One with a listener, such as Clash Verge on 7897, belongs to a
+   working app and is left alone.
+7. **Offer to move `Tono.app` to the Trash.** `/Library/Application
+   Support/Tono`, ledger included, stays; Segue only reports it in
+   diagnostics.
+
+The user is online at every step: Tono releases before Segue arms, and if
+Tono cannot release, Segue does not arm.
 
 ## Appendix. `segue-kernel` exit codes
 
