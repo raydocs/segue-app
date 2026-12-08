@@ -258,12 +258,15 @@ public final class ConnectionModel: ObservableObject {
     /// Whether Restore network can succeed from here (rule 6). A helper that
     /// refused this app or speaks another protocol refuses the disarm, and
     /// the release daemon is not asked then (`releaseShouldTakeOver`): it
-    /// checks peers the same way. A missing helper still falls back to it.
+    /// checks peers the same way. A missing helper still falls back to it,
+    /// but only while the release daemon's socket is there.
     public var canRestoreNetwork: Bool {
         switch helperAvailability {
         case .unauthorized, .versionMismatch:
             return false
-        case .unknown, .ready, .notInstalled:
+        case .notInstalled:
+            return release?.isInstalled == true
+        case .unknown, .ready:
             return true
         }
     }
@@ -715,6 +718,11 @@ public final class ConnectionModel: ObservableObject {
         helperKernelLastStderr = latestHelper?.kernel?.lastStderr
         helperLastError = latestHelper?.lastError
         aiListError = latestHelper?.aiListError
+        // A read-back that makes Restore impossible closes an open
+        // confirmation; confirming would only send a refused request.
+        if restoreNeedsConfirmation && !canRestoreNetwork {
+            restoreNeedsConfirmation = false
+        }
 
         let utunUp = !(latestHelper?.tunInterface ?? "").isEmpty
         let armed = latestHelper?.armed == true

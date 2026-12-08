@@ -412,12 +412,31 @@ installer: `BundledHelperInstaller` runs the app's own
 `Contents/Resources/install-helper.sh --apply --uid <uid>` with `osascript`
 `do shell script … with administrator privileges`, which shows the system
 password prompt, and reads the script's exit status (0, 3, or a failure line).
+The script runs as root and its publisher check starts only after
+elevation, so it cannot vouch for itself: the app offers the button only
+when the script, after resolving symlinks, and every directory above it
+are owned by root and writable by neither group nor others
+(`BundledHelperInstaller.onlyRootCanModify`, checked at launch and again
+at the click), and the root shell starts with a fixed `PATH` and nothing
+else from the user's environment. A copy a tester dragged to
+`/Applications` is owned by that user (and `/Applications` is
+admin-group writable), so it offers no button; the popover tells the
+tester to run `sudo …/install-helper.sh --apply` in Terminal instead,
+which is the same installer and keeps the team pin, the verified copy,
+the lock and the downgrade floor. An OS-verified entry point
+(`SMAppService` or a signed root-owned launcher) would bring the in-app
+button back for every copy; it is not built yet.
 The popover offers Install when the helper socket is missing and Repair
 when the helper refuses the app or speaks another protocol version, and
-the diagnostics card offers Repair at any time (a complete same build is a
-no-op). Rule 6 hides the button after exit 3, and after a completed install
-that the helper still refuses, because running it again changes nothing.
-An app without the bundled script (`swift run`) offers no button.
+the diagnostics card offers Repair under the same rule
+(`HelperInstallModel.canInstall(helper:)`, a complete same build is a
+no-op). Rule 6 hides the button after exit 3 until a read-back finds no
+helper at all, and after a completed install that the helper still
+refuses or speaks another version to, because running it again changes
+nothing. An app without the bundled script (`swift run`) offers no
+button. Restore network with the helper missing is offered only while
+the release daemon's socket exists, and a read-back that makes Restore
+impossible closes an open confirmation.
 Manual testers run `install-helper.sh` as root only from a
 copy no other user can write (the one inside `/Applications/Segue.app`, or
 their own checkout): its checks run after elevation and cannot vouch for

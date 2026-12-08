@@ -273,7 +273,9 @@ sudo SEGUE_VM_MATRIX=throwaway bash apps/macos/scripts/vm-app-e2e.sh \
 It copies the app out of the DMG into `/Applications`, installs with the
 app's own `install-helper.sh`, writes `<work-dir>/app-e2e.json` (default
 `/var/tmp/segue-app-e2e`), prints the same `ROW`, `SUMMARY` and
-`BEGIN-MATRIX-JSON` lines as the matrix, and uninstalls on exit. A run
+`BEGIN-MATRIX-JSON` lines as the matrix, and uninstalls on exit. It exits 0
+only when the JSON reads back, every row below is in it, and none is
+`FAIL` (`report.py verdict`): a row that ends before recording fails the run. A run
 takes about five minutes.
 
 A VM has no Developer ID identity, so an ad-hoc app can never pass
@@ -291,7 +293,7 @@ a manual check (docs/design/macos.md §5).
 | --- | --- |
 | `production-requirement-refuses-app` | Daemons run with no `--requirement`. The popover says 保护服务拒绝连接, the power switch is disabled, no Restore is offered (both daemons would refuse it), and nothing is armed |
 | `app-admitted` | Reinstalled with the relaxed requirement. The popover reaches 保护已关闭; the same python probe, run as the console user, is refused with `peer denied: code_signing` |
-| `connect` | Pressing 开启保护 arms intent, points the fixture resolver file at the kernel DNS port, loads the fixture CIDR into the anchor, starts `segue-kernel`, and `getaddrinfo` of the fixture name is a fake-IP. The popover says 已保护连接 |
+| `connect` | Pressing 开启保护 arms intent, points the fixture resolver file at the kernel DNS port, loads the fixture CIDR into the anchor, starts `segue-kernel`, and `getaddrinfo` of the fixture name is a fake-IP with no real address beside it. The popover says 已保护连接 |
 | `disconnect` | Pressing 断开保护 clears intent, removes every marked resolver file, empties the anchor and stops the kernel. The popover says 保护已关闭 |
 | `quit-keeps-lock` | 退出图标 then 确认退出 quits the app; intent, resolver files and anchor stay. A relaunched app reads back 已保护连接 |
 | `restore-helper-paused` | With the helper in `SIGSTOP`, 保护自检与故障工具 → 网络急救 → 确认恢复网络 shows the release daemon's notice, and intent, resolver files, anchor and kernel are cleared. 6 s after `SIGCONT` all of it is still clear, `pf.reference` is gone, and the popover says 保护已关闭 |

@@ -365,6 +365,11 @@ resolve_has_real() {
   printf '%s\n' "$1" | grep -qx 'real=yes'
 }
 
+# A fake-IP and no real address: a mixed answer leaks the AI name.
+resolve_fake_only() {
+  resolve_has_fake "$1" && ! resolve_has_real "$1"
+}
+
 resolve_empty() {
   printf '%s\n' "$1" | grep -qx 'resolved=no' || return 1
   resolve_has_real "$1" && return 1

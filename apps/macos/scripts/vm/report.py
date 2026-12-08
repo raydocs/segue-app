@@ -93,6 +93,26 @@ def main(argv):
             return 2
         print(count_fails(load(argv[2])))
         return 0
+    if command == "verdict":
+        # verdict <path> <row>...: 0 only when the JSON reads back, every
+        # named row is in it, and no row is FAIL. A row that exits before
+        # recording, or a JSON that was never written, is not a pass.
+        if len(argv) < 4:
+            return 2
+        try:
+            document = load(argv[2])
+        except (OSError, ValueError):
+            print("verdict: cannot read %s" % argv[2])
+            return 1
+        rows = [row for row in document.get("rows") or [] if isinstance(row, dict)]
+        recorded = {row.get("name") for row in rows}
+        missing = [name for name in argv[3:] if name not in recorded]
+        fails = count_fails(document)
+        if missing:
+            print("verdict: rows never recorded: %s" % " ".join(missing))
+        if fails:
+            print("verdict: %d FAIL rows" % fails)
+        return 1 if missing or fails else 0
     if command == "dump":
         if len(argv) != 3:
             return 2

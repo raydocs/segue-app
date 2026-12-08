@@ -346,7 +346,7 @@ row_connect() {
   connect_from_ui || ok=0
   flush_resolver_cache
   resolved=$(system_resolve "www.${FIXTURE_SUFFIX}")
-  resolve_has_fake "$resolved" || ok=0
+  resolve_fake_only "$resolved" || ok=0
   ui_has "$T_OFF_SWITCH" || ok=0
   local evidence="getaddrinfo www.${FIXTURE_SUFFIX}:
 ${resolved}
@@ -455,14 +455,18 @@ app_cleanup() {
   cleanup
 }
 
+# Every row the run must record. A row missing from the JSON fails the run.
+E2E_ROWS=(production-requirement-refuses-app app-admitted connect disconnect quit-keeps-lock restore-helper-paused)
+
 on_exit() {
   local status=$?
   app_cleanup
-  local fails
+  local fails verdict=0
   fails=$(/usr/bin/python3 "$REPORT" fails "$JSON" 2>/dev/null | /usr/bin/tr -cd '0-9')
-  printf '\nSUMMARY fails=%s json=%s\n' "${fails:-0}" "$JSON"
+  printf '\nSUMMARY fails=%s json=%s\n' "${fails:-unreadable}" "$JSON"
   /usr/bin/python3 "$REPORT" dump "$JSON" || true
-  if [[ "${fails:-0}" != "0" ]]; then
+  /usr/bin/python3 "$REPORT" verdict "$JSON" "${E2E_ROWS[@]}" || verdict=1
+  if [[ "$verdict" != 0 || "$EXIT_CODE" != 0 ]]; then
     exit 1
   fi
   exit "$status"
