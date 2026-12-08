@@ -15,7 +15,7 @@ number is the clock. Only the VM's needs differ, and they are daemon flags
 passed to the installer: the fixture ai-lock list, the probe's code
 requirement, the kernel log under the work dir, and root as the allowed uid.
 The fixture tools (`segue`, `segue-relay`, `segue-release-ctl`) are not part of
-the product and live under `<work-dir>/bin`. Cleanup runs
+the product and live under `<work-dir>/bin`. The flags are test-only: `package-macos.sh` turns them off in the installer it bundles for a release build (`--release` or a Developer ID `--sign-identity`), and the matrix uses the source checkout's installer. Cleanup runs
 `install-helper.sh --uninstall`. The release daemon now runs for the whole
 matrix, not only for the restore row.
 

@@ -18,6 +18,7 @@ VERSION="0.1.0"
 BUILD="1"
 SKIP_SWIFT_BUILD=0
 ALLOW_MISSING_KERNEL=0
+RELEASE=0
 
 usage() {
   cat <<'EOF'
@@ -38,6 +39,10 @@ usage: package-macos.sh [options]
   --notarize <profile>     Notarize and staple the app (and the DMG with --dmg) with
                            `xcrun notarytool` and this keychain profile. Needs a
                            Developer ID --sign-identity.
+  --release                Bundle install-helper.sh with its test-only flags disabled
+                           (--helper-arg, --release-arg, --allow-root-uid,
+                           --dev-requirement, --sandbox-root). Implied by a
+                           Developer ID --sign-identity; ad-hoc builds keep them.
   --skip-swift-build       Reuse existing apps/macos/.build/release binaries
   --allow-missing-kernel   Allow packaging without segue-kernel (for Swift-only smoke checks)
 EOF
@@ -57,6 +62,7 @@ while [[ $# -gt 0 ]]; do
     --zip) ZIP_PATH="${2:?}"; shift 2 ;;
     --dmg) DMG_PATH="${2:?}"; shift 2 ;;
     --notarize) NOTARY_PROFILE="${2:?}"; shift 2 ;;
+    --release) RELEASE=1; shift ;;
     --skip-swift-build) SKIP_SWIFT_BUILD=1; shift ;;
     --allow-missing-kernel) ALLOW_MISSING_KERNEL=1; shift ;;
     -h|--help) usage; exit 0 ;;
@@ -193,6 +199,22 @@ fi
 install -m 644 "$MACOS_DIR/Resources/com.segue.core-helper.plist" "$APP_PATH/Contents/Resources/com.segue.core-helper.plist"
 install -m 644 "$MACOS_DIR/Resources/com.segue.release.plist" "$APP_PATH/Contents/Resources/com.segue.release.plist"
 install -m 755 "$MACOS_DIR/scripts/install-helper.sh" "$APP_PATH/Contents/Resources/install-helper.sh"
+if [[ "$SIGN_ID" != "-" ]]; then
+  RELEASE=1
+fi
+if [[ "$RELEASE" -eq 1 ]]; then
+  # The bundled installer runs as root. Its test-only flags (extra daemon
+  # arguments, a root allowed-uid, a weaker code requirement) must not exist in
+  # a build that is signed and handed out. The code signature seals the edit.
+  INSTALLER_COPY="$APP_PATH/Contents/Resources/install-helper.sh"
+  sed 's/^DEV_FLAGS=1$/DEV_FLAGS=0/' "$INSTALLER_COPY" > "$INSTALLER_COPY.tmp"
+  mv "$INSTALLER_COPY.tmp" "$INSTALLER_COPY"
+  chmod 755 "$INSTALLER_COPY"
+  if ! grep -qx 'DEV_FLAGS=0' "$INSTALLER_COPY" || grep -qx 'DEV_FLAGS=1' "$INSTALLER_COPY"; then
+    echo "error: could not disable the test-only flags in $INSTALLER_COPY" >&2
+    exit 1
+  fi
+fi
 
 if [[ -n "$AI_LOCK" ]]; then
   install -m 644 "$AI_LOCK" "$APP_PATH/Contents/Resources/ai-lock.txt"

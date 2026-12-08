@@ -317,6 +317,20 @@ each staged binary with `codesign --verify --strict` before the swap,
 treats the same complete build as a no-op, and refuses a lower build
 (exit 3).
 
+The installer has five test-only flags, used by the VM matrix and by
+non-root dry runs: `--helper-arg` and `--release-arg` (each appends one argv
+entry to that daemon's `ProgramArguments`), `--allow-root-uid` (accepts uid 0
+as the allowed user, because the matrix probes run as root),
+`--dev-requirement` (appends `--requirement` to both daemons) and
+`--sandbox-root <dir>` (prefixes every system path, stubs `launchctl`, and
+refuses to run as root). `package-macos.sh` disables all five in a release
+build. A Developer ID `--sign-identity` implies `--release`, and `--release`
+can be passed on its own. The copy of `install-helper.sh` inside `Segue.app`
+is then written with `DEV_FLAGS=0`, which exits 2 on any of them, and the code
+signature seals that edit. Ad-hoc builds keep the flags. The matrix runs
+`install-helper.sh` from the source checkout, not from a bundle, so it is
+unaffected.
+
 **Kernel embedding.** Not the FFI. `segue-kernel run` must grow a tun mode:
 open a utun, install the default route with the exit address on the physical
 interface, run `TunStack` (already in `crates/segue-kernel/src/tun.rs`),

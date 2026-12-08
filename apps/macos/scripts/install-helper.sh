@@ -14,9 +14,16 @@
 # Switching builds is one rename(2) of `bin/current`, so the installed set is
 # always entirely old or entirely new. <build> is CFBundleVersion, an integer.
 #
+# Test-only flags (--dev-requirement, --helper-arg, --release-arg,
+# --allow-root-uid, --sandbox-root) weaken what a production install checks.
+# package-macos.sh rewrites the DEV_FLAGS line below to 0 in the copy it puts
+# in a Developer ID (release) bundle; that copy refuses them with exit 2.
+#
 # Exit codes: 0 installed or already installed, 1 failed, 2 usage,
 #             3 refused because a higher build is installed.
 set -euo pipefail
+
+DEV_FLAGS=1
 
 usage() {
   cat <<'EOF'
@@ -24,7 +31,7 @@ usage:
   install-helper.sh --dry-run [--app <Segue.app>] [--build <n>]
   install-helper.sh --uninstall --dry-run   # preview the cleanup, no root needed
   sudo install-helper.sh --apply [--app <Segue.app>] [--uid <uid>] [--build <n>] [--dev-requirement <req>]
-    VM matrix only: [--allow-root-uid] [--helper-arg <arg>]... [--release-arg <arg>]...
+    Not in release builds: [--allow-root-uid] [--helper-arg <arg>]... [--release-arg <arg>]...
   sudo install-helper.sh --uninstall
 EOF
 }
@@ -37,6 +44,7 @@ BUILD_ARG=""
 # VM matrix only: extra daemon flags (each --helper-arg is one argv entry
 # appended to ProgramArguments) and a root allowed-uid, because the matrix
 # probes run as root. A production install never passes these.
+DEV_USED=""
 HELPER_ARGS=()
 RELEASE_ARGS=()
 ALLOW_ROOT_UID=0
@@ -56,11 +64,11 @@ while [[ $# -gt 0 ]]; do
     --app) APP_PATH="${2:?}"; shift 2 ;;
     --uid) TARGET_UID="${2:?}"; shift 2 ;;
     --build) BUILD_ARG="${2:?}"; shift 2 ;;
-    --dev-requirement) DEV_REQUIREMENT="${2:?}"; shift 2 ;;
-    --helper-arg) HELPER_ARGS+=("${2:?}"); shift 2 ;;
-    --release-arg) RELEASE_ARGS+=("${2:?}"); shift 2 ;;
-    --allow-root-uid) ALLOW_ROOT_UID=1; shift ;;
-    --sandbox-root) SANDBOX="${2:?}"; shift 2 ;;
+    --dev-requirement) DEV_USED="$1"; DEV_REQUIREMENT="${2:?}"; shift 2 ;;
+    --helper-arg) DEV_USED="$1"; HELPER_ARGS+=("${2:?}"); shift 2 ;;
+    --release-arg) DEV_USED="$1"; RELEASE_ARGS+=("${2:?}"); shift 2 ;;
+    --allow-root-uid) DEV_USED="$1"; ALLOW_ROOT_UID=1; shift ;;
+    --sandbox-root) DEV_USED="$1"; SANDBOX="${2:?}"; shift 2 ;;
     -h|--help) usage; exit 0 ;;
     *)
       echo "unknown argument: $1" >&2
@@ -69,6 +77,11 @@ while [[ $# -gt 0 ]]; do
       ;;
   esac
 done
+
+if [[ -n "$DEV_USED" && "$DEV_FLAGS" != "1" ]]; then
+  echo "error: $DEV_USED is not available in release builds" >&2
+  exit 2
+fi
 
 if [[ -z "$MODE" ]]; then
   echo "usage: install-helper.sh --dry-run" >&2
