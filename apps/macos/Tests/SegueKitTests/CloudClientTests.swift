@@ -686,6 +686,38 @@ final class CloudClientTests: XCTestCase {
         let stale = await model.retryPendingServerLogout()
         XCTAssertEqual(stale, .idle)
         XCTAssertEqual(try credStore.loadRefreshToken(accountKey: config.accountKey), "ref-lo-new")
+
+        // A late 401 for the old token must not end the newer session either.
+        let installation = "inst-stale"
+        try credStore.savePendingServerLogout(
+            PendingServerLogout(refreshToken: "ref-lo-new", installationId: installation),
+            accountKey: config.accountKey
+        )
+        StubURLProtocol.setHandler { _ in
+            try? credStore.saveRefreshToken("ref-lo-401", accountKey: config.accountKey)
+            return (401, Data(#"{"error":{"code":"SESSION_REVOKED","message":"gone"}}"#.utf8))
+        }
+        let late401 = await model.retryPendingServerLogout()
+        XCTAssertEqual(late401, .idle)
+        XCTAssertEqual(try credStore.loadRefreshToken(accountKey: config.accountKey), "ref-lo-401")
+        XCTAssertNil(try credStore.loadPendingServerLogout(accountKey: config.accountKey))
+
+        // Nor a transport error: the old token stays queued, the new session stays.
+        try credStore.savePendingServerLogout(
+            PendingServerLogout(refreshToken: "ref-lo-401", installationId: installation),
+            accountKey: config.accountKey
+        )
+        StubURLProtocol.setHandler { _ in
+            try? credStore.saveRefreshToken("ref-lo-net", accountKey: config.accountKey)
+            throw URLError(.notConnectedToInternet)
+        }
+        let lateOffline = await model.retryPendingServerLogout()
+        XCTAssertEqual(lateOffline, .idle)
+        XCTAssertEqual(try credStore.loadRefreshToken(accountKey: config.accountKey), "ref-lo-net")
+        XCTAssertEqual(
+            try credStore.loadPendingServerLogout(accountKey: config.accountKey)?.refreshToken,
+            "ref-lo-401"
+        )
     }
 }
 

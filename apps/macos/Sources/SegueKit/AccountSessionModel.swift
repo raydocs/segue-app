@@ -368,18 +368,31 @@ public final class AccountSessionModel: ObservableObject {
             // A queued logout belongs to an older session. If the user signed
             // in again while it was on the network, it must not sign out (and
             // disarm) the new one.
-            if onlyIfStillCurrent, let configuration,
-               let current = try? credentialStore.loadRefreshToken(accountKey: configuration.accountKey),
-               current != refreshToken {
+            if onlyIfStillCurrent, isNewerSession(than: refreshToken) {
                 return .idle
             }
             clearLocalSession()
             return .revoked
         } catch let err as CloudAPIError {
-            return finishLogout(err, refreshToken: refreshToken, installationId: installationId)
+            return finishLogout(
+                err, refreshToken: refreshToken, installationId: installationId,
+                onlyIfStillCurrent: onlyIfStillCurrent
+            )
         } catch {
-            return queueUnreachableLogout(refreshToken: refreshToken, installationId: installationId)
+            return queueUnreachableLogout(
+                refreshToken: refreshToken, installationId: installationId,
+                onlyIfStillCurrent: onlyIfStillCurrent
+            )
         }
+    }
+
+    /// A queued logout belongs to an older session when the stored refresh
+    /// token is now a different one: the user signed in again meanwhile.
+    private func isNewerSession(than refreshToken: String) -> Bool {
+        guard let configuration,
+              let current = try? credentialStore.loadRefreshToken(accountKey: configuration.accountKey)
+        else { return false }
+        return current != refreshToken
     }
 
     private func performAccessTokenLogout(
@@ -416,17 +429,25 @@ public final class AccountSessionModel: ObservableObject {
     private func finishLogout(
         _ error: CloudAPIError,
         refreshToken: String,
-        installationId: String
+        installationId: String,
+        onlyIfStillCurrent: Bool = false
     ) -> ServerLogoutOutcome {
         switch error {
         case .sessionEnded:
             if let configuration {
                 try? credentialStore.deletePendingServerLogout(accountKey: configuration.accountKey)
             }
+            // The old session is gone server-side; a newer one is not.
+            if onlyIfStillCurrent, isNewerSession(than: refreshToken) {
+                return .idle
+            }
             clearLocalSession()
             return .revoked
         case .transport:
-            return queueUnreachableLogout(refreshToken: refreshToken, installationId: installationId)
+            return queueUnreachableLogout(
+                refreshToken: refreshToken, installationId: installationId,
+                onlyIfStillCurrent: onlyIfStillCurrent
+            )
         case .planExpired:
             errorMessage = error.userMessage
             return .rejected
@@ -438,13 +459,18 @@ public final class AccountSessionModel: ObservableObject {
 
     private func queueUnreachableLogout(
         refreshToken: String,
-        installationId: String
+        installationId: String,
+        onlyIfStillCurrent: Bool = false
     ) -> ServerLogoutOutcome {
         if let configuration {
             try? credentialStore.savePendingServerLogout(
                 PendingServerLogout(refreshToken: refreshToken, installationId: installationId),
                 accountKey: configuration.accountKey
             )
+        }
+        // The old token stays queued for a retry; the newer session stays.
+        if onlyIfStillCurrent, isNewerSession(than: refreshToken) {
+            return .idle
         }
         clearLocalSession()
         statusMessage = "Couldn't reach the cloud. Sign-out will finish when it is reachable. Protection stays on."
