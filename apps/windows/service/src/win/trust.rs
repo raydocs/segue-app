@@ -1,0 +1,87 @@
+//! Authenticode. A file's publisher is the subject of the leaf certificate
+//! of its first signer, after `WinVerifyTrust` accepts the signature. The
+//! pipe compares a caller's publisher with the service's own, and the
+//! supervisor compares `segue-kernel.exe`'s before every spawn.
+//!
+//! Revocation is not checked online: the service runs before the network is
+//! up and must not stall on a CRL fetch.
+
+use std::path::Path;
+use std::ptr::null_mut;
+
+use windows_sys::Win32::Security::Cryptography::{
+    CertNameToStrW, CERT_X500_NAME_STR, X509_ASN_ENCODING,
+};
+use windows_sys::Win32::Security::WinTrust::*;
+
+use super::{from_wide, wide};
+
+/// `None` when the file is unsigned or its signature does not verify.
+pub fn publisher(path: &Path) -> Option<String> {
+    let file_path = wide(path);
+    let mut file = WINTRUST_FILE_INFO {
+        cbStruct: size_of::<WINTRUST_FILE_INFO>() as u32,
+        pcwszFilePath: file_path.as_ptr(),
+        ..Default::default()
+    };
+    let mut data = WINTRUST_DATA {
+        cbStruct: size_of::<WINTRUST_DATA>() as u32,
+        dwUIChoice: WTD_UI_NONE,
+        fdwRevocationChecks: WTD_REVOKE_NONE,
+        dwUnionChoice: WTD_CHOICE_FILE,
+        Anonymous: WINTRUST_DATA_0 { pFile: &mut file },
+        dwStateAction: WTD_STATEACTION_VERIFY,
+        dwProvFlags: WTD_CACHE_ONLY_URL_RETRIEVAL | WTD_REVOCATION_CHECK_NONE,
+        ..Default::default()
+    };
+    let mut action = WINTRUST_ACTION_GENERIC_VERIFY_V2;
+    let verified = unsafe {
+        WinVerifyTrust(
+            null_mut(),
+            &mut action,
+            (&mut data as *mut WINTRUST_DATA).cast(),
+        )
+    } == 0;
+    let subject = if verified {
+        unsafe { leaf_subject(&data) }
+    } else {
+        None
+    };
+    data.dwStateAction = WTD_STATEACTION_CLOSE;
+    unsafe {
+        WinVerifyTrust(
+            null_mut(),
+            &mut action,
+            (&mut data as *mut WINTRUST_DATA).cast(),
+        )
+    };
+    subject
+}
+
+unsafe fn leaf_subject(data: &WINTRUST_DATA) -> Option<String> {
+    let provider = WTHelperProvDataFromStateData(data.hWVTStateData);
+    if provider.is_null() {
+        return None;
+    }
+    let signer = WTHelperGetProvSignerFromChain(provider, 0, 0, 0);
+    if signer.is_null() {
+        return None;
+    }
+    let cert = WTHelperGetProvCertFromChain(signer, 0);
+    if cert.is_null() || (*cert).pCert.is_null() {
+        return None;
+    }
+    let info = (*(*cert).pCert).pCertInfo;
+    if info.is_null() {
+        return None;
+    }
+    let mut buf = [0u16; 1024];
+    let len = CertNameToStrW(
+        X509_ASN_ENCODING,
+        &(*info).Subject,
+        CERT_X500_NAME_STR,
+        buf.as_mut_ptr(),
+        buf.len() as u32,
+    );
+    (len > 1).then(|| from_wide(&buf))
+}

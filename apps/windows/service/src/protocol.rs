@@ -1,0 +1,282 @@
+//! The pipe envelopes. Same JSON as the macOS helper socket and release
+//! socket (`apps/macos/Sources/SegueHelperProtocol`): one object per line,
+//! `version` 1, a `kind`, and exactly the one body that kind needs. Tests
+//! decode the macOS fixtures in place.
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+
+use segue_helper::{AiLayer, ArmIntent, DisarmReason, DnsMode, RefusalCode};
+
+pub const PROTOCOL_VERSION: i64 = 1;
+/// A request line longer than this is refused unread. `install_bundle`
+/// carries up to 2 MiB of kernel config and 8 MiB of policy.
+pub const MAX_LINE_BYTES: usize = 12 * 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct Egress {
+    pub ip: String,
+    pub port: u16,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct ArmEvidence {
+    pub policy_version: Option<u64>,
+    pub posture: String,
+}
+
+/// `arm` body. The service fences on `generation` and `intent`; the other
+/// fields are the macOS contract and are accepted so one app build talks to
+/// both platforms.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct ArmBody {
+    #[serde(rename = "schemaVersion")]
+    pub schema_version: i64,
+    pub generation: u64,
+    pub intent: ArmIntent,
+    pub anchor_revision: u64,
+    pub manifest_digest: String,
+    pub egress: Vec<Egress>,
+    /// utun names on macOS; unused on Windows.
+    #[serde(default)]
+    pub exit_ifaces: Vec<String>,
+    pub strict: bool,
+    pub evidence: ArmEvidence,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct DisarmBody {
+    #[serde(rename = "schemaVersion")]
+    pub schema_version: i64,
+    pub generation: u64,
+    pub intent: DisarmReason,
+}
+
+#[derive(Clone, PartialEq, Eq, Deserialize)]
+pub struct InstallBundle {
+    #[serde(rename = "schemaVersion")]
+    pub schema_version: i64,
+    pub kernel_config_json: String,
+    pub policy_bundle_json: String,
+    pub device_ticket: String,
+    pub ai_lock_extra_text: String,
+}
+
+impl std::fmt::Debug for InstallBundle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "InstallBundle(kernel_config: {} bytes, policy: {} bytes, ticket: <redacted>, extra: {} bytes)",
+            self.kernel_config_json.len(),
+            self.policy_bundle_json.len(),
+            self.ai_lock_extra_text.len()
+        )
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct SelectExit {
+    #[serde(rename = "schemaVersion")]
+    pub schema_version: i64,
+    pub exit: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Request {
+    Arm(ArmBody),
+    Disarm(DisarmBody),
+    StatusRead,
+    /// Dev only: stop the kernel without releasing the layer.
+    KernelPause,
+    InstallBundle(InstallBundle),
+    SelectExit(SelectExit),
+}
+
+const BODY_KEYS: [&str; 6] = [
+    "arm",
+    "disarm",
+    "install_bundle",
+    "select_exit",
+    "status",
+    "error",
+];
+
+/// The top level: an object with an integer `version` equal to 1 and a
+/// string `kind`. Returns the object and the kind.
+fn envelope(line: &[u8]) -> Result<(Map<String, Value>, String), RefusalCode> {
+    let Ok(Value::Object(object)) = serde_json::from_slice::<Value>(line) else {
+        return Err(RefusalCode::Malformed);
+    };
+    match object.get("version").and_then(Value::as_i64) {
+        Some(PROTOCOL_VERSION) => {}
+        Some(_) => return Err(RefusalCode::UnsupportedVersion),
+        None => return Err(RefusalCode::Malformed),
+    }
+    let Some(kind) = object.get("kind").and_then(Value::as_str) else {
+        return Err(RefusalCode::Malformed);
+    };
+    let kind = kind.to_owned();
+    Ok((object, kind))
+}
+
+/// Exactly `wanted` (or no body when `None`) among the body keys.
+fn only_body(object: &Map<String, Value>, wanted: Option<&str>) -> Result<(), RefusalCode> {
+    for key in BODY_KEYS {
+        let present = object.get(key).is_some_and(|v| !v.is_null());
+        if present != (Some(key) == wanted) {
+            return Err(RefusalCode::Malformed);
+        }
+    }
+    Ok(())
+}
+
+fn body<T: for<'de> Deserialize<'de>>(
+    object: &Map<String, Value>,
+    key: &str,
+    schema: impl Fn(&T) -> i64,
+) -> Result<T, RefusalCode> {
+    only_body(object, Some(key))?;
+    let value = object.get(key).cloned().unwrap_or(Value::Null);
+    let parsed: T = serde_json::from_value(value).map_err(|_| RefusalCode::Malformed)?;
+    if schema(&parsed) != PROTOCOL_VERSION {
+        return Err(RefusalCode::UnsupportedVersion);
+    }
+    Ok(parsed)
+}
+
+/// One request line from the app.
+pub fn decode_request(line: &[u8]) -> Result<Request, RefusalCode> {
+    let (object, kind) = envelope(line)?;
+    match kind.as_str() {
+        "arm" => body(&object, "arm", |b: &ArmBody| b.schema_version).map(Request::Arm),
+        "disarm" => body(&object, "disarm", |b: &DisarmBody| b.schema_version).map(Request::Disarm),
+        "install_bundle" => body(&object, "install_bundle", |b: &InstallBundle| {
+            b.schema_version
+        })
+        .map(Request::InstallBundle),
+        "select_exit" => {
+            body(&object, "select_exit", |b: &SelectExit| b.schema_version).map(Request::SelectExit)
+        }
+        "status_read" => only_body(&object, None).map(|()| Request::StatusRead),
+        "kernel_pause" => only_body(&object, None).map(|()| Request::KernelPause),
+        _ => Err(RefusalCode::Malformed),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct StatusEvidence {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tcp_proof_ms: Option<u64>,
+    /// The name layer read back as held.
+    pub dns_readback: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ProcessReport {
+    pub state: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct KernelReport {
+    pub state: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_exit: Option<String>,
+}
+
+/// The status read-back. The keys the macOS `HelperStatus` requires are
+/// here with the same meaning; the Windows-only ones are added at the end.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct StatusBody {
+    pub armed: bool,
+    pub generation: u64,
+    pub held: bool,
+    pub rules_digest: String,
+    pub evidence: StatusEvidence,
+    /// Always present, `null` when nothing is wrong.
+    pub last_error: Option<String>,
+    pub ai_layer: AiLayer,
+    pub helper: ProcessReport,
+    pub kernel: KernelReport,
+    pub guard_listening: bool,
+    pub dns_mode: DnsMode,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ai_list_error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kernel_status_json: Option<String>,
+    // Windows.
+    /// The filters enumerated under Segue's provider equal the expected set.
+    pub filters_exact: bool,
+    /// Every armed name is held by a correct Segue NRPT rule.
+    pub names_held: bool,
+    /// The LUID the tunnel permit names, while it exists.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tun_luid: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ErrorBody {
+    pub code: RefusalCode,
+    pub message: String,
+}
+
+#[derive(Serialize)]
+struct Reply<'a, T: Serialize> {
+    version: i64,
+    kind: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    status: Option<&'a StatusBody>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    report: Option<&'a T>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<ErrorBody>,
+}
+
+fn line<T: Serialize>(reply: &Reply<'_, T>) -> Vec<u8> {
+    let mut bytes = serde_json::to_vec(reply).expect("reply serializes");
+    bytes.push(b'\n');
+    bytes
+}
+
+pub fn status_reply(status: &StatusBody) -> Vec<u8> {
+    line::<()>(&Reply {
+        version: PROTOCOL_VERSION,
+        kind: "status",
+        status: Some(status),
+        report: None,
+        error: None,
+    })
+}
+
+pub fn error_reply(code: RefusalCode, message: &str) -> Vec<u8> {
+    line::<()>(&Reply {
+        version: PROTOCOL_VERSION,
+        kind: "error",
+        status: None,
+        report: None,
+        error: Some(ErrorBody {
+            code,
+            message: message.to_owned(),
+        }),
+    })
+}
+
+/// The one release request, `{"version":1,"kind":"restore"}`.
+pub fn decode_release_request(line: &[u8]) -> Result<(), RefusalCode> {
+    let (object, kind) = envelope(line)?;
+    if kind != "restore" || object.contains_key("report") {
+        return Err(RefusalCode::Malformed);
+    }
+    only_body(&object, None)
+}
+
+pub fn report_reply<T: Serialize>(report: &T) -> Vec<u8> {
+    line(&Reply {
+        version: PROTOCOL_VERSION,
+        kind: "report",
+        status: None,
+        report: Some(report),
+        error: None,
+    })
+}

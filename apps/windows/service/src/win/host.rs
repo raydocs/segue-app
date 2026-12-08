@@ -1,0 +1,311 @@
+//! The SCM entry points of both executables.
+//!
+//! `SegueService.exe`:
+//! - no arguments (or `--dev`): run under the SCM. `--dev` in the
+//!   `ImagePath` allows the `kernel_pause` verb.
+//! - `install [--dev] [--sid S-1-…]`: register both services from this
+//!   build's folder, protect `%ProgramData%\Segue`, and write `allowed-sid`
+//!   (default: the user running the command). For the test machine until
+//!   `segue-update` (lane W4) owns installs.
+//! - `uninstall`: stop and delete both services. WFP and NRPT stay; Restore
+//!   network or a disarm removes them.
+//!
+//! `SegueRelease.exe` only runs under the SCM.
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use windows_sys::core::PWSTR;
+use windows_sys::Win32::Foundation::NO_ERROR;
+use windows_sys::Win32::System::Services::*;
+
+use segue_helper::last_failure::{FailureReason, FailureStage};
+use segue_helper::{LastFailureStore, RefusalCode};
+
+use super::job::JobLauncher;
+use super::machine::WinMachine;
+use super::pipe::{current_user_sid, PipeServer};
+use super::scm::{self, WinServiceControl};
+use super::{trust, wide};
+use crate::caller::{authorize, image_text, parse_allowed_sids, CallerPolicy};
+use crate::kernel::HttpControl;
+use crate::paths::{Paths, PIPE_RELEASE, PIPE_SERVICE};
+use crate::protocol::{
+    decode_release_request, decode_request, error_reply, report_reply, MAX_LINE_BYTES,
+};
+use crate::release::Restorer;
+use crate::service::{Service, TICK_MS};
+use crate::spec::{SEGUE_RELEASE, SEGUE_SERVICE};
+
+static STOP: AtomicBool = AtomicBool::new(false);
+static STATUS: AtomicPtr<core::ffi::c_void> = AtomicPtr::new(std::ptr::null_mut());
+
+fn report(state: u32, exit_code: u32) {
+    let status = SERVICE_STATUS {
+        dwServiceType: SERVICE_WIN32_OWN_PROCESS,
+        dwCurrentState: state,
+        dwControlsAccepted: if state == SERVICE_RUNNING {
+            SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN
+        } else {
+            0
+        },
+        dwWin32ExitCode: exit_code,
+        dwServiceSpecificExitCode: 0,
+        dwCheckPoint: 0,
+        dwWaitHint: if state == SERVICE_RUNNING { 0 } else { 30_000 },
+    };
+    let handle = STATUS.load(Ordering::SeqCst);
+    if !handle.is_null() {
+        unsafe { SetServiceStatus(handle, &status) };
+    }
+}
+
+unsafe extern "system" fn control(
+    code: u32,
+    _: u32,
+    _: *mut core::ffi::c_void,
+    _: *mut core::ffi::c_void,
+) -> u32 {
+    match code {
+        SERVICE_CONTROL_STOP | SERVICE_CONTROL_SHUTDOWN => {
+            STOP.store(true, Ordering::SeqCst);
+            report(SERVICE_STOP_PENDING, NO_ERROR);
+            NO_ERROR
+        }
+        SERVICE_CONTROL_INTERROGATE => NO_ERROR,
+        _ => 120, // ERROR_CALL_NOT_IMPLEMENTED
+    }
+}
+
+fn dispatch(name: &str, main: unsafe extern "system" fn(u32, *mut PWSTR)) -> i32 {
+    let mut name = wide(name);
+    let table = [
+        SERVICE_TABLE_ENTRYW {
+            lpServiceName: name.as_mut_ptr(),
+            lpServiceProc: Some(main),
+        },
+        SERVICE_TABLE_ENTRYW::default(),
+    ];
+    if unsafe { StartServiceCtrlDispatcherW(table.as_ptr()) } == 0 {
+        eprintln!(
+            "{}: not started by the service control manager ({})",
+            String::from_utf16_lossy(&name[..name.len() - 1]),
+            std::io::Error::last_os_error()
+        );
+        return 1;
+    }
+    0
+}
+
+/// Runs `body` as the service named `name`, reporting state to the SCM. An
+/// error stops the service with a failure code, so SCM recovery restarts it.
+fn run_service(name: &str, body: fn() -> std::io::Result<()>) {
+    let handle = unsafe {
+        RegisterServiceCtrlHandlerExW(wide(name).as_ptr(), Some(control), std::ptr::null())
+    };
+    STATUS.store(handle, Ordering::SeqCst);
+    report(SERVICE_START_PENDING, NO_ERROR);
+    let exit = match body() {
+        Ok(()) => NO_ERROR,
+        Err(error) => error.raw_os_error().map_or(1, |c| c as u32).max(1),
+    };
+    report(SERVICE_STOPPED, exit);
+}
+
+fn paths() -> std::io::Result<Paths> {
+    let data = std::env::var_os("ProgramData").unwrap_or_else(|| r"C:\ProgramData".into());
+    let exe = std::env::current_exe()?;
+    let bin = exe
+        .parent()
+        .ok_or_else(|| std::io::Error::other("no bin dir"))?
+        .to_path_buf();
+    Ok(Paths::new(Path::new(&data).join("Segue"), bin))
+}
+
+fn program_files() -> PathBuf {
+    let pf = std::env::var_os("ProgramFiles").unwrap_or_else(|| r"C:\Program Files".into());
+    Path::new(&pf).join("Segue")
+}
+
+fn own_publisher() -> Option<String> {
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| trust::publisher(&exe))
+}
+
+/// Answers one request line with one reply line.
+type LineHandler = dyn Fn(&[u8]) -> Vec<u8> + Send + Sync;
+
+/// Accepts connections on `pipe` forever, one thread each. Every caller is
+/// checked before a byte is read; each line is answered by `handle`.
+fn listen(
+    pipe: &'static str,
+    paths: Paths,
+    failures: Arc<LastFailureStore>,
+    handle: Arc<LineHandler>,
+) {
+    let publisher = own_publisher();
+    std::thread::spawn(move || {
+        let mut server = PipeServer::new(pipe, paths.allowed_sid());
+        loop {
+            let connection = match server.accept() {
+                Ok(c) => c,
+                Err(_) => {
+                    failures.record(FailureStage::Startup, FailureReason::PipeCreateFailed);
+                    std::thread::sleep(Duration::from_secs(1));
+                    continue;
+                }
+            };
+            let policy = CallerPolicy {
+                allowed_sids: std::fs::read_to_string(paths.allowed_sid())
+                    .map(|t| parse_allowed_sids(&t))
+                    .unwrap_or_default(),
+                app_image: paths.app_image(&program_files()).map(|p| image_text(&p)),
+                publisher: publisher.clone(),
+            };
+            let handle = handle.clone();
+            std::thread::spawn(move || {
+                let verdict = connection
+                    .caller()
+                    .map_err(|_| "caller unreadable")
+                    .and_then(|facts| authorize(&facts, &policy).map_err(|d| d.as_str()));
+                let mut file = connection.into_file();
+                if let Err(why) = verdict {
+                    let _ = file.write_all(&error_reply(RefusalCode::Unauthorized, why));
+                    return;
+                }
+                let mut reader = BufReader::new(file.try_clone().expect("pipe handle clones"));
+                loop {
+                    let mut line = Vec::new();
+                    let read = (&mut reader)
+                        .take(MAX_LINE_BYTES as u64 + 1)
+                        .read_until(b'\n', &mut line);
+                    match read {
+                        Ok(0) | Err(_) => return,
+                        Ok(_) if line.len() > MAX_LINE_BYTES => {
+                            let _ =
+                                file.write_all(&error_reply(RefusalCode::Malformed, "too long"));
+                            return;
+                        }
+                        Ok(_) => {}
+                    }
+                    if file.write_all(&handle(&line)).is_err() || file.flush().is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+}
+
+fn service_body() -> std::io::Result<()> {
+    let paths = paths()?;
+    let failures = Arc::new(paths.failures(LastFailureStore::SERVICE_DAEMON));
+    std::fs::create_dir_all(paths.logs_dir())?;
+    let dev = std::env::args().any(|a| a == "--dev");
+    let machine = WinMachine::open().inspect_err(|_| {
+        failures.record(FailureStage::Startup, FailureReason::WfpInstallFailed);
+    })?;
+    let launcher = JobLauncher::create(own_publisher())?;
+    let control = HttpControl::new(paths.control_token());
+    let service = Arc::new(Mutex::new(Service::start(
+        paths.clone(),
+        machine,
+        Box::new(launcher),
+        Box::new(control),
+        dev,
+    )));
+    let handler = {
+        let service = service.clone();
+        Arc::new(move |line: &[u8]| match decode_request(line) {
+            Ok(request) => service
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .handle(request),
+            Err(code) => error_reply(code, "request refused"),
+        })
+    };
+    listen(PIPE_SERVICE, paths, failures, handler);
+    report(SERVICE_RUNNING, NO_ERROR);
+    // Converge from intent once the pipe listens (rule 2), then every tick.
+    let started = Instant::now();
+    service.lock().unwrap_or_else(|p| p.into_inner()).converge();
+    while !STOP.load(Ordering::SeqCst) {
+        std::thread::sleep(Duration::from_millis(TICK_MS));
+        let now = started.elapsed().as_millis() as u64;
+        service.lock().unwrap_or_else(|p| p.into_inner()).tick(now);
+    }
+    service.lock().unwrap_or_else(|p| p.into_inner()).shutdown();
+    Ok(())
+}
+
+fn release_body() -> std::io::Result<()> {
+    let paths = paths()?;
+    let failures = Arc::new(paths.failures(LastFailureStore::RELEASE_DAEMON));
+    let restorer = Arc::new(Mutex::new(Restorer::new(
+        paths.clone(),
+        WinMachine::open()?,
+        WinServiceControl,
+    )));
+    let handler = Arc::new(move |line: &[u8]| match decode_release_request(line) {
+        Ok(()) => report_reply(&restorer.lock().unwrap_or_else(|p| p.into_inner()).restore()),
+        Err(code) => error_reply(code, "request refused"),
+    });
+    listen(PIPE_RELEASE, paths, failures, handler);
+    report(SERVICE_RUNNING, NO_ERROR);
+    while !STOP.load(Ordering::SeqCst) {
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    Ok(())
+}
+
+unsafe extern "system" fn service_main(_: u32, _: *mut PWSTR) {
+    run_service(SEGUE_SERVICE.name, service_body);
+}
+
+unsafe extern "system" fn release_main(_: u32, _: *mut PWSTR) {
+    run_service(SEGUE_RELEASE.name, release_body);
+}
+
+fn install(args: &[String]) -> std::io::Result<()> {
+    let paths = paths()?;
+    let dev = args.iter().any(|a| a == "--dev");
+    let sid = match args.iter().position(|a| a == "--sid") {
+        Some(i) => args
+            .get(i + 1)
+            .cloned()
+            .ok_or_else(|| std::io::Error::other("--sid needs a value"))?,
+        None => current_user_sid()?,
+    };
+    if parse_allowed_sids(&sid).is_empty() {
+        return Err(std::io::Error::other("not a SID"));
+    }
+    scm::protect_state_dir(paths.state_dir())?;
+    std::fs::write(paths.allowed_sid(), format!("{sid}\n"))?;
+    scm::install_both(paths.bin_dir(), if dev { &["--dev"] } else { &[] })
+}
+
+pub fn service_main_entry() -> i32 {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let result = match args.first().map(String::as_str) {
+        Some("install") => install(&args[1..]),
+        Some("uninstall") => {
+            scm::uninstall(&SEGUE_RELEASE).and_then(|()| scm::uninstall(&SEGUE_SERVICE))
+        }
+        _ => return dispatch(SEGUE_SERVICE.name, service_main),
+    };
+    match result {
+        Ok(()) => 0,
+        Err(error) => {
+            eprintln!("SegueService: {error}");
+            1
+        }
+    }
+}
+
+pub fn release_main_entry() -> i32 {
+    dispatch(SEGUE_RELEASE.name, release_main)
+}

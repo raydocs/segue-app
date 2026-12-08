@@ -50,7 +50,7 @@ jobs:
         if: matrix.os == 'ubuntu-latest'
         run: |
           rustup target add x86_64-pc-windows-msvc
-          cargo check -p segue-helper --all-targets --locked --target x86_64-pc-windows-msvc
+          cargo check -p segue-helper -p segue-service --all-targets --locked --target x86_64-pc-windows-msvc
 
   cloud:
     runs-on: ubuntu-latest
