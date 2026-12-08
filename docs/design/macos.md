@@ -62,7 +62,22 @@ when it breaks (stage 1, §6).
    policy compiler refuses such a rule, and `segue-client` refuses a bundle
    that carries one, so a bad publish cannot reach a Mac. A catch-all
    direct rule is allowed only after the AI tier. (The leak the owner
-   reported in Tono started with user-added direct rules.)
+   reported in Tono started with user-added direct rules.) The check
+   reads the bundle's `rules` array and the `direct` actions in it; a
+   `default` of `direct` is the catch-all and is not a rule. It compares
+   against the kernel's built-in list plus the bundle's own `ai_domains`
+   and `ai_cidrs`, so a bundle that leaves a name out cannot make it
+   routable. A domain keyword covers any AI suffix that contains it.
+   Refusals are stable codes, never a silent drop:
+
+   | Where | Code |
+   | --- | --- |
+   | `services/cloud` preview and publish (HTTP 400) | `POLICY_DIRECT_RULE_COVERS_AI` |
+   | `segue-client` bundle admission (`PolicyError`) | `direct_rule_covers_ai` |
+   | The Mac, `AILockList.firstDirectRuleConflict(rules:)` | returns a `DirectRuleConflict` (rule index, rule text, the AI entry it covers) |
+
+   The Mac function is the check for `BootstrapAdmission`, which must call
+   it on the bundle's rules (stage 4 wiring).
 
 ## What comes from Tono
 
@@ -161,6 +176,16 @@ Two different layers, both owned by the helper, neither of them
      Tono's 25 from day one. The bundle can only add names; a Mac without a
      bundle still holds the whole built-in list. Rule 9 keeps every direct
      rule off all of these names.
+   - **The 25 in the signed bundle.** `services/cloud/src/ai-lock.ts` lists
+     them (`TONO_AI_SUFFIXES`, identical to Tono's `SelectiveFailOpen.suffixes`).
+     Every policy preview puts them first in `ai_domains`; ops adds more
+     with `pnpm ops put-ai-list` (or `ai_extra_domains` on a preview), and
+     those follow the 25. Publishing a signed policy that omits any of the
+     25 fails with `POLICY_AI_FLOOR_MISSING`, so ops can add and can never
+     remove. Changing the 25 themselves is a cloud change, not an app
+     release. Tono's hard-coded `160.79.104.0/23` is not in the cloud list;
+     a prefix reaches the lock through the kernel's built-in CIDRs or the
+     bundle's `ai_cidrs`.
    - Tunnel up: the port is the kernel's DNS listen port, read from
      `dns.listen` in the kernel.json the helper owns, and published on the
      kernel snapshot only while `GET /v1/status` reports a connected carrier.
@@ -458,10 +483,26 @@ While the daemons are swapped, AI names fail and other traffic is direct
 (the "Update swap" row in §2). `segue-release` stays outside the swap's
 critical path, so Restore network works if an update hangs.
 
-**Release feed.** `services/cloud` serves `{build, version, url, sha256,
-minimumBuild}` signed with the policy bundle's Ed25519 envelope. Updates
-install when the user clicks; automatic install waits until the updater has
-run for a month.
+**Release feed.** `GET /api/v1/release` on `services/cloud` returns the
+newest `{build, version, url, sha256, minimumBuild}` as a signed envelope
+`{key_id, body, sig}`. It needs no sign-in, because an update must stay
+reachable when a session has expired. It is the same Ed25519 envelope as the
+policy bundle and **reuses the policy key**: the same key id and the same
+`POLICY_PUBLIC_KEYS_JSON`, with its own signature context
+`segue-release-v1\0` in place of `segue-policy-v1\0`, so a policy
+signature never verifies as a release and the reverse. There is no new key
+or setting. Ops publishes with `pnpm ops publish-release --file
+release.json` (the CLI signs offline with the policy key) or
+`PUT /api/v1/ops/release`. The server accepts only a higher `build` (the
+same envelope again is a no-op; a lower build is `RELEASE_ROLLBACK`, a
+different envelope for the same build is `RELEASE_DIGEST_CONFLICT`). The
+body must be canonical JSON with exactly those five fields, an `https` URL
+without credentials, a lowercase hex sha256 and `minimumBuild <= build`.
+`segue-client` verifies it with `admit_release`, which keeps no floor, so
+reinstalling the current build always works (rule 7); the app compares
+`build` and `minimumBuild` with the installed build through
+`Release::update_available` and `Release::forced`. Updates install when the
+user clicks; automatic install waits until the updater has run for a month.
 
 ## 5. Tests on the Mac mini
 
