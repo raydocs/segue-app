@@ -171,6 +171,39 @@ final class RestoreNetworkTests: XCTestCase {
         XCTAssertFalse(parts.model.restoreNeedsConfirmation)
     }
 
+    /// With the helper missing only the release daemon could restore. When
+    /// its socket is gone too, Restore cannot finish and is not offered.
+    func testRestoreIsNotOfferedWhenNeitherDaemonIsInstalled() async throws {
+        let parts = try await makeParts(helperDisarm: { _ in throw HelperClientError.notInstalled })
+        parts.helper.statusHandler = { throw HelperClientError.notInstalled }
+        parts.release.isInstalled = false
+        await parts.model.pollRefresh()
+
+        XCTAssertEqual(parts.model.helperAvailability, .notInstalled)
+        XCTAssertFalse(parts.model.canRestoreNetwork)
+        parts.model.requestRestoreNetwork()
+        XCTAssertFalse(parts.model.restoreNeedsConfirmation)
+        // The release daemon alone can still do it.
+        parts.release.isInstalled = true
+        XCTAssertTrue(parts.model.canRestoreNetwork)
+    }
+
+    /// A poll that finds the helper refusing this app closes an open
+    /// confirmation: confirming would only send a request it refuses.
+    func testConfirmationClosesWhenAPollTurnsUnauthorized() async throws {
+        let parts = try await makeParts(helperDisarm: { _ in Self.disarmedHelper })
+        parts.model.requestRestoreNetwork()
+        XCTAssertTrue(parts.model.restoreNeedsConfirmation)
+        parts.helper.statusHandler = { throw HelperClientError.unauthorized }
+        await parts.model.pollRefresh()
+
+        XCTAssertEqual(parts.model.helperAvailability, .unauthorized)
+        XCTAssertFalse(parts.model.restoreNeedsConfirmation)
+        await parts.model.confirmRestoreNetwork()
+        XCTAssertEqual(parts.helper.disarmIntents.count, 0)
+        XCTAssertEqual(parts.release.restoreCalls, 0)
+    }
+
     func testFailedReleaseSurfacesItsOwnError() async throws {
         let parts = try await makeParts(
             helperDisarm: { _ in throw HelperClientError.transport },
@@ -363,6 +396,7 @@ private final class FakeRelease: ReleaseControlling, @unchecked Sendable {
         failures: [],
         outcome: ReleaseOutcome.restored
     ) }
+    var isInstalled = true
     private let lock = NSLock()
     private var calls = 0
 

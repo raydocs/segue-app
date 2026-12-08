@@ -39,18 +39,53 @@ public struct BundledHelperInstaller: HelperInstalling {
         self.uid = uid
     }
 
-    /// The installer inside `bundle`, or nil when the app runs unpackaged
-    /// (`swift run`) and has none to offer.
+    /// The only environment the root shell starts with, so nothing the user
+    /// set (`BASH_ENV`, `PATH`) reaches it.
+    public static let environment = ["PATH": "/usr/bin:/bin:/usr/sbin:/sbin"]
+
+    /// The installer inside `bundle`, or nil when there is none to offer:
+    /// the app runs unpackaged (`swift run`), or a user could change the
+    /// script. It runs as root and its own publisher check starts only after
+    /// elevation, so it is offered only from a path that only root can
+    /// modify. A copy dragged to `/Applications` belongs to the user (and
+    /// `/Applications` is writable by the admin group), so that tester gets
+    /// no button and runs the installer from the command line instead.
     public static func inBundle(
         _ bundle: Bundle = .main,
         uid: uid_t = getuid(),
         fileManager: FileManager = .default
     ) -> BundledHelperInstaller? {
         let path = bundle.bundleURL.appendingPathComponent(scriptRelativePath).path
-        guard fileManager.isExecutableFile(atPath: path) else {
+        guard fileManager.isExecutableFile(atPath: path), onlyRootCanModify(path) else {
             return nil
         }
         return BundledHelperInstaller(scriptPath: path, uid: uid)
+    }
+
+    /// Whether `path`, after resolving symlinks, and every directory above it
+    /// is owned by root and writable by neither group nor others. Then no
+    /// process without root can replace, rename or edit it.
+    public static func onlyRootCanModify(_ path: String) -> Bool {
+        guard let resolved = realpath(path, nil) else {
+            return false
+        }
+        var current = String(cString: resolved)
+        free(resolved)
+        while true {
+            var info = stat()
+            guard lstat(current, &info) == 0,
+                  info.st_uid == 0,
+                  info.st_mode & (S_IWGRP | S_IWOTH) == 0 else {
+                return false
+            }
+            if current == "/" {
+                return true
+            }
+            current = (current as NSString).deletingLastPathComponent
+            if current.isEmpty {
+                current = "/"
+            }
+        }
     }
 
     /// `osascript` argv. The path and uid are passed as `argv` items and the
@@ -94,6 +129,10 @@ public struct BundledHelperInstaller: HelperInstalling {
     }
 
     public func install() async -> HelperInstallOutcome {
+        // Checked again at the click: the bundle may have moved since launch.
+        guard Self.onlyRootCanModify(scriptPath) else {
+            return .failed("the installer in this app can be changed without an administrator; run install-helper.sh from Terminal")
+        }
         let arguments = Self.osascriptArguments(scriptPath: scriptPath, uid: uid)
         return await withCheckedContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async {
@@ -106,6 +145,7 @@ public struct BundledHelperInstaller: HelperInstalling {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
         process.arguments = arguments
+        process.environment = environment
         let out = Pipe()
         let err = Pipe()
         process.standardOutput = out
@@ -154,19 +194,33 @@ public final class HelperInstallModel: ObservableObject {
         self.afterInstall = afterInstall
     }
 
-    /// Rule 6: offer the button only when installing can succeed. With no
-    /// bundled installer there is nothing to run, and once a newer build
-    /// refused this one, running it again would be refused the same way.
     public var hasInstaller: Bool {
         installer != nil
     }
 
-    public var canInstall: Bool {
-        installer != nil && !isInstalling && lastOutcome != .newerInstalled
+    /// Rule 6: offer the button only when installing can succeed, given the
+    /// helper's latest read-back. The banner and the diagnostics row both
+    /// ask this. With no bundled installer there is nothing to run. After
+    /// exit 3 a newer helper refuses this build until a read-back finds no
+    /// helper at all. After a completed install, a helper that still refuses
+    /// this app or speaks another version would do the same again (the same
+    /// build is a no-op).
+    public func canInstall(helper: HelperAvailability) -> Bool {
+        guard installer != nil, !isInstalling else {
+            return false
+        }
+        switch lastOutcome {
+        case .newerInstalled:
+            return helper == .notInstalled
+        case .installed:
+            return helper != .unauthorized && helper != .versionMismatch
+        case nil, .cancelled, .failed:
+            return true
+        }
     }
 
-    public func install() async {
-        guard let installer, canInstall else {
+    public func install(helper: HelperAvailability) async {
+        guard let installer, canInstall(helper: helper) else {
             return
         }
         isInstalling = true
