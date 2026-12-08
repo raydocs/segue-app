@@ -1,5 +1,5 @@
 # The floor every packaged ai-lock.txt must carry: segue-core main's
-# built-in list (crates/segue-kernel/data/ai-lock.txt at 5d3f913).
+# built-in list (crates/segue-kernel/data/ai-lock.txt at 7d2b007).
 # AILockList.productFloorSuffixes/productFloorCIDRs mirror this file; a test
 # keeps them equal. A list may add entries; it may not drop one of these.
 suffix anthropic.com
@@ -7,6 +7,12 @@ suffix claude.ai
 suffix claude.com
 suffix claudeusercontent.com
 suffix claudemcpcontent.com
+suffix anthropic.ai
+suffix claude.app
+suffix claude.site
+suffix clau.de
+suffix claudestudio.com
+suffix claudemcpclient.com
 suffix openai.com
 suffix chatgpt.com
 suffix oaistatic.com
@@ -27,6 +33,13 @@ suffix x.ai
 suffix grok.com
 suffix grokusercontent.com
 suffix grokipedia.com
+suffix grok.x.com
+suffix perplexity.ai
+suffix perplexity.com
+suffix pplx.ai
+suffix dashscope-intl.aliyuncs.com
+suffix dashscope-us.aliyuncs.com
+suffix maas.aliyuncs.com
 suffix githubcopilot.com
 suffix copilot-proxy.githubusercontent.com
 suffix origin-tracker.githubusercontent.com
