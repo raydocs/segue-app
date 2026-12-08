@@ -110,6 +110,7 @@ UID_DST="$SUPPORT_DIR/allowed-uid"
 LOG_DIR="$SANDBOX/Library/Logs/Segue"
 DAEMON_DIR="$SANDBOX/Library/LaunchDaemons"
 KERNEL_PID_DST="$SUPPORT_DIR/kernel/kernel.pid"
+PF_REFERENCE="$SUPPORT_DIR/pf.reference"
 RESOLVER_DIR="$SANDBOX/etc/resolver"
 HELPER_LABEL="com.segue.core-helper"
 RELEASE_LABEL="com.segue.release"
@@ -124,6 +125,21 @@ LEGACY_FILES=(
 )
 # Binaries every build directory must hold, plus the AI lock list.
 BIN_NAMES=(segue-core-helper segue-release segue-kernel)
+
+# A release installer installs only what is inside a signed Segue.app: the
+# source overrides below are test-only, like the flags above.
+if [[ "$DEV_FLAGS" != "1" ]]; then
+  for var in INFO_PLIST HELPER_SRC RELEASE_SRC KERNEL_SRC PLIST_SRC RELEASE_PLIST_SRC AILOCK_SRC; do
+    if [[ -n "${!var:-}" ]]; then
+      echo "error: $var is not available in release builds" >&2
+      exit 2
+    fi
+  done
+  if [[ -n "$BUILD_ARG" ]]; then
+    echo "error: --build is not available in release builds; the build is the app's CFBundleVersion" >&2
+    exit 2
+  fi
+fi
 
 if [[ -n "$APP_PATH" ]]; then
   CONTENTS_DIR="$APP_PATH/Contents"
@@ -158,6 +174,50 @@ fi
 fail() {
   echo "error: $*" >&2
   exit 1
+}
+
+# Release builds: the app must carry a valid Developer ID signature, and every
+# binary installed as root must be signed by the same team. Integrity alone
+# (any valid signature, ad-hoc included) is not publisher identity.
+TEAM_REQUIREMENT=""
+verify_publisher() {
+  [[ "$DEV_FLAGS" != "1" ]] || return 0
+  local app team
+  [[ -n "${CONTENTS_DIR:-}" ]] || fail "a release installer runs from inside Segue.app"
+  app="$(cd "$CONTENTS_DIR/.." && pwd)"
+  team="$(codesign -dv "$app" 2>&1 | sed -n 's/^TeamIdentifier=//p')"
+  if [[ -z "$team" || "$team" == "not set" ]]; then
+    fail "$app has no Developer ID team; refusing to install it"
+  fi
+  TEAM_REQUIREMENT="anchor apple generic and certificate leaf[subject.OU] = \"$team\""
+  codesign --verify --deep --strict -R="$TEAM_REQUIREMENT" "$app" 2>/dev/null \
+    || fail "$app failed codesign --verify against team $team; refusing to install it"
+}
+
+# One installer at a time. The check of the installed build, the swap and the
+# prune all read `current`; two of them interleaved could undo a newer
+# install or delete its directory.
+LOCK_DIR=""
+take_lock() {
+  LOCK_DIR="$SUPPORT_DIR/.install.lock"
+  local holder
+  for _ in $(seq 1 60); do
+    if mkdir "$LOCK_DIR" 2>/dev/null; then
+      echo $$ > "$LOCK_DIR/pid"
+      return 0
+    fi
+    holder="$(cat "$LOCK_DIR/pid" 2>/dev/null || true)"
+    if [[ -n "$holder" ]] && ! kill -0 "$holder" 2>/dev/null; then
+      rm -rf "$LOCK_DIR"
+      continue
+    fi
+    sleep 1
+  done
+  LOCK_DIR=""
+  fail "another install-helper.sh is running (lock $SUPPORT_DIR/.install.lock)"
+}
+release_lock() {
+  [[ -z "$LOCK_DIR" ]] || rm -rf "$LOCK_DIR"
 }
 
 # install(1) as root:wheel; the sandbox cannot chown.
@@ -275,10 +335,15 @@ render_plist() {
 install_complete() {
   local name
   [[ "$INSTALLED" == "$BUILD" ]] || return 1
+  # Same bytes as the build being installed, not just present: a damaged
+  # payload takes the full path and is replaced.
+  cmp -s "$HELPER_SRC" "$BIN_DIR/$BUILD/segue-core-helper" || return 1
+  cmp -s "$RELEASE_SRC" "$BIN_DIR/$BUILD/segue-release" || return 1
+  cmp -s "$KERNEL_SRC" "$BIN_DIR/$BUILD/segue-kernel" || return 1
+  cmp -s "$AILOCK_SRC" "$BIN_DIR/$BUILD/ai-lock.txt" || return 1
   for name in "${BIN_NAMES[@]}"; do
     [[ -x "$BIN_DIR/$BUILD/$name" ]] || return 1
   done
-  [[ -f "$BIN_DIR/$BUILD/ai-lock.txt" ]] || return 1
   [[ "$(cat "$UID_DST" 2>/dev/null || true)" == "$TARGET_UID" ]] || return 1
   cmp -s "$WORK/$HELPER_LABEL.plist" "$PLIST_DST" || return 1
   cmp -s "$WORK/$RELEASE_LABEL.plist" "$RELEASE_PLIST_DST" || return 1
@@ -334,6 +399,11 @@ if [[ -z "$SANDBOX" && "$(id -u)" -ne 0 ]]; then
   exit 1
 fi
 
+[[ -z "$SANDBOX" ]] || mkdir -p "$SANDBOX/Library/Application Support"
+[[ -d "$SUPPORT_DIR" ]] || inst -d -m 755 "$SUPPORT_DIR"
+take_lock
+trap release_lock EXIT
+
 if [[ "$MODE" == "uninstall" ]]; then
   lc bootout "system/$HELPER_LABEL" 2>/dev/null || true
   lc bootout "system/$RELEASE_LABEL" 2>/dev/null || true
@@ -344,7 +414,13 @@ if [[ "$MODE" == "uninstall" ]]; then
   # longer exists. Remove only files Segue wrote.
   if [[ -z "$SANDBOX" ]]; then
     pfctl -a segue.ailock -F all 2>/dev/null || true
+    # The helper's `pfctl -E` reference; PF goes back off if nothing else
+    # holds one.
+    if [[ -f "$PF_REFERENCE" ]]; then
+      pfctl -X "$(tr -dc '0-9' < "$PF_REFERENCE")" 2>/dev/null || true
+    fi
   fi
+  rm -f "$PF_REFERENCE" "$SUPPORT_DIR/ai-lock.extra.txt"
   if [[ -d "$RESOLVER_DIR" ]]; then
     for f in "$RESOLVER_DIR"/*; do
       [[ -f "$f" ]] || continue
@@ -372,6 +448,7 @@ for f in "$HELPER_SRC" "$RELEASE_SRC" "$KERNEL_SRC" "$PLIST_SRC" "$RELEASE_PLIST
   fi
 done
 
+verify_publisher
 resolve_build
 INSTALLED="$(installed_build)"
 if [[ -n "$INSTALLED" ]] && (( BUILD < INSTALLED )); then
@@ -382,7 +459,11 @@ fi
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/segue-install.XXXXXX")"
 STAGE="$BIN_DIR/.stage.$BUILD.$$"
 cleanup() {
-  rm -rf "$WORK" "$STAGE"
+  rm -rf "$WORK"
+  # Never the directory `current` points at (a same-build repair moves it
+  # there for a moment).
+  [[ "$(readlink "$CURRENT_LINK" 2>/dev/null || true)" == "$(basename "$STAGE")" ]] || rm -rf "$STAGE"
+  release_lock
 }
 trap cleanup EXIT
 
@@ -398,7 +479,13 @@ fi
 # standard subdirectories already exist on a Mac.
 [[ -z "$SANDBOX" ]] || mkdir -p "$SANDBOX/Library/Application Support" "$SANDBOX/Library/Logs" "$DAEMON_DIR"
 inst -d -m 755 "$SUPPORT_DIR" "$BIN_DIR" "$LOG_DIR"
-rm -rf "$BIN_DIR"/.stage.* "$BIN_DIR"/.old.* "$BIN_DIR"/.current.*
+# Leftovers of an interrupted install, except whatever `current` names.
+live_target="$(readlink "$CURRENT_LINK" 2>/dev/null || true)"
+for leftover in "$BIN_DIR"/.stage.* "$BIN_DIR"/.old.* "$BIN_DIR"/.current.*; do
+  [[ -e "$leftover" || -L "$leftover" ]] || continue
+  [[ "$(basename "$leftover")" == "$live_target" ]] && continue
+  rm -rf "$leftover"
+done
 
 # Everything the build needs is staged and checked before a daemon is touched.
 inst -d -m 755 "$STAGE"
@@ -409,25 +496,39 @@ inst -m 644 "$AILOCK_SRC" "$STAGE/ai-lock.txt"
 # A quarantine flag from the DMG must not follow the binaries into launchd.
 xattr -cr "$STAGE" 2>/dev/null || true
 for name in "${BIN_NAMES[@]}"; do
-  codesign --verify --strict "$STAGE/$name" 2>/dev/null \
-    || fail "$name failed codesign --verify --strict; refusing to install it"
+  if [[ -n "$TEAM_REQUIREMENT" ]]; then
+    codesign --verify --strict -R="$TEAM_REQUIREMENT" "$STAGE/$name" 2>/dev/null \
+      || fail "$name is not signed by the app's team; refusing to install it"
+  else
+    codesign --verify --strict "$STAGE/$name" 2>/dev/null \
+      || fail "$name failed codesign --verify --strict; refusing to install it"
+  fi
 done
 
 lc bootout "system/$HELPER_LABEL" 2>/dev/null || true
 lc bootout "system/$RELEASE_LABEL" 2>/dev/null || true
 stop_kernel
 
-# Reinstalling the current build replaces its directory; the daemons are down.
-if [[ -e "$BIN_DIR/$BUILD" ]]; then
-  mv "$BIN_DIR/$BUILD" "$BIN_DIR/.old.$BUILD.$$"
-fi
-mv "$STAGE" "$BIN_DIR/$BUILD"
-
 # The one switch: a single rename(2) of a fresh symlink over `current`.
 # mv(1) is not used; `mv -fh` on macOS leaves a moment with no `current`.
-ln -s "$BUILD" "$BIN_DIR/.current.$$"
-/usr/bin/perl -e 'rename($ARGV[0], $ARGV[1]) or die "rename: $!\n"' "$BIN_DIR/.current.$$" "$CURRENT_LINK"
-rm -rf "$BIN_DIR/.old.$BUILD.$$"
+point_current() {
+  ln -s "$1" "$BIN_DIR/.current.$$"
+  /usr/bin/perl -e 'rename($ARGV[0], $ARGV[1]) or die "rename: $!\n"' "$BIN_DIR/.current.$$" "$CURRENT_LINK"
+}
+
+# Reinstalling the current build replaces its directory. `current` names the
+# staged copy first, so it never dangles: an interruption leaves a complete
+# build behind it, and the next run (no valid build number) reinstalls.
+if [[ -e "$BIN_DIR/$BUILD" ]]; then
+  point_current "$(basename "$STAGE")"
+  mv "$BIN_DIR/$BUILD" "$BIN_DIR/.old.$BUILD.$$"
+  cp -Rp "$STAGE" "$BIN_DIR/$BUILD"
+  point_current "$BUILD"
+  rm -rf "$STAGE" "$BIN_DIR/.old.$BUILD.$$"
+else
+  mv "$STAGE" "$BIN_DIR/$BUILD"
+  point_current "$BUILD"
+fi
 
 printf '%s\n' "$TARGET_UID" > "$WORK/allowed-uid"
 inst -m 644 "$WORK/allowed-uid" "$UID_DST"
