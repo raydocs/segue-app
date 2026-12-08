@@ -407,7 +407,18 @@ its owner is gone. A packaged `ai-lock.txt` must carry the product floor
 `apps/macos/scripts/ai-lock.floor.txt`); `package-macos.sh` (whole-line,
 fixed-string match) and the app refuse a list without it. The installer
 keeps a PF token unless `pfctl -X` succeeded or a References read no
-longer lists it. Manual testers run `install-helper.sh` as root only from a
+longer lists it. The menu installs through that same script, not a second
+installer: `BundledHelperInstaller` runs the app's own
+`Contents/Resources/install-helper.sh --apply --uid <uid>` with `osascript`
+`do shell script … with administrator privileges`, which shows the system
+password prompt, and reads the script's exit status (0, 3, or a failure line).
+The popover offers Install when the helper socket is missing and Repair
+when the helper refuses the app or speaks another protocol version, and
+the diagnostics card offers Repair at any time (a complete same build is a
+no-op). Rule 6 hides the button after exit 3, and after a completed install
+that the helper still refuses, because running it again changes nothing.
+An app without the bundled script (`swift run`) offers no button.
+Manual testers run `install-helper.sh` as root only from a
 copy no other user can write (the one inside `/Applications/Segue.app`, or
 their own checkout): its checks run after elevation and cannot vouch for
 the script itself. A release

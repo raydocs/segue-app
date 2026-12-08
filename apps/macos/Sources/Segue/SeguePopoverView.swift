@@ -7,6 +7,7 @@ import SwiftUI
 struct SeguePopoverView: View {
     @ObservedObject var model: ConnectionModel
     @ObservedObject var account: AccountSessionModel
+    @ObservedObject var installer: HelperInstallModel
     @AppStorage("segue.materialTheme") private var materialThemeRaw: String = MantaMaterialTheme.pearl.rawValue
     @AppStorage("segue.calmMotion") private var calmMotion: Bool = false
 
@@ -587,6 +588,15 @@ struct SeguePopoverView: View {
                         }
                         .buttonStyle(SegueSecondaryButtonStyle(fill: surfaceFill, hairline: hairlineColor))
 
+                        if installer.canInstall || installer.isInstalling {
+                            Button(installer.isInstalling ? "修复中…" : "修复") {
+                                Task { await installer.install() }
+                            }
+                            .buttonStyle(SegueSecondaryButtonStyle(fill: surfaceFill, hairline: hairlineColor))
+                            .disabled(!installer.canInstall || model.isBusy)
+                            .help("重新安装本 App 自带的保护服务与网络急救服务，需要管理员密码")
+                        }
+
                         Button("网络急救") {
                             requestEmergencyRestore()
                         }
@@ -685,6 +695,47 @@ struct SeguePopoverView: View {
         return nil
     }
 
+    private var installButtonTitle: String {
+        if installer.isInstalling {
+            return "正在安装…"
+        }
+        return model.helperAvailability == .notInstalled ? "安装保护服务" : "修复保护服务"
+    }
+
+    /// Rule 6. After a completed install, a helper that still refuses this
+    /// app or speaks another version would refuse it again: installing the
+    /// same build is a no-op. Only a helper that is not answering yet can
+    /// be helped by another run.
+    private var installCanHelp: Bool {
+        installer.canInstall
+            && !(installer.lastOutcome == .installed && model.helperAvailability != .notInstalled)
+    }
+
+    /// The last install attempt, until a read-back shows the helper ready.
+    private var installMessage: (text: String, isError: Bool)? {
+        switch installer.lastOutcome {
+        case nil:
+            return nil
+        case .installed:
+            // A helper that is not answering yet shows as not installed
+            // until the next poll; no message for that.
+            switch model.helperAvailability {
+            case .unauthorized:
+                return ("已安装，但保护服务不接受此 App 的签名。请使用 Segue 正式签名版。", true)
+            case .versionMismatch:
+                return ("已安装，但保护服务与此 App 版本不一致。请安装最新版 Segue。", true)
+            case .notInstalled, .ready, .unknown:
+                return nil
+            }
+        case .cancelled:
+            return model.helperAvailability == .ready ? nil : ("已取消，系统未做任何修改。", false)
+        case .newerInstalled:
+            return ("这台 Mac 已装有更新版本的保护服务，请安装最新版 Segue。", true)
+        case let .failed(detail):
+            return ("安装失败：\(String(detail.prefix(160)))", true)
+        }
+    }
+
     private var canOfferDirectReconnect: Bool {
         guard !model.restoreNeedsConfirmation, !helperUnavailable, !model.isRevoked else {
             return false
@@ -705,6 +756,7 @@ struct SeguePopoverView: View {
 
     private var shouldShowAlertBanner: Bool {
         helperUnavailable
+            || installMessage != nil
             || visibleError != nil
             || model.notice != nil
             || !model.reasonText.isEmpty
@@ -753,8 +805,27 @@ struct SeguePopoverView: View {
                     .foregroundStyle(dangerColor)
                     .fixedSize(horizontal: false, vertical: true)
             }
+            if let message = installMessage {
+                Text(message.text)
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(message.isError ? dangerColor : material.accent)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             if canOfferDirectReconnect || (helperUnavailable && !model.restoreNeedsConfirmation) || canOfferDirectEmergencyRestore {
                 HStack(spacing: 6) {
+                    if helperUnavailable && !model.restoreNeedsConfirmation && (installCanHelp || installer.isInstalling) {
+                        Button(installButtonTitle) {
+                            Task { await installer.install() }
+                        }
+                        .buttonStyle(
+                            SegueSecondaryButtonStyle(
+                                fill: material.selectedBackground,
+                                hairline: material.selectedBorder,
+                                foreground: material.chipForeground
+                            )
+                        )
+                        .disabled(!installer.canInstall || model.isBusy)
+                    }
                     if canOfferDirectReconnect {
                         Button("重新连接") {
                             motion.triggerSwoop(toast: "正在尝试重新连接…")
@@ -1165,7 +1236,9 @@ struct SeguePopoverView: View {
             }
             switch model.helperAvailability {
             case .notInstalled:
-                return "请先通过 Segue 安装镜像安装系统保护服务"
+                return installer.hasInstaller
+                    ? "点击下方「安装保护服务」，按系统提示输入管理员密码"
+                    : "此 App 内没有安装器，请从 Segue 安装镜像重新安装"
             case .versionMismatch:
                 return "App 与后台保护服务协议版本不一致，请同步更新"
             case .unauthorized:
