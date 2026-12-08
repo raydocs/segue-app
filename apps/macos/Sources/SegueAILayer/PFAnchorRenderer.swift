@@ -20,8 +20,11 @@ public enum PFAnchorError: Error, Equatable {
 /// collapse them. While a tunnel interface exists the block skips it, so
 /// the kernel's own AI traffic leaves through the utun.
 ///
-/// Before each block, `pass out quick on lo0 <family> to <cidr>`: loopback
-/// delivery to an AI prefix never leaves the machine. Nothing broader: a
+/// Before each block, `pass out quick on lo0 <family> to <cidr> no state`:
+/// loopback delivery to an AI prefix never leaves the machine. Stateless,
+/// because a lo0 flow whose source is also in the prefix sends its SYN-ACK
+/// out on lo0 to the prefix; a stateful pass only matches the SYN (`flags
+/// S/SA`), so the reply would hit the block. Nothing broader: a
 /// `quick` pass in a child of `com.apple/*` ends evaluation for the whole
 /// ruleset, so an unscoped `pass quick on lo0` or `on <utun>` would
 /// override a VPN's or host firewall's later rules for all traffic. No
@@ -55,7 +58,7 @@ public enum PFAnchorRenderer {
         for (index, cidr) in list.cidrs.enumerated() {
             let family = cidr.version == .ipv4 ? "inet" : "inet6"
             lines.append(
-                "pass out quick on lo0 \(family) to \(cidr.text) label \"segue-ai-lo-\(index)\"")
+                "pass out quick on lo0 \(family) to \(cidr.text) no state label \"segue-ai-lo-\(index)\"")
             lines.append(
                 "block drop out quick \(on)\(family) to \(cidr.text) label \"segue-ai-\(index)\"")
         }

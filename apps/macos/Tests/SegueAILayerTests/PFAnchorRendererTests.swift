@@ -22,7 +22,7 @@ final class PFAnchorRendererTests: XCTestCase {
             text,
             """
             # segue.ailock — managed by Segue; do not edit
-            pass out quick on lo0 inet to 192.0.2.0/24 label "segue-ai-lo-0"
+            pass out quick on lo0 inet to 192.0.2.0/24 no state label "segue-ai-lo-0"
             block drop out quick on ! utun7 inet to 192.0.2.0/24 label "segue-ai-0"
             """ + "\n")
         // Every pass is scoped to an AI prefix on lo0.

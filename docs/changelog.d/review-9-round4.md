@@ -6,7 +6,7 @@ Fourth review of #9 (`91d3c8d`).
   default gateway, so armed lookups could leave the Mac. A failed rewrite is
   an error.
 - PF anchor: no unconditional `pass quick` on `lo0` or the utun. Each CIDR
-  gets a scoped `lo0` pass and a `block drop out quick`, `on ! <utun>` when a
+  gets a scoped, stateless `lo0` pass and a `block drop out quick`, `on ! <utun>` when a
   tunnel is up.
 - `held` is proved, not cached: PF enabled, the `com.apple/*` call, every CIDR
   blocked and every state kill done, rechecked at most 5 s apart. Armed but

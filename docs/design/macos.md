@@ -161,8 +161,9 @@ Two different layers, both owned by the helper, neither of them
    counts as held only when PF is enabled, the main ruleset calls
    `com.apple/*`, the live rules block every listed CIDR, and every CIDR's
    state kill succeeded; a status that is armed but not held shows the menu
-   as degraded. Rules, per CIDR: `pass out quick on lo0` to that CIDR
-   (label `segue-ai-lo-N`), then `block drop out quick` to it, scoped
+   as degraded. Rules, per CIDR: `pass out quick on lo0` to that CIDR with
+   `no state` (label `segue-ai-lo-N`; a stateful pass matches only the SYN,
+   so the SYN-ACK of a lo0 flow inside the prefix would hit the block), then `block drop out quick` to it, scoped
    `on ! <utun>` when a tunnel is up (label `segue-ai-N`). There is no
    unconditional pass on `lo0` or the utun, because a `quick` pass there
    would also pass traffic another product's later anchor meant to block.
