@@ -15,8 +15,12 @@ import {
   opsPutHomeLines,
   opsRevokeDevice,
   opsUpsertUser,
+  verifyPreviewMatchesRequest,
   type FetchLike,
+  type PolicyPreviewInput,
 } from '../src/ops-cli.js';
+import { TONO_AI_SUFFIXES } from '../src/ai-lock.js';
+import { validateAndNormalizePolicyBody } from '../src/contracts.js';
 import { runOpsCli } from '../scripts/ops-cli.js';
 import { createSqliteD1 } from './d1-sqlite.js';
 
@@ -239,5 +243,40 @@ describe('ops-cli offline key and Worker control-plane flow', () => {
     expect(parsed.public_key.length).toBeGreaterThan(20);
     const stat = fs.statSync(outPath);
     expect(stat.mode & 0o777).toBe(0o600);
+  });
+
+  it('refuses to sign a preview that differs from what the operator asked for', () => {
+    const input: PolicyPreviewInput = {
+      default: { type: 'proxy', outbound: 'overseas' },
+      rules: [{ domain_suffix: 'google.com', action: { type: 'proxy', outbound: 'overseas' } }],
+      chnroute: ['1.0.1.0/24'],
+      ai_extra_domains: ['example-ai.com'],
+    };
+    const preview = (body: Record<string, unknown>) => {
+      const n = validateAndNormalizePolicyBody(body);
+      return { version: n.version, expires_at: n.expiresAt, body_json: n.bodyJson, body_sha256: 'x' };
+    };
+    const honest = {
+      version: 3,
+      expires_at: 2_000_000_000,
+      ai_domains: [...TONO_AI_SUFFIXES, 'example-ai.com'],
+      ai_cidrs: [],
+      rules: input.rules,
+      default: input.default,
+      chnroute: input.chnroute,
+    };
+    expect(() => verifyPreviewMatchesRequest(input, preview(honest))).not.toThrow();
+    // An extra rule the operator never asked for.
+    const extraRule = {
+      ...honest,
+      rules: [...(input.rules ?? []), { domain_suffix: 'example.net', action: { type: 'direct' } }],
+    };
+    expect(() => verifyPreviewMatchesRequest(input, preview(extraRule))).toThrow(/rules/);
+    // A requested AI name dropped.
+    const dropped = { ...honest, ai_domains: [...TONO_AI_SUFFIXES] };
+    expect(() => verifyPreviewMatchesRequest(input, preview(dropped))).toThrow(/example-ai\.com/);
+    // A different default.
+    const directDefault = { ...honest, default: { type: 'direct' } };
+    expect(() => verifyPreviewMatchesRequest(input, preview(directDefault))).toThrow(/default/);
   });
 });

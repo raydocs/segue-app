@@ -1029,6 +1029,14 @@ describe('segue-cloud Worker e2e', () => {
       400,
       'RELEASE_URL',
     ]);
+    for (const url of [
+      'https://:443/a.zip',
+      'https://downloads..example.test/a.zip',
+      'https://downloads.example.test:99999/a.zip',
+      'https://%41.example.test/a.zip',
+    ]) {
+      expect(await put(await sign({ ...release, build: 43, url }))).toEqual([400, 'RELEASE_URL']);
+    }
     expect(await put(await sign({ ...release, build: 43, minimumBuild: 44 }))).toEqual([
       400,
       'RELEASE_BUILD',

@@ -38,25 +38,33 @@ export async function handleOpsPutRelease(
   const validated = await validateReleaseEnvelope(utf8Encode(rawText), trustedKeys);
   const { build } = validated.release;
 
-  const latest = await env.DB.prepare(
-    'SELECT build, envelope_json FROM release_feed ORDER BY build DESC LIMIT 1',
-  ).first<ReleaseRow>();
-  if (latest) {
-    if (build === latest.build) {
-      if (validated.envelopeJson === latest.envelope_json) {
-        return jsonResponse(200, { build, idempotent: true });
-      }
+  // The floor check and the insert are one statement, so two publishes
+  // cannot both pass an old floor. A publish that loses (or a primary-key
+  // clash on the same build) re-reads the winner and answers as if it had
+  // arrived second: idempotent, digest conflict, or rollback.
+  let inserted = false;
+  try {
+    const res = await env.DB.prepare(
+      `INSERT INTO release_feed (build, envelope_json, created_at)
+       SELECT ?1, ?2, ?3 WHERE NOT EXISTS (SELECT 1 FROM release_feed WHERE build >= ?1)`,
+    )
+      .bind(build, validated.envelopeJson, nowSecs)
+      .run();
+    inserted = (res.meta.changes ?? 0) === 1;
+  } catch {
+    inserted = false;
+  }
+  if (!inserted) {
+    const latest = await env.DB.prepare(
+      'SELECT build, envelope_json FROM release_feed ORDER BY build DESC LIMIT 1',
+    ).first<ReleaseRow>();
+    if (latest && build === latest.build && validated.envelopeJson === latest.envelope_json) {
+      return jsonResponse(200, { build, idempotent: true });
+    }
+    if (latest && build === latest.build) {
       throw conflict('RELEASE_DIGEST_CONFLICT', 'Same build with a different release envelope');
     }
-    if (build < latest.build) {
-      throw conflict('RELEASE_ROLLBACK', 'Release build must increase strictly');
-    }
+    throw conflict('RELEASE_ROLLBACK', 'Release build must increase strictly');
   }
-
-  await env.DB.prepare(
-    'INSERT INTO release_feed (build, envelope_json, created_at) VALUES (?1, ?2, ?3)',
-  )
-    .bind(build, validated.envelopeJson, nowSecs)
-    .run();
   return jsonResponse(200, { build, version: validated.release.version, idempotent: false });
 }

@@ -879,6 +879,30 @@ export interface ReleaseBody {
 }
 
 /** `{build, version, url, sha256, minimumBuild}` signed under `RELEASE_SIG_CONTEXT`. */
+/** Parses as a URL with an https scheme, a real host and no credentials. */
+function isUsableHttpsUrl(raw: string): boolean {
+  let parsed: URL;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    return false;
+  }
+  const authority = raw.slice('https://'.length).split(/[/?#]/, 1)[0] ?? '';
+  const hostPart = authority.startsWith('[')
+    ? authority.slice(0, authority.indexOf(']') + 1)
+    : (authority.split(':', 1)[0] ?? '');
+  return (
+    parsed.protocol === 'https:' &&
+    parsed.username === '' &&
+    parsed.password === '' &&
+    parsed.hostname !== '' &&
+    // The URL parser percent-decodes and lowercases a host; refuse any host
+    // it had to rewrite, such as `%41` or a trailing-dot-only name.
+    hostPart.toLowerCase() === parsed.hostname &&
+    !parsed.hostname.split('.').some((label) => label === '' && !parsed.hostname.startsWith('['))
+  );
+}
+
 export async function validateReleaseEnvelope(
   envelopeBytes: Uint8Array,
   trustedKeys: TrustedKey[],
@@ -917,7 +941,8 @@ export async function validateReleaseEnvelope(
   if (
     typeof url !== 'string' ||
     url.length > 2048 ||
-    !/^https:\/\/[^/?#@\s\x00-\x1f\x7f]+(\/[^\s\x00-\x1f\x7f]*)?$/.test(url)
+    !/^https:\/\/[^/?#@\s\x00-\x1f\x7f]+(\/[^\s\x00-\x1f\x7f]*)?$/.test(url) ||
+    !isUsableHttpsUrl(url)
   ) {
     throw badRequest('RELEASE_URL', 'url must be an https URL without credentials');
   }

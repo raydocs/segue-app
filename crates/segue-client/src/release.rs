@@ -77,11 +77,55 @@ fn is_plain_https_url(url: &str) -> bool {
     let Some(rest) = url.strip_prefix("https://") else {
         return false;
     };
-    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
     url.len() <= 2048
-        && !host.is_empty()
-        && !host.contains('@')
+        && !authority.contains('@')
+        && is_valid_authority(authority)
         && !url.bytes().any(|b| b <= 0x20 || b == 0x7f)
+}
+
+/// `host[:port]`: a DNS name of non-empty labels (letters, digits, `-`), an
+/// IPv4 literal (also a DNS-shaped name), or a bracketed IPv6 literal, and an
+/// optional decimal port 1..=65535. Anything a download client could not dial
+/// is refused here rather than accepted as text.
+fn is_valid_authority(authority: &str) -> bool {
+    let (host, port) = if let Some(rest) = authority.strip_prefix('[') {
+        let Some((v6, after)) = rest.split_once(']') else {
+            return false;
+        };
+        if v6.parse::<std::net::Ipv6Addr>().is_err() {
+            return false;
+        }
+        match after {
+            "" => return true,
+            _ => match after.strip_prefix(':') {
+                Some(port) => ("v6", port),
+                None => return false,
+            },
+        }
+    } else {
+        match authority.split_once(':') {
+            Some((host, port)) => (host, port),
+            None => (authority, ""),
+        }
+    };
+    let host_ok = host == "v6"
+        || (!host.is_empty()
+            && host.len() <= 253
+            && host.split('.').all(|label| {
+                !label.is_empty()
+                    && label.len() <= 63
+                    && !label.starts_with('-')
+                    && !label.ends_with('-')
+                    && label
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            }));
+    let port_ok = port.is_empty()
+        || (port.len() <= 5
+            && port.bytes().all(|b| b.is_ascii_digit())
+            && matches!(port.parse::<u32>(), Ok(1..=65535)));
+    host_ok && port_ok
 }
 
 /// Verify a release envelope and return its body. The body must be the
@@ -169,6 +213,11 @@ mod tests {
         for (field, value) in [
             ("url", json!("http://downloads.example.test/a.zip")),
             ("url", json!("https://user@downloads.example.test/a.zip")),
+            ("url", json!("https://:443/a.zip")),
+            ("url", json!("https://downloads..example.test/a.zip")),
+            ("url", json!("https://downloads.example.test:99999/a.zip")),
+            ("url", json!("https://down_loads.example.test/a.zip")),
+            ("url", json!("https://[not-v6]/a.zip")),
             ("sha256", json!("AB".repeat(32))),
             ("minimumBuild", json!(43)),
             ("build", json!(0)),
@@ -181,6 +230,16 @@ mod tests {
                 Err(ReleaseError::Malformed),
                 "{field} = {value}"
             );
+        }
+        for good in [
+            "https://downloads.example.test:8443/Segue-42.zip",
+            "https://[2001:db8::1]/Segue-42.zip",
+            "https://192.0.2.7/Segue-42.zip",
+        ] {
+            let mut doc = body();
+            doc["url"] = json!(good);
+            let (bytes, keys) = sealed("release-unit", RELEASE_SIG_CONTEXT, &doc);
+            assert!(admit_release(&bytes, &keys).is_ok(), "{good}");
         }
         let mut extra = body();
         extra["note"] = json!("unexpected");
