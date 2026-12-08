@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import SegueAILayer
 import XCTest
 
 @testable import SegueKit
@@ -38,6 +39,24 @@ final class BootstrapAdmissionTests: XCTestCase {
             ticketPublicKeys: keys.ticket_public_keys
         )
         return (bootstrap, keys, config)
+    }
+
+    func testRule9RefusesADirectRuleCoveringAnAIName() throws {
+        let lock = try AILockList().merging(suffixes: ["claude.ai"], cidrs: ["160.79.104.0/23"])
+        let direct: ([String: Any]) -> [String: Any] = { matcher in
+            matcher.merging(["action": ["type": "direct"]]) { a, _ in a }
+        }
+        for matcher in [["domain_suffix": "api.claude.ai"], ["domain_suffix": "ai"], ["ip_cidr": "160.79.105.0/24"]] {
+            XCTAssertThrowsError(try BootstrapAdmission.checkDirectRules([direct(matcher)], aiLock: lock)) {
+                guard case .directRuleCoversAI = $0 as? BootstrapAdmissionError else {
+                    return XCTFail("\(matcher): \($0)")
+                }
+            }
+        }
+        XCTAssertNoThrow(try BootstrapAdmission.checkDirectRules([direct(["domain_suffix": "example.com"])], aiLock: lock))
+        // A proxy rule to an AI name is fine; only direct is refused.
+        XCTAssertNoThrow(try BootstrapAdmission.checkDirectRules(
+            [["domain_suffix": "claude.ai", "action": ["type": "proxy", "outbound": "ai"]]], aiLock: lock))
     }
 
     func testAdmitsRealWorkerBootstrapFixturesAndPreparesTunKernelConfig() throws {

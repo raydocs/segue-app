@@ -460,10 +460,11 @@ public final class ConnectionModel: ObservableObject {
             mismatchedVersion = nil
             apply(helper: status)
         } catch {
-            guard serial == readSerial else {
-                return
-            }
+            // The user confirmed Restore. A status poll that ran while the
+            // helper stalled only means a newer read; it must not cancel the
+            // fallback. The serial still guards what is shown afterwards.
             guard release != nil, Self.releaseShouldTakeOver(error) else {
+                guard serial == readSerial else { return }
                 throw error
             }
             try await restoreViaRelease(serial: serial)
@@ -475,9 +476,6 @@ public final class ConnectionModel: ObservableObject {
             throw HelperClientError.transport
         }
         let report = try await release.restore()
-        guard serial == readSerial else {
-            return
-        }
         if report.outcome == ReleaseOutcome.restored {
             latestHelper = nil
             recompute()
@@ -521,7 +519,8 @@ public final class ConnectionModel: ObservableObject {
         return readSerial
     }
 
-    private func pollRefresh() async {
+    /// Internal so a test can run one poll mid-transition.
+    func pollRefresh() async {
         let serial = beginRead()
         let helperOK = await readHelper(serial: serial)
         guard serial == readSerial else {

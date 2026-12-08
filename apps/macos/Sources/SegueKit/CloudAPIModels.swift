@@ -124,14 +124,14 @@ public struct CloudConfiguration: Codable, Equatable, Sendable {
         bundle: Bundle? = nil,
         fileManager: FileManager = .default
     ) -> CloudConfiguration? {
-        let userURL = configFolder.appendingPathComponent(fileName)
-        if let decoded = decodeOptional(at: userURL, fileManager: fileManager) {
-            return decoded
-        }
+        // The copy sealed in the app carries the trusted signing keys and
+        // the endpoints that receive credentials; a user-writable file must
+        // not replace either. The user file is only for a bare build with
+        // no bundled cloud.json (`swift run`, tests).
         if let bundleURL = bundle?.url(forResource: "cloud", withExtension: "json") {
             return decodeOptional(at: bundleURL, fileManager: fileManager)
         }
-        return nil
+        return decodeOptional(at: configFolder.appendingPathComponent(fileName), fileManager: fileManager)
     }
 
     private static func decodeOptional(

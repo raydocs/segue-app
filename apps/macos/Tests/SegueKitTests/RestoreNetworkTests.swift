@@ -34,6 +34,23 @@ final class RestoreNetworkTests: XCTestCase {
         XCTAssertEqual(parts.client.disconnectCalls, 1)
     }
 
+    /// A menu poll while the helper stalls must not cancel the fallback the
+    /// user confirmed.
+    func testPollDuringStalledDisarmStillFallsBack() async throws {
+        final class Box: @unchecked Sendable { var model: ConnectionModel? }
+        let box = Box()
+        let parts = try await makeParts(helperDisarm: { _ in
+            await box.model?.pollRefresh()
+            try await Task.sleep(nanoseconds: 5_000_000_000)
+            return Self.disarmedHelper
+        })
+        box.model = parts.model
+        await parts.model.confirmRestoreAfterAsking()
+
+        XCTAssertEqual(parts.release.restoreCalls, 1)
+        XCTAssertEqual(parts.model.notice, ConnectionModel.networkRestoredNotice)
+    }
+
     func testAnsweringHelperMeansNoReleaseDaemon() async throws {
         let parts = try await makeParts(helperDisarm: { _ in Self.disarmedHelper })
         await parts.model.confirmRestoreAfterAsking()

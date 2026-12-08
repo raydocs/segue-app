@@ -1,6 +1,7 @@
 import CryptoKit
 import Darwin
 import Foundation
+import SegueAILayer
 
 public struct SequenceFloorRecord: Codable, Equatable, Sendable {
     public var sequence: UInt64
@@ -58,6 +59,8 @@ public enum BootstrapAdmissionError: Error, Equatable, Sendable {
     case invalidRelay
     case invalidName
     case stateUnreadable
+    /// Rule 9: a `direct` rule covers an AI name or prefix.
+    case directRuleCoversAI(rule: String, ai: String)
 
     public var userMessage: String {
         switch self {
@@ -69,7 +72,8 @@ public enum BootstrapAdmissionError: Error, Equatable, Sendable {
             return "Refused a stale or conflicting configuration update."
         case .wrongDevice:
             return "The cloud issued a ticket for a different device."
-        case .untrustedOutbound, .nonPublicIP, .invalidRelay, .invalidName, .schema, .malformed, .oversized:
+        case .untrustedOutbound, .nonPublicIP, .invalidRelay, .invalidName, .schema, .malformed, .oversized,
+             .directRuleCoversAI:
             return "The cloud returned an invalid configuration."
         case .stateUnreadable:
             return "Stored security state on this Mac could not be read."
@@ -186,7 +190,8 @@ public enum BootstrapAdmission {
         configuration: CloudConfiguration,
         previousState: BootstrapFloorsState,
         expectedDeviceId: UInt64,
-        nowUnix: UInt64
+        nowUnix: UInt64,
+        builtInAILock: AILockList = AILockList()
     ) throws -> AdmittedBootstrapBundle {
         let catalogKeys = try buildKeyMap(configuration.catalogPublicKeys)
         let policyKeys = try buildKeyMap(configuration.policyPublicKeys)
@@ -230,7 +235,8 @@ public enum BootstrapAdmission {
             policyBodyBytes,
             effectiveNow: effectiveNow,
             floor: previousState.policyFloor,
-            digest: policyDigest
+            digest: policyDigest,
+            builtInAILock: builtInAILock
         )
 
         // 3. Admit SGT1 ticket
@@ -533,7 +539,8 @@ public enum BootstrapAdmission {
         _ bodyBytes: Data,
         effectiveNow: UInt64,
         floor: SequenceFloorRecord?,
-        digest: String
+        digest: String,
+        builtInAILock: AILockList
     ) throws -> PolicyInfo {
         guard let obj = try? JSONSerialization.jsonObject(with: bodyBytes) as? [String: Any],
               let version = uint64Value(obj["version"]),
@@ -570,12 +577,40 @@ public enum BootstrapAdmission {
                 cidrs.append(trimmed)
             }
         }
+        try checkDirectRules(
+            obj["rules"],
+            aiLock: try builtInAILock.merging(suffixes: domains, cidrs: cidrs)
+        )
         return PolicyInfo(
             version: version,
             expiresAt: expiresAt,
             aiDomains: domains,
             aiCidrs: cidrs
         )
+    }
+
+    /// Rule 9 (`docs/design/macos.md`): refuse, never drop, a bundle whose
+    /// `direct` rule covers an AI name or prefix, checked against the
+    /// built-in list plus the bundle's own `ai_domains` and `ai_cidrs`. A
+    /// correctly signed but wrong policy must not reach the helper.
+    static func checkDirectRules(_ rawRules: Any?, aiLock: AILockList) throws {
+        guard let rawRules else { return }
+        guard let rules = rawRules as? [[String: Any]] else {
+            throw BootstrapAdmissionError.malformed("policy rules malformed")
+        }
+        if let conflict = aiLock.firstDirectRuleConflict(rules: rules) {
+            throw BootstrapAdmissionError.directRuleCoversAI(rule: conflict.rule, ai: conflict.ai)
+        }
+    }
+
+    /// The built-in list shipped in the app (`Contents/Resources/ai-lock.txt`),
+    /// or an empty list when the bundle has none (tests, `swift run`).
+    public static func bundledAILock(bundle: Bundle = .main) -> AILockList {
+        guard let url = bundle.url(forResource: "ai-lock", withExtension: "txt"),
+              let text = try? String(contentsOf: url, encoding: .utf8),
+              let list = try? AILockList.parse(text)
+        else { return AILockList() }
+        return list
     }
 
     // MARK: - ticket validation

@@ -219,7 +219,8 @@ public final class AccountSessionModel: ObservableObject {
                 configuration: configuration,
                 previousState: prevState,
                 expectedDeviceId: expectedDeviceId,
-                nowUnix: nowProvider()
+                nowUnix: nowProvider(),
+                builtInAILock: BootstrapAdmission.bundledAILock()
             )
             // Artifacts land first, but the floors state stays where it was
             // until the helper has the same bundle. If `installBundle` throws,
@@ -315,7 +316,8 @@ public final class AccountSessionModel: ObservableObject {
         }
         return await performServerLogout(
             refreshToken: pending.refreshToken,
-            installationId: pending.installationId
+            installationId: pending.installationId,
+            onlyIfStillCurrent: true
         )
     }
 
@@ -350,7 +352,8 @@ public final class AccountSessionModel: ObservableObject {
 
     private func performServerLogout(
         refreshToken: String,
-        installationId: String
+        installationId: String,
+        onlyIfStillCurrent: Bool = false
     ) async -> ServerLogoutOutcome {
         guard let client = cloudClient else {
             try? credentialStore.deletePendingServerLogout(accountKey: configuration?.accountKey ?? "")
@@ -361,6 +364,14 @@ public final class AccountSessionModel: ObservableObject {
             try await client.logout(refreshToken: refreshToken, installationId: installationId)
             if let configuration {
                 try? credentialStore.deletePendingServerLogout(accountKey: configuration.accountKey)
+            }
+            // A queued logout belongs to an older session. If the user signed
+            // in again while it was on the network, it must not sign out (and
+            // disarm) the new one.
+            if onlyIfStillCurrent, let configuration,
+               let current = try? credentialStore.loadRefreshToken(accountKey: configuration.accountKey),
+               current != refreshToken {
+                return .idle
             }
             clearLocalSession()
             return .revoked

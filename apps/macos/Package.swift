@@ -20,7 +20,7 @@ let package = Package(
         .target(name: "SegueHelperProtocol"),
         .target(
             name: "SegueKit",
-            dependencies: ["SegueHelperProtocol"]
+            dependencies: ["SegueHelperProtocol", "SegueAILayer"]
         ),
         .target(
             name: "SegueHelperCore",

@@ -483,7 +483,7 @@ final class CloudClientTests: XCTestCase {
         XCTAssertEqual(fakeHelper.installBundleRequests.count, 2)
     }
 
-    func testCloudConfigurationLoadsBundleFallbackAndPrefersUserFolder() throws {
+    func testBundledCloudConfigurationWinsOverTheUserFolder() throws {
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent("segue-bundle-cfg-\(UUID().uuidString)", isDirectory: true)
         let userDir = root.appendingPathComponent("user", isDirectory: true)
@@ -513,8 +513,12 @@ final class CloudClientTests: XCTestCase {
         {"api_urls":["https://user-override.segue.test"],"catalog_public_keys":[],"policy_public_keys":[],"ticket_public_keys":[]}
         """
         try Data(overrideJSON.utf8).write(to: userDir.appendingPathComponent("cloud.json"))
-        let fromUser = CloudConfiguration.loadOptional(from: userDir, bundle: bundle)
-        XCTAssertEqual(fromUser?.apiURLs, ["https://user-override.segue.test"])
+        // The user file cannot replace the sealed keys and endpoints.
+        let withUserFile = CloudConfiguration.loadOptional(from: userDir, bundle: bundle)
+        XCTAssertEqual(withUserFile?.apiURLs, ["https://bundled.segue.test"])
+        // A bare build with no bundled file still reads it.
+        let bare = CloudConfiguration.loadOptional(from: userDir, bundle: nil)
+        XCTAssertEqual(bare?.apiURLs, ["https://user-override.segue.test"])
     }
 
     func testServerLogoutRevokesAndClearsLocalSession() async throws {
@@ -666,6 +670,22 @@ final class CloudClientTests: XCTestCase {
         let retried = await model.retryPendingServerLogout()
         XCTAssertEqual(retried, .revoked)
         XCTAssertNil(try credStore.loadPendingServerLogout(accountKey: config.accountKey))
+
+        // A queued logout that finishes after a new sign-in must not end the
+        // new session (the menu would sign out and disarm on .revoked).
+        await model.startEmailSignIn(email: "logout@segue.test")
+        await model.verifyEmailCode(code: "123456")
+        recorder.setFailure(.offline)
+        let requeued = await model.signOutFromServerAndClearLocal()
+        XCTAssertEqual(requeued, .queuedOffline)
+        StubURLProtocol.setHandler { _ in
+            // The user signs in again while the old logout is on the wire.
+            try? credStore.saveRefreshToken("ref-lo-new", accountKey: config.accountKey)
+            return (200, Data(#"{"ok":true,"device_id":\#(keys.active_device_id),"revocation_seq":3}"#.utf8))
+        }
+        let stale = await model.retryPendingServerLogout()
+        XCTAssertEqual(stale, .idle)
+        XCTAssertEqual(try credStore.loadRefreshToken(accountKey: config.accountKey), "ref-lo-new")
     }
 }
 
