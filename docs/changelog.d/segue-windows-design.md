@@ -6,6 +6,6 @@
   boot. Rules 1–9 from `macos.md` apply with a Windows test each. Updates use
   versioned folders and one pointer file instead of a symlink swap, Windows
   gets its own release route so macOS clients are untouched, and §9 moves
-  Tono users with Tono's own recovery commands. Lanes W0–W7, the settled
-  owner decisions (including Azure Artifact Signing for Authenticode), and
-  the open one (the Windows test machine) close the document.
+  Tono users with Tono's own recovery commands. Lanes W0–W7 and the
+  settled owner decisions (Azure Artifact Signing for Authenticode, the
+  owner's Windows machine on Instabox for the VM matrix) close the document.

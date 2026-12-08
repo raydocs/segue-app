@@ -316,9 +316,10 @@ fakes. The AI list drift test compares `ai-lock.txt` with the Mac fixture.
 The `rust` job adds `cargo check --target x86_64-pc-windows-msvc` for the
 Windows crates so `cfg(windows)` code compiles on every PR.
 
-**On a Windows VM.** The reboot and uninstall rows need a snapshot-restored
-VM with Administrator rights, which GitHub-hosted runners cannot give. The
-matrix is the Mac's table with Windows commands:
+**On the owner's Windows machine on Instabox** (§8). The reboot and
+uninstall rows need a snapshot-restored machine with Administrator rights,
+which GitHub-hosted runners cannot give; snapshot and restore on Instabox is
+still to confirm. The matrix is the Mac's table with Windows commands:
 
 - connected: ordinary traffic and AI traffic use the fixture exit;
 - kill the kernel: ordinary traffic goes direct, an armed name fails fast,
@@ -369,14 +370,12 @@ Settled by the owner, 2026-12-08:
    Azure Artifact Signing ($9.99/month plus a paid Azure subscription),
    from GitHub Actions (§5).
 
+6. **Test machine.** The VM matrix (§6) runs on the owner's own Windows
+   machine on Instabox, not an Azure VM. Whether it can snapshot and restore
+   for the reboot and uninstall rows is still to confirm there.
+
 Assumed without asking: x64 only, Windows 10 22H2 and Windows 11, no
 Microsoft Store, no per-app filtering.
-
-Open:
-
-1. **Windows test machine.** A Windows PC or Hyper-V host the owner
-   provides, or an Azure VM (about $70/month for a small one) until hardware
-   exists. W3's VM rows and W7 need it.
 
 ## 9. Moving Tono users
 
