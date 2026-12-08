@@ -45,6 +45,29 @@ jobs:
       - name: Test
         run: cargo test --workspace --locked
 
+  # The Windows tray app is its own Cargo workspace (Tauri pulls in WebView2),
+  # so the `rust` job does not build it. On Windows its tests include a round
+  # trip over a real named pipe.
+  windows-ui:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    defaults:
+      run:
+        working-directory: apps/windows/ui/src-tauri
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the pinned toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: apps/windows/ui/src-tauri
+      - name: Format
+        run: cargo fmt -- --check
+      - name: Lint
+        run: cargo clippy --all-targets --locked -- -D warnings
+      - name: Test
+        run: cargo test --locked
+
   cloud:
     runs-on: ubuntu-latest
     timeout-minutes: 15
