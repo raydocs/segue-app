@@ -891,6 +891,15 @@ function isUsableHttpsUrl(raw: string): boolean {
   const hostPart = authority.startsWith('[')
     ? authority.slice(0, authority.indexOf(']') + 1)
     : (authority.split(':', 1)[0] ?? '');
+  // An explicit port must be a real one: `:0`, `:00` or `:` are refused
+  // (the client would have nothing to connect to).
+  const portPart = authority.slice(hostPart.length);
+  if (portPart !== '') {
+    const port = portPart.slice(1);
+    if (!portPart.startsWith(':') || !/^[1-9][0-9]{0,4}$/.test(port) || Number(port) > 65535) {
+      return false;
+    }
+  }
   return (
     parsed.protocol === 'https:' &&
     parsed.username === '' &&

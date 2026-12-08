@@ -1,4 +1,4 @@
-import { TONO_AI_SUFFIXES } from './ai-lock.js';
+import { KERNEL_AI_CIDRS, KERNEL_AI_SUFFIXES, TONO_AI_SUFFIXES } from './ai-lock.js';
 import {
   CATALOG_SIG_CONTEXT,
   POLICY_SIG_CONTEXT,
@@ -263,19 +263,39 @@ export async function opsPublishRelease(
   return opsRequestJson(opts, 'PUT', '/api/v1/ops/release', envelope);
 }
 
+/** What the signer accepts beyond what the operator typed. */
+export interface PreviewCheckOptions {
+  /** Signing time, for the `ttl_hours` window. Defaults to now. */
+  nowSecs?: number;
+  /**
+   * The operator reviewed and accepts AI names, CIDRs and processes the
+   * server added from its managed list. Without it, anything outside the
+   * request and the built-in lists is refused.
+   */
+  approveServerAdditions?: boolean;
+}
+
+/** Default ECH public name the policy validator fills in. */
+const DEFAULT_ECH_PUBLIC_NAMES = ['cloudflare-ech.com'];
+/** How far the previewed expiry may sit from now + ttl_hours. */
+const TTL_SLACK_SECS = 600;
+
 /**
- * The offline key signs what the server previewed, so the signer checks that
- * body against what the operator asked for first. A preview service that is
- * compromised could otherwise get a valid signature on rules nobody
- * requested. The body must pass the same validation locally (floor names,
- * rule 9), carry exactly the requested rules, default, chnroute and ECH
- * names, and keep every requested AI name and prefix. Names the server adds
- * from its managed list are allowed: they only widen the lock.
+ * The offline key signs only what this function returns: the canonical
+ * bytes of a body it checked itself, never the server's bytes. A
+ * compromised preview service could otherwise get a valid signature on
+ * rules nobody requested. The body must pass the same validation locally
+ * (floor names, rule 9), carry exactly the requested version, expiry (or
+ * `ttl_hours` window), rules, default, chnroute and ECH names (the default
+ * when none were requested), and keep every requested AI name, prefix and
+ * process. AI entries outside the request and the built-in lists need
+ * `approveServerAdditions`, after the operator has seen them.
  */
 export function verifyPreviewMatchesRequest(
   input: PolicyPreviewInput,
   preview: PolicyPreviewResult,
-): void {
+  options: PreviewCheckOptions = {},
+): string {
   const fail = (what: string): never => {
     throw new Error(`policy preview does not match the request (${what}); not signing it`);
   };
@@ -285,32 +305,67 @@ export function verifyPreviewMatchesRequest(
   } catch {
     return fail('body is not JSON');
   }
+  let canonical: string;
   try {
-    validateAndNormalizePolicyBody(body);
+    canonical = validateAndNormalizePolicyBody(body).bodyJson;
   } catch (error) {
     return fail(`body is not a valid policy: ${(error as Error).message}`);
   }
-  if (body.version !== preview.version || body.expires_at !== preview.expires_at) {
+  const checked = JSON.parse(canonical) as Record<string, unknown>;
+  if (checked.version !== preview.version || checked.expires_at !== preview.expires_at) {
     fail('version or expires_at differs from the preview summary');
   }
-  if (input.version !== undefined && body.version !== input.version) fail('version');
-  if (input.expires_at !== undefined && body.expires_at !== input.expires_at) fail('expires_at');
+  // The version is the operator's: a server-chosen huge version would block
+  // every later publish (versions only go up).
+  if (input.version === undefined) fail('version must be set in the request');
+  if (checked.version !== input.version) fail('version');
+  if (input.expires_at !== undefined) {
+    if (checked.expires_at !== input.expires_at) fail('expires_at');
+  } else {
+    const now = options.nowSecs ?? Math.floor(Date.now() / 1000);
+    const want = now + Math.floor((input.ttl_hours ?? 72) * 3600);
+    if (Math.abs((checked.expires_at as number) - want) > TTL_SLACK_SECS) fail('ttl_hours');
+  }
   const same = (a: unknown, b: unknown) => canonicalJson(a) === canonicalJson(b);
-  if (!same(body.rules ?? [], input.rules ?? [])) fail('rules');
-  if (!same(body.default, input.default ?? { type: 'proxy', outbound: 'overseas' })) fail('default');
-  if (!same(body.chnroute ?? [], input.chnroute ?? [])) fail('chnroute');
-  if (input.ech_public_names !== undefined) {
-    const wanted = input.ech_public_names.map((name) => canonicalDomain(name) ?? name);
-    if (!same(body.ech_public_names, wanted)) fail('ech_public_names');
+  if (!same(checked.rules ?? [], input.rules ?? [])) fail('rules');
+  if (!same(checked.default, input.default ?? { type: 'proxy', outbound: 'overseas' })) fail('default');
+  if (!same(checked.chnroute ?? [], input.chnroute ?? [])) fail('chnroute');
+  const wantedEch = (input.ech_public_names ?? DEFAULT_ECH_PUBLIC_NAMES).map(
+    (name) => canonicalDomain(name) ?? name,
+  );
+  if (!same(checked.ech_public_names, wantedEch)) fail('ech_public_names');
+
+  const domain = (name: string) => canonicalDomain(name) ?? name;
+  const requestedDomains = (input.ai_extra_domains ?? []).map(domain);
+  const domains = new Set((checked.ai_domains as string[] | undefined) ?? []);
+  for (const name of [...TONO_AI_SUFFIXES, ...requestedDomains]) {
+    if (!domains.has(domain(name))) fail(`ai_domains is missing ${name}`);
   }
-  const domains = new Set((body.ai_domains as string[] | undefined) ?? []);
-  for (const name of [...TONO_AI_SUFFIXES, ...(input.ai_extra_domains ?? [])]) {
-    if (!domains.has(canonicalDomain(name) ?? name)) fail(`ai_domains is missing ${name}`);
-  }
-  const cidrs = new Set((body.ai_cidrs as string[] | undefined) ?? []);
+  const cidrs = new Set((checked.ai_cidrs as string[] | undefined) ?? []);
   for (const cidr of input.ai_extra_cidrs ?? []) {
     if (!cidrs.has(cidr)) fail(`ai_cidrs is missing ${cidr}`);
   }
+  const processes = new Set((checked.ai_processes as string[] | undefined) ?? []);
+  for (const name of input.ai_extra_processes ?? []) {
+    if (!processes.has(name)) fail(`ai_processes is missing ${name}`);
+  }
+
+  if (!options.approveServerAdditions) {
+    const trustedDomains = new Set(
+      [...TONO_AI_SUFFIXES, ...KERNEL_AI_SUFFIXES, ...requestedDomains].map(domain),
+    );
+    const trustedCidrs = new Set([...KERNEL_AI_CIDRS, ...(input.ai_extra_cidrs ?? [])]);
+    const trustedProcesses = new Set(input.ai_extra_processes ?? []);
+    const added = [
+      ...[...domains].filter((x) => !trustedDomains.has(x)),
+      ...[...cidrs].filter((x) => !trustedCidrs.has(x)),
+      ...[...processes].filter((x) => !trustedProcesses.has(x)),
+    ];
+    if (added.length > 0) {
+      fail(`server added AI entries ${added.join(', ')}; review them and pass --approve-server-additions`);
+    }
+  }
+  return canonical;
 }
 
 export async function opsPublishPolicyTwoPhase(
@@ -318,6 +373,9 @@ export async function opsPublishPolicyTwoPhase(
     pkcs8Base64: string;
     keyId: number;
     preview: PolicyPreviewInput;
+    approveServerAdditions?: boolean;
+    /** Signing time for the `ttl_hours` check. Defaults to now. */
+    nowSecs?: number;
   },
 ): Promise<{
   preview: PolicyPreviewResult;
@@ -329,8 +387,11 @@ export async function opsPublishPolicyTwoPhase(
     '/api/v1/ops/policy/preview',
     opts.preview,
   );
-  verifyPreviewMatchesRequest(opts.preview, preview);
-  const envelope = await signPolicyEnvelope(opts.pkcs8Base64, opts.keyId, preview.body_json);
+  const checked = verifyPreviewMatchesRequest(opts.preview, preview, {
+    approveServerAdditions: opts.approveServerAdditions,
+    nowSecs: opts.nowSecs,
+  });
+  const envelope = await signPolicyEnvelope(opts.pkcs8Base64, opts.keyId, checked);
   const published = await opsRequestJson<{
     version: number;
     expires_at: number;

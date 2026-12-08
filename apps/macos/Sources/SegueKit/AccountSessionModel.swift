@@ -220,7 +220,7 @@ public final class AccountSessionModel: ObservableObject {
                 previousState: prevState,
                 expectedDeviceId: expectedDeviceId,
                 nowUnix: nowProvider(),
-                builtInAILock: BootstrapAdmission.bundledAILock()
+                builtInAILock: try BootstrapAdmission.bundledAILock()
             )
             // Artifacts land first, but the floors state stays where it was
             // until the helper has the same bundle. If `installBundle` throws,

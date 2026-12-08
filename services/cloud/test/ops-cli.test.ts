@@ -161,7 +161,9 @@ describe('ops-cli offline key and Worker control-plane flow', () => {
         fetchFn,
         pkcs8Base64: wrongPolicyKey.pkcs8Base64,
         keyId: 1,
+        nowSecs: now,
         preview: {
+          version: 1,
           ttl_hours: 72,
           default: { type: 'proxy', outbound: 'overseas' },
           rules: [{ domain_suffix: 'google.com', action: { type: 'proxy', outbound: 'overseas' } }],
@@ -182,7 +184,9 @@ describe('ops-cli offline key and Worker control-plane flow', () => {
       fetchFn,
       pkcs8Base64: policyKey.pkcs8Base64,
       keyId: 1,
+      nowSecs: now,
       preview: {
+        version: 1,
         ttl_hours: 72,
         default: { type: 'proxy', outbound: 'overseas' },
         rules: [{ domain_suffix: 'google.com', action: { type: 'proxy', outbound: 'overseas' } }],
@@ -247,6 +251,8 @@ describe('ops-cli offline key and Worker control-plane flow', () => {
 
   it('refuses to sign a preview that differs from what the operator asked for', () => {
     const input: PolicyPreviewInput = {
+      version: 3,
+      expires_at: 2_000_000_000,
       default: { type: 'proxy', outbound: 'overseas' },
       rules: [{ domain_suffix: 'google.com', action: { type: 'proxy', outbound: 'overseas' } }],
       chnroute: ['1.0.1.0/24'],
@@ -278,5 +284,36 @@ describe('ops-cli offline key and Worker control-plane flow', () => {
     // A different default.
     const directDefault = { ...honest, default: { type: 'direct' } };
     expect(() => verifyPreviewMatchesRequest(input, preview(directDefault))).toThrow(/default/);
+    // The signer signs its own canonical bytes of the checked body.
+    expect(verifyPreviewMatchesRequest(input, preview(honest))).toBe(preview(honest).body_json);
+    // The version is the operator's, never the server's choice.
+    expect(() => verifyPreviewMatchesRequest({ ...input, version: undefined }, preview(honest))).toThrow(
+      /version must be set/,
+    );
+    expect(() => verifyPreviewMatchesRequest(input, preview({ ...honest, version: 2 ** 40 }))).toThrow(/version/);
+    // Without expires_at, the expiry must sit at now + ttl_hours.
+    const ttlInput = { ...input, expires_at: undefined, ttl_hours: 24 };
+    const now = 2_000_000_000 - 24 * 3600;
+    expect(() => verifyPreviewMatchesRequest(ttlInput, preview(honest), { nowSecs: now })).not.toThrow();
+    expect(() => verifyPreviewMatchesRequest(ttlInput, preview(honest), { nowSecs: now - 7 * 86400 })).toThrow(
+      /ttl_hours/,
+    );
+    // ECH names default to cloudflare-ech.com when none were requested.
+    const ech = { ...honest, ech_public_names: ['ech.example.net'] };
+    expect(() => verifyPreviewMatchesRequest(input, preview(ech))).toThrow(/ech_public_names/);
+    // Requested processes must survive.
+    const procInput = { ...input, ai_extra_processes: ['Example AI'] };
+    expect(() => verifyPreviewMatchesRequest(procInput, preview(honest))).toThrow(/ai_processes/);
+    // Server-added AI entries need the operator's approval.
+    for (const added of [
+      { ...honest, ai_domains: [...honest.ai_domains, 'added-ai.example'] },
+      { ...honest, ai_cidrs: ['198.51.100.0/24'] },
+      { ...honest, ai_processes: ['Added AI'] },
+    ]) {
+      expect(() => verifyPreviewMatchesRequest(input, preview(added))).toThrow(/approve-server-additions/);
+      expect(() =>
+        verifyPreviewMatchesRequest(input, preview(added), { approveServerAdditions: true }),
+      ).not.toThrow();
+    }
   });
 });

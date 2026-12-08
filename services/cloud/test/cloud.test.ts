@@ -1034,10 +1034,31 @@ describe('segue-cloud Worker e2e', () => {
       'https://downloads..example.test/a.zip',
       'https://downloads.example.test:99999/a.zip',
       'https://%41.example.test/a.zip',
+      'https://downloads.example.test:0/a.zip',
+      'https://downloads.example.test:00/a.zip',
+      'https://downloads.example.test:/a.zip',
     ]) {
       expect(await put(await sign({ ...release, build: 43, url }))).toEqual([400, 'RELEASE_URL']);
     }
-    expect(await put(await sign({ ...release, build: 43, minimumBuild: 44 }))).toEqual([
+    expect(await put(await sign({ ...release, build: 43, url: 'https://downloads.example.test:8443/a.zip' }))).toEqual([
+      200,
+      false,
+    ]);
+    // A database failure is a server error, not a rollback.
+    const db = h.env.DB;
+    const realPrepare = db.prepare.bind(db);
+    db.prepare = ((sql: string) => {
+      if (sql.includes('INSERT INTO release_feed')) throw new Error('disk I/O error');
+      return realPrepare(sql);
+    }) as typeof db.prepare;
+    try {
+      const [status, code] = await put(await sign({ ...release, build: 44 }));
+      expect(status).toBe(500);
+      expect(code).not.toBe('RELEASE_ROLLBACK');
+    } finally {
+      db.prepare = realPrepare;
+    }
+    expect(await put(await sign({ ...release, build: 45, minimumBuild: 46 }))).toEqual([
       400,
       'RELEASE_BUILD',
     ]);

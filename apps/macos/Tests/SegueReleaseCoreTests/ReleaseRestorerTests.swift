@@ -315,6 +315,41 @@ final class ReleaseRestorerTests: XCTestCase {
         XCTAssertEqual(signaled, [4245])
     }
 
+    /// A process table that could not be read proves nothing: the stop is
+    /// not clean, and the PID file stays for the next restore.
+    func testUnreadableProcessTableIsAFailedStop() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("k-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let pidPath = directory.appendingPathComponent("kernel.pid").path
+        try "4246\n".write(toFile: pidPath, atomically: true, encoding: .utf8)
+        let stopped = ReleaseKernelStop.stop(
+            pidPath: pidPath,
+            probe: { _, _ in false },
+            signal: { _, _ in 0 },
+            sleep: { _ in },
+            scan: { nil }
+        )
+        XCTAssertFalse(stopped)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: pidPath))
+    }
+
+    /// The scan only selects processes running from Segue's install
+    /// directory. This test process is not under it, so even its own name
+    /// does not match.
+    func testScanIgnoresAProcessOutsideTheInstallDirectory() throws {
+        let me = getpid()
+        let name = try XCTUnwrap(KernelSupervisor.executablePath(pid: me)).split(separator: "/").last.map(String.init)
+        let comm = String(try XCTUnwrap(name).prefix(16))
+        let anywhere = try XCTUnwrap(KernelSupervisor.livePIDs(named: comm, pathPrefix: "/"))
+        XCTAssertTrue(anywhere.contains(me))
+        let installed = try XCTUnwrap(
+            KernelSupervisor.livePIDs(named: comm, pathPrefix: KernelSupervisor.installedBinPrefix)
+        )
+        XCTAssertFalse(installed.contains(me))
+    }
+
     func testKernelStopEscalatesToSIGKILL() throws {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("k-\(UUID().uuidString.prefix(8))", isDirectory: true)

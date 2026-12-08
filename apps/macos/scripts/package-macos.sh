@@ -145,6 +145,12 @@ if [[ -n "$KERNEL_BIN" && ! -x "$KERNEL_BIN" ]]; then
   echo "missing segue-kernel executable: $KERNEL_BIN" >&2
   exit 1
 fi
+# A release build without these is not a tester build: the app would have
+# no trusted keys or endpoints, and admission no built-in AI list.
+if [[ "$RELEASE" -eq 1 || "$SIGN_ID" != "-" ]]; then
+  [[ -n "$AI_LOCK" ]] || { echo "error: a release build needs --ai-lock (or --core-repo)" >&2; exit 2; }
+  [[ -n "$CLOUD_JSON" ]] || { echo "error: a release build needs --cloud-json" >&2; exit 2; }
+fi
 if [[ -n "$AI_LOCK" && ! -f "$AI_LOCK" ]]; then
   echo "missing ai-lock file: $AI_LOCK" >&2
   exit 1

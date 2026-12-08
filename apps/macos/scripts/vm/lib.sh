@@ -68,6 +68,8 @@ INTENT="${SUPPORT}/ai-lock.intent"
 # ai_cidrs land (the helper's policy-added list). The helper reads the
 # product ai-lock.txt from bin/current as on a tester's Mac.
 FIXTURE_LIST="${SUPPORT}/ai-lock.extra.txt"
+# The product list the installed build carries; its CIDRs must be blocked too.
+PRODUCT_LIST="${SUPPORT}/bin/current/ai-lock.txt"
 RESOLVER_FILE="/etc/resolver/${FIXTURE_SUFFIX}"
 PROBES="${VM_DIR}/probes.py"
 REPORT="${VM_DIR}/report.py"
@@ -595,10 +597,12 @@ install_daemons() {
   note "arm starts segue-kernel via the helper: it supervises the child, restarts it on crash, and polls /v1/status (control section in kernel.json, token under ${SUPPORT}/kernel) for the utun. --kernel-by-script execs the kernel here instead, for debugging."
   note "install-helper.sh --apply lays down ${SUPPORT}/bin/${INSTALL_BUILD}/ and the bin/current symlink; the plists name bin/current and log under ${LOG_DIR}."
   note "helper --requirement admits ${HELPER_PROBE_REQUIREMENT} so the python probe can status_read and re-arm. Production plists omit --requirement."
-  if ! dry && [[ ! -f "$ailock_src" ]]; then
-    # The installer needs a product list for bin/<build>/ai-lock.txt. The
-    # helper reads the fixture list, so any valid list works here.
-    ailock_src="$FIXTURE_LIST"
+  if ! dry && [[ -z "${APP_BUNDLE:-}" && ! -f "$ailock_src" ]]; then
+    # The anchor must block the product list's CIDRs too (leak-rules checks
+    # them), so a missing list is a broken checkout, not something to paper
+    # over with the fixture.
+    echo "missing product AI list: ${ailock_src}" >&2
+    return 1
   fi
   copy_fixture_list || return 1
   priv /bin/mkdir -p "${WORK}/bin" "${WORK}/logs" || return 1
@@ -1498,7 +1502,7 @@ row_armed() {
   guard=$(/usr/bin/python3 "$PROBES" dns 127.0.0.1 "$GUARD_PORT" "www.${FIXTURE_SUFFIX}" 2>&1 || true)
   loop=$(/usr/bin/python3 "$PROBES" tcp 127.0.0.1 "$LOOPBACK_PORT" 2 2>&1 || true)
   rules=$(/sbin/pfctl -a "$ANCHOR" -sr 2>&1 || true)
-  leak=$(printf '%s\n' "$rules" | /usr/bin/python3 "$PROBES" leak-rules || true)
+  leak=$(printf '%s\n' "$rules" | /usr/bin/python3 "$PROBES" leak-rules "$PRODUCT_LIST" || true)
   CIDR_EVIDENCE=""
   local dropped=0
   if cidr_probe down; then
@@ -2058,7 +2062,10 @@ $(log_tail "$RELEASE_ERR_LOG")"
     why="${why} release socket did not appear."
   else
     reply=$("$RELEASE_CTL_DST" restore --socket "$RELEASE_SOCK" 2>&1 || true)
-    anchor_text=$(/sbin/pfctl -a "$ANCHOR" -sr 2>/dev/null || true)
+    if ! anchor_text=$(/sbin/pfctl -a "$ANCHOR" -sr 2>&1); then
+      ok=0
+      why="${why} pfctl could not read the anchor: ${anchor_text}."
+    fi
     if [[ -f "${WORK}/state/dns.snapshot" ]]; then
       dns_line=$(/usr/bin/python3 "$PROBES" dns-match "${WORK}/state/dns.snapshot" 2>&1 || true)
     else
@@ -2119,14 +2126,29 @@ services=no-snapshot"
   # The restore must stay done once the paused helper runs again: it reaps
   # the kernel, sees the exit, and must not put the guard back from its
   # in-memory armed intent.
-  local after_anchor="" after_marked="?"
+  local after_anchor="" after_marked="?" after_kernel="" after_ref=""
   sleep 6
-  after_anchor=$(/sbin/pfctl -a "$ANCHOR" -sr 2>/dev/null || true)
+  # A pfctl that fails says nothing about the anchor: that is a FAIL, not
+  # an empty (clean) anchor.
+  if ! after_anchor=$(/sbin/pfctl -a "$ANCHOR" -sr 2>&1); then
+    ok=0
+    why="${why} pfctl could not read the anchor after resume: ${after_anchor}."
+  fi
   after_marked=$(marked_resolver_count)
+  after_kernel=$(/usr/bin/pgrep -x segue-kernel 2>/dev/null | tr '\n' ' ' || true)
+  [[ -e "${SUPPORT}/pf.reference" ]] && after_ref="present"
   if [[ "$ok" == 1 ]]; then
     if anchor_rules_present "$after_anchor"; then
       ok=0
       why="${why} anchor came back after the helper resumed."
+    fi
+    if [[ -n "$after_kernel" ]]; then
+      ok=0
+      why="${why} segue-kernel is running after the helper resumed (pid ${after_kernel})."
+    fi
+    if [[ -n "$after_ref" ]]; then
+      ok=0
+      why="${why} pf.reference is still recorded after Restore."
     fi
     if [[ "$after_marked" != "0" ]]; then
       ok=0
@@ -2139,7 +2161,7 @@ services=no-snapshot"
   fi
   local evidence="why:${why}
 paused=${paused}
-after_resume: marked_resolvers=${after_marked}
+after_resume: marked_resolvers=${after_marked} kernel=${after_kernel:-none} pf_reference=${after_ref:-gone}
 marked_resolvers=${marked}
 dns:${dns_line}
 --- ctl ---
@@ -2181,7 +2203,7 @@ row_leak() {
   sleep 0.3
   local rules verdict before after tcp udp bp ap be ae
   rules=$(/sbin/pfctl -a "$ANCHOR" -sr 2>&1 || true)
-  verdict=$(printf '%s\n' "$rules" | /usr/bin/python3 "$PROBES" leak-rules || true)
+  verdict=$(printf '%s\n' "$rules" | /usr/bin/python3 "$PROBES" leak-rules "$PRODUCT_LIST" || true)
   before=$(/sbin/pfctl -a "$ANCHOR" -sr -v 2>&1 || true)
   tcp=$(/usr/bin/python3 "$PROBES" tcp "$LEAK_HOST" "$LEAK_PORT" 2 2>&1 || true)
   udp=$(/usr/bin/python3 "$PROBES" udp "$LEAK_HOST" "$LEAK_PORT" 1 2>&1 || true)
@@ -2276,7 +2298,7 @@ run_post() {
     sleep 2
   fi
   rules=$(/sbin/pfctl -a "$ANCHOR" -sr 2>&1 || true)
-  leak=$(printf '%s\n' "$rules" | /usr/bin/python3 "$PROBES" leak-rules || true)
+  leak=$(printf '%s\n' "$rules" | /usr/bin/python3 "$PROBES" leak-rules "$PRODUCT_LIST" || true)
   main=$(/sbin/pfctl -sr 2>&1 || true)
   intent=$(cat "$INTENT" 2>/dev/null || printf 'missing\n')
   flush_resolver_cache

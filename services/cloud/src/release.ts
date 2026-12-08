@@ -51,7 +51,10 @@ export async function handleOpsPutRelease(
       .bind(build, validated.envelopeJson, nowSecs)
       .run();
     inserted = (res.meta.changes ?? 0) === 1;
-  } catch {
+  } catch (error) {
+    // Only a lost race on the same build answers as a conflict. Anything
+    // else (database down, schema error) is a server error, not a rollback.
+    if (!/constraint/i.test(String((error as Error)?.message ?? error))) throw error;
     inserted = false;
   }
   if (!inserted) {

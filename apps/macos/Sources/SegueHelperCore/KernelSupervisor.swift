@@ -519,17 +519,25 @@ public final class KernelSupervisor: KernelControlling {
         return process.comm == name
     }
 
-    /// Live (not zombie) processes whose `p_comm` is `name`.
-    public static func livePIDs(named name: String) -> [Int32] {
+    /// Where every installed build's binaries live (`bin/<build>/…`,
+    /// reached through `bin/current`). The kernel's real executable path is
+    /// under it.
+    public static let installedBinPrefix = "/Library/Application Support/Segue/bin/"
+
+    /// Live (not zombie) processes whose `p_comm` is `name` and whose
+    /// executable path starts with `pathPrefix`. A process of the same name
+    /// running from anywhere else is someone else's. Nil when the process
+    /// table cannot be read: "none found" must be proved, not assumed.
+    public static func livePIDs(named name: String, pathPrefix: String) -> [Int32]? {
         var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_ALL, 0]
         var size = 0
-        guard sysctl(&mib, 4, nil, &size, nil, 0) == 0, size > 0 else { return [] }
+        guard sysctl(&mib, 4, nil, &size, nil, 0) == 0, size > 0 else { return nil }
         let count = size / MemoryLayout<kinfo_proc>.stride + 16
         var procs = [kinfo_proc](repeating: kinfo_proc(), count: count)
         size = count * MemoryLayout<kinfo_proc>.stride
         guard procs.withUnsafeMutableBytes({ raw in
             sysctl(&mib, 4, raw.baseAddress, &size, nil, 0)
-        }) == 0 else { return [] }
+        }) == 0 else { return nil }
         let found = size / MemoryLayout<kinfo_proc>.stride
         return procs.prefix(found).compactMap { info in
             var info = info
@@ -537,8 +545,18 @@ public final class KernelSupervisor: KernelControlling {
                 String(bytes: raw.prefix(while: { $0 != 0 }), encoding: .utf8)
             }
             guard comm == name, Int32(info.kp_proc.p_stat) != SZOMB else { return nil }
-            return info.kp_proc.p_pid
+            let pid = info.kp_proc.p_pid
+            guard let path = executablePath(pid: pid), path.hasPrefix(pathPrefix) else { return nil }
+            return pid
         }
+    }
+
+    /// `proc_pidpath`: the resolved executable path, or nil.
+    public static func executablePath(pid: Int32) -> String? {
+        var buffer = [CChar](repeating: 0, count: 4 * Int(MAXPATHLEN))
+        let length = proc_pidpath(pid, &buffer, UInt32(buffer.count))
+        guard length > 0 else { return nil }
+        return String(cString: buffer)
     }
 
     private static func processName(pid: Int32) -> (comm: String, zombie: Bool)? {

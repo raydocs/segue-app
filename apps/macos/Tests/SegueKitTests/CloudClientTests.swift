@@ -1,4 +1,5 @@
 import Foundation
+import SegueAILayer
 import XCTest
 
 @testable import SegueKit
@@ -519,6 +520,18 @@ final class CloudClientTests: XCTestCase {
         // A bare build with no bundled file still reads it.
         let bare = CloudConfiguration.loadOptional(from: userDir, bundle: nil)
         XCTAssertEqual(bare?.apiURLs, ["https://user-override.segue.test"])
+
+        // A packaged .app missing its sealed copy never falls back to the
+        // user's file, and its admission has no empty built-in AI list.
+        let appDir = root.appendingPathComponent("Segue.app", isDirectory: true)
+        try FileManager.default.createDirectory(
+            at: appDir.appendingPathComponent("Contents/Resources"), withIntermediateDirectories: true
+        )
+        try Data(plist.utf8).write(to: appDir.appendingPathComponent("Contents/Info.plist"))
+        let app = try XCTUnwrap(Bundle(url: appDir))
+        XCTAssertNil(CloudConfiguration.loadOptional(from: userDir, bundle: app))
+        XCTAssertThrowsError(try BootstrapAdmission.bundledAILock(bundle: app))
+        XCTAssertEqual(try BootstrapAdmission.bundledAILock(bundle: bundle), AILockList())
     }
 
     func testServerLogoutRevokesAndClearsLocalSession() async throws {

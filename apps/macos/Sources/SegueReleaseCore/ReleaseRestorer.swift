@@ -406,7 +406,9 @@ enum ReleaseKernelStop {
         probe: (Int32, String) -> Bool = KernelSupervisor.probeExternalProcess,
         signal: (Int32, Int32) -> Int32 = { Darwin.kill($0, $1) },
         sleep: (TimeInterval) -> Void = { Thread.sleep(forTimeInterval: $0) },
-        scan: () -> [Int32] = { KernelSupervisor.livePIDs(named: processName) }
+        scan: () -> [Int32]? = {
+            KernelSupervisor.livePIDs(named: processName, pathPrefix: KernelSupervisor.installedBinPrefix)
+        }
     ) -> Bool {
         var targets: [Int32] = []
         if let pid = readPIDFile(pidPath), probe(pid, processName) {
@@ -414,11 +416,14 @@ enum ReleaseKernelStop {
         }
         // A missing or stale PID file does not prove there is no kernel: the
         // supervisor may have failed to write it. Any live `segue-kernel`
-        // still owns the utun routes, so it is stopped too.
-        for pid in scan() where !targets.contains(pid) {
+        // running from Segue's install directory still owns the utun routes,
+        // so it is stopped too. A process table that cannot be read proves
+        // nothing, so the stop is not reported clean.
+        let scanned = scan()
+        for pid in scanned ?? [] where !targets.contains(pid) {
             targets.append(pid)
         }
-        var allGone = true
+        var allGone = scanned != nil
         for pid in targets where !stopOne(pid, probe: probe, signal: signal, sleep: sleep) {
             allGone = false
         }

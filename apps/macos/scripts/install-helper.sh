@@ -111,6 +111,9 @@ LOG_DIR="$SANDBOX/Library/Logs/Segue"
 DAEMON_DIR="$SANDBOX/Library/LaunchDaemons"
 KERNEL_PID_DST="$SUPPORT_DIR/kernel/kernel.pid"
 PF_REFERENCE="$SUPPORT_DIR/pf.reference"
+# Policy-added AI names and CIDRs. Older builds kept it inside
+# bin/<build>/; it now sits beside the intent so a build swap keeps it.
+EXTRA_LIST="$SUPPORT_DIR/ai-lock.extra.txt"
 RESOLVER_DIR="$SANDBOX/etc/resolver"
 HELPER_LABEL="com.segue.core-helper"
 RELEASE_LABEL="com.segue.release"
@@ -176,48 +179,64 @@ fail() {
   exit 1
 }
 
-# Release builds: the app must carry a valid Developer ID signature, and every
-# binary installed as root must be signed by the same team. Integrity alone
-# (any valid signature, ad-hoc included) is not publisher identity.
+# Release builds install only what Segue's own publisher signed. The team,
+# the bundle ID and the Developer ID Application certificate are pinned here
+# (the same team as SegueCodeSigning.requirement), never read from the app
+# being installed. The app is first copied into a root-owned directory and
+# that copy is verified and installed from, so the user-writable original
+# cannot change between the check and the copy: every staged file, the
+# plists and ai-lock.txt included, comes from the verified seal.
+SEGUE_TEAM_ID="YY57758GS7"
+SEGUE_BUNDLE_ID="com.raydocs.segue"
+# 1.2.840.113635.100.6.1.13: Developer ID Application leaf.
+DEVELOPER_ID_LEAF='certificate leaf[field.1.2.840.113635.100.6.1.13] exists'
 TEAM_REQUIREMENT=""
 verify_publisher() {
   [[ "$DEV_FLAGS" != "1" ]] || return 0
-  local app team
+  local app copy
   [[ -n "${CONTENTS_DIR:-}" ]] || fail "a release installer runs from inside Segue.app"
   app="$(cd "$CONTENTS_DIR/.." && pwd)"
-  team="$(codesign -dv "$app" 2>&1 | sed -n 's/^TeamIdentifier=//p')"
-  if [[ -z "$team" || "$team" == "not set" ]]; then
-    fail "$app has no Developer ID team; refusing to install it"
-  fi
-  TEAM_REQUIREMENT="anchor apple generic and certificate leaf[subject.OU] = \"$team\""
-  codesign --verify --deep --strict -R="$TEAM_REQUIREMENT" "$app" 2>/dev/null \
-    || fail "$app failed codesign --verify against team $team; refusing to install it"
+  copy="$WORK/Segue.app"
+  /usr/bin/ditto "$app" "$copy" || fail "could not copy $app for verification"
+  TEAM_REQUIREMENT="anchor apple generic and certificate leaf[subject.OU] = \"$SEGUE_TEAM_ID\" and $DEVELOPER_ID_LEAF"
+  codesign --verify --deep --strict \
+      -R="$TEAM_REQUIREMENT and identifier \"$SEGUE_BUNDLE_ID\"" "$copy" 2>/dev/null \
+    || fail "$app is not Segue signed by team $SEGUE_TEAM_ID with Developer ID; refusing to install it"
+  CONTENTS_DIR="$copy/Contents"
+  INFO_PLIST="$CONTENTS_DIR/Info.plist"
+  HELPER_SRC="$CONTENTS_DIR/Helpers/segue-core-helper"
+  RELEASE_SRC="$CONTENTS_DIR/Helpers/segue-release"
+  KERNEL_SRC="$CONTENTS_DIR/Helpers/segue-kernel"
+  PLIST_SRC="$CONTENTS_DIR/Resources/com.segue.core-helper.plist"
+  RELEASE_PLIST_SRC="$CONTENTS_DIR/Resources/com.segue.release.plist"
+  AILOCK_SRC="$CONTENTS_DIR/Resources/ai-lock.txt"
+  for f in "$HELPER_SRC" "$RELEASE_SRC" "$KERNEL_SRC" "$PLIST_SRC" "$RELEASE_PLIST_SRC" "$AILOCK_SRC"; do
+    [[ -f "$f" ]] || fail "the signed app has no $(basename "$f"); refusing to install it"
+  done
 }
 
 # One installer at a time. The check of the installed build, the swap and the
 # prune all read `current`; two of them interleaved could undo a newer
 # install or delete its directory.
-LOCK_DIR=""
+# flock(2) on fd 9: the kernel drops the lock when the holder exits or dies,
+# so there is no stale lock to reclaim and no window between taking it and
+# recording who holds it. bash has no flock builtin; perl takes the lock on
+# the shell's own fd, and it stays held while this shell keeps fd 9 open.
+LOCK_FILE=""
 take_lock() {
-  LOCK_DIR="$SUPPORT_DIR/.install.lock"
-  local holder
+  LOCK_FILE="$SUPPORT_DIR/.install.lock"
+  exec 9>>"$LOCK_FILE"
   for _ in $(seq 1 60); do
-    if mkdir "$LOCK_DIR" 2>/dev/null; then
-      echo $$ > "$LOCK_DIR/pid"
+    if /usr/bin/perl -e 'use Fcntl qw(:flock); open(my $fh, ">&=", 9) or die; flock($fh, LOCK_EX | LOCK_NB) or exit 1'; then
       return 0
-    fi
-    holder="$(cat "$LOCK_DIR/pid" 2>/dev/null || true)"
-    if [[ -n "$holder" ]] && ! kill -0 "$holder" 2>/dev/null; then
-      rm -rf "$LOCK_DIR"
-      continue
     fi
     sleep 1
   done
-  LOCK_DIR=""
-  fail "another install-helper.sh is running (lock $SUPPORT_DIR/.install.lock)"
+  exec 9>&-
+  fail "another install-helper.sh is running (lock $LOCK_FILE)"
 }
 release_lock() {
-  [[ -z "$LOCK_DIR" ]] || rm -rf "$LOCK_DIR"
+  [[ -z "$LOCK_FILE" ]] || exec 9>&-
 }
 
 # install(1) as root:wheel; the sandbox cannot chown.
@@ -255,14 +274,20 @@ valid_build() {
 }
 
 # Prints the build `bin/current` points at, or nothing (no install, a target
-# that is not a build number, or a build directory that is gone).
+# that is not a build number, or a build directory that is gone). A repair
+# interrupted mid-swap leaves `current` on `.stage.<build>.<pid>`; that is
+# still <build>, so the downgrade floor holds across the interruption.
 installed_build() {
-  local target
+  local target build
   [[ -L "$CURRENT_LINK" ]] || return 0
   target="$(readlink "$CURRENT_LINK")"
-  valid_build "$target" || return 0
+  build="$target"
+  if [[ "$target" =~ ^\.stage\.([0-9]+)\.[0-9]+$ ]]; then
+    build="${BASH_REMATCH[1]}"
+  fi
+  valid_build "$build" || return 0
   [[ -d "$BIN_DIR/$target" ]] || return 0
-  printf '%s' "$target"
+  printf '%s' "$build"
 }
 
 resolve_build() {
@@ -335,6 +360,9 @@ render_plist() {
 install_complete() {
   local name
   [[ "$INSTALLED" == "$BUILD" ]] || return 1
+  # An interrupted repair leaves `current` on `.stage.<build>.<pid>`; that is
+  # the right build but not a finished install.
+  [[ "$(readlink "$CURRENT_LINK" 2>/dev/null || true)" == "$BUILD" ]] || return 1
   # Same bytes as the build being installed, not just present: a damaged
   # payload takes the full path and is replaced.
   cmp -s "$HELPER_SRC" "$BIN_DIR/$BUILD/segue-core-helper" || return 1
@@ -420,7 +448,13 @@ if [[ "$MODE" == "uninstall" ]]; then
       pfctl -X "$(tr -dc '0-9' < "$PF_REFERENCE")" 2>/dev/null || true
     fi
   fi
-  rm -f "$PF_REFERENCE" "$SUPPORT_DIR/ai-lock.extra.txt"
+  rm -f "$PF_REFERENCE"
+  # The policy-added AI list belongs with the signed policy and the intent,
+  # which uninstall keeps. Dropping it alone would let a reinstall re-arm
+  # the same policy with a narrower list.
+  if [[ ! -e "$SUPPORT_DIR/ai-lock.intent" && ! -e "$SUPPORT_DIR/policy.bundle" ]]; then
+    rm -f "$EXTRA_LIST"
+  fi
   if [[ -d "$RESOLVER_DIR" ]]; then
     for f in "$RESOLVER_DIR"/*; do
       [[ -f "$f" ]] || continue
@@ -448,6 +482,20 @@ for f in "$HELPER_SRC" "$RELEASE_SRC" "$KERNEL_SRC" "$PLIST_SRC" "$RELEASE_PLIST
   fi
 done
 
+# Root-owned and 0700 (mktemp), so nothing the user runs can edit the
+# verified copy of the app that lives here.
+WORK="$(mktemp -d "${TMPDIR:-/tmp}/segue-install.XXXXXX")"
+STAGE=""
+cleanup() {
+  rm -rf "$WORK"
+  [[ -n "$STAGE" ]] || { release_lock; return; }
+  # Never the directory `current` points at (a same-build repair moves it
+  # there for a moment).
+  [[ "$(readlink "$CURRENT_LINK" 2>/dev/null || true)" == "$(basename "$STAGE")" ]] || rm -rf "$STAGE"
+  release_lock
+}
+trap cleanup EXIT
+
 verify_publisher
 resolve_build
 INSTALLED="$(installed_build)"
@@ -455,17 +503,7 @@ if [[ -n "$INSTALLED" ]] && (( BUILD < INSTALLED )); then
   echo "error: build $BUILD is lower than installed build $INSTALLED; refusing to downgrade" >&2
   exit 3
 fi
-
-WORK="$(mktemp -d "${TMPDIR:-/tmp}/segue-install.XXXXXX")"
 STAGE="$BIN_DIR/.stage.$BUILD.$$"
-cleanup() {
-  rm -rf "$WORK"
-  # Never the directory `current` points at (a same-build repair moves it
-  # there for a moment).
-  [[ "$(readlink "$CURRENT_LINK" 2>/dev/null || true)" == "$(basename "$STAGE")" ]] || rm -rf "$STAGE"
-  release_lock
-}
-trap cleanup EXIT
 
 render_plist "$PLIST_SRC" "$WORK/$HELPER_LABEL.plist" ${HELPER_ARGS[@]+"${HELPER_ARGS[@]}"}
 render_plist "$RELEASE_PLIST_SRC" "$WORK/$RELEASE_LABEL.plist" ${RELEASE_ARGS[@]+"${RELEASE_ARGS[@]}"}
@@ -498,12 +536,18 @@ xattr -cr "$STAGE" 2>/dev/null || true
 for name in "${BIN_NAMES[@]}"; do
   if [[ -n "$TEAM_REQUIREMENT" ]]; then
     codesign --verify --strict -R="$TEAM_REQUIREMENT" "$STAGE/$name" 2>/dev/null \
-      || fail "$name is not signed by the app's team; refusing to install it"
+      || fail "$name is not signed by team $SEGUE_TEAM_ID with Developer ID; refusing to install it"
   else
     codesign --verify --strict "$STAGE/$name" 2>/dev/null \
       || fail "$name failed codesign --verify --strict; refusing to install it"
   fi
 done
+
+# Carry an extra list from an older layout over before the new helper
+# starts, or it would load a narrower anchor under the same policy.
+if [[ -n "$INSTALLED" && -f "$BIN_DIR/$INSTALLED/ai-lock.extra.txt" && ! -e "$EXTRA_LIST" ]]; then
+  inst -m 644 "$BIN_DIR/$INSTALLED/ai-lock.extra.txt" "$EXTRA_LIST"
+fi
 
 lc bootout "system/$HELPER_LABEL" 2>/dev/null || true
 lc bootout "system/$RELEASE_LABEL" 2>/dev/null || true
@@ -528,6 +572,10 @@ if [[ -e "$BIN_DIR/$BUILD" ]]; then
 else
   mv "$STAGE" "$BIN_DIR/$BUILD"
   point_current "$BUILD"
+fi
+# The staged copy an interrupted repair left `current` on is no longer live.
+if [[ "$live_target" == .stage.* ]]; then
+  rm -rf "${BIN_DIR:?}/$live_target"
 fi
 
 printf '%s\n' "$TARGET_UID" > "$WORK/allowed-uid"

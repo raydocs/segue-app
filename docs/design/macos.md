@@ -176,8 +176,14 @@ Two different layers, both owned by the helper, neither of them
    - A resolver file without Segue's marker belongs to someone else (Tono,
      a VPN, MDM). The helper neither overwrites nor removes it, and reports
      `resolver_file_foreign`; that name is not held. If the guard listener
-     cannot bind its port, the files are not pointed at it
-     (`guard_port_taken`), because another listener there could answer.
+     cannot bind its port, another listener there could answer, so Segue's
+     own files are rewritten to `nameserver 192.0.2.1` (TEST-NET, nothing
+     listens) and armed lookups time out (`guard_port_taken`). The next
+     converge points them back at the guard once the port is free.
+   - The helper's watchdog timer re-converges an armed layer every 5 s, so a
+     flushed anchor or a deleted resolver file is repaired without a client
+     reading status. The anchor counts as loaded only when its live rules
+     block every listed CIDR, and `held` needs both the anchor and the names.
    - While intent is armed, every suffix has an `/etc/resolver/<suffix>` file
      (`resolver(5)`): `nameserver 127.0.0.1` and `port <n>`. Armed names take
      that listener; other names never see it. The built-in list is the
@@ -357,13 +363,22 @@ legacy `/Library/PrivilegedHelperTools/segue-*` files it finds. It verifies
 each staged binary with `codesign --verify --strict` before the swap,
 treats the same complete build as a no-op only when the installed files
 match the app's byte for byte, and refuses a lower build (exit 3). One
-installer runs at a time (a lock under `Application Support/Segue`). A
+installer runs at a time (`flock` on `Application Support/Segue/.install.lock`,
+which the kernel drops when the holder dies, so there is no stale lock). A
 same-build repair points `current` at the staged copy before it replaces the
-build directory, so `current` never dangles. A release installer
+build directory, so `current` never dangles; `.stage.<build>.<pid>` still
+counts as `<build>` for the downgrade check. A release installer
 (`DEV_FLAGS=0`) installs only from inside a signed `Segue.app`: it refuses
-`--build` and the source overrides, requires a Developer ID team on the app,
-and checks the app and every staged binary against that team
-(`anchor apple generic and certificate leaf[subject.OU] = "<team>"`). It clears extended attributes from the staged binaries and the
+`--build` and the source overrides, copies the app into a root-owned
+temporary directory, verifies that copy against Segue's pinned publisher
+(team `YY57758GS7`, identifier `com.raydocs.segue`, a Developer ID
+Application leaf), and installs every binary, plist and `ai-lock.txt` from
+the verified copy. The team is never read from the app being installed. An
+`ai-lock.extra.txt` that an older build kept in `bin/<build>/` moves beside
+the intent; uninstall keeps it while the intent or policy remain. A release
+`package-macos.sh` requires `--ai-lock` and `--cloud-json`, and a packaged
+app with either file missing neither falls back to the user's `cloud.json`
+nor admits a policy against an empty AI list. It clears extended attributes from the staged binaries and the
 plists it writes, because files copied out of a downloaded DMG carry
 `com.apple.quarantine` and launchd refuses a quarantined plist
 (`Bootstrap failed: 5: Input/output error`).

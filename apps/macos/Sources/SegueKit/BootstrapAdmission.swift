@@ -603,13 +603,20 @@ public enum BootstrapAdmission {
         }
     }
 
-    /// The built-in list shipped in the app (`Contents/Resources/ai-lock.txt`),
-    /// or an empty list when the bundle has none (tests, `swift run`).
-    public static func bundledAILock(bundle: Bundle = .main) -> AILockList {
+    /// The built-in list shipped in the app (`Contents/Resources/ai-lock.txt`).
+    /// A packaged app without a readable list fails closed: admitting a
+    /// policy against an empty list would let a `direct` rule cover AI
+    /// names. A bare build (tests, `swift run`) gets an empty list.
+    public static func bundledAILock(bundle: Bundle = .main) throws -> AILockList {
         guard let url = bundle.url(forResource: "ai-lock", withExtension: "txt"),
               let text = try? String(contentsOf: url, encoding: .utf8),
               let list = try? AILockList.parse(text)
-        else { return AILockList() }
+        else {
+            if bundle.isPackagedApp {
+                throw BootstrapAdmissionError.malformed("built-in AI list missing")
+            }
+            return AILockList()
+        }
         return list
     }
 
