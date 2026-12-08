@@ -1,16 +1,29 @@
 #!/bin/bash
 # Privileged helper & release daemon installer for macOS.
 #   --dry-run   Print planned root commands without changing the system.
-#   --apply     Install helpers, kernel, ai-lock list, and LaunchDaemons (requires root).
-#   --uninstall Bootout LaunchDaemons and remove helper binaries/plists (requires root).
+#   --apply     Install a build and (re)load the LaunchDaemons (requires root).
+#   --uninstall Bootout LaunchDaemons and remove the installed binaries (requires root).
+#
+# On-disk layout (the same primitive the stage-5 updater uses):
+#   /Library/Application Support/Segue/bin/<build>/   segue-core-helper, segue-release,
+#                                                     segue-kernel, ai-lock.txt
+#   /Library/Application Support/Segue/bin/current    symlink -> <build>
+#   /Library/Application Support/Segue/allowed-uid    uid the daemons admit
+#   /Library/LaunchDaemons/com.segue.{core-helper,release}.plist   name bin/current/...
+#   /Library/Logs/Segue/                              launchd stdout and stderr
+# Switching builds is one rename(2) of `bin/current`, so the installed set is
+# always entirely old or entirely new. <build> is CFBundleVersion, an integer.
+#
+# Exit codes: 0 installed or already installed, 1 failed, 2 usage,
+#             3 refused because a higher build is installed.
 set -euo pipefail
 
 usage() {
   cat <<'EOF'
 usage:
-  install-helper.sh --dry-run
+  install-helper.sh --dry-run [--app <Segue.app>] [--build <n>]
   install-helper.sh --uninstall --dry-run   # preview the cleanup, no root needed
-  sudo install-helper.sh --apply [--app <Segue.app>] [--uid <uid>] [--dev-requirement <req>]
+  sudo install-helper.sh --apply [--app <Segue.app>] [--uid <uid>] [--build <n>] [--dev-requirement <req>]
   sudo install-helper.sh --uninstall
 EOF
 }
@@ -19,6 +32,10 @@ MODE=""
 APP_PATH=""
 TARGET_UID="${SUDO_UID:-}"
 DEV_REQUIREMENT=""
+BUILD_ARG=""
+# Test only: prefix every system path with this directory, stub launchctl, and
+# skip chown and pf. Refused when running as root so it cannot touch the host.
+SANDBOX=""
 # `--uninstall --dry-run` (either order) previews the cleanup, never the
 # install, and never touches the system.
 DRY_RUN=0
@@ -31,7 +48,9 @@ while [[ $# -gt 0 ]]; do
     --uninstall) MODE="uninstall"; UNINSTALL=1; shift ;;
     --app) APP_PATH="${2:?}"; shift 2 ;;
     --uid) TARGET_UID="${2:?}"; shift 2 ;;
+    --build) BUILD_ARG="${2:?}"; shift 2 ;;
     --dev-requirement) DEV_REQUIREMENT="${2:?}"; shift 2 ;;
+    --sandbox-root) SANDBOX="${2:?}"; shift 2 ;;
     -h|--help) usage; exit 0 ;;
     *)
       echo "unknown argument: $1" >&2
@@ -45,30 +64,58 @@ if [[ -z "$MODE" ]]; then
   echo "usage: install-helper.sh --dry-run" >&2
   exit 2
 fi
+if [[ "$UNINSTALL" == "1" && "$DRY_RUN" != "1" ]]; then
+  MODE="uninstall"
+fi
+# `--apply --dry-run` is a dry run; `--dry-run` alone previews the install.
+if [[ "$DRY_RUN" == "1" ]]; then
+  MODE="dry-run"
+fi
+
+if [[ -n "$SANDBOX" && "$(id -u)" -eq 0 ]]; then
+  echo "error: --sandbox-root is for non-root test runs" >&2
+  exit 2
+fi
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$SCRIPT_DIR/../../.." 2>/dev/null && pwd || true)"
 
-HELPER_DST="/Library/PrivilegedHelperTools/segue-core-helper"
-RELEASE_DST="/Library/PrivilegedHelperTools/segue-release"
-KERNEL_DST="/Library/PrivilegedHelperTools/segue-kernel"
-UID_DST="/Library/PrivilegedHelperTools/segue.allowed-uid"
-SUPPORT_DIR="/Library/Application Support/Segue"
-AILOCK_DST="$SUPPORT_DIR/ai-lock.txt"
+SUPPORT_DIR="$SANDBOX/Library/Application Support/Segue"
+BIN_DIR="$SUPPORT_DIR/bin"
+CURRENT_LINK="$BIN_DIR/current"
+UID_DST="$SUPPORT_DIR/allowed-uid"
+LOG_DIR="$SANDBOX/Library/Logs/Segue"
+DAEMON_DIR="$SANDBOX/Library/LaunchDaemons"
 KERNEL_PID_DST="$SUPPORT_DIR/kernel/kernel.pid"
-PLIST_DST="/Library/LaunchDaemons/com.segue.core-helper.plist"
-RELEASE_PLIST_DST="/Library/LaunchDaemons/com.segue.release.plist"
+RESOLVER_DIR="$SANDBOX/etc/resolver"
+HELPER_LABEL="com.segue.core-helper"
+RELEASE_LABEL="com.segue.release"
+PLIST_DST="$DAEMON_DIR/$HELPER_LABEL.plist"
+RELEASE_PLIST_DST="$DAEMON_DIR/$RELEASE_LABEL.plist"
+# Files an older layout left behind; removed once the new one is running.
+LEGACY_TOOLS_DIR="$SANDBOX/Library/PrivilegedHelperTools"
+LEGACY_FILES=(
+  "$LEGACY_TOOLS_DIR/segue-core-helper" "$LEGACY_TOOLS_DIR/segue-release"
+  "$LEGACY_TOOLS_DIR/segue-kernel" "$LEGACY_TOOLS_DIR/segue.allowed-uid"
+  "$SUPPORT_DIR/ai-lock.txt"
+)
+# Binaries every build directory must hold, plus the AI lock list.
+BIN_NAMES=(segue-core-helper segue-release segue-kernel)
 
 if [[ -n "$APP_PATH" ]]; then
-  HELPER_SRC="${HELPER_SRC:-$APP_PATH/Contents/Helpers/segue-core-helper}"
-  RELEASE_SRC="${RELEASE_SRC:-$APP_PATH/Contents/Helpers/segue-release}"
-  KERNEL_SRC="${KERNEL_SRC:-$APP_PATH/Contents/Helpers/segue-kernel}"
-  PLIST_SRC="${PLIST_SRC:-$APP_PATH/Contents/Resources/com.segue.core-helper.plist}"
-  RELEASE_PLIST_SRC="${RELEASE_PLIST_SRC:-$APP_PATH/Contents/Resources/com.segue.release.plist}"
-  AILOCK_SRC="${AILOCK_SRC:-$APP_PATH/Contents/Resources/ai-lock.txt}"
+  CONTENTS_DIR="$APP_PATH/Contents"
+  RES_DIR="$CONTENTS_DIR/Resources"
+  INFO_PLIST="${INFO_PLIST:-$CONTENTS_DIR/Info.plist}"
+  HELPER_SRC="${HELPER_SRC:-$CONTENTS_DIR/Helpers/segue-core-helper}"
+  RELEASE_SRC="${RELEASE_SRC:-$CONTENTS_DIR/Helpers/segue-release}"
+  KERNEL_SRC="${KERNEL_SRC:-$CONTENTS_DIR/Helpers/segue-kernel}"
+  PLIST_SRC="${PLIST_SRC:-$RES_DIR/com.segue.core-helper.plist}"
+  RELEASE_PLIST_SRC="${RELEASE_PLIST_SRC:-$RES_DIR/com.segue.release.plist}"
+  AILOCK_SRC="${AILOCK_SRC:-$RES_DIR/ai-lock.txt}"
 elif [[ -f "$SCRIPT_DIR/com.segue.core-helper.plist" && -d "$SCRIPT_DIR/../Helpers" ]]; then
   # Running from inside Segue.app/Contents/Resources/install-helper.sh
   CONTENTS_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+  INFO_PLIST="${INFO_PLIST:-$CONTENTS_DIR/Info.plist}"
   HELPER_SRC="${HELPER_SRC:-$CONTENTS_DIR/Helpers/segue-core-helper}"
   RELEASE_SRC="${RELEASE_SRC:-$CONTENTS_DIR/Helpers/segue-release}"
   KERNEL_SRC="${KERNEL_SRC:-$CONTENTS_DIR/Helpers/segue-kernel}"
@@ -76,6 +123,7 @@ elif [[ -f "$SCRIPT_DIR/com.segue.core-helper.plist" && -d "$SCRIPT_DIR/../Helpe
   RELEASE_PLIST_SRC="${RELEASE_PLIST_SRC:-$SCRIPT_DIR/com.segue.release.plist}"
   AILOCK_SRC="${AILOCK_SRC:-$SCRIPT_DIR/ai-lock.txt}"
 else
+  INFO_PLIST="${INFO_PLIST:-$ROOT/apps/macos/Resources/Info.plist}"
   HELPER_SRC="${HELPER_SRC:-$ROOT/apps/macos/.build/debug/segue-core-helper}"
   RELEASE_SRC="${RELEASE_SRC:-$ROOT/apps/macos/.build/debug/segue-release}"
   KERNEL_SRC="${KERNEL_SRC:-$ROOT/apps/macos/.build/dist/Segue.app/Contents/Helpers/segue-kernel}"
@@ -84,71 +132,191 @@ else
   AILOCK_SRC="${AILOCK_SRC:-$ROOT/apps/macos/.build/dist/Segue.app/Contents/Resources/ai-lock.txt}"
 fi
 
-if [[ "$DRY_RUN" == "1" ]]; then
-  # --uninstall is destructive: preview the cleanup only, never the install.
-  if [[ "$UNINSTALL" == "1" ]]; then
-    echo "launchctl bootout system/com.segue.core-helper || true"
-    echo "launchctl bootout system/com.segue.release || true"
-    echo "stop segue-kernel if $KERNEL_PID_DST verifies as segue-kernel (SIGTERM, then SIGKILL); else pkill -x segue-kernel"
-    echo "pfctl -a segue.ailock -F all 2>/dev/null || true"
-    echo "remove /etc/resolver/* whose first line is '# managed by segue.ailock' (foreign files kept)"
-    echo "rm -f $PLIST_DST $RELEASE_PLIST_DST $HELPER_DST $RELEASE_DST $KERNEL_DST $UID_DST"
-    exit 0
-  fi
-  echo "copy $HELPER_SRC -> $HELPER_DST"
-  echo "chmod 755 $HELPER_DST"
-  echo "copy $PLIST_SRC -> $PLIST_DST"
-  echo "chmod 644 $PLIST_DST"
-  echo "copy allowed-uid -> $UID_DST"
-  echo "chmod 644 $UID_DST"
-  echo "copy $KERNEL_SRC -> $KERNEL_DST"
-  echo "chmod 755 $KERNEL_DST"
-  echo "copy $AILOCK_SRC -> $AILOCK_DST"
-  echo "chmod 644 $AILOCK_DST"
-  echo "launchctl bootstrap system $PLIST_DST"
-  # The release daemon checks peers against the same allowed-uid file above;
-  # it has no state of its own to install.
-  echo "copy $RELEASE_SRC -> $RELEASE_DST"
-  echo "chmod 755 $RELEASE_DST"
-  echo "copy $RELEASE_PLIST_SRC -> $RELEASE_PLIST_DST"
-  echo "chmod 644 $RELEASE_PLIST_DST"
-  echo "launchctl bootstrap system $RELEASE_PLIST_DST"
-  exit 0
-fi
-
-if [[ "$(id -u)" -ne 0 ]]; then
-  echo "error: --$MODE requires root (run with sudo)" >&2
+fail() {
+  echo "error: $*" >&2
   exit 1
-fi
+}
 
-if [[ "$MODE" == "uninstall" ]] && [[ "$DRY_RUN" != "1" ]]; then
-  launchctl bootout system/com.segue.core-helper 2>/dev/null || true
-  launchctl bootout system/com.segue.release 2>/dev/null || true
+# install(1) as root:wheel; the sandbox cannot chown.
+inst() {
+  if [[ -n "$SANDBOX" ]]; then
+    install "$@"
+  else
+    install -o root -g wheel "$@"
+  fi
+}
 
-  # A kernel the helper left running still owns the utun default routes and
-  # fails the user's names closed. Only a PID verified as segue-kernel is
-  # signalled; a bare `pkill -x` is the last resort when no PID file exists.
+# launchctl, or a stub that records state under the sandbox.
+lc() {
+  if [[ -z "$SANDBOX" ]]; then
+    /bin/launchctl "$@"
+    return
+  fi
+  local verb="$1" target="${2:-}" label
+  mkdir -p "$SANDBOX/.launchd"
+  echo "launchctl $*" >> "$SANDBOX/.launchd/log"
+  case "$verb" in
+    bootstrap) label="$(basename "${3:-}" .plist)"; : > "$SANDBOX/.launchd/$label" ;;
+    bootout) rm -f "$SANDBOX/.launchd/${target#system/}" ;;
+    print) [[ -e "$SANDBOX/.launchd/${target#system/}" ]] ;;
+    *) ;;
+  esac
+}
+
+daemon_loaded() {
+  lc print "system/$1" >/dev/null 2>&1
+}
+
+valid_build() {
+  [[ "$1" =~ ^[1-9][0-9]{0,17}$ ]]
+}
+
+# Prints the build `bin/current` points at, or nothing (no install, a target
+# that is not a build number, or a build directory that is gone).
+installed_build() {
+  local target
+  [[ -L "$CURRENT_LINK" ]] || return 0
+  target="$(readlink "$CURRENT_LINK")"
+  valid_build "$target" || return 0
+  [[ -d "$BIN_DIR/$target" ]] || return 0
+  printf '%s' "$target"
+}
+
+resolve_build() {
+  if [[ -n "$BUILD_ARG" ]]; then
+    BUILD="$BUILD_ARG"
+  else
+    BUILD="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$INFO_PLIST" 2>/dev/null || true)"
+    [[ -n "$BUILD" ]] || fail "cannot read CFBundleVersion from $INFO_PLIST (pass --build <n>)"
+  fi
+  valid_build "$BUILD" || fail "build must be a positive integer without leading zeros, got '$BUILD'"
+}
+
+# Stops a kernel the helper left running; it still owns the utun default
+# routes, and a new build must not find its ports taken. Only a PID verified
+# as segue-kernel is signalled; a bare `pkill -x` is the last resort when no
+# PID file exists.
+stop_kernel() {
+  [[ -z "$SANDBOX" ]] || return 0
+  local pid=""
   if [[ -f "$KERNEL_PID_DST" ]]; then
-    KERNEL_PID="$(tr -dc '0-9' < "$KERNEL_PID_DST" || true)"
-    if [[ -n "$KERNEL_PID" ]] && kill -0 "$KERNEL_PID" 2>/dev/null \
-        && [[ "$(ps -p "$KERNEL_PID" -o comm= 2>/dev/null)" == *segue-kernel* ]]; then
-      kill -TERM "$KERNEL_PID" 2>/dev/null || true
+    pid="$(tr -dc '0-9' < "$KERNEL_PID_DST" || true)"
+    if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null \
+        && [[ "$(ps -p "$pid" -o comm= 2>/dev/null)" == *segue-kernel* ]]; then
+      kill -TERM "$pid" 2>/dev/null || true
       for _ in 1 2 3 4 5 6 7 8 9 10; do
-        kill -0 "$KERNEL_PID" 2>/dev/null || break
+        kill -0 "$pid" 2>/dev/null || break
         sleep 0.1
       done
-      kill -KILL "$KERNEL_PID" 2>/dev/null || true
+      kill -KILL "$pid" 2>/dev/null || true
     fi
     rm -f "$KERNEL_PID_DST"
   fi
   pkill -x segue-kernel 2>/dev/null || true
+}
+
+bootstrap_daemon() {
+  local plist="$1" attempt
+  # launchd can still be tearing the old job down right after bootout.
+  for attempt in 1 2 3 4 5; do
+    if lc bootstrap system "$plist"; then
+      return 0
+    fi
+    [[ "$attempt" -lt 5 ]] && sleep 1
+  done
+  return 1
+}
+
+# Source plist with --requirement appended for dev builds (PlistBuddy is part
+# of macOS; python3 is not on a clean Mac).
+render_plist() {
+  local src="$1" dst="$2"
+  cp "$src" "$dst"
+  if [[ -n "$DEV_REQUIREMENT" ]]; then
+    /usr/libexec/PlistBuddy \
+      -c "Add :ProgramArguments: string --requirement" \
+      -c "Add :ProgramArguments: string $DEV_REQUIREMENT" "$dst" >/dev/null
+  fi
+  plutil -lint "$dst" >/dev/null
+}
+
+# True when this exact build, its plists, the uid file and both daemons are in
+# place. Anything less takes the full install path, so retrying always works.
+install_complete() {
+  local name
+  [[ "$INSTALLED" == "$BUILD" ]] || return 1
+  for name in "${BIN_NAMES[@]}"; do
+    [[ -x "$BIN_DIR/$BUILD/$name" ]] || return 1
+  done
+  [[ -f "$BIN_DIR/$BUILD/ai-lock.txt" ]] || return 1
+  [[ "$(cat "$UID_DST" 2>/dev/null || true)" == "$TARGET_UID" ]] || return 1
+  cmp -s "$WORK/$HELPER_LABEL.plist" "$PLIST_DST" || return 1
+  cmp -s "$WORK/$RELEASE_LABEL.plist" "$RELEASE_PLIST_DST" || return 1
+  daemon_loaded "$HELPER_LABEL" || return 1
+  daemon_loaded "$RELEASE_LABEL" || return 1
+}
+
+if [[ "$MODE" == "dry-run" ]]; then
+  # --uninstall is destructive: preview the cleanup only, never the install.
+  if [[ "$UNINSTALL" == "1" ]]; then
+    echo "launchctl bootout system/$HELPER_LABEL || true"
+    echo "launchctl bootout system/$RELEASE_LABEL || true"
+    echo "stop segue-kernel if $KERNEL_PID_DST verifies as segue-kernel (SIGTERM, then SIGKILL); else pkill -x segue-kernel"
+    echo "pfctl -a segue.ailock -F all 2>/dev/null || true"
+    echo "remove /etc/resolver/* whose first line is '# managed by segue.ailock' (foreign files kept)"
+    echo "rm -f $PLIST_DST $RELEASE_PLIST_DST $UID_DST"
+    echo "rm -rf $BIN_DIR (every build and the current symlink; $LOG_DIR is kept)"
+    echo "rm -f ${LEGACY_FILES[*]}"
+    exit 0
+  fi
+  resolve_build
+  INSTALLED="$(installed_build)"
+  if [[ -n "$INSTALLED" ]] && (( BUILD < INSTALLED )); then
+    echo "refuse: build $BUILD is lower than installed build $INSTALLED (exit 3)"
+    exit 0
+  fi
+  if [[ "$INSTALLED" == "$BUILD" && -n "$TARGET_UID" && "$(cat "$UID_DST" 2>/dev/null || true)" == "$TARGET_UID" ]]; then
+    echo "build $BUILD is already installed: a no-op if both daemons are loaded and the plists match"
+  fi
+  echo "build $BUILD (installed: ${INSTALLED:-none})"
+  echo "install -d $SUPPORT_DIR $BIN_DIR $LOG_DIR (root:wheel 755)"
+  echo "stage $BIN_DIR/.stage.$BUILD.<pid>:"
+  echo "  copy $HELPER_SRC -> segue-core-helper (755)"
+  echo "  copy $RELEASE_SRC -> segue-release (755)"
+  echo "  copy $KERNEL_SRC -> segue-kernel (755)"
+  echo "  copy $AILOCK_SRC -> ai-lock.txt (644)"
+  echo "  codesign --verify --strict on each binary"
+  echo "launchctl bootout system/$HELPER_LABEL; launchctl bootout system/$RELEASE_LABEL"
+  echo "stop segue-kernel"
+  echo "rename $BIN_DIR/.stage.$BUILD.<pid> -> $BIN_DIR/$BUILD"
+  echo "rename(2) symlink $BIN_DIR/.current.<pid> -> $BUILD over $CURRENT_LINK"
+  echo "copy allowed-uid -> $UID_DST (644)"
+  echo "copy $PLIST_SRC -> $PLIST_DST (644)"
+  echo "copy $RELEASE_PLIST_SRC -> $RELEASE_PLIST_DST (644)"
+  echo "launchctl bootstrap system $PLIST_DST"
+  echo "launchctl bootstrap system $RELEASE_PLIST_DST"
+  echo "prune $BIN_DIR to the new build and the one it replaced; remove legacy files: ${LEGACY_FILES[*]}"
+  exit 0
+fi
+
+if [[ -z "$SANDBOX" && "$(id -u)" -ne 0 ]]; then
+  echo "error: --$MODE requires root (run with sudo)" >&2
+  exit 1
+fi
+
+if [[ "$MODE" == "uninstall" ]]; then
+  lc bootout "system/$HELPER_LABEL" 2>/dev/null || true
+  lc bootout "system/$RELEASE_LABEL" 2>/dev/null || true
+  stop_kernel
 
   # The anchor and the marked resolver files outlive the daemons; leaving
   # them behind would keep DNS and AI names pointed at a listener that no
   # longer exists. Remove only files Segue wrote.
-  pfctl -a segue.ailock -F all 2>/dev/null || true
-  if [[ -d /etc/resolver ]]; then
-    for f in /etc/resolver/*; do
+  if [[ -z "$SANDBOX" ]]; then
+    pfctl -a segue.ailock -F all 2>/dev/null || true
+  fi
+  if [[ -d "$RESOLVER_DIR" ]]; then
+    for f in "$RESOLVER_DIR"/*; do
       [[ -f "$f" ]] || continue
       if [[ "$(head -n 1 "$f" 2>/dev/null || true)" == "# managed by segue.ailock" ]]; then
         rm -f "$f"
@@ -156,8 +324,9 @@ if [[ "$MODE" == "uninstall" ]] && [[ "$DRY_RUN" != "1" ]]; then
     done
   fi
 
-  rm -f "$PLIST_DST" "$RELEASE_PLIST_DST" "$HELPER_DST" "$RELEASE_DST" "$KERNEL_DST" "$UID_DST"
-  echo "Uninstalled Segue launchd helpers, stopped segue-kernel, flushed segue.ailock, removed Segue resolver files."
+  rm -f "$PLIST_DST" "$RELEASE_PLIST_DST" "$UID_DST" "${LEGACY_FILES[@]}"
+  rm -rf "$BIN_DIR"
+  echo "Uninstalled Segue launchd helpers and every installed build, stopped segue-kernel, flushed segue.ailock, removed Segue resolver files."
   exit 0
 fi
 
@@ -173,37 +342,81 @@ for f in "$HELPER_SRC" "$RELEASE_SRC" "$KERNEL_SRC" "$PLIST_SRC" "$RELEASE_PLIST
   fi
 done
 
-install -d -m 755 -o root -g wheel /Library/PrivilegedHelperTools /Library/LaunchDaemons /var/run/segue "$SUPPORT_DIR"
-install -m 755 -o root -g wheel "$HELPER_SRC" "$HELPER_DST"
-install -m 755 -o root -g wheel "$RELEASE_SRC" "$RELEASE_DST"
-install -m 755 -o root -g wheel "$KERNEL_SRC" "$KERNEL_DST"
-install -m 644 -o root -g wheel "$AILOCK_SRC" "$AILOCK_DST"
-printf '%s\n' "$TARGET_UID" > "$UID_DST"
-chown root:wheel "$UID_DST"
-chmod 644 "$UID_DST"
-
-install -m 644 -o root -g wheel "$PLIST_SRC" "$PLIST_DST"
-install -m 644 -o root -g wheel "$RELEASE_PLIST_SRC" "$RELEASE_PLIST_DST"
-
-if [[ -n "$DEV_REQUIREMENT" ]]; then
-  python3 - "$PLIST_DST" "$RELEASE_PLIST_DST" "$DEV_REQUIREMENT" <<'PY'
-import plistlib, sys
-req = sys.argv[3]
-for path in sys.argv[1:3]:
-    with open(path, "rb") as f:
-        data = plistlib.load(f)
-    args = list(data.get("ProgramArguments", []))
-    if "--requirement" not in args:
-        args.extend(["--requirement", req])
-    data["ProgramArguments"] = args
-    with open(path, "wb") as f:
-        plistlib.dump(data, f, sort_keys=False)
-PY
-  plutil -lint "$PLIST_DST" "$RELEASE_PLIST_DST"
+resolve_build
+INSTALLED="$(installed_build)"
+if [[ -n "$INSTALLED" ]] && (( BUILD < INSTALLED )); then
+  echo "error: build $BUILD is lower than installed build $INSTALLED; refusing to downgrade" >&2
+  exit 3
 fi
 
-launchctl bootout system/com.segue.core-helper 2>/dev/null || true
-launchctl bootout system/com.segue.release 2>/dev/null || true
-launchctl bootstrap system "$PLIST_DST"
-launchctl bootstrap system "$RELEASE_PLIST_DST"
-echo "Installed and bootstrapped com.segue.core-helper and com.segue.release (allowed uid=$TARGET_UID)."
+WORK="$(mktemp -d "${TMPDIR:-/tmp}/segue-install.XXXXXX")"
+STAGE="$BIN_DIR/.stage.$BUILD.$$"
+cleanup() {
+  rm -rf "$WORK" "$STAGE"
+}
+trap cleanup EXIT
+
+render_plist "$PLIST_SRC" "$WORK/$HELPER_LABEL.plist"
+render_plist "$RELEASE_PLIST_SRC" "$WORK/$RELEASE_LABEL.plist"
+
+if install_complete; then
+  echo "Segue build $BUILD is already installed; nothing to do."
+  exit 0
+fi
+
+# Only Segue's own directories are created or re-owned; /Library and its
+# standard subdirectories already exist on a Mac.
+[[ -z "$SANDBOX" ]] || mkdir -p "$SANDBOX/Library/Application Support" "$SANDBOX/Library/Logs" "$DAEMON_DIR"
+inst -d -m 755 "$SUPPORT_DIR" "$BIN_DIR" "$LOG_DIR"
+rm -rf "$BIN_DIR"/.stage.* "$BIN_DIR"/.old.* "$BIN_DIR"/.current.*
+
+# Everything the build needs is staged and checked before a daemon is touched.
+inst -d -m 755 "$STAGE"
+inst -m 755 "$HELPER_SRC" "$STAGE/segue-core-helper"
+inst -m 755 "$RELEASE_SRC" "$STAGE/segue-release"
+inst -m 755 "$KERNEL_SRC" "$STAGE/segue-kernel"
+inst -m 644 "$AILOCK_SRC" "$STAGE/ai-lock.txt"
+# A quarantine flag from the DMG must not follow the binaries into launchd.
+xattr -cr "$STAGE" 2>/dev/null || true
+for name in "${BIN_NAMES[@]}"; do
+  codesign --verify --strict "$STAGE/$name" 2>/dev/null \
+    || fail "$name failed codesign --verify --strict; refusing to install it"
+done
+
+lc bootout "system/$HELPER_LABEL" 2>/dev/null || true
+lc bootout "system/$RELEASE_LABEL" 2>/dev/null || true
+stop_kernel
+
+# Reinstalling the current build replaces its directory; the daemons are down.
+if [[ -e "$BIN_DIR/$BUILD" ]]; then
+  mv "$BIN_DIR/$BUILD" "$BIN_DIR/.old.$BUILD.$$"
+fi
+mv "$STAGE" "$BIN_DIR/$BUILD"
+
+# The one switch: a single rename(2) of a fresh symlink over `current`.
+# mv(1) is not used; `mv -fh` on macOS leaves a moment with no `current`.
+ln -s "$BUILD" "$BIN_DIR/.current.$$"
+/usr/bin/perl -e 'rename($ARGV[0], $ARGV[1]) or die "rename: $!\n"' "$BIN_DIR/.current.$$" "$CURRENT_LINK"
+rm -rf "$BIN_DIR/.old.$BUILD.$$"
+
+printf '%s\n' "$TARGET_UID" > "$WORK/allowed-uid"
+inst -m 644 "$WORK/allowed-uid" "$UID_DST"
+inst -m 644 "$WORK/$HELPER_LABEL.plist" "$PLIST_DST"
+inst -m 644 "$WORK/$RELEASE_LABEL.plist" "$RELEASE_PLIST_DST"
+
+if ! bootstrap_daemon "$PLIST_DST" || ! bootstrap_daemon "$RELEASE_PLIST_DST"; then
+  fail "launchctl bootstrap failed; build $BUILD is in place, rerun the installer to retry"
+fi
+daemon_loaded "$HELPER_LABEL" || fail "$HELPER_LABEL is not loaded after bootstrap"
+daemon_loaded "$RELEASE_LABEL" || fail "$RELEASE_LABEL is not loaded after bootstrap"
+
+# Keep the new build and the one it replaced (the updater rolls back to it).
+for dir in "$BIN_DIR"/*; do
+  name="$(basename "$dir")"
+  valid_build "$name" || continue
+  [[ "$name" == "$BUILD" || "$name" == "$INSTALLED" ]] && continue
+  rm -rf "$dir"
+done
+rm -f "${LEGACY_FILES[@]}"
+
+echo "Installed Segue build $BUILD (previous: ${INSTALLED:-none}); bootstrapped $HELPER_LABEL and $RELEASE_LABEL (allowed uid=$TARGET_UID)."

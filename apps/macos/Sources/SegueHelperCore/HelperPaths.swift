@@ -2,6 +2,18 @@ import Foundation
 
 /// Paths the daemon uses when it is not given flags. Tests and a dev run
 /// pass their own; nothing here creates the directories.
+///
+/// Production layout. Every privileged binary and the AI lock list live in
+/// one build directory, and `bin/current` is a symlink to it. The
+/// LaunchDaemon plists name `bin/current/...`, so moving to another build is
+/// one `rename(2)` of that symlink and the installed set is always entirely
+/// old or entirely new. `apps/macos/scripts/install-helper.sh` owns it.
+///
+///     /Library/Application Support/Segue/
+///         bin/<build>/{segue-core-helper, segue-release, segue-kernel, ai-lock.txt}
+///         bin/current -> <build>
+///         allowed-uid, ai-lock.intent, kernel.json, kernel/, kernel.log
+///     /Library/Logs/Segue/   launchd stdout and stderr
 public struct HelperPaths: Equatable, Sendable {
     public var socketPath: String
     public var intentPath: String
@@ -72,16 +84,19 @@ public struct HelperPaths: Equatable, Sendable {
         self.devVerbs = devVerbs
     }
 
+    /// `bin/current`: the symlink the LaunchDaemon plists name.
+    public static let productionBinDirectory = "/Library/Application Support/Segue/bin/current"
+
     public static let production = HelperPaths(
         socketPath: "/var/run/segue/service.sock",
         intentPath: "/Library/Application Support/Segue/ai-lock.intent",
-        kernelPath: "/Library/PrivilegedHelperTools/segue-kernel",
+        kernelPath: productionBinDirectory + "/segue-kernel",
         configPath: "/Library/Application Support/Segue/kernel.json",
         stateDir: "/Library/Application Support/Segue/kernel",
         kernelLogPath: "/Library/Application Support/Segue/kernel.log",
         controlTokenPath: "/Library/Application Support/Segue/kernel/control.json",
-        allowedUIDFile: "/Library/PrivilegedHelperTools/segue.allowed-uid",
-        aiLockPath: "/Library/Application Support/Segue/ai-lock.txt",
+        allowedUIDFile: "/Library/Application Support/Segue/allowed-uid",
+        aiLockPath: productionBinDirectory + "/ai-lock.txt",
         guardPort: 5354,
         pfConfPath: "/etc/pf.conf",
         resolverDirectory: "/etc/resolver",

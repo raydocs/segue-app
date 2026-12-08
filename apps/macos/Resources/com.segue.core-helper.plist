@@ -6,15 +6,15 @@
 	<string>com.segue.core-helper</string>
 	<key>ProgramArguments</key>
 	<array>
-		<string>/Library/PrivilegedHelperTools/segue-core-helper</string>
+		<string>/Library/Application Support/Segue/bin/current/segue-core-helper</string>
 	</array>
 	<key>RunAtLoad</key>
 	<true/>
 	<key>KeepAlive</key>
 	<true/>
 	<key>StandardOutPath</key>
-	<string>/var/log/segue-core-helper.out</string>
+	<string>/Library/Logs/Segue/core-helper.out.log</string>
 	<key>StandardErrorPath</key>
-	<string>/var/log/segue-core-helper.err</string>
+	<string>/Library/Logs/Segue/core-helper.err.log</string>
 </dict>
 </plist>
