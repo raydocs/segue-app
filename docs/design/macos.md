@@ -155,7 +155,7 @@ Two different layers, both owned by the helper, neither of them
      chose from Tono. Twelve of Tono's names are already in the 42. The
      other 13 are added: `anthropic.ai`, `claude.app`, `claude.site`,
      `clau.de`, `claudestudio.com`, `claudemcpclient.com`, `grok.x.com`
-     (already covered by `x.ai`), `perplexity.ai`, `perplexity.com`,
+     (a subdomain of `x.com`, which is not on the list), `perplexity.ai`, `perplexity.com`,
      `pplx.ai`, `dashscope-intl.aliyuncs.com`, `dashscope-us.aliyuncs.com`,
      `maas.aliyuncs.com`. The signed bundle's `ai_domains` also carries
      Tono's 25 from day one. The bundle can only add names; a Mac without a
