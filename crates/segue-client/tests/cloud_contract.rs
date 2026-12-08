@@ -8,8 +8,8 @@ use std::path::PathBuf;
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
 use segue_client::{
-    admit_catalog, admit_policy, admit_ticket, prepare, CatalogError, ExitClass, PolicyError,
-    PolicyKeyRef, PrepareInput, SequenceFloor, TicketError, TrustedKey,
+    admit_catalog, admit_policy, admit_release, admit_ticket, prepare, CatalogError, ExitClass,
+    PolicyError, PolicyKeyRef, PrepareInput, ReleaseError, SequenceFloor, TicketError, TrustedKey,
     DEFAULT_TICKET_REFRESH_MARGIN_SECS,
 };
 use serde::Deserialize;
@@ -461,4 +461,30 @@ fn bootstrap_and_revocation_snapshot_match_the_served_artifacts() {
         .map(|line| line.parse().expect("device id"))
         .collect();
     assert_eq!(ids, vec![keys.revoked_device_id]);
+}
+
+#[test]
+fn worker_release_feed_is_admitted_under_the_policy_key_and_only_that_context() {
+    let dir = vectors_dir();
+    let keys: KeysFixture =
+        serde_json::from_str(&fs::read_to_string(dir.join("keys.json")).unwrap()).unwrap();
+    let policy_keys = to_trusted_keys(&keys.policy_public_keys);
+    let release_bytes = fs::read(dir.join("release.envelope.json")).expect("release envelope");
+
+    let release = admit_release(&release_bytes, &policy_keys).expect("Worker release admits");
+    assert_eq!(release.build, 42);
+    assert_eq!(release.minimum_build, 40);
+    assert_eq!(release.version, "0.2.0");
+    assert_eq!(release.url, "https://downloads.example.test/Segue-42.zip");
+    assert!(release.update_available(41) && !release.update_available(42));
+
+    // The same envelope is not a policy or a catalog.
+    assert!(admit_policy(&release_bytes, keys.now, keys.now, &policy_keys, None).is_err());
+
+    let mut tampered: Value = serde_json::from_slice(&release_bytes).unwrap();
+    tampered["sig"] = Value::from("A".repeat(86) + "==");
+    assert_eq!(
+        admit_release(&serde_json::to_vec(&tampered).unwrap(), &policy_keys),
+        Err(ReleaseError::BadSignature)
+    );
 }

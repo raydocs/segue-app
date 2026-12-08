@@ -19,6 +19,7 @@
 #![forbid(unsafe_code)]
 
 pub mod account;
+pub(crate) mod ai_lock;
 pub mod backoff;
 pub mod canonical;
 pub mod catalog;
@@ -31,6 +32,7 @@ pub mod persist;
 pub mod plan;
 pub mod policy;
 pub mod ports;
+pub mod release;
 pub mod seal;
 pub mod status;
 pub mod ticket;
@@ -43,7 +45,10 @@ pub use backoff::ReconnectBackoff;
 pub use canonical::canonical_json;
 pub use catalog::{admit_catalog, CatalogError, CatalogInstall};
 pub use client::{Client, ClientConfig, ClientError, Ports};
-pub use envelope::{CATALOG_SIG_CONTEXT, MAX_CATALOG_BYTES, MAX_POLICY_BYTES, POLICY_SIG_CONTEXT};
+pub use envelope::{
+    CATALOG_SIG_CONTEXT, MAX_CATALOG_BYTES, MAX_POLICY_BYTES, MAX_RELEASE_BYTES,
+    POLICY_SIG_CONTEXT, RELEASE_SIG_CONTEXT,
+};
 pub use error::PrepareError;
 pub use fsm::{Effect, Event, EventKind, Fsm, Step};
 pub use keys::TrustedKey;
@@ -60,6 +65,7 @@ pub use ports::{
     DisarmRequest, Egress, HttpTransport, Method, ProbeResult, Protector, ProtectorError,
     ProtectorEvidence, ProtectorStatus, Secret, StateKey, StateStore, StoreError, TransportError,
 };
+pub use release::{admit_release, Release, ReleaseError};
 pub use status::{
     ClientEvent, ClientStatus, ExitChoice, ExitView, FailureCode, FailureSource, FailureView,
     IntentKind, IntentRecord, Phase, PolicyView, ProtectionMode, ProtectionView,

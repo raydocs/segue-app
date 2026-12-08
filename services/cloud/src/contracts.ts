@@ -9,14 +9,17 @@ import {
   utf8Encode,
   verifyEd25519,
 } from './crypto.js';
+import { KERNEL_AI_CIDRS, KERNEL_AI_SUFFIXES, TONO_AI_SUFFIXES } from './ai-lock.js';
 import { badRequest } from './errors.js';
 
 export const CATALOG_SIG_CONTEXT = utf8Encode('segue-catalog-v1\0');
 export const POLICY_SIG_CONTEXT = utf8Encode('segue-policy-v1\0');
+export const RELEASE_SIG_CONTEXT = utf8Encode('segue-release-v1\0');
 export const TICKET_SIG_DOMAIN = utf8Encode('segue-ticket-v1\n');
 
 export const MAX_CATALOG_BYTES = 1 << 20;
 export const MAX_POLICY_BYTES = 8 << 20;
+export const MAX_RELEASE_BYTES = 64 << 10;
 export const MAX_TICKET_BYTES = 2048;
 
 const MAX_NODES = 200;
@@ -305,6 +308,75 @@ export function isValidCidr(raw: string): boolean {
     return p >= 0 && p <= 32 && wordsHostBitsAreZero(addr.octets, 8, p);
   }
   return p >= 0 && p <= 128 && wordsHostBitsAreZero(addr.segments, 16, p);
+}
+
+function suffixesOverlap(a: string, b: string): boolean {
+  return a === b || a.endsWith(`.${b}`) || b.endsWith(`.${a}`);
+}
+
+/** True when the two prefixes share an address: the shorter one matches the other's leading bits. */
+export function cidrsOverlap(a: string, b: string): boolean {
+  const [aText = '', aLen = ''] = a.split('/');
+  const [bText = '', bLen = ''] = b.split('/');
+  const x = parseIpAddr(aText);
+  const y = parseIpAddr(bText);
+  if (!x || !y || x.kind !== y.kind) return false;
+  const xs = x.kind === 'v4' ? x.octets : x.segments;
+  const ys = y.kind === 'v4' ? y.octets : (y as { segments: number[] }).segments;
+  const width = x.kind === 'v4' ? 8 : 16;
+  let bitsLeft = Math.min(Number(aLen), Number(bLen));
+  for (let i = 0; i < xs.length && bitsLeft > 0; i += 1) {
+    const take = Math.min(width, bitsLeft);
+    const shift = width - take;
+    if (((xs[i] ?? 0) >> shift) !== ((ys[i] ?? 0) >> shift)) return false;
+    bitsLeft -= take;
+  }
+  return true;
+}
+
+export interface DirectRuleConflict {
+  index: number;
+  rule: string;
+  ai: string;
+}
+
+/**
+ * Rule 9: no direct rule may cover an AI name or an AI prefix.
+ *
+ * A domain rule covers a name when it equals, is a parent of, or is a child of
+ * an AI suffix. A keyword rule covers one when the keyword occurs in the suffix.
+ * A CIDR rule covers a prefix when the two overlap, whichever is wider. The AI
+ * set is the policy's own lists plus the kernel's built-ins, so a bundle that
+ * leaves a name out cannot make it routable.
+ */
+export function findDirectRuleAiConflict(
+  rules: RuleSpec[],
+  aiDomains: string[],
+  aiCidrs: string[],
+): DirectRuleConflict | null {
+  const names = [...new Set([...aiDomains, ...KERNEL_AI_SUFFIXES, ...TONO_AI_SUFFIXES])];
+  const prefixes = [...new Set([...aiCidrs, ...KERNEL_AI_CIDRS])];
+  for (let index = 0; index < rules.length; index += 1) {
+    const rule = rules[index];
+    if (!rule || rule.action.type !== 'direct') continue;
+    const name = rule.domain_suffix ?? rule.domain;
+    if (name !== undefined) {
+      const bare = name.toLowerCase().replace(/^\.+/, '').replace(/\.+$/, '');
+      const hit = names.find((ai) => suffixesOverlap(bare, ai));
+      if (hit) return { index, rule: name, ai: hit };
+    }
+    if (rule.domain_keyword !== undefined) {
+      const keyword = rule.domain_keyword.toLowerCase();
+      const hit = names.find((ai) => ai.includes(keyword));
+      if (hit) return { index, rule: rule.domain_keyword, ai: hit };
+    }
+    if (rule.ip_cidr !== undefined) {
+      const cidr = rule.ip_cidr;
+      const hit = prefixes.find((ai) => cidrsOverlap(cidr, ai));
+      if (hit) return { index, rule: cidr, ai: hit };
+    }
+  }
+  return null;
 }
 
 export async function openSignedEnvelope(
@@ -658,6 +730,14 @@ export function validateAndNormalizePolicyBody(
     }
   }
 
+  const missingFloor = TONO_AI_SUFFIXES.filter((name) => !seenDomains.has(name));
+  if (missingFloor.length > 0) {
+    throw badRequest(
+      'POLICY_AI_FLOOR_MISSING',
+      `ai_domains must keep every floor name; missing ${missingFloor.join(', ')}`,
+    );
+  }
+
   const aiCidrs: string[] = [];
   if (doc.ai_cidrs !== undefined) {
     if (!Array.isArray(doc.ai_cidrs)) {
@@ -699,6 +779,14 @@ export function validateAndNormalizePolicyBody(
       }
       rules.push(spec);
     }
+  }
+
+  const conflict = findDirectRuleAiConflict(rules, aiDomains, aiCidrs);
+  if (conflict) {
+    throw badRequest(
+      'POLICY_DIRECT_RULE_COVERS_AI',
+      `rules[${conflict.index}] routes ${conflict.rule} direct, which covers AI destination ${conflict.ai}`,
+    );
   }
 
   const chnroute: string[] = [];
@@ -775,6 +863,66 @@ export async function validatePolicyEnvelope(
   return {
     version: validated.version,
     expiresAt: validated.expiresAt,
+    bodyJson: utf8Decode(bodyBytes),
+    envelopeJson: JSON.stringify(envelope),
+  };
+}
+
+const RELEASE_BODY_KEYS = ['build', 'minimumBuild', 'sha256', 'url', 'version'];
+
+export interface ReleaseBody {
+  build: number;
+  version: string;
+  url: string;
+  sha256: string;
+  minimumBuild: number;
+}
+
+/** `{build, version, url, sha256, minimumBuild}` signed under `RELEASE_SIG_CONTEXT`. */
+export async function validateReleaseEnvelope(
+  envelopeBytes: Uint8Array,
+  trustedKeys: TrustedKey[],
+): Promise<{ release: ReleaseBody; bodyJson: string; envelopeJson: string }> {
+  const { envelope, bodyBytes, bodyJson } = await openSignedEnvelope(
+    envelopeBytes,
+    trustedKeys,
+    RELEASE_SIG_CONTEXT,
+    MAX_RELEASE_BYTES,
+    'release',
+  );
+  if (typeof bodyJson !== 'object' || bodyJson === null || Array.isArray(bodyJson)) {
+    throw badRequest('RELEASE_MALFORMED', 'Release body must be an object');
+  }
+  if (utf8Decode(bodyBytes) !== canonicalJson(bodyJson)) {
+    throw badRequest('RELEASE_NON_CANONICAL', 'Release body must use canonical sorted JSON');
+  }
+  const doc = bodyJson as Record<string, unknown>;
+  const keys = Object.keys(doc).sort();
+  if (keys.join(',') !== RELEASE_BODY_KEYS.join(',')) {
+    throw badRequest(
+      'RELEASE_FIELDS',
+      'Release body must have exactly build, minimumBuild, sha256, url, version',
+    );
+  }
+  const { build, minimumBuild, sha256, url, version } = doc;
+  if (!isNonNegInt(build) || build < 1 || !isNonNegInt(minimumBuild) || minimumBuild > build) {
+    throw badRequest('RELEASE_BUILD', 'build must be >= 1 and minimumBuild must not exceed it');
+  }
+  if (typeof version !== 'string' || !/^[0-9A-Za-z.+-]{1,32}$/.test(version)) {
+    throw badRequest('RELEASE_VERSION', 'version is not a plain version string');
+  }
+  if (typeof sha256 !== 'string' || !/^[0-9a-f]{64}$/.test(sha256)) {
+    throw badRequest('RELEASE_SHA256', 'sha256 must be 64 lowercase hex characters');
+  }
+  if (
+    typeof url !== 'string' ||
+    url.length > 2048 ||
+    !/^https:\/\/[^/?#@\s\x00-\x1f\x7f]+(\/[^\s\x00-\x1f\x7f]*)?$/.test(url)
+  ) {
+    throw badRequest('RELEASE_URL', 'url must be an https URL without credentials');
+  }
+  return {
+    release: { build, version, url, sha256, minimumBuild },
     bodyJson: utf8Decode(bodyBytes),
     envelopeJson: JSON.stringify(envelope),
   };

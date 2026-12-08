@@ -10,6 +10,7 @@ import { fileURLToPath } from 'node:url';
 import {
   CATALOG_SIG_CONTEXT,
   POLICY_SIG_CONTEXT,
+  RELEASE_SIG_CONTEXT,
   signEnvelope,
 } from '../src/contracts.js';
 import { b64Encode, canonicalJson, sha256Bytes, utf8Encode } from '../src/crypto.js';
@@ -188,6 +189,23 @@ export async function generateContractFixtures(outDir: string): Promise<void> {
     );
     await call('PUT', '/api/v1/ops/policy', policyEnv, env.OPS_AUTH_TOKEN);
 
+    // 3b. Publish the signed release feed with the policy key (own signature context).
+    const releaseEnv = await signEnvelope(
+      policyKey.pkcs8B64,
+      1,
+      RELEASE_SIG_CONTEXT,
+      utf8Encode(
+        canonicalJson({
+          build: 42,
+          minimumBuild: 40,
+          sha256: 'ab'.repeat(32),
+          url: 'https://downloads.example.test/Segue-42.zip',
+          version: '0.2.0',
+        }),
+      ),
+    );
+    await call('PUT', '/api/v1/ops/release', releaseEnv, env.OPS_AUTH_TOKEN);
+
     // 4. Sign in Device 1 (will be evicted), then Device 2 (active).
     const signIn = async (instId: string, name: string) => {
       const s = await call('POST', '/api/v1/auth/email/start', {
@@ -251,6 +269,11 @@ export async function generateContractFixtures(outDir: string): Promise<void> {
     fs.writeFileSync(
       path.join(outDir, 'policy.envelope.json'),
       `${JSON.stringify(bootstrapJson.policy)}\n`,
+    );
+    const releaseRes = await call('GET', '/api/v1/release');
+    fs.writeFileSync(
+      path.join(outDir, 'release.envelope.json'),
+      `${JSON.stringify(await releaseRes.json())}\n`,
     );
     fs.writeFileSync(path.join(outDir, 'device.ticket'), `${bootstrapJson.ticket}\n`);
     fs.writeFileSync(path.join(outDir, 'revocations.txt'), syncJson.revocations_text);

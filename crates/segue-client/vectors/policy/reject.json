@@ -6,15 +6,26 @@
   "document": {
     "version": 7,
     "expires_at": 1800000000,
-    "rules": [{ "note": "ignored" }]
+    "rules": [
+      {
+        "note": "ignored"
+      }
+    ]
   },
   "cases": [
     {
       "id": "rollback",
       "steps": [
-        { "expect": "accept" },
         {
-          "mutations": [{ "find": "\"version\":7", "replace": "\"version\":6" }],
+          "expect": "accept"
+        },
+        {
+          "mutations": [
+            {
+              "find": "\"version\":7",
+              "replace": "\"version\":6"
+            }
+          ],
           "expect": "reject",
           "error": "rollback"
         }
@@ -23,7 +34,9 @@
     {
       "id": "digest-conflict",
       "steps": [
-        { "expect": "accept" },
+        {
+          "expect": "accept"
+        },
         {
           "mutations": [
             {
@@ -40,7 +53,11 @@
       "id": "bad-signature",
       "steps": [
         {
-          "mutations": [{ "op": "flip_sig" }],
+          "mutations": [
+            {
+              "op": "flip_sig"
+            }
+          ],
           "expect": "reject",
           "error": "bad_signature"
         }
@@ -50,7 +67,12 @@
       "id": "unknown-key",
       "steps": [
         {
-          "mutations": [{ "op": "key_id", "value": 99 }],
+          "mutations": [
+            {
+              "op": "key_id",
+              "value": 99
+            }
+          ],
           "expect": "reject",
           "error": "unknown_key"
         }
@@ -60,7 +82,12 @@
       "id": "oversized",
       "steps": [
         {
-          "mutations": [{ "op": "grow", "to": 8388609 }],
+          "mutations": [
+            {
+              "op": "grow",
+              "to": 8388609
+            }
+          ],
           "expect": "reject",
           "error": "oversized"
         }
@@ -69,18 +96,33 @@
     {
       "id": "expired",
       "now": 1800000000,
-      "steps": [{ "expect": "reject", "error": "expired" }]
+      "steps": [
+        {
+          "expect": "reject",
+          "error": "expired"
+        }
+      ]
     },
     {
       "id": "server-time",
       "serverTime": 1800000000,
-      "steps": [{ "expect": "reject", "error": "server_time" }]
+      "steps": [
+        {
+          "expect": "reject",
+          "error": "server_time"
+        }
+      ]
     },
     {
       "id": "missing-version",
       "steps": [
         {
-          "mutations": [{ "find": "\"version\":7", "replace": "\"version_gone\":7" }],
+          "mutations": [
+            {
+              "find": "\"version\":7",
+              "replace": "\"version_gone\":7"
+            }
+          ],
           "expect": "reject",
           "error": "malformed"
         }
@@ -90,9 +132,89 @@
       "id": "malformed",
       "steps": [
         {
-          "mutations": [{ "op": "raw_body", "text": "not-json" }],
+          "mutations": [
+            {
+              "op": "raw_body",
+              "text": "not-json"
+            }
+          ],
           "expect": "reject",
           "error": "malformed"
+        }
+      ]
+    },
+    {
+      "id": "direct-rule-covers-ai-child",
+      "steps": [
+        {
+          "mutations": [
+            {
+              "find": "\"rules\":[{\"note\":\"ignored\"}]",
+              "replace": "\"rules\":[{\"action\":{\"type\":\"direct\"},\"domain_suffix\":\"api.claude.ai\"}]"
+            }
+          ],
+          "expect": "reject",
+          "error": "direct_rule_covers_ai"
+        }
+      ]
+    },
+    {
+      "id": "direct-rule-covers-ai-parent",
+      "steps": [
+        {
+          "mutations": [
+            {
+              "find": "\"rules\":[{\"note\":\"ignored\"}]",
+              "replace": "\"rules\":[{\"action\":{\"type\":\"direct\"},\"domain_suffix\":\"ai\"}]"
+            }
+          ],
+          "expect": "reject",
+          "error": "direct_rule_covers_ai"
+        }
+      ]
+    },
+    {
+      "id": "direct-rule-covers-ai-grok-x",
+      "steps": [
+        {
+          "mutations": [
+            {
+              "find": "\"rules\":[{\"note\":\"ignored\"}]",
+              "replace": "\"rules\":[{\"action\":{\"type\":\"direct\"},\"domain\":\"grok.x.com\"}]"
+            }
+          ],
+          "expect": "reject",
+          "error": "direct_rule_covers_ai"
+        }
+      ]
+    },
+    {
+      "id": "direct-rule-covers-ai-cidr-wider",
+      "steps": [
+        {
+          "mutations": [
+            {
+              "find": "\"rules\":[{\"note\":\"ignored\"}]",
+              "replace": "\"rules\":[{\"action\":{\"type\":\"direct\"},\"ip_cidr\":\"160.0.0.0/8\"}]"
+            }
+          ],
+          "expect": "reject",
+          "error": "direct_rule_covers_ai"
+        }
+      ]
+    },
+    {
+      "id": "direct-rule-covers-ai-cidr-narrower",
+      "steps": [
+        {
+          "mutations": [
+            {
+              "find": "\"rules\":[{\"note\":\"ignored\"}]",
+              "replace": "\"rules\":[{\"action\":{\"type\":\"direct\"},\"ip_cidr\":\"2607:6bc0::/64\"}]"
+            }
+          ],
+          "expect": "reject",
+          "error": "direct_rule_covers_ai"
         }
       ]
     }

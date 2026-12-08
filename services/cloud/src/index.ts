@@ -23,6 +23,7 @@ import {
   handleOpsUpsertUser,
 } from './ops.js';
 import { handleRelayRevocationsText, handleRelaySync } from './relay.js';
+import { handleOpsPutRelease, handleReleaseFeed } from './release.js';
 
 function parsePositiveIdSegment(raw: string): number {
   if (!/^[1-9][0-9]*$/.test(raw)) {
@@ -69,6 +70,9 @@ export function createWorkerHandler(deps: WorkerDeps = {}): ExportedHandler<Env>
         if (method === 'GET' && path === '/api/v1/bootstrap') {
           return await handleBootstrap(request, env, nowSecs);
         }
+        if (method === 'GET' && path === '/api/v1/release') {
+          return await handleReleaseFeed(env);
+        }
         if (method === 'GET' && path === '/api/v1/me') {
           return await handleMe(request, env, nowSecs);
         }
@@ -100,6 +104,10 @@ export function createWorkerHandler(deps: WorkerDeps = {}): ExportedHandler<Env>
         }
         if (method === 'PUT' && path === '/api/v1/ops/policy') {
           return await handleOpsPutPolicy(request, env, nowSecs);
+        }
+
+        if (method === 'PUT' && path === '/api/v1/ops/release') {
+          return await handleOpsPutRelease(request, env, nowSecs);
         }
 
         const opsDeviceMatch = /^\/api\/v1\/ops\/devices\/([^/]+)$/.exec(path);

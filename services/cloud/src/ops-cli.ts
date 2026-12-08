@@ -1,6 +1,7 @@
 import {
   CATALOG_SIG_CONTEXT,
   POLICY_SIG_CONTEXT,
+  RELEASE_SIG_CONTEXT,
   signEnvelope,
   type RuleAction,
   type RuleSpec,
@@ -94,6 +95,15 @@ export async function signPolicyEnvelope(
 ): Promise<SignedEnvelope> {
   const bodyBytes = utf8Encode(bodyJson);
   return signEnvelope(pkcs8Base64, keyId, POLICY_SIG_CONTEXT, bodyBytes);
+}
+
+export async function signReleaseEnvelope(
+  pkcs8Base64: string,
+  keyId: number,
+  release: Record<string, unknown>,
+): Promise<SignedEnvelope> {
+  const bodyBytes = utf8Encode(canonicalJson(release));
+  return signEnvelope(pkcs8Base64, keyId, RELEASE_SIG_CONTEXT, bodyBytes);
 }
 
 async function opsRequestJson<T>(
@@ -237,6 +247,17 @@ export async function opsPublishCatalog(
 }> {
   const envelope = await signCatalogEnvelope(opts.pkcs8Base64, opts.keyId, opts.catalog);
   return opsRequestJson(opts, 'PUT', '/api/v1/ops/catalog', envelope);
+}
+
+export async function opsPublishRelease(
+  opts: OpsClientOptions & {
+    pkcs8Base64: string;
+    keyId: number;
+    release: Record<string, unknown>;
+  },
+): Promise<{ build: number; version?: string; idempotent: boolean }> {
+  const envelope = await signReleaseEnvelope(opts.pkcs8Base64, opts.keyId, opts.release);
+  return opsRequestJson(opts, 'PUT', '/api/v1/ops/release', envelope);
 }
 
 export async function opsPublishPolicyTwoPhase(
