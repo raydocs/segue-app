@@ -74,6 +74,22 @@ public struct CIDR: Equatable, Hashable, Sendable, CustomStringConvertible {
         }
     }
 
+    /// true when the two prefixes share an address: same family, and the
+    /// shorter prefix equals the longer one's leading bits (so either may be
+    /// the wider one).
+    public func overlaps(_ other: CIDR) -> Bool {
+        guard version == other.version else { return false }
+        var bitsLeft = min(prefixLength, other.prefixLength)
+        for (mine, theirs) in zip(bytes, other.bytes) {
+            guard bitsLeft > 0 else { break }
+            let take = min(8, bitsLeft)
+            let shift = UInt8(8 - take)
+            if mine >> shift != theirs >> shift { return false }
+            bitsLeft -= take
+        }
+        return true
+    }
+
     public struct ParseError: Error, Equatable {
         public let problem: ParseProblem
         public let input: String
@@ -265,5 +281,56 @@ public struct AILockList: Equatable, Sendable {
             suffixes: suffixes + normalizedSuffixes,
             cidrs: cidrs + parsedCIDRs
         )
+    }
+}
+
+/// Rule 9: a `direct` rule that covers an AI destination.
+public struct DirectRuleConflict: Equatable, Sendable {
+    /// Position of the rule in the bundle's `rules` array.
+    public let ruleIndex: Int
+    /// The rule's matcher text as written.
+    public let rule: String
+    /// The AI suffix, keyword host or prefix it covers.
+    public let ai: String
+}
+
+extension AILockList {
+    /// First `direct` rule that covers an AI name or prefix, or nil.
+    ///
+    /// Call it on the built-in list merged with the bundle's `ai_domains` and
+    /// `ai_cidrs`, so a bundle that leaves a name out cannot make it routable.
+    /// A domain rule covers a name when it is equal to, a parent of, or a child
+    /// of an AI suffix. A keyword covers a name that contains it. A prefix rule
+    /// covers a prefix it overlaps, wider or narrower. Rules this cannot read
+    /// are left to the kernel, which is the verifier of the rule table.
+    public func firstDirectRuleConflict(rules: [[String: Any]]) -> DirectRuleConflict? {
+        for (index, rule) in rules.enumerated() {
+            guard let action = rule["action"] as? [String: Any], action["type"] as? String == "direct"
+            else { continue }
+            for key in ["domain_suffix", "domain"] {
+                guard let raw = rule[key] as? String, let name = AILockSuffix.normalize(raw) else {
+                    continue
+                }
+                if let ai = suffixes.first(where: { Self.suffixesOverlap(name, $0) }) {
+                    return DirectRuleConflict(ruleIndex: index, rule: raw, ai: ai)
+                }
+            }
+            if let raw = rule["domain_keyword"] as? String, !raw.isEmpty {
+                let keyword = raw.lowercased()
+                if let ai = suffixes.first(where: { $0.contains(keyword) }) {
+                    return DirectRuleConflict(ruleIndex: index, rule: raw, ai: ai)
+                }
+            }
+            if let raw = rule["ip_cidr"] as? String, let cidr = try? CIDR(parsing: raw),
+                let ai = cidrs.first(where: { $0.overlaps(cidr) })
+            {
+                return DirectRuleConflict(ruleIndex: index, rule: raw, ai: ai.text)
+            }
+        }
+        return nil
+    }
+
+    private static func suffixesOverlap(_ a: String, _ b: String) -> Bool {
+        a == b || a.hasSuffix("." + b) || b.hasSuffix("." + a)
     }
 }

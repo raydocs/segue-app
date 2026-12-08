@@ -4,6 +4,7 @@ import {
   opsListHomeLines,
   opsPublishCatalog,
   opsPublishPolicyTwoPhase,
+  opsPublishRelease,
   opsPutAiList,
   opsPutHomeLines,
   opsRevokeDevice,
@@ -66,6 +67,7 @@ function usage(): string {
     '  put-ai-list --url <base> --file <ai-list.json>',
     '  publish-catalog --url <base> --file <catalog.json> [--key-id 1] [--key-file <pkcs8.b64>]',
     '  publish-policy --url <base> --file <policy-preview.json> [--key-id 1] [--key-file <pkcs8.b64>]',
+    '  publish-release --url <base> --file <release.json> [--key-id 1] [--key-file <pkcs8.b64>]  (release.json: build, version, url, sha256, minimumBuild)',
     '  revoke-device --url <base> --device-id <n>',
     'Env vars: SEGUE_OPS_TOKEN (or --token-file), SEGUE_OPS_KEY_PKCS8 (or --key-file)',
   ].join('\n');
@@ -182,6 +184,15 @@ export async function runOpsCli(argv: string[]): Promise<string> {
       keyId,
       preview,
     });
+    return JSON.stringify(res);
+  }
+
+  if (command === 'publish-release') {
+    const filePath = requireFlag(flags, 'file');
+    const pkcs8Base64 = readSecretFlagOrEnv(flags, 'key-file', 'SEGUE_OPS_KEY_PKCS8');
+    const keyId = Number(flags['key-id'] ?? '1');
+    const release = JSON.parse(fs.readFileSync(filePath, 'utf8')) as Record<string, unknown>;
+    const res = await opsPublishRelease({ baseUrl, opsToken, pkcs8Base64, keyId, release });
     return JSON.stringify(res);
   }
 

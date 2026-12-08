@@ -1,3 +1,4 @@
+import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -8,13 +9,16 @@ import {
   MAX_POLICY_BYTES,
   POLICY_SIG_CONTEXT,
   canonicalDomain,
+  findDirectRuleAiConflict,
   isPublicLiteralIp,
   isValidCidr,
   mintDeviceTicket,
   renderRevocationSnapshot,
   signEnvelope,
 } from '../src/contracts.js';
+import { KERNEL_AI_CIDRS, KERNEL_AI_SUFFIXES, TONO_AI_SUFFIXES } from '../src/ai-lock.js';
 import { canonicalJson, generateEd25519Keypair, utf8Encode } from '../src/crypto.js';
+import { signReleaseEnvelope } from '../src/ops-cli.js';
 import type { Env } from '../src/env.js';
 import { createWorkerHandler } from '../src/index.js';
 import { createSqliteD1 } from './d1-sqlite.js';
@@ -916,6 +920,121 @@ describe('segue-cloud Worker e2e', () => {
     h.db.close();
   });
 
+  it('publishes all 25 Tono AI names and refuses direct rules that cover an AI name or prefix', async () => {
+    await publishSampleCatalogAndPolicy();
+    const ops = h.env.OPS_AUTH_TOKEN;
+    const preview = (rules: unknown[]) =>
+      h.req('POST', '/api/v1/ops/policy/preview', {
+        token: ops,
+        body: { rules, default: { type: 'proxy', outbound: 'overseas' } },
+      });
+    const direct = { type: 'direct' };
+
+    const ok = await preview([
+      { domain_suffix: 'example.com', action: direct },
+      { ip_cidr: '198.51.100.0/24', action: direct },
+      { domain_suffix: 'claude.ai', action: { type: 'proxy', outbound: 'overseas' } },
+    ]);
+    expect(ok.status).toBe(200);
+    const published = JSON.parse(((await ok.json()) as { body_json: string }).body_json) as {
+      ai_domains: string[];
+    };
+    expect(TONO_AI_SUFFIXES).toHaveLength(25);
+    expect(published.ai_domains).toEqual(expect.arrayContaining([...TONO_AI_SUFFIXES]));
+
+    const covering = [
+      { domain_suffix: 'claude.ai' },
+      { domain: 'api.claude.ai' },
+      { domain_suffix: 'ai' },
+      { domain_suffix: 'x.com' },
+      { domain_suffix: 'www.grok.x.com' },
+      { domain_keyword: 'perplexity' },
+      { ip_cidr: '160.79.104.0/24' },
+      { ip_cidr: '160.0.0.0/8' },
+      { ip_cidr: '2607:6bc0::/32' },
+    ];
+    for (const matcher of covering) {
+      const res = await preview([{ ...matcher, action: direct }]);
+      const body = (await res.json()) as { error: { code: string } };
+      expect([res.status, body.error.code, matcher]).toEqual([
+        400,
+        'POLICY_DIRECT_RULE_COVERS_AI',
+        matcher,
+      ]);
+    }
+
+    // The signed-envelope path refuses it too, and so does a bundle that drops a floor name.
+    const base = JSON.parse(((await (await preview([])).json()) as { body_json: string }).body_json);
+    const publish = async (body: Record<string, unknown>) => {
+      const env = await signEnvelope(
+        h.policyKey.pkcs8B64,
+        1,
+        POLICY_SIG_CONTEXT,
+        utf8Encode(canonicalJson({ ...base, version: 9, ...body })),
+      );
+      const res = await h.req('PUT', '/api/v1/ops/policy', { token: ops, body: env });
+      return [res.status, ((await res.json()) as { error?: { code: string } }).error?.code];
+    };
+    expect(await publish({ rules: [{ domain_suffix: 'claude.ai', action: direct }] })).toEqual([
+      400,
+      'POLICY_DIRECT_RULE_COVERS_AI',
+    ]);
+    expect(await publish({ ai_domains: ['claude.ai'] })).toEqual([400, 'POLICY_AI_FLOOR_MISSING']);
+  });
+
+  it('serves a signed release feed and refuses stale, conflicting or mis-signed releases', async () => {
+    const ops = h.env.OPS_AUTH_TOKEN;
+    const release = {
+      build: 42,
+      minimumBuild: 40,
+      sha256: 'ab'.repeat(32),
+      url: 'https://downloads.example.test/Segue-42.zip',
+      version: '0.2.0',
+    };
+    const put = async (envelope: unknown) => {
+      const res = await h.req('PUT', '/api/v1/ops/release', { token: ops, body: envelope });
+      const body = (await res.json()) as { error?: { code: string }; idempotent?: boolean };
+      return [res.status, body.error?.code ?? body.idempotent];
+    };
+    const sign = (doc: Record<string, unknown>) =>
+      signReleaseEnvelope(h.policyKey.pkcs8B64, 1, doc);
+
+    const empty = await h.req('GET', '/api/v1/release');
+    expect(empty.status).toBe(404);
+
+    const envelope = await sign(release);
+    expect(await put(envelope)).toEqual([200, false]);
+    expect(await put(envelope)).toEqual([200, true]);
+    const served = await h.req('GET', '/api/v1/release');
+    expect(served.status).toBe(200);
+    expect(await served.json()).toEqual(envelope);
+
+    expect(await put(await sign({ ...release, build: 41, minimumBuild: 40 }))).toEqual([
+      409,
+      'RELEASE_ROLLBACK',
+    ]);
+    expect(await put(await sign({ ...release, url: 'https://downloads.example.test/other.zip' }))).toEqual([
+      409,
+      'RELEASE_DIGEST_CONFLICT',
+    ]);
+    // A policy signature is not a release signature.
+    const policySigned = await signEnvelope(
+      h.policyKey.pkcs8B64,
+      1,
+      POLICY_SIG_CONTEXT,
+      utf8Encode(canonicalJson({ ...release, build: 43 })),
+    );
+    expect(await put(policySigned)).toEqual([400, 'BAD_SIGNATURE']);
+    expect(await put(await sign({ ...release, build: 43, url: 'http://downloads.example.test/a.zip' }))).toEqual([
+      400,
+      'RELEASE_URL',
+    ]);
+    expect(await put(await sign({ ...release, build: 43, minimumBuild: 44 }))).toEqual([
+      400,
+      'RELEASE_BUILD',
+    ]);
+  });
+
   it('reads the client address from CF-Connecting-IP or the rightmost forwarded hop', () => {
     const cf = new Request('https://cloud.example.test/api/v1/auth/email/start', {
       headers: {
@@ -928,5 +1047,46 @@ describe('segue-cloud Worker e2e', () => {
       headers: { 'x-forwarded-for': '203.0.113.5, 198.51.100.8' },
     });
     expect(clientIpOf(forwarded)).toBe('198.51.100.8');
+  });
+});
+
+describe('AI lock reference lists', () => {
+  const fixture = fs.readFileSync(
+    path.resolve(__dirname, '../../../apps/macos/Tests/SegueAILayerTests/Fixtures/ai-lock.txt'),
+    'utf8',
+  );
+  const lines = (kind: string) =>
+    fixture
+      .split('\n')
+      .map((line) => line.split('#')[0]!.trim().split(/\s+/))
+      .filter((tokens) => tokens[0] === kind)
+      .map((tokens) => tokens[1]);
+
+  it('mirrors the kernel list and covers every Tono name', () => {
+    expect(KERNEL_AI_SUFFIXES).toEqual(lines('suffix'));
+    expect(KERNEL_AI_CIDRS).toEqual(lines('cidr'));
+    expect(KERNEL_AI_SUFFIXES).toEqual(expect.arrayContaining([...TONO_AI_SUFFIXES]));
+  });
+
+  it('finds a direct rule only when it overlaps an AI name or prefix', () => {
+    const direct = { type: 'direct' as const };
+    const conflict = (rule: object, ai: string[] = [], cidrs: string[] = []) =>
+      findDirectRuleAiConflict([{ ...rule, action: direct }], ai, cidrs)?.ai ?? null;
+    expect(conflict({ domain_suffix: 'Claude.AI.' })).toBe('claude.ai');
+    expect(conflict({ domain_suffix: 'new-ai.example' }, ['new-ai.example'])).toBe('new-ai.example');
+    expect(conflict({ domain_suffix: 'notclaude.ai' })).toBeNull();
+    expect(conflict({ domain_suffix: 'example.com' })).toBeNull();
+    expect(conflict({ ip_cidr: '203.0.113.0/25' }, [], ['203.0.113.0/24'])).toBe('203.0.113.0/24');
+    expect(conflict({ ip_cidr: '203.0.112.0/23' }, [], ['203.0.113.0/24'])).toBe('203.0.113.0/24');
+    expect(conflict({ ip_cidr: '203.0.114.0/24' }, [], ['203.0.113.0/24'])).toBeNull();
+    expect(conflict({ ip_cidr: '2001:db8::/32' })).toBeNull();
+    // A proxy rule on an AI name is fine; only direct is refused.
+    expect(
+      findDirectRuleAiConflict(
+        [{ domain_suffix: 'claude.ai', action: { type: 'proxy', outbound: 'overseas' } }],
+        [],
+        [],
+      ),
+    ).toBeNull();
   });
 });

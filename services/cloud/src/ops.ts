@@ -1,3 +1,4 @@
+import { TONO_AI_SUFFIXES } from './ai-lock.js';
 import { requireStaticBearer, revokeDeviceById } from './auth.js';
 import {
   canonicalDomain,
@@ -458,7 +459,7 @@ export async function handleOpsPolicyPreview(
     {
       version: nextVersion,
       expires_at: expiresAt,
-      ai_domains: [...baseDomains, ...extraDomains],
+      ai_domains: [...TONO_AI_SUFFIXES, ...baseDomains, ...extraDomains],
       ai_cidrs: [...baseCidrs, ...extraCidrs],
       ai_processes: [...baseProcesses, ...extraProcesses],
       rules,

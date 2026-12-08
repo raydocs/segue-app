@@ -20,6 +20,12 @@ pub const CATALOG_SIG_CONTEXT: &[u8] = b"segue-catalog-v1\0";
 /// Domain separation for policy signatures. The kernel verifies the same string.
 pub const POLICY_SIG_CONTEXT: &[u8] = b"segue-policy-v1\0";
 
+/// Domain separation for the signed release feed.
+pub const RELEASE_SIG_CONTEXT: &[u8] = b"segue-release-v1\0";
+
+/// Largest release envelope accepted. A release is five short fields.
+pub const MAX_RELEASE_BYTES: usize = 64 << 10;
+
 /// Largest policy envelope accepted. Matches the kernel's bundle cap.
 pub const MAX_POLICY_BYTES: usize = 8 << 20;
 /// Largest catalog envelope accepted. A catalog is a node list, not a route table.

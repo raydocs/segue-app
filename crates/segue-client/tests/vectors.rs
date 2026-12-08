@@ -478,6 +478,12 @@ const REQUIRED_POLICY: &[&str] = &[
     "server-time",
     "missing-version",
     "malformed",
+    "direct-rule-elsewhere",
+    "direct-rule-covers-ai-child",
+    "direct-rule-covers-ai-parent",
+    "direct-rule-covers-ai-grok-x",
+    "direct-rule-covers-ai-cidr-wider",
+    "direct-rule-covers-ai-cidr-narrower",
 ];
 
 #[derive(Deserialize)]

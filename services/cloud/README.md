@@ -57,6 +57,20 @@ pnpm ops --help       # operator CLI (keygen, publish catalog/policy, revoke dev
 The Node origin reads `HOST`, `PORT`, `SQLITE_DB_PATH`, secrets and public-key
 lists from the process environment or `*_FILE` paths; see `deploy/env.example`.
 
+## AI lock and release feed
+
+Every published policy carries the 25 Tono AI names (`src/ai-lock.ts`) in
+`ai_domains` ahead of the ops-managed list; a signed policy that drops one is
+refused with `POLICY_AI_FLOOR_MISSING`. A `direct` rule that equals, is a parent
+or child of, or (for prefixes) overlaps an AI name or prefix is refused with
+`POLICY_DIRECT_RULE_COVERS_AI`, on preview and on publish. `crates/segue-client`
+refuses the same bundles with `direct_rule_covers_ai`.
+
+`GET /api/v1/release` serves the newest signed `{build, version, url, sha256,
+minimumBuild}` envelope (no auth; signed under `segue-release-v1\0` with a
+policy key). `PUT /api/v1/ops/release` and `pnpm ops publish-release` publish
+it; builds only move forward.
+
 ## Contract parity
 
 `scripts/export-contract-fixtures.ts` drives the real Worker handler over

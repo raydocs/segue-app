@@ -1,0 +1,62 @@
+import { requireStaticBearer } from './auth.js';
+import { validateReleaseEnvelope } from './contracts.js';
+import { parseTrustedKeys, type Env } from './env.js';
+import { conflict, notFound } from './errors.js';
+import { jsonResponse, readBoundedText } from './http.js';
+import { utf8Encode } from './crypto.js';
+
+export const RELEASE_BODY_LIMIT_BYTES = 64 << 10;
+
+interface ReleaseRow {
+  build: number;
+  envelope_json: string;
+}
+
+/**
+ * Public and unauthenticated: the envelope is signed, and an update must stay
+ * reachable when a session has expired. Served as stored, so the signature the
+ * client verifies is the one ops produced.
+ */
+export async function handleReleaseFeed(env: Env): Promise<Response> {
+  const row = await env.DB.prepare(
+    'SELECT build, envelope_json FROM release_feed ORDER BY build DESC LIMIT 1',
+  ).first<ReleaseRow>();
+  if (!row) {
+    throw notFound('RELEASE_UNAVAILABLE', 'No release is published');
+  }
+  return jsonResponse(200, JSON.parse(row.envelope_json) as unknown);
+}
+
+export async function handleOpsPutRelease(
+  request: Request,
+  env: Env,
+  nowSecs: number,
+): Promise<Response> {
+  await requireStaticBearer(request, env.OPS_AUTH_TOKEN, 'OPS_AUTH_TOKEN');
+  const rawText = await readBoundedText(request, RELEASE_BODY_LIMIT_BYTES);
+  const trustedKeys = parseTrustedKeys(env.POLICY_PUBLIC_KEYS_JSON, 'POLICY_PUBLIC_KEYS_JSON');
+  const validated = await validateReleaseEnvelope(utf8Encode(rawText), trustedKeys);
+  const { build } = validated.release;
+
+  const latest = await env.DB.prepare(
+    'SELECT build, envelope_json FROM release_feed ORDER BY build DESC LIMIT 1',
+  ).first<ReleaseRow>();
+  if (latest) {
+    if (build === latest.build) {
+      if (validated.envelopeJson === latest.envelope_json) {
+        return jsonResponse(200, { build, idempotent: true });
+      }
+      throw conflict('RELEASE_DIGEST_CONFLICT', 'Same build with a different release envelope');
+    }
+    if (build < latest.build) {
+      throw conflict('RELEASE_ROLLBACK', 'Release build must increase strictly');
+    }
+  }
+
+  await env.DB.prepare(
+    'INSERT INTO release_feed (build, envelope_json, created_at) VALUES (?1, ?2, ?3)',
+  )
+    .bind(build, validated.envelopeJson, nowSecs)
+    .run();
+  return jsonResponse(200, { build, version: validated.release.version, idempotent: false });
+}
