@@ -1,0 +1,23 @@
+[Unit]
+Description=Segue Cloud Control-Plane Origin (Node + SQLite WAL)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=segue-cloud
+Group=segue-cloud
+WorkingDirectory=/opt/segue-cloud
+EnvironmentFile=/etc/segue-cloud/segue-cloud.env
+ExecStart=/usr/bin/node /opt/segue-cloud/dist-node/scripts/serve-node.js
+Restart=always
+RestartSec=3
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/segue-cloud
+ReadOnlyPaths=/etc/segue-cloud /opt/segue-cloud
+
+[Install]
+WantedBy=multi-user.target

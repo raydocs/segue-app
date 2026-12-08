@@ -6,15 +6,15 @@
 	<string>com.segue.release</string>
 	<key>ProgramArguments</key>
 	<array>
-		<string>/Library/PrivilegedHelperTools/segue-release</string>
+		<string>/Library/Application Support/Segue/bin/current/segue-release</string>
 	</array>
 	<key>RunAtLoad</key>
 	<true/>
 	<key>KeepAlive</key>
 	<true/>
 	<key>StandardOutPath</key>
-	<string>/var/log/segue-release.out</string>
+	<string>/Library/Logs/Segue/release.out.log</string>
 	<key>StandardErrorPath</key>
-	<string>/var/log/segue-release.err</string>
+	<string>/Library/Logs/Segue/release.err.log</string>
 </dict>
 </plist>

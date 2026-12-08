@@ -2,6 +2,18 @@ import Foundation
 
 /// Paths the daemon uses when it is not given flags. Tests and a dev run
 /// pass their own; nothing here creates the directories.
+///
+/// Production layout. Every privileged binary and the AI lock list live in
+/// one build directory, and `bin/current` is a symlink to it. The
+/// LaunchDaemon plists name `bin/current/...`, so moving to another build is
+/// one `rename(2)` of that symlink and the installed set is always entirely
+/// old or entirely new. `apps/macos/scripts/install-helper.sh` owns it.
+///
+///     /Library/Application Support/Segue/
+///         bin/<build>/{segue-core-helper, segue-release, segue-kernel, ai-lock.txt}
+///         bin/current -> <build>
+///         allowed-uid, ai-lock.intent, kernel.json, kernel/, kernel.log
+///     /Library/Logs/Segue/   launchd stdout and stderr
 public struct HelperPaths: Equatable, Sendable {
     public var socketPath: String
     public var intentPath: String
@@ -21,9 +33,6 @@ public struct HelperPaths: Equatable, Sendable {
     public var aiLockPath: String
     /// Loopback DNS guard. Production is 5354; a dev run passes a port above 1024.
     public var guardPort: UInt16
-    /// `/etc/pf.conf` in production. A dev run points this at a temp file so
-    /// the helper can arm without root.
-    public var pfConfPath: String
     /// `/etc/resolver` in production. A dev run points this at a temp directory.
     public var resolverDirectory: String
     /// `pfctl` binary. Production is `/sbin/pfctl`. `--pfctl` points a dev run
@@ -49,7 +58,6 @@ public struct HelperPaths: Equatable, Sendable {
         allowedUIDFile: String,
         aiLockPath: String,
         guardPort: UInt16 = 5354,
-        pfConfPath: String = "/etc/pf.conf",
         resolverDirectory: String = "/etc/resolver",
         pfctlPath: String = "/sbin/pfctl",
         requirement: String = "",
@@ -65,25 +73,26 @@ public struct HelperPaths: Equatable, Sendable {
         self.allowedUIDFile = allowedUIDFile
         self.aiLockPath = aiLockPath
         self.guardPort = guardPort
-        self.pfConfPath = pfConfPath
         self.resolverDirectory = resolverDirectory
         self.pfctlPath = pfctlPath
         self.requirement = requirement
         self.devVerbs = devVerbs
     }
 
+    /// `bin/current`: the symlink the LaunchDaemon plists name.
+    public static let productionBinDirectory = "/Library/Application Support/Segue/bin/current"
+
     public static let production = HelperPaths(
         socketPath: "/var/run/segue/service.sock",
         intentPath: "/Library/Application Support/Segue/ai-lock.intent",
-        kernelPath: "/Library/PrivilegedHelperTools/segue-kernel",
+        kernelPath: productionBinDirectory + "/segue-kernel",
         configPath: "/Library/Application Support/Segue/kernel.json",
         stateDir: "/Library/Application Support/Segue/kernel",
         kernelLogPath: "/Library/Application Support/Segue/kernel.log",
         controlTokenPath: "/Library/Application Support/Segue/kernel/control.json",
-        allowedUIDFile: "/Library/PrivilegedHelperTools/segue.allowed-uid",
-        aiLockPath: "/Library/Application Support/Segue/ai-lock.txt",
+        allowedUIDFile: "/Library/Application Support/Segue/allowed-uid",
+        aiLockPath: productionBinDirectory + "/ai-lock.txt",
         guardPort: 5354,
-        pfConfPath: "/etc/pf.conf",
         resolverDirectory: "/etc/resolver",
         requirement: ""
     )
@@ -123,8 +132,6 @@ public struct HelperPaths: Equatable, Sendable {
                     paths.guardPort = port
                     index += 1
                 }
-            case "--pf-conf":
-                if let next { paths.pfConfPath = next; index += 1 }
             case "--pfctl":
                 if let next { paths.pfctlPath = next; index += 1 }
             case "--resolver-dir":
@@ -164,7 +171,6 @@ public struct HelperPaths: Equatable, Sendable {
         paths.controlTokenPath = base + "/kernel/control.json"
         paths.allowedUIDFile = base + "/allowed-uid"
         paths.aiLockPath = base + "/ai-lock.txt"
-        paths.pfConfPath = base + "/etc/pf.conf"
         paths.resolverDirectory = base + "/etc/resolver"
     }
 }

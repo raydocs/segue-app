@@ -591,8 +591,10 @@ def cmd_counter(argv):
     del argv
     text = sys.stdin.read()
     lines = text.splitlines()
+    # The fixture rule, by its CIDR: with the product list loaded too it
+    # is not the anchor's first rule.
     for index, line in enumerate(lines):
-        if "segue-ai-0" not in line:
+        if not line.lstrip().startswith("block") or "198.51.100.0/24" not in line:
             continue
         window = "\n".join(lines[index : index + 4])
         packets = _field(window, "Packets:")
@@ -621,8 +623,30 @@ def _field(window, label):
     return "0"
 
 
+def product_cidrs(path):
+    """`cidr <prefix>` lines of a product ai-lock.txt, as networks."""
+    import ipaddress
+    nets = []
+    with open(path, encoding="utf-8") as fh:
+        for raw in fh:
+            parts = raw.split("#", 1)[0].split()
+            if len(parts) == 2 and parts[0] == "cidr":
+                nets.append(ipaddress.ip_network(parts[1], strict=True))
+    return nets
+
+
+# segue-core's floor, independent of the list under test, so a truncated
+# product list cannot pass by being its own reference.
+PRODUCT_FLOOR_CIDRS = ("160.79.104.0/23", "153.61.224.0/22", "2607:6bc0::/48")
+
+
 def cmd_leak_rules(argv):
-    del argv
+    import ipaddress
+    required = product_cidrs(argv[0]) if argv else []
+    for text in PRODUCT_FLOOR_CIDRS:
+        net = ipaddress.ip_network(text)
+        if net not in required:
+            required.append(net)
     text = sys.stdin.read()
     blocks = []
     for raw in text.splitlines():
@@ -640,13 +664,36 @@ def cmd_leak_rules(argv):
         print("ok=no")
         print("reason=no-block-rules")
         return 0
+    # The product list's own CIDRs are blocked too; the leak host is not in
+    # any of them. A block that covers it, or none for the fixture, is FAIL.
+    import ipaddress
+    leak = ipaddress.ip_address("203.0.113.10")
+    fixture = False
+    blocked = set()
     for line in blocks:
-        if "198.51.100.0/24" not in line:
-            print("ok=no")
-            print("reason=extra-block %s" % line)
-            return 0
+        for token in line.split():
+            try:
+                net = ipaddress.ip_network(token, strict=False)
+            except ValueError:
+                continue
+            blocked.add(net)
+            if net.version == leak.version and leak in net:
+                print("ok=no")
+                print("reason=covers-leak-host %s" % line)
+                return 0
+            if str(net) == "198.51.100.0/24":
+                fixture = True
+    if not fixture:
+        print("ok=no")
+        print("reason=no-fixture-block")
+        return 0
+    missing = [str(net) for net in required if net not in blocked]
+    if missing:
+        print("ok=no")
+        print("reason=product-cidr-unblocked %s" % " ".join(missing))
+        return 0
     print("ok=yes")
-    print("reason=blocks-only-fixture-cidr count=%s" % len(blocks))
+    print("reason=leak-host-unblocked count=%s" % len(blocks))
     return 0
 
 

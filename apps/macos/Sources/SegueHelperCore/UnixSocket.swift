@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import SegueHelperProtocol
 
 public enum UnixSocketError: Error, Equatable {
     case pathTooLong(Int)
@@ -16,55 +17,48 @@ public enum LineIOError: Error, Equatable {
 
 public enum LineIO {
     public static let maxBytes = 64 * 1024
+    public static let maxBundleBytes = 12 * 1024 * 1024
 
+    /// One-shot read. Connection-scoped readers (`BufferedSocketLineReader`)
+    /// hold the bytes that follow a newline; use one of those when a caller
+    /// reads several lines from the same descriptor.
     public static func readLine(fd: Int32, limit: Int = maxBytes) throws -> Data? {
-        var data = Data()
-        var byte: UInt8 = 0
-        while true {
-            let n = Darwin.read(fd, &byte, 1)
-            if n == 0 {
-                if data.isEmpty { return nil }
-                return data
-            }
-            if n < 0 {
-                if errno == EINTR { continue }
-                if errno == EAGAIN || errno == EWOULDBLOCK {
-                    throw LineIOError.timeout
-                }
-                throw LineIOError.read(errno)
-            }
-            if byte == 0x0A {
-                if data.last == 0x0D { data.removeLast() }
-                return data
-            }
-            if data.count >= limit {
-                throw LineIOError.tooLong
-            }
-            data.append(byte)
+        do {
+            return try BufferedLineSocketIO.readSingleLine(fd: fd, limit: limit)
+        } catch let BufferedLineSocketIOError.read(code) {
+            throw LineIOError.read(code)
+        } catch BufferedLineSocketIOError.timeout {
+            throw LineIOError.timeout
+        } catch BufferedLineSocketIOError.tooLong {
+            throw LineIOError.tooLong
+        } catch let BufferedLineSocketIOError.write(code) {
+            throw LineIOError.write(code)
+        } catch BufferedLineSocketIOError.closed {
+            throw LineIOError.write(EPIPE)
         }
     }
 
     public static func writeLine(fd: Int32, payload: Data) throws {
-        var bytes = payload
-        bytes.append(0x0A)
-        try writeAll(fd, bytes)
+        do {
+            try BufferedLineSocketIO.writeLine(fd: fd, payload, newline: .always)
+        } catch let BufferedLineSocketIOError.write(code) {
+            throw LineIOError.write(code)
+        } catch BufferedLineSocketIOError.closed {
+            throw LineIOError.write(EPIPE)
+        } catch {
+            throw LineIOError.write(errno)
+        }
     }
 
     public static func writeAll(_ fd: Int32, _ data: Data) throws {
-        try data.withUnsafeBytes { raw in
-            guard let base = raw.baseAddress else { return }
-            var sent = 0
-            while sent < raw.count {
-                let n = Darwin.write(fd, base.advanced(by: sent), raw.count - sent)
-                if n < 0 {
-                    if errno == EINTR { continue }
-                    throw LineIOError.write(errno)
-                }
-                if n == 0 {
-                    throw LineIOError.write(EPIPE)
-                }
-                sent += n
-            }
+        do {
+            try BufferedLineSocketIO.writeAll(fd, data)
+        } catch let BufferedLineSocketIOError.write(code) {
+            throw LineIOError.write(code)
+        } catch BufferedLineSocketIOError.closed {
+            throw LineIOError.write(EPIPE)
+        } catch {
+            throw LineIOError.write(errno)
         }
     }
 }

@@ -1,0 +1,49 @@
+# The floor every packaged ai-lock.txt must carry: segue-core main's
+# built-in list (crates/segue-kernel/data/ai-lock.txt at 5d3f913).
+# AILockList.productFloorSuffixes/productFloorCIDRs mirror this file; a test
+# keeps them equal. A list may add entries; it may not drop one of these.
+suffix anthropic.com
+suffix claude.ai
+suffix claude.com
+suffix claudeusercontent.com
+suffix claudemcpcontent.com
+suffix openai.com
+suffix chatgpt.com
+suffix oaistatic.com
+suffix oaiusercontent.com
+suffix o33249.ingest.us.sentry.io
+suffix cursor.sh
+suffix cursor.com
+suffix cursor-cdn.com
+suffix cursorapi.com
+suffix cursorvm.com
+suffix anysphere-binaries.s3.us-east-1.amazonaws.com
+suffix agent-stores.s3.us-east-1.amazonaws.com
+suffix agent-stores.s3.amazonaws.com
+suffix cursor.blob.core.windows.net
+suffix accounts.spacex.ai
+suffix spacexsi.com
+suffix x.ai
+suffix grok.com
+suffix grokusercontent.com
+suffix grokipedia.com
+suffix githubcopilot.com
+suffix copilot-proxy.githubusercontent.com
+suffix origin-tracker.githubusercontent.com
+suffix copilot-telemetry.githubusercontent.com
+suffix copilot-reports.github.com
+suffix production-copilot-host.webpubsub.azure.com
+suffix production-copilot-host-centralus.webpubsub.azure.com
+suffix production-copilot-host-centralus-02.webpubsub.azure.com
+suffix production-copilot-host-eastasia.webpubsub.azure.com
+suffix production-copilot-host-austriaeast.webpubsub.azure.com
+suffix production-copilot-host-westus.webpubsub.azure.com
+suffix production-copilot-host-westus3.webpubsub.azure.com
+suffix gemini.google.com
+suffix aistudio.google.com
+suffix codeassist.google.com
+suffix generativelanguage.googleapis.com
+suffix cloudcode-pa.googleapis.com
+cidr 160.79.104.0/23
+cidr 153.61.224.0/22
+cidr 2607:6bc0::/48

@@ -71,6 +71,7 @@ pub struct PrepareInput {
     pub control_listen: Option<String>,
     pub control_token_file: Option<String>,
     pub fake_ip_state: String,
+    pub enable_tun: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -233,6 +234,9 @@ pub fn prepare(input: &PrepareInput) -> Result<KernelPlan, PrepareError> {
     root.insert("policy".to_owned(), Value::Object(policy));
     root.insert("segue".to_owned(), Value::Object(segue));
     root.insert("sniff".to_owned(), Value::Object(sniff));
+    if input.enable_tun {
+        root.insert("tun".to_owned(), Value::Object(Map::new()));
+    }
     root.insert("udp".to_owned(), Value::Object(udp));
 
     let config_json = serde_json::to_string(&Value::Object(root)).expect("plan json is finite");
@@ -495,6 +499,7 @@ mod tests {
             control_listen: None,
             control_token_file: None,
             fake_ip_state: "fakeip.state".to_owned(),
+            enable_tun: false,
         }
     }
 
@@ -572,5 +577,18 @@ mod tests {
         let mut input = sample();
         input.dns_domestic = vec!["127.0.0.1:5353".to_owned()];
         assert_eq!(prepare(&input).unwrap_err(), PrepareError::DnsLoop);
+    }
+
+    #[test]
+    fn prepare_includes_empty_tun_object_only_when_enabled() {
+        let mut off = sample();
+        off.enable_tun = false;
+        let parsed_off: Value = serde_json::from_str(&prepare(&off).unwrap().config_json).unwrap();
+        assert!(parsed_off.get("tun").is_none());
+
+        let mut on = sample();
+        on.enable_tun = true;
+        let parsed_on: Value = serde_json::from_str(&prepare(&on).unwrap().config_json).unwrap();
+        assert_eq!(parsed_on["tun"], serde_json::json!({}));
     }
 }

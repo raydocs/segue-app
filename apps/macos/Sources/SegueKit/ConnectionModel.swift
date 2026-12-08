@@ -1,5 +1,6 @@
 import Combine
 import Foundation
+import SegueHelperProtocol
 
 /// How the helper socket looked on the last definitive reply.
 public enum HelperAvailability: Equatable, Sendable {
@@ -63,6 +64,36 @@ public final class ConnectionModel: ObservableObject {
     @Published public private(set) var notice: String?
     @Published public private(set) var helperAvailability: HelperAvailability
     @Published public private(set) var restoreNeedsConfirmation: Bool
+    @Published public private(set) var exitChoice: String
+    @Published public private(set) var currentExit: String?
+    @Published public private(set) var exitDetails: [KernelExitInfo]
+    @Published public private(set) var kernelState: KernelState?
+    @Published public private(set) var kernelPosture: KernelPosture?
+    @Published public private(set) var policyVersion: UInt64?
+    @Published public private(set) var policyValid: Bool
+    @Published public private(set) var helperArmed: Bool
+    @Published public private(set) var helperHeld: Bool
+
+    /// Armed, but the helper cannot prove the anchor and the names are both
+    /// in place. The menu must not show connected or guarding then.
+    public var holdUnproved: Bool {
+        helperAvailability == .ready && helperArmed && !helperHeld
+    }
+    @Published public private(set) var aiLayerMode: String?
+    @Published public private(set) var dnsMode: String?
+    @Published public private(set) var tunInterface: String?
+    @Published public private(set) var anchorLoaded: Bool?
+    @Published public private(set) var resolverFilesPresent: Bool?
+    @Published public private(set) var guardListening: Bool?
+    @Published public private(set) var connectedSince: Date?
+    @Published public private(set) var isConnecting: Bool
+    @Published public private(set) var isGuarding: Bool
+    @Published public private(set) var isRevoked: Bool
+    @Published public private(set) var hasControlRefusal: Bool
+    @Published public private(set) var helperKernelState: String?
+    @Published public private(set) var helperKernelLastStderr: String?
+    @Published public private(set) var helperLastError: String?
+    @Published public private(set) var aiListError: String?
 
     public let configFolder: URL
 
@@ -80,9 +111,12 @@ public final class ConnectionModel: ObservableObject {
     private var menuOpen = false
     private var closedSteps = 0
     private var readSerial = 0
+    /// A confirmed Restore failed. Polls keep its error on screen.
+    private var restoreFailed = false
     private var pollGeneration = 0
     private var pollTask: Task<Void, Never>?
     private var pollingStopped = false
+    private var connectInFlight = false
 
     private struct ReadbackSample: Codable, Equatable {
         var kernel: KernelStatus?
@@ -116,6 +150,30 @@ public final class ConnectionModel: ObservableObject {
         notice = nil
         helperAvailability = .unknown
         restoreNeedsConfirmation = false
+        exitChoice = "auto"
+        currentExit = nil
+        exitDetails = []
+        kernelState = nil
+        kernelPosture = nil
+        policyVersion = nil
+        policyValid = false
+        helperArmed = false
+        helperHeld = false
+        aiLayerMode = nil
+        dnsMode = nil
+        tunInterface = nil
+        anchorLoaded = nil
+        resolverFilesPresent = nil
+        guardListening = nil
+        connectedSince = nil
+        isConnecting = false
+        isGuarding = false
+        isRevoked = false
+        hasControlRefusal = false
+        helperKernelState = nil
+        helperKernelLastStderr = nil
+        helperLastError = nil
+        aiListError = nil
         if startsPolling {
             restartPolling(refreshNow: true)
         }
@@ -125,7 +183,13 @@ public final class ConnectionModel: ObservableObject {
         guard begin() else {
             return
         }
-        defer { isBusy = false }
+        connectInFlight = true
+        recompute()
+        defer {
+            connectInFlight = false
+            isBusy = false
+            recompute()
+        }
         let serial = beginRead()
         do {
             if let helper {
@@ -155,6 +219,40 @@ public final class ConnectionModel: ObservableObject {
     /// Explicit Disconnect. Sends `user_disconnect`. Does not ask twice.
     public func disconnect() async {
         await disarm(.userDisconnect)
+    }
+
+    /// Explicit Sign out. Sends `sign_out`. Only Disconnect, Restore network,
+    /// and Sign out disarm protection. Returns whether disarm succeeded.
+    @discardableResult
+    public func signOut() async -> Bool {
+        await disarm(.signOut)
+    }
+
+    /// Ask the kernel to switch exits (or `"auto"`). Applies the read-back; a
+    /// failure leaves the previous read-back intact. Returns `true` when the
+    /// switch completed without error.
+    @discardableResult
+    public func selectExit(_ exit: String) async -> Bool {
+        guard begin() else {
+            return false
+        }
+        defer { isBusy = false }
+        let serial = beginRead()
+        do {
+            let kernel = try await client.selectExit(exit)
+            guard serial == readSerial else {
+                return false
+            }
+            apply(kernel: kernel)
+            lastError = nil
+            return true
+        } catch {
+            guard serial == readSerial else {
+                return false
+            }
+            note(error)
+            return false
+        }
     }
 
     /// Shows the confirm step. Does not disarm.
@@ -292,19 +390,18 @@ public final class ConnectionModel: ObservableObject {
         return "This app and the helper do not speak the same protocol. Update them together."
     }
 
-    private func disarm(_ reason: DisarmReason) async {
+    @discardableResult
+    private func disarm(_ reason: DisarmReason) async -> Bool {
         guard begin() else {
-            return
+            return false
         }
         defer { isBusy = false }
         let serial = beginRead()
         do {
             if let helper {
-                let generation = (latestHelper?.generation ?? 0) + 1
-                let intent = DisarmIntent(generation: generation, intent: reason)
-                let status = try await helper.disarm(intent)
+                let status = try await sendDisarm(helper, reason: reason)
                 guard serial == readSerial else {
-                    return
+                    return false
                 }
                 helperAvailability = .ready
                 mismatchedVersion = nil
@@ -312,15 +409,17 @@ public final class ConnectionModel: ObservableObject {
             }
             let kernel = try await client.disconnect()
             guard serial == readSerial else {
-                return
+                return false
             }
             apply(kernel: kernel)
             lastError = nil
+            return true
         } catch {
             guard serial == readSerial else {
-                return
+                return false
             }
             note(error)
+            return false
         }
     }
 
@@ -342,10 +441,11 @@ public final class ConnectionModel: ObservableObject {
             apply(kernel: kernel)
             lastError = nil
         } catch {
-            guard serial == readSerial else {
-                return
-            }
+            // The user confirmed Restore. A poll that bumped the serial
+            // while it ran, or a later successful poll, must not hide that
+            // it failed; the next user action clears it.
             note(error)
+            restoreFailed = true
         }
     }
 
@@ -355,11 +455,10 @@ public final class ConnectionModel: ObservableObject {
             try await restoreViaRelease(serial: serial)
             return
         }
-        let generation = (latestHelper?.generation ?? 0) + 1
-        let intent = DisarmIntent(generation: generation, intent: .userDisconnect)
+        let known = latestHelper?.generation ?? 0
         do {
             let status = try await RestoreRace.withTimeout(seconds: restoreHelperTimeout) {
-                try await helper.disarm(intent)
+                try await Self.disarmFresh(helper, reason: .userDisconnect, known: known)
             }
             guard serial == readSerial else {
                 return
@@ -368,9 +467,9 @@ public final class ConnectionModel: ObservableObject {
             mismatchedVersion = nil
             apply(helper: status)
         } catch {
-            guard serial == readSerial else {
-                return
-            }
+            // The user confirmed Restore. A status poll that ran while the
+            // helper stalled only means a newer read; it must not cancel the
+            // fallback. The serial still guards what is shown afterwards.
             guard release != nil, Self.releaseShouldTakeOver(error) else {
                 throw error
             }
@@ -383,12 +482,36 @@ public final class ConnectionModel: ObservableObject {
             throw HelperClientError.transport
         }
         let report = try await release.restore()
-        guard serial == readSerial else {
-            return
+        if report.outcome == ReleaseOutcome.restored {
+            latestHelper = nil
+            recompute()
         }
         present(notice: report.outcome == ReleaseOutcome.restored
             ? Self.networkRestoredNotice
             : Self.networkPartiallyRestoredNotice)
+    }
+
+    private func sendDisarm(_ helper: any HelperControlling, reason: DisarmReason) async throws
+        -> HelperStatus
+    {
+        try await Self.disarmFresh(helper, reason: reason, known: latestHelper?.generation ?? 0)
+    }
+
+    /// A disarm names the armed generation it is releasing. The helper
+    /// refuses one older than its stored arm, so a disarm computed before a
+    /// reconnect cannot undo it. The user asked for this one just now: read
+    /// the current generation and send it once more.
+    nonisolated private static func disarmFresh(
+        _ helper: any HelperControlling,
+        reason: DisarmReason,
+        known: UInt64
+    ) async throws -> HelperStatus {
+        do {
+            return try await helper.disarm(DisarmIntent(generation: known, intent: reason))
+        } catch HelperClientError.rejected(code: HelperErrorCode.staleGeneration) {
+            let fresh = try await helper.readStatus()
+            return try await helper.disarm(DisarmIntent(generation: fresh.generation, intent: reason))
+        }
     }
 
     /// The release daemon takes over only when the helper gave no answer:
@@ -406,6 +529,9 @@ public final class ConnectionModel: ObservableObject {
         switch helperError {
         case .transport, .notInstalled:
             return true
+        case .rejected(code: HelperErrorCode.releaseFailed):
+            // Intent is clear but the helper could not release the layer.
+            return true
         case .versionMismatch, .unauthorized, .malformed, .rejected:
             return false
         }
@@ -417,6 +543,7 @@ public final class ConnectionModel: ObservableObject {
         }
         isBusy = true
         notice = nil
+        restoreFailed = false
         return true
     }
 
@@ -425,17 +552,66 @@ public final class ConnectionModel: ObservableObject {
         return readSerial
     }
 
-    private func pollRefresh() async {
+    /// Internal so a test can run one poll mid-transition.
+    func pollRefresh() async {
         let serial = beginRead()
         let helperOK = await readHelper(serial: serial)
-        let kernelOK = await readKernel(serial: serial)
         guard serial == readSerial else {
             return
         }
-        if helperOK && kernelOK {
+        var kernelOK = false
+        if helperOK, let status = latestHelper,
+           let decoded = Self.decodeKernelStatus(status.kernelStatusJSON) {
+            // `helper.readStatus()` already carried the kernel's `/v1/status`
+            // body (`kernelStatusJSON`). Decode that one snapshot instead of
+            // asking the helper for it a second time through the client.
+            apply(kernel: decoded)
+            kernelOK = true
+        } else if helperOK, let status = latestHelper, !status.armed,
+                  client is HelperBackedControlClient {
+            // Disarmed with no kernel JSON: a helper-backed client would only
+            // re-read the same helper status and answer the placeholder.
+            apply(kernel: Self.placeholderKernel)
+            kernelOK = true
+        } else {
+            // No helper, an older helper that omits `kernelStatusJSON`, or a
+            // client that is not helper-backed (loopback HTTP, test fakes).
+            kernelOK = await readKernel(serial: serial)
+        }
+        guard serial == readSerial else {
+            return
+        }
+        if helperOK && kernelOK && !restoreFailed {
             lastError = nil
         }
     }
+
+    private static func decodeKernelStatus(_ json: String?) -> KernelStatus? {
+        guard let json, !json.isEmpty else {
+            return nil
+        }
+        return try? JSONDecoder().decode(KernelStatus.self, from: Data(json.utf8))
+    }
+
+    /// What the helper-backed client reports while disarmed and the helper
+    /// carries no kernel body. Mirrors `HelperBackedControlClient`.
+    private static let placeholderKernel = KernelStatus(
+        state: .disconnected,
+        posture: .disconnected,
+        exitChoice: "auto",
+        currentExit: nil,
+        exits: [],
+        revoked: false,
+        controlRefused: [],
+        policy: KernelPolicyStatus(
+            source: .signed,
+            valid: false,
+            version: nil,
+            expiresAt: nil,
+            highWater: 0
+        ),
+        tun: TunState(interfaceName: nil, routes: .absent)
+    )
 
     private func readHelper(serial: Int) async -> Bool {
         guard let helper else {
@@ -502,6 +678,28 @@ public final class ConnectionModel: ObservableObject {
     }
 
     private func recompute() {
+        exitChoice = latestKernel?.exitChoice ?? "auto"
+        currentExit = latestKernel?.currentExit
+        exitDetails = latestKernel?.exitDetails ?? []
+        kernelState = latestKernel?.state
+        kernelPosture = latestKernel?.posture
+        policyVersion = latestKernel?.policy.version
+        policyValid = latestKernel?.policy.valid ?? false
+        helperArmed = latestHelper?.armed == true
+        helperHeld = latestHelper?.held == true
+        aiLayerMode = latestHelper?.aiLayer
+        dnsMode = latestHelper?.dnsMode
+        tunInterface = latestHelper?.tunInterface ?? latestKernel?.tun.interfaceName
+        anchorLoaded = latestHelper?.anchorLoaded
+        resolverFilesPresent = latestHelper?.resolverFilesPresent
+        guardListening = latestHelper?.guardListening
+        isRevoked = latestKernel?.revoked == true
+        hasControlRefusal = !(latestKernel?.controlRefused.isEmpty ?? true)
+        helperKernelState = latestHelper?.kernel?.state
+        helperKernelLastStderr = latestHelper?.kernel?.lastStderr
+        helperLastError = latestHelper?.lastError
+        aiListError = latestHelper?.aiListError
+
         let utunUp = !(latestHelper?.tunInterface ?? "").isEmpty
         let armed = latestHelper?.armed == true
         let kernelConnected = latestKernel?.state == .connected && latestKernel?.revoked != true
@@ -512,30 +710,58 @@ public final class ConnectionModel: ObservableObject {
             statusLine = Self.helperNotInstalledLine
             reasonText = Self.helperInstallInstructions
             showsConnected = false
+            connectedSince = nil
+            isConnecting = false
+            isGuarding = false
             return
         case .versionMismatch:
             statusLine = Self.versionMismatchLine
             reasonText = Self.versionMismatchReason(version: mismatchedVersion)
             showsConnected = false
+            connectedSince = nil
+            isConnecting = false
+            isGuarding = false
             return
         case .unauthorized:
             statusLine = Self.unauthorizedLine
             reasonText = Self.unauthorizedReason
             showsConnected = false
+            connectedSince = nil
+            isConnecting = false
+            isGuarding = false
             return
         case .unknown, .ready:
             break
         }
 
+        if showsConnected {
+            if connectedSince == nil {
+                connectedSince = Date()
+            }
+        } else {
+            connectedSince = nil
+        }
+
+        let connectingNow = !showsConnected && (connectInFlight || latestKernel?.posture == .connecting)
+        isConnecting = connectingNow
+        isGuarding = !showsConnected && !connectingNow && !isRevoked && (
+            armed
+                || aiLayerMode == AILayerState.guardMode
+                || latestKernel?.state == .reconnecting
+        )
+
         guard let kernel = latestKernel else {
             statusLine = Self.noStatusYet
-            reasonText = helper == nil ? "" : "No helper status yet."
+            reasonText = (helper != nil && latestHelper == nil) ? "No helper status yet." : ""
             return
         }
         if kernel.revoked {
             statusLine = kernel.statusLine
             reasonText = "This device was revoked."
             showsConnected = false
+            connectedSince = nil
+            isConnecting = false
+            isGuarding = false
             return
         }
         if showsConnected {
@@ -569,8 +795,13 @@ public final class ConnectionModel: ObservableObject {
     }
 
     private func note(_ error: Error) {
+        // Every user action resets `restoreFailed` in `begin()`, so while it
+        // is set the error comes from a background poll. That poll may update
+        // what it learned about the helper, but must not replace or clear the
+        // failed Restore the user has to see.
+        let keepError = restoreFailed
         guard let helperError = error as? HelperClientError else {
-            lastError = Self.userMessage(for: error)
+            if !keepError { lastError = Self.userMessage(for: error) }
             return
         }
         switch helperError {
@@ -578,22 +809,22 @@ public final class ConnectionModel: ObservableObject {
             helperAvailability = .notInstalled
             mismatchedVersion = nil
             latestHelper = nil
-            lastError = nil
+            if !keepError { lastError = nil }
             recompute()
         case let .versionMismatch(version):
             helperAvailability = .versionMismatch
             mismatchedVersion = version
             latestHelper = nil
-            lastError = nil
+            if !keepError { lastError = nil }
             recompute()
         case .unauthorized:
             helperAvailability = .unauthorized
             mismatchedVersion = nil
             latestHelper = nil
-            lastError = nil
+            if !keepError { lastError = nil }
             recompute()
         case .malformed, .rejected, .transport:
-            lastError = Self.userMessage(for: error)
+            if !keepError { lastError = Self.userMessage(for: error) }
         }
     }
 

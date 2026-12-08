@@ -124,6 +124,11 @@ public struct KernelSnapshot: Equatable, Sendable {
     /// aims `/etc/resolver` at `127.0.0.1` and this port. An address that
     /// is not loopback `host:port` is unpublished and the guard port is used.
     public var dnsAddress: String?
+    /// The carrier state the kernel's control API reported on this read
+    /// (`connected`, `reconnecting`, `disconnected`). Nil while the child is
+    /// not running or does not answer. The helper's watchdog reads it; it is
+    /// never stored.
+    public var carrierState: String?
 
     public init(
         state: String,
@@ -131,7 +136,8 @@ public struct KernelSnapshot: Equatable, Sendable {
         lastExit: String?,
         lastStderr: String? = nil,
         tunInterface: String? = nil,
-        dnsAddress: String? = nil
+        dnsAddress: String? = nil,
+        carrierState: String? = nil
     ) {
         self.state = state
         self.pid = pid
@@ -139,11 +145,34 @@ public struct KernelSnapshot: Equatable, Sendable {
         self.lastStderr = lastStderr
         self.tunInterface = tunInterface
         self.dnsAddress = dnsAddress
+        self.carrierState = carrierState
+    }
+}
+
+/// One snapshot plus the raw `GET /v1/status` body that produced it. Both
+/// come from a single control-API read, so a status reply does not ask the
+/// kernel twice for the same bytes.
+public struct KernelSnapshotReadback: Equatable, Sendable {
+    public var snapshot: KernelSnapshot
+    public var statusJSON: String?
+
+    public init(snapshot: KernelSnapshot, statusJSON: String? = nil) {
+        self.snapshot = snapshot
+        self.statusJSON = statusJSON
     }
 }
 
 public protocol KernelSupervising: AnyObject {
     func snapshot() -> KernelSnapshot
+    /// Snapshot and the raw status body from one read. Supervisors that do
+    /// not proxy the body answer `snapshot()` with no JSON.
+    func snapshotWithStatusJSON() -> KernelSnapshotReadback
+}
+
+public extension KernelSupervising {
+    func snapshotWithStatusJSON() -> KernelSnapshotReadback {
+        KernelSnapshotReadback(snapshot: snapshot())
+    }
 }
 
 /// The session's handle on the kernel: the read-back plus the lifecycle.
@@ -234,6 +263,14 @@ public final class KernelSupervisor: KernelControlling {
     }
 
     public func snapshot() -> KernelSnapshot {
+        snapshotWithStatusJSON().snapshot
+    }
+
+    /// One `GET /v1/status` feeds both the snapshot and the raw body the
+    /// helper proxies to the menu, so a status reply never sends the same
+    /// request twice. A body that will not parse falls back to the parsed
+    /// read (a second request only on that failure).
+    public func snapshotWithStatusJSON() -> KernelSnapshotReadback {
         lock.lock()
         defer { lock.unlock() }
         let pid: Int32?
@@ -244,9 +281,14 @@ public final class KernelSupervisor: KernelControlling {
         }
         var tunInterface: String?
         var dnsAddress: String?
+        var carrierState: String?
+        var statusJSON: String?
         if case .running = phase, let control {
-            if let status = control.readStatus() {
+            statusJSON = control.readStatusJSON()
+            let parsed = statusJSON.flatMap(Self.parseControlStatus)
+            if let status = parsed ?? control.readStatus() {
                 tunInterface = status.tunInterface
+                carrierState = status.state
                 // The kernel answers DNS as soon as it boots, but the
                 // carrier is what makes that resolver the one armed names
                 // should use. Until then the layer keeps the guard port.
@@ -257,14 +299,27 @@ public final class KernelSupervisor: KernelControlling {
         if case .kernelFailed = phase {
             lastStderr = Self.redactedStderrTail(stderrCapturePath)
         }
-        return KernelSnapshot(
-            state: phase.stateName,
-            pid: pid,
-            lastExit: lastExit?.stateName,
-            lastStderr: lastStderr,
-            tunInterface: tunInterface,
-            dnsAddress: dnsAddress
+        return KernelSnapshotReadback(
+            snapshot: KernelSnapshot(
+                state: phase.stateName,
+                pid: pid,
+                lastExit: lastExit?.stateName,
+                lastStderr: lastStderr,
+                tunInterface: tunInterface,
+                dnsAddress: dnsAddress,
+                carrierState: carrierState
+            ),
+            statusJSON: statusJSON
         )
+    }
+
+    /// Parse a raw `/v1/status` body with the same parser the live client
+    /// uses. Nil for a body that is not a JSON object naming `state`.
+    static func parseControlStatus(_ json: String) -> KernelControlStatus? {
+        guard let data = json.data(using: .utf8),
+              let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+        else { return nil }
+        return LiveKernelControlClient.parseStatus(object)
     }
 
     /// An explicit start clears a previous `kernel_failed` and the budget.
@@ -413,7 +468,13 @@ public final class KernelSupervisor: KernelControlling {
 
     // MARK: - files and process facts
 
+    /// Creates the state directory (0700) when it is missing: restore finds
+    /// the kernel by this file, so a missing directory must not lose it.
     private static func writePIDFile(_ path: String, pid: Int32) {
+        let dir = (path as NSString).deletingLastPathComponent
+        try? FileManager.default.createDirectory(
+            atPath: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700]
+        )
         FileManager.default.createFile(
             atPath: path,
             contents: Data("\(pid)\n".utf8),
@@ -448,23 +509,82 @@ public final class KernelSupervisor: KernelControlling {
 
     /// True when `pid` is alive and its executable name is `name`
     /// (`kern.proc.pid` `p_comm`, the short name `ps -o comm` prints).
+    /// A zombie is not alive: it has exited and holds no routes, sockets or
+    /// utun, but `kill(pid, 0)` and `p_comm` still see it until its parent
+    /// reaps it. Restore with the helper paused (SIGSTOP) leaves the kernel
+    /// exactly there.
     public static func probeExternalProcess(pid: Int32, name: String) -> Bool {
         if Darwin.kill(pid, 0) != 0, errno == ESRCH { return false }
-        guard let comm = processName(pid: pid) else { return false }
-        return comm == name
+        guard let process = processName(pid: pid), !process.zombie else { return false }
+        return process.comm == name
     }
 
-    private static func processName(pid: Int32) -> String? {
+    /// Where every installed build's binaries live (`bin/<build>/…`,
+    /// reached through `bin/current`). The kernel's real executable path is
+    /// under it.
+    public static let installedBinPrefix = "/Library/Application Support/Segue/bin/"
+
+    /// Live (not zombie) processes whose `p_comm` is `name` and whose
+    /// executable path starts with `pathPrefix`. A process of the same name
+    /// running from anywhere else is someone else's. Nil when the process
+    /// table cannot be read: "none found" must be proved, not assumed.
+    public static func livePIDs(named name: String, pathPrefix: String) -> [Int32]? {
+        var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_ALL, 0]
+        var size = 0
+        guard sysctl(&mib, 4, nil, &size, nil, 0) == 0, size > 0 else { return nil }
+        let count = size / MemoryLayout<kinfo_proc>.stride + 16
+        var procs = [kinfo_proc](repeating: kinfo_proc(), count: count)
+        size = count * MemoryLayout<kinfo_proc>.stride
+        guard procs.withUnsafeMutableBytes({ raw in
+            sysctl(&mib, 4, raw.baseAddress, &size, nil, 0)
+        }) == 0 else { return nil }
+        let found = size / MemoryLayout<kinfo_proc>.stride
+        var pids: [Int32] = []
+        for var info in procs.prefix(found) {
+            let comm = withUnsafeBytes(of: &info.kp_proc.p_comm) { raw in
+                String(bytes: raw.prefix(while: { $0 != 0 }), encoding: .utf8)
+            }
+            guard comm == name, Int32(info.kp_proc.p_stat) != SZOMB else { continue }
+            let pid = info.kp_proc.p_pid
+            // A same-named process whose path cannot be read may be ours:
+            // the scan proves nothing then.
+            guard let path = executablePath(pid: pid) else {
+                if Darwin.kill(pid, 0) != 0, errno == ESRCH { continue }
+                return nil
+            }
+            if path.hasPrefix(pathPrefix) { pids.append(pid) }
+        }
+        return pids
+    }
+
+    /// Live, not a zombie, named `name`, and running from under
+    /// `pathPrefix`. A stale PID now owned by another program is not ours.
+    public static func probeInstalledProcess(pid: Int32, name: String, pathPrefix: String) -> Bool {
+        guard probeExternalProcess(pid: pid, name: name) else { return false }
+        return executablePath(pid: pid)?.hasPrefix(pathPrefix) ?? false
+    }
+
+    /// `proc_pidpath`: the resolved executable path, or nil.
+    public static func executablePath(pid: Int32) -> String? {
+        var buffer = [CChar](repeating: 0, count: 4 * Int(MAXPATHLEN))
+        let length = proc_pidpath(pid, &buffer, UInt32(buffer.count))
+        guard length > 0 else { return nil }
+        return String(cString: buffer)
+    }
+
+    private static func processName(pid: Int32) -> (comm: String, zombie: Bool)? {
         var info = kinfo_proc()
         var size = MemoryLayout<kinfo_proc>.size
         var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_PID, pid]
         guard mib.withUnsafeMutableBufferPointer({ buffer -> Int32 in
             sysctl(buffer.baseAddress, 4, &info, &size, nil, 0)
         }) == 0, size >= MemoryLayout<kinfo_proc>.size else { return nil }
-        return withUnsafeBytes(of: info.kp_proc.p_comm) { raw in
+        let comm = withUnsafeBytes(of: info.kp_proc.p_comm) { raw in
             let bytes = raw.prefix(while: { $0 != 0 })
             return String(bytes: bytes, encoding: .utf8)
         }
+        guard let comm else { return nil }
+        return (comm, Int32(info.kp_proc.p_stat) == SZOMB)
     }
 
     private func sync(_ body: () throws -> Void) throws {

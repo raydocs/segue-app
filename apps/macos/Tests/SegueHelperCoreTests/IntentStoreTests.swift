@@ -34,6 +34,11 @@ final class IntentStoreTests: XCTestCase {
 final class HelperPathsTests: XCTestCase {
     func testProductionDefaults() {
         XCTAssertEqual(HelperPaths.production.socketPath, "/var/run/segue/service.sock")
+        // Policy-added AI entries must outlive a build swap, so not bin/current.
+        XCTAssertEqual(
+            HelperBundlePaths.from(helperPaths: .production).aiLockExtraPath,
+            "/Library/Application Support/Segue/ai-lock.extra.txt"
+        )
         XCTAssertEqual(
             HelperPaths.production.intentPath,
             "/Library/Application Support/Segue/ai-lock.intent"
@@ -45,6 +50,16 @@ final class HelperPathsTests: XCTestCase {
         XCTAssertEqual(
             HelperPaths.production.controlTokenPath,
             "/Library/Application Support/Segue/kernel/control.json"
+        )
+        // Binaries and the built-in list come from `bin/current`, which an
+        // update swaps by one rename; the allowed-uid file is not in `bin`.
+        let current = "/Library/Application Support/Segue/bin/current"
+        XCTAssertEqual(HelperPaths.productionBinDirectory, current)
+        XCTAssertEqual(HelperPaths.production.kernelPath, current + "/segue-kernel")
+        XCTAssertEqual(HelperPaths.production.aiLockPath, current + "/ai-lock.txt")
+        XCTAssertEqual(
+            HelperPaths.production.allowedUIDFile,
+            "/Library/Application Support/Segue/allowed-uid"
         )
     }
 
@@ -70,7 +85,6 @@ final class HelperPathsTests: XCTestCase {
         XCTAssertEqual(paths.controlTokenPath, "/tmp/control.json")
         XCTAssertEqual(paths.allowedUIDFile, "/tmp/uids")
         XCTAssertEqual(paths.guardPort, 5354)
-        XCTAssertEqual(paths.pfConfPath, "/etc/pf.conf")
         XCTAssertEqual(paths.resolverDirectory, "/etc/resolver")
         XCTAssertEqual(paths.pfctlPath, "/sbin/pfctl")
         XCTAssertEqual(paths.requirement, "")
@@ -95,7 +109,6 @@ final class HelperPathsTests: XCTestCase {
         XCTAssertEqual(paths.controlTokenPath, "/tmp/segue-dev/kernel/control.json")
         XCTAssertEqual(paths.allowedUIDFile, "/tmp/segue-dev/allowed-uid")
         XCTAssertEqual(paths.aiLockPath, "/tmp/segue-dev/ai-lock.fixture.txt")
-        XCTAssertEqual(paths.pfConfPath, "/tmp/segue-dev/etc/pf.conf")
         XCTAssertEqual(paths.resolverDirectory, "/tmp/segue-dev/etc/resolver")
         XCTAssertEqual(paths.pfctlPath, "/tmp/segue-dev/bin/pfctl")
         XCTAssertEqual(paths.guardPort, 15354)

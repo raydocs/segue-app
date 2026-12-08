@@ -133,4 +133,19 @@ final class DiagnosticsTests: XCTestCase {
         XCTAssertEqual((mode?.intValue ?? -1) & 0o777, 0o600)
         XCTAssertNotNil(try JSONSerialization.jsonObject(with: status))
     }
+
+    func testRedactsTicketsAndOAuthTokens() {
+        let ticket = "SGT1.eyJ2IjoxLCJkZXZpY2VfaWQiOjJ9.abcdef_0123456789-XYZ"
+        let raw = #"""
+        {"refreshToken":"ref-secret-value","accessToken":"acc-secret-value","device_ticket":"\#(ticket)"} bare \#(ticket)
+        """#
+        let out = DiagnosticsRedactor.redact(raw, home: home)
+        XCTAssertFalse(out.contains(ticket))
+        XCTAssertFalse(out.contains("ref-secret-value"))
+        XCTAssertFalse(out.contains("acc-secret-value"))
+        XCTAssertTrue(out.contains(#""refreshToken":"<redacted>""#))
+        XCTAssertTrue(out.contains(#""accessToken":"<redacted>""#))
+        XCTAssertTrue(out.contains(#""device_ticket":"<redacted>""#))
+        XCTAssertTrue(out.contains("bare <redacted-ticket>"))
+    }
 }

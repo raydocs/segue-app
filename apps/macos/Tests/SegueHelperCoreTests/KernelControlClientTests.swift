@@ -12,8 +12,9 @@ private final class ControlStub {
     private var done = DispatchSemaphore(value: 0)
     private(set) var requests: [String] = []
     private let reply: String
+    private let expectedRequests: Int
 
-    init(reply: String) throws {
+    init(reply: String, expectedRequests: Int = 2) throws {
         let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
         guard fd >= 0 else { throw UnixSocketError.failed("socket", errno) }
         var on = 1
@@ -43,6 +44,7 @@ private final class ControlStub {
         self.fd = fd
         self.port = UInt16(bigEndian: name.sin_port)
         self.reply = reply
+        self.expectedRequests = expectedRequests
     }
 
     func start() {
@@ -59,10 +61,7 @@ private final class ControlStub {
     }
 
     private func serve() {
-        // Two connections: one for the status read, one for the connect
-        // post. The thread then exits, so `stop` never waits on a close
-        // that would not wake a blocked accept.
-        for _ in 0..<2 {
+        for _ in 0..<expectedRequests {
             let client = Darwin.accept(fd, nil, nil)
             guard client >= 0 else { break }
             answer(client)
@@ -134,7 +133,7 @@ final class KernelControlClientTests: XCTestCase {
     }
 
     func testRoundTripAgainstALoopbackServer() throws {
-        let stub = try ControlStub(reply: Self.statusBody)
+        let stub = try ControlStub(reply: Self.statusBody, expectedRequests: 4)
         stub.start()
         defer { stub.stop() }
         let root = try temporaryDirectory("segue-control")
@@ -147,15 +146,21 @@ final class KernelControlClientTests: XCTestCase {
         let status = try XCTUnwrap(client.readStatus())
         XCTAssertEqual(status.state, "connected")
         XCTAssertEqual(status.tunInterface, "utun7")
+        XCTAssertEqual(client.readStatusJSON(), Self.statusBody)
 
         client.connect()
-        XCTAssertEqual(stub.requests.count, 2, "connect is a second request")
+        let selectedJSON = try XCTUnwrap(client.selectExit("sjc-cs-hy2"))
+        XCTAssertEqual(selectedJSON, Self.statusBody)
+        XCTAssertEqual(stub.requests.count, 4, "readStatus + readStatusJSON + connect + selectExit")
         XCTAssertTrue(
             stub.requests.allSatisfy { $0.contains("Authorization: Bearer cafebabe") },
             "\(stub.requests)"
         )
-        XCTAssertTrue(stub.requests.first?.contains("GET /v1/status") == true)
-        XCTAssertTrue(stub.requests.last?.contains("POST /v1/connect") == true)
+        XCTAssertTrue(stub.requests[0].contains("GET /v1/status"))
+        XCTAssertTrue(stub.requests[1].contains("GET /v1/status"))
+        XCTAssertTrue(stub.requests[2].contains("POST /v1/connect"))
+        XCTAssertTrue(stub.requests[3].contains("POST /v1/exit"))
+        XCTAssertTrue(stub.requests[3].contains(#""sjc-cs-hy2""#))
         // The kernel refuses non-loopback Host headers and browser Origin
         // headers; the client must send neither reason to reject it.
         XCTAssertTrue(stub.requests.allSatisfy { $0.contains("Host: localhost") })

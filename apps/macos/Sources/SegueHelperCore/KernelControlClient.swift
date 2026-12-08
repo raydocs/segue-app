@@ -30,10 +30,19 @@ public protocol KernelControlClient: AnyObject {
     /// One `GET /v1/status`. Nil when the token file is missing, the
     /// kernel is not answering, or the reply does not parse.
     func readStatus() -> KernelControlStatus?
+    /// Raw JSON body from `GET /v1/status` (valid JSON object, 200 OK).
+    func readStatusJSON() -> String?
+    /// `POST /v1/exit` with `{"exit": "<name>"}`. Returns raw status JSON on 200.
+    func selectExit(_ exit: String) -> String?
     /// Fire-and-forget `POST /v1/connect`: the kernel establishes a
     /// carrier now instead of waiting for the first proxied flow, so
     /// `state` can turn `connected` without traffic.
     func connect()
+}
+
+public extension KernelControlClient {
+    func readStatusJSON() -> String? { nil }
+    func selectExit(_: String) -> String? { nil }
 }
 
 /// TCP client for the loopback control API. One request per connection,
@@ -49,17 +58,41 @@ public final class LiveKernelControlClient: KernelControlClient {
     }
 
     public func readStatus() -> KernelControlStatus? {
-        guard let body = call(method: "GET", path: "/v1/status") else { return nil }
-        return Self.parseStatus(body)
+        guard let reply = callRaw(method: "GET", path: "/v1/status") else { return nil }
+        return Self.parseStatus(reply.body)
+    }
+
+    public func readStatusJSON() -> String? {
+        callRaw(method: "GET", path: "/v1/status")?.bodyText
+    }
+
+    public func selectExit(_ exit: String) -> String? {
+        guard let bodyData = try? JSONSerialization.data(withJSONObject: ["exit": exit]) else {
+            return nil
+        }
+        // Keep well below the 8s helper unix-socket timeout while allowing live probe.
+        let exitTimeout = min(max(timeout, 2), 6.0)
+        return callRaw(
+            method: "POST",
+            path: "/v1/exit",
+            jsonBody: bodyData,
+            timeoutOverride: exitTimeout
+        )?.bodyText
     }
 
     public func connect() {
-        _ = call(method: "POST", path: "/v1/connect")
+        _ = callRaw(method: "POST", path: "/v1/connect")
     }
 
     // MARK: - request
 
-    private func call(method: String, path: String) -> [String: Any]? {
+    private func callRaw(
+        method: String,
+        path: String,
+        jsonBody: Data? = nil,
+        timeoutOverride: TimeInterval? = nil
+    ) -> (status: Int, bodyText: String, body: [String: Any])? {
+        let effectiveTimeout = timeoutOverride ?? timeout
         guard let token = Self.readToken(path: tokenFilePath) else { return nil }
         let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
         guard fd >= 0 else { return nil }
@@ -76,7 +109,7 @@ public final class LiveKernelControlClient: KernelControlClient {
             }
         }
         if pending != 0 {
-            guard errno == EINPROGRESS, awaitWritable(fd) else { return nil }
+            guard errno == EINPROGRESS, awaitWritable(fd, timeout: effectiveTimeout) else { return nil }
         }
         var pendingError: Int32 = 0
         var length = socklen_t(MemoryLayout<Int32>.size)
@@ -84,29 +117,36 @@ public final class LiveKernelControlClient: KernelControlClient {
               pendingError == 0
         else { return nil }
         setNonBlocking(fd, false)
-        setReceiveTimeout(fd, seconds: Int(timeout.rounded(.up)))
-        let head = "\(method) \(path) HTTP/1.1\r\n" +
+        setReceiveTimeout(fd, seconds: Int(effectiveTimeout.rounded(.up)))
+        var head = "\(method) \(path) HTTP/1.1\r\n" +
             "Host: localhost\r\n" +
-            "Authorization: Bearer \(token.secret)\r\n" +
-            "Connection: close\r\n\r\n"
-        guard sendAll(fd, text: head) else { return nil }
+            "Authorization: Bearer \(token.secret)\r\n"
+        if let jsonBody {
+            head += "Content-Type: application/json\r\nContent-Length: \(jsonBody.count)\r\n"
+        }
+        head += "Connection: close\r\n\r\n"
+        var payload = Data(head.utf8)
+        if let jsonBody {
+            payload.append(jsonBody)
+        }
+        guard sendAll(fd, data: payload) else { return nil }
         // The kernel answers one request per connection and closes after
         // it, so EOF ends the reply.
         guard let reply = readUntilEOF(fd), reply.status == 200 else { return nil }
-        return reply.body
+        return reply
     }
 
-    private func awaitWritable(_ fd: Int32) -> Bool {
+    private func awaitWritable(_ fd: Int32, timeout: TimeInterval) -> Bool {
         var set = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
         return poll(&set, 1, Int32(timeout * 1000)) > 0
     }
 
-    private func sendAll(_ fd: Int32, text: String) -> Bool {
-        text.withCString { pointer in
+    private func sendAll(_ fd: Int32, data: Data) -> Bool {
+        data.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return true }
             var sent = 0
-            let total = text.utf8.count
-            while sent < total {
-                let wrote = send(fd, pointer + sent, total - sent, 0)
+            while sent < raw.count {
+                let wrote = send(fd, base.advanced(by: sent), raw.count - sent, 0)
                 guard wrote > 0 else { return false }
                 sent += wrote
             }
@@ -114,7 +154,7 @@ public final class LiveKernelControlClient: KernelControlClient {
         }
     }
 
-    private func readUntilEOF(_ fd: Int32) -> (status: Int, body: [String: Any])? {
+    private func readUntilEOF(_ fd: Int32) -> (status: Int, bodyText: String, body: [String: Any])? {
         var buffer = [UInt8]()
         var chunk = [UInt8](repeating: 0, count: 4096)
         while true {
@@ -123,12 +163,17 @@ public final class LiveKernelControlClient: KernelControlClient {
             buffer.append(contentsOf: chunk[0..<got])
             guard buffer.count <= 64 * 1024 else { return nil }
         }
-        return Self.parseResponse(buffer)
+        return Self.parseRawResponse(buffer)
     }
 
     // MARK: - parse
 
     static func parseResponse(_ buffer: [UInt8]) -> (status: Int, body: [String: Any])? {
+        guard let raw = parseRawResponse(buffer) else { return nil }
+        return (raw.status, raw.body)
+    }
+
+    static func parseRawResponse(_ buffer: [UInt8]) -> (status: Int, bodyText: String, body: [String: Any])? {
         guard let text = String(bytes: buffer, encoding: .utf8),
               let split = text.range(of: "\r\n\r\n")
         else { return nil }
@@ -140,7 +185,7 @@ public final class LiveKernelControlClient: KernelControlClient {
         guard let data = bodyText.data(using: .utf8),
               let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
         else { return nil }
-        return (status, object)
+        return (status, bodyText, object)
     }
 
     static func parseStatus(_ body: [String: Any]) -> KernelControlStatus? {

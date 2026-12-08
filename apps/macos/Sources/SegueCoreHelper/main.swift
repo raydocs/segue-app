@@ -6,6 +6,15 @@ do {
     try runHelper()
 } catch {
     FileHandle.standardError.write(Data("segue-core-helper: \(error)\n".utf8))
+    // Rule 5: the stage and an allowlisted reason code reach disk before
+    // the process exits. The stderr line above is for the log file.
+    LastFailureStore(
+        fileURL: LastFailureStore.url(
+            daemon: LastFailureStore.helperDaemon,
+            besideIntentPath: HelperPaths.parse(CommandLine.arguments).intentPath
+        ),
+        daemon: LastFailureStore.helperDaemon
+    ).record(.startup, FailureReason(startupError: error))
     exit(1)
 }
 
@@ -34,13 +43,22 @@ private func runHelper() throws {
         logPath: paths.kernelLogPath,
         control: control
     )
+    let failures = LastFailureStore(
+        fileURL: LastFailureStore.url(
+            daemon: LastFailureStore.helperDaemon,
+            besideIntentPath: paths.intentPath
+        ),
+        daemon: LastFailureStore.helperDaemon
+    )
     let session = HelperSession(
         store: IntentStore(fileURL: URL(fileURLWithPath: paths.intentPath)),
         kernel: supervisor,
         layer: AILayerController.live(kernel: supervisor, paths: paths),
         control: control,
         reconcileOnInit: false,
-        allowDevVerbs: paths.devVerbs
+        allowDevVerbs: paths.devVerbs,
+        bundlePaths: HelperBundlePaths.from(helperPaths: paths),
+        failures: failures
     )
     let server = HelperSocketServer(
         path: paths.socketPath,
@@ -63,6 +81,8 @@ private func runHelper() throws {
     // An intent written after bootstrap (the matrix does this) is picked
     // up here. Restarting the helper to notice it SIGTERMs the kernel.
     session.startIntentWatch()
+    // Stops a kernel stuck in reconnect past its deadline. Nothing else.
+    session.startWatchdog()
 
     signal(SIGPIPE, SIG_IGN)
     signal(SIGTERM, SIG_IGN)

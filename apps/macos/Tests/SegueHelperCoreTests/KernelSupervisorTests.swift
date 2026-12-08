@@ -289,6 +289,21 @@ final class KernelSupervisorTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: pidFile))
     }
 
+    /// Restore with the helper SIGSTOPped: the kernel exits on SIGTERM but
+    /// nobody reaps it. A zombie must not count as a running kernel.
+    func testExternalProbeTreatsAZombieAsGone() throws {
+        var pid: pid_t = 0
+        let argv: [UnsafeMutablePointer<CChar>?] = [strdup("/usr/bin/true"), nil]
+        defer { argv.forEach { free($0) } }
+        XCTAssertEqual(posix_spawn(&pid, "/usr/bin/true", nil, nil, argv, nil), 0)
+        defer { var status: Int32 = 0; waitpid(pid, &status, 0) }
+        // Wait for the exit without reaping it: a zombie, which kill(pid, 0) still sees.
+        var info = siginfo_t()
+        XCTAssertEqual(waitid(P_PID, id_t(pid), &info, WEXITED | WNOWAIT), 0)
+        XCTAssertEqual(Darwin.kill(pid, 0), 0, "still unreaped")
+        XCTAssertFalse(KernelSupervisor.probeExternalProcess(pid: pid, name: "true"))
+    }
+
     func testExitsReportThroughOnStateChange() throws {
         let (supervisor, launcher, _) = try makeSupervisor()
         var reports = 0

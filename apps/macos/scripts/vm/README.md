@@ -1,10 +1,39 @@
 # AI-lock matrix on a throwaway macOS VM
 
 This is the privileged self-test for `docs/design/macos.md` §5. It installs
-LaunchDaemons, loads PF anchor `segue.ailock`, and writes one resolver file.
+LaunchDaemons, loads PF anchor `com.apple/segue.ailock`, and writes one resolver file.
 Run it only on a throwaway volume. An Amp Satellite is one command and no
 reboots (the volume is deleted, not restarted). Reboot cycles run only on a
 persistent VM such as Tart.
+
+The matrix installs through `apps/macos/scripts/install-helper.sh` from the
+app checkout under test, so it runs on the product layout: binaries in
+`/Library/Application Support/Segue/bin/<build>/`, the `bin/current`
+symlink, plists naming `bin/current/...`, and launchd logs in
+`/Library/Logs/Segue/` (`core-helper.err.log`, `release.err.log`). The build
+number is the clock. Only the VM's needs differ, and they are daemon flags
+passed to the installer: the fixture ai-lock list, the probe's code
+requirement, the kernel log under the work dir, and root as the allowed uid.
+The fixture tools (`segue`, `segue-relay`, `segue-release-ctl`) are not part of
+the product and live under `<work-dir>/bin`. The flags are test-only: `package-macos.sh` turns them off in the installer it bundles for a release build (`--release` or a Developer ID `--sign-identity`), and the matrix uses the source checkout's installer. Cleanup runs
+`install-helper.sh --uninstall`. The release daemon now runs for the whole
+matrix, not only for the restore row.
+
+`--app <Segue.app>` runs the same rows on a packaged app instead: the
+installer, `segue-core-helper`, `segue-release`, `segue-kernel`,
+`ai-lock.txt` and the plists come from that bundle, at its
+`CFBundleVersion`. Use the app a tester gets from an ad-hoc DMG
+(`package-macos.sh --dmg`), copied to `/Applications`. A release bundle
+refuses the test-only flags, so it cannot run the matrix. The fixture tools
+still come from the build; `--skip-build` reuses an earlier run's:
+
+```bash
+export SEGUE_VM_MATRIX=throwaway
+bash apps/macos/scripts/vm-ailock-matrix.sh \
+  --host-kind satellite --skip-build \
+  --app /Applications/Segue.app \
+  --work-dir /var/tmp/segue-vm-matrix
+```
 
 The script never reboots and never calls `shutdown`. `--dry-run` prints every
 privileged command and does not run it. A real run refuses unless
@@ -19,9 +48,12 @@ must be root.
   The probe address is TEST-NET `198.51.100.10`, not a host you own.
 - Rust and Swift on `PATH`. If `/Volumes/dev/ci/cargo` exists, the script uses
   that cargo home and target dir.
-- The VM may reload `/etc/pf.conf` (the helper writes the anchor line but does
-  not reload the live ruleset; boot does, and the same-boot rows do it too).
-  The image's `pf.conf` must not block the orchestrator's SSH.
+- The matrix does not enable PF or reload `/etc/pf.conf`, and neither does
+  the helper: stock `pf.conf` already calls `com.apple/*`, which includes
+  Segue's anchor. The arm step waits for the live main ruleset to call
+  `com.apple/*` and for PF to be enabled, and fails if `/etc/pf.conf`
+  differs from the snapshot taken before install. The image's `pf.conf`
+  must not block the orchestrator's SSH.
 
 ## Commands
 
@@ -130,8 +162,8 @@ plus the reboot the orchestrator performs. Armed and clear are two reboots.
 | `kill-kernel` | SIGTERM the kernel (SIGKILL only if that pid is still alive). The killed pid is gone. During the gap the system resolver returns no real address (nothing, or a fake-IP) and the fixture CIDR is not reachable on the physical NIC. A clean SIGTERM is exit 0 (`SIGTERM, stopped` in the kernel log) and the supervisor does **not** restart it: the utun stays gone, the resolver file is the guard port, `getaddrinfo` returns nothing, `dig @127.0.0.1 -p 5354` is empty NOERROR, example.com is a real address, and the CIDR is a PF drop because the tunnel is down. A crash restart (any other exit) is the other pass: a **new** pid, posture `connected`, fake-IP again, and the CIDR route is a utun rather than a PF drop |
 | `armed-kernel-not-running` | Sends `kernel_pause` (dev verb, accepted only when the helper was started with `--requirement` or `--paths-root` — the matrix plist passes `--requirement`). That stops the kernel the way disarm does, but does **not** release the layer. Then: no `segue-kernel` process; the resolver file is the guard port; `getaddrinfo` of the armed name returns nothing (never a real address) and `dig @127.0.0.1 -p 5354` is empty NOERROR; example.com is a real address; the tunnel is down so TCP to `198.51.100.10` is a PF drop; TCP to `127.0.0.1` works. The row pauses the kernel itself. It does not depend on `kill-kernel` leaving it down, and it does not disarm |
 | `kill-helper` | SIGKILL the helper; launchd brings it back and it starts the kernel again. During the gap the armed name does not resolve to a real address, and example.com still does. After the new kernel is `connected`, the system resolver and `dig @127.0.0.1 -p 15353` are a fake-IP. example.com is not required once the tunnel is up (split-default routes capture port 53, and the lab domestic resolver is TEST-NET) |
-| `restore-via-release-daemon` | With the helper in `SIGSTOP`, `segue-release-ctl restore` returns `outcome=restored` and `anchor_loaded=false`, removes resolver files whose first line is `# managed by segue.ailock`, puts DNS back, and clears intent. `partial` is FAIL. `SKIP` if `segue-release` or `segue-release-ctl` was not built |
-| `expected-leak-doh-quic` | The anchor still blocks only `198.51.100.0/24`. TCP connect to `203.0.113.10:443` succeeds and UDP round-trips. That address is a second lo0 alias, not in the fixture CIDR — the expected leak to an unlisted IP. Do not "fix" this leak. A broader block is `FAIL` |
+| `restore-via-release-daemon` | With the helper in `SIGSTOP`, `segue-release-ctl restore` returns `outcome=restored` and `anchor_loaded=false`, removes resolver files whose first line is `# managed by segue.ailock`, puts DNS back, and clears intent. Then the helper is resumed and, 6 s later, the anchor, the marked resolver files and the intent must still be clear, no `segue-kernel` may run, and `pf.reference` must be gone. A `pfctl` read error is FAIL, not an empty anchor. `partial` is FAIL. `SKIP` if `segue-release` or `segue-release-ctl` was not built |
+| `expected-leak-doh-quic` | The anchor blocks the fixture `198.51.100.0/24` and every `cidr` in the installed product `ai-lock.txt` (a missing one is FAIL), and no block covers `203.0.113.10`. TCP connect to `203.0.113.10:443` succeeds and UDP round-trips. That address is a second lo0 alias, not in the fixture CIDR — the expected leak to an unlisted IP. Do not "fix" this leak. A broader block is `FAIL` |
 | `reboot-armed` / `reboot-clear` | On `--host-kind satellite`, `SKIP` (a Satellite is destroyed on reboot). On a persistent VM, post-reboot only. Armed: resolver file and fixture anchor are back, and the rules are not `block drop all`. Clear: resolver file absent, no fixture block |
 
 The fixture suffix `ailock-fixture.example.com` and CIDR `198.51.100.0/24` are not written
@@ -156,7 +188,7 @@ It is `KernelSupervisor.stop` (SIGTERM, then SIGKILL if needed) followed by
 the same converge disarm does **not** get: the intent stays armed, the anchor
 stays loaded, and the resolver file is pointed back at the guard port. Disarm
 is the wrong tool for `armed-kernel-not-running` because it releases the layer.
-Production launchd passes neither flag, so the verb is `unauthorized` there.
+Production launchd passes neither flag, so the verb is refused there with `dev_verb_refused`.
 An external SIGTERM is not a pause: the kernel exits 0, the supervisor's
 `stopRequested` flag is clear, and a clean exit is not restarted (a crash
 still is). Run 10's `gone=no` on the kill-kernel row is that variable's
@@ -171,8 +203,12 @@ expected — the route interface has to be a utun. The gap sample fails only
 a connect that succeeds on a physical NIC.
 The kernel gets the suffix and CIDR from a bundle signed with
 `segue-kernel policy-keygen` / `sign-bundle` (a key generated on the VM).
-The helper does not merge a bundle yet, so it is pointed at a generated
-`--ai-lock` file with those two lines only.
+The helper reads the product `ai-lock.txt` from `bin/current` and the two
+fixture lines from `Application Support/Segue/ai-lock.extra.txt`, where a
+signed policy's `ai_domains` and `ai_cidrs` land. The anchor therefore also
+blocks the product list's CIDRs; probes find the fixture rule by its CIDR.
+The helper still runs with `--requirement`, because the probes, not the
+Segue app, talk to its socket.
 
 A FAIL row also records `launchctl print` for the helper and the release daemon,
 the helper, kernel and kernel-output log tails (`kernel.log`,
@@ -213,8 +249,8 @@ that execs the kernel itself.
 
 Copy the JSON out, then archive the Amp Satellite thread. Do not leave the
 VM sitting, and do not start another thread on the same volume until you have
-read the cleanup. Exit runs cleanup (bootout, flush `segue.ailock`, delete
-`/etc/resolver/ai-fixture.test`, restore DNS and `pf.conf`). A successful
+read the cleanup. Exit runs cleanup (bootout, flush `com.apple/segue.ailock`, delete
+`/etc/resolver/ai-fixture.test`, restore DNS, and restore `pf.conf` only if it changed). A successful
 pre-reboot does not clean up, on purpose, so the reboot can see the intent.
 `SIGKILL` skips the trap and can leave the anchor and the resolver file in
 place. Archiving the thread is what stops that volume from being reused with

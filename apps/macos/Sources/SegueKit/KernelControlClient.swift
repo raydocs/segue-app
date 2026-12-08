@@ -302,3 +302,105 @@ public final class ResolvingKernelControlClient: ControlClient, @unchecked Senda
         )
     }
 }
+
+/// Proxies kernel control reads and exit switches through the privileged helper,
+/// eliminating cross-UID `control.json` permission mismatches in production builds.
+public final class HelperBackedControlClient: ControlClient, @unchecked Sendable {
+    private let helper: any HelperControlling
+    private let connectPollAttempts: Int
+    private let connectPollDelayNs: UInt64
+
+    public init(
+        helper: any HelperControlling,
+        connectPollAttempts: Int = 6,
+        connectPollDelayNs: UInt64 = 250_000_000
+    ) {
+        self.helper = helper
+        self.connectPollAttempts = max(1, connectPollAttempts)
+        self.connectPollDelayNs = connectPollDelayNs
+    }
+
+    public func status() async throws -> KernelStatus {
+        let helperStatus = try await helper.readStatus()
+        if let decoded = Self.decodeKernelStatus(from: helperStatus) {
+            return decoded
+        }
+        if !helperStatus.armed {
+            return Self.placeholderStatus(state: .disconnected, posture: .disconnected)
+        }
+        if helperStatus.kernel?.state == "kernel_failed" {
+            throw KernelControlError.transport
+        }
+        return Self.placeholderStatus(state: .reconnecting, posture: .connecting)
+    }
+
+    public func connect() async throws -> KernelStatus {
+        var latest: KernelStatus?
+        for attempt in 0..<connectPollAttempts {
+            let helperStatus = try await helper.readStatus()
+            if let decoded = Self.decodeKernelStatus(from: helperStatus) {
+                latest = decoded
+                if decoded.state == .connected {
+                    return decoded
+                }
+            } else if helperStatus.kernel?.state == "kernel_failed" {
+                throw KernelControlError.transport
+            }
+            if attempt + 1 < connectPollAttempts, connectPollDelayNs > 0 {
+                try? await Task.sleep(nanoseconds: connectPollDelayNs)
+            }
+        }
+        return latest ?? Self.placeholderStatus(state: .reconnecting, posture: .connecting)
+    }
+
+    public func disconnect() async throws -> KernelStatus {
+        do {
+            let helperStatus = try await helper.readStatus()
+            if let decoded = Self.decodeKernelStatus(from: helperStatus), !helperStatus.armed {
+                return decoded
+            }
+        } catch HelperClientError.notInstalled, HelperClientError.transport {
+            // Release-daemon fallback stops the kernel without the helper; treat
+            // an unreachable helper after restore as cleanly disconnected.
+        }
+        return Self.placeholderStatus(state: .disconnected, posture: .disconnected)
+    }
+
+    public func selectExit(_ exit: String) async throws -> KernelStatus {
+        let helperStatus = try await helper.selectExit(exit)
+        guard let decoded = Self.decodeKernelStatus(from: helperStatus) else {
+            throw KernelControlError.undecodableStatus
+        }
+        return decoded
+    }
+
+    private static func decodeKernelStatus(from helperStatus: HelperStatus) -> KernelStatus? {
+        guard let json = helperStatus.kernelStatusJSON, !json.isEmpty else {
+            return nil
+        }
+        return try? JSONDecoder().decode(KernelStatus.self, from: Data(json.utf8))
+    }
+
+    private static func placeholderStatus(
+        state: KernelState,
+        posture: KernelPosture
+    ) -> KernelStatus {
+        KernelStatus(
+            state: state,
+            posture: posture,
+            exitChoice: "auto",
+            currentExit: nil,
+            exits: [],
+            revoked: false,
+            controlRefused: [],
+            policy: KernelPolicyStatus(
+                source: .signed,
+                valid: false,
+                version: nil,
+                expiresAt: nil,
+                highWater: 0
+            ),
+            tun: TunState(interfaceName: nil, routes: .absent)
+        )
+    }
+}

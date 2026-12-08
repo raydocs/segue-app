@@ -1,15 +1,25 @@
 name: CI
 
+# Full CI runs on pull requests into main and by hand (`gh workflow run CI
+# --ref <branch>`). Integration branches such as feat/segue-rebuild do not
+# run it on every push; run it once before merging into main.
 on:
   pull_request:
+    branches: [main]
+    paths-ignore: ["docs/**"]
   push:
-    branches: [main, "quick/**"]
+    branches: [main]
+    paths-ignore: ["docs/**"]
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}
+  # Head branch, not github.ref. A push ref and the pull_request ref differ,
+  # so both used to queue macos-xcode27. Cancel the older run, including one
+  # still waiting on the self-hosted runner.
+  group: ci-${{ github.workflow }}-${{ github.head_ref || github.ref_name }}
   cancel-in-progress: true
 
 env:
@@ -35,6 +45,38 @@ jobs:
       - name: Test
         run: cargo test --workspace --locked
 
+  cloud:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: services/cloud
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: "10"
+          run_install: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: pnpm
+          cache-dependency-path: services/cloud/pnpm-lock.yaml
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+      - name: Typecheck (Worker + Node origin)
+        run: pnpm typecheck
+      - name: Build Node origin
+        run: pnpm build:node
+      - name: Test
+        run: pnpm test
+      - name: Contract fixtures match the committed vectors
+        run: |
+          out="$(mktemp -d)"
+          pnpm export-contract-fixtures "$out"
+          diff -r "$out" ../../crates/segue-client/vectors/cloud
+
   macos:
     runs-on: macos-26
     timeout-minutes: 20
@@ -47,20 +89,37 @@ jobs:
           sudo xcode-select -s "$newest/Contents/Developer"
           xcodebuild -version
           swift --version
+      - name: Check macOS scripts syntax and Swift 6.3 compat
+        run: |
+          bash -n apps/macos/scripts/*.sh
+          python3 apps/macos/scripts/check-swift-compat.py --self-test
+          python3 apps/macos/scripts/check-swift-compat.py
+          python3 scripts/check-repo-hygiene.py --self-test
+          python3 scripts/check-repo-hygiene.py
       - name: Build and test
         run: cd apps/macos && swift build && swift test
 
   # Same tests with the newest toolchain we ship with (Xcode 27, Swift 6.4) on the
   # owner's Mac mini. Hosted macOS images stop at Xcode 26.6 / Swift 6.3, which
   # the job above keeps covering. Never runs code from a fork on this machine.
+  # Not a required check: the hosted `macos` job is the merge signal. This job
+  # stays queued until the mini's runner (labels self-hosted, macOS, ARM64,
+  # segue-mac-xcode27) is online, and queue time does not count toward timeout.
   macos-xcode27:
-    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: [self-hosted, macOS, ARM64, segue-mac-xcode27]
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - name: Toolchain
         run: xcodebuild -version && swift --version
+      - name: Check macOS scripts syntax and Swift 6.3 compat
+        run: |
+          bash -n apps/macos/scripts/*.sh
+          python3 apps/macos/scripts/check-swift-compat.py --self-test
+          python3 apps/macos/scripts/check-swift-compat.py
+          python3 scripts/check-repo-hygiene.py --self-test
+          python3 scripts/check-repo-hygiene.py
       - name: Build and test
         run: cd apps/macos && swift build && swift test
 

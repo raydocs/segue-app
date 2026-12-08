@@ -11,6 +11,14 @@ struct RecordingFault: Error, Equatable {
 final class RecordingSystemCommands: SystemCommands {
     private(set) var files: [String: String] = [:]
     private(set) var anchorRules: String?
+    /// The live main ruleset has stock `anchor "com.apple/*"`, which calls
+    /// Segue's `com.apple/segue.ailock`. True on a stock Mac.
+    var mainCallsAppleWildcard = true
+    private(set) var pfEnabled = false
+    private(set) var pfTokens: [String] = []
+    /// `pfctl -k` pairs, in order.
+    private(set) var killedStates: [[String]] = []
+    private var nextToken = 4_000_000_000_000_000_001
     private(set) var services: [DNSServiceRecord]
     private(set) var guardPort: UInt16?
     private(set) var guardSuffixes: [String] = []
@@ -29,6 +37,16 @@ final class RecordingSystemCommands: SystemCommands {
     /// Fail every call, not just one index: a layer whose commands never
     /// succeed keeps its `last_error` instead of recovering on the retry.
     var failEveryCall = false
+    /// `pfctl -k` exits non-zero and kills nothing.
+    var failKills = false
+    /// `pfctl -s References` exits non-zero.
+    var failReferences = false
+    /// `pfctl -X` exits non-zero and releases nothing.
+    var failReleases = false
+    /// `writeTextFile` throws for a path containing this text.
+    var failWritesContaining: String?
+    /// Another process owns the guard port: `startGuardListener` throws.
+    var guardPortTaken = false
     private var callsSoFar = 0
 
     init() {
@@ -66,6 +84,11 @@ final class RecordingSystemCommands: SystemCommands {
         anchorRules = rules
     }
 
+    /// `pfctl -d`: PF off, references kept.
+    func disablePF() {
+        pfEnabled = false
+    }
+
     func run(program: String, arguments: [String], standardInput: String?) throws -> SystemCommandOutput {
         try check("\(program) \(arguments.joined(separator: " "))")
         if program == SystemPrograms.pfctl {
@@ -87,6 +110,9 @@ final class RecordingSystemCommands: SystemCommands {
         try check("write \(path)")
         if let resolverWriteErrno, path.contains("/resolver/") {
             throw SystemCommandError.io("errno \(resolverWriteErrno): Permission denied \(path)")
+        }
+        if let failWritesContaining, path.contains(failWritesContaining) {
+            throw RecordingFault(label: "write \(path)")
         }
         if failResolverWrites && path.contains("/resolver/") {
             throw RecordingFault(label: "resolver write \(path)")
@@ -115,6 +141,7 @@ final class RecordingSystemCommands: SystemCommands {
 
     func startGuardListener(address: String, port: UInt16, responder: GuardResponder) throws {
         try check("guard-start \(address):\(port)")
+        if guardPortTaken { throw RecordingFault(label: "guard port taken") }
         guardPort = port
         guardSuffixes = responder.armedSuffixes
     }
@@ -154,6 +181,44 @@ final class RecordingSystemCommands: SystemCommands {
         }
         if arguments == ["-a", PFAnchorRenderer.anchorName, "-f", "-"] {
             anchorRules = stdin ?? ""
+            return SystemCommandOutput(status: 0, stdout: "", stderr: "")
+        }
+        if arguments == ["-sr"] {
+            var lines = ["scrub-anchor \"com.apple/*\" all fragment reassemble"]
+            if mainCallsAppleWildcard { lines.append("anchor \"com.apple/*\" all") }
+            return SystemCommandOutput(status: 0, stdout: lines.joined(separator: "\n") + "\n", stderr: "")
+        }
+        if arguments == ["-s", "info"] {
+            let status = pfEnabled ? "Status: Enabled for 0 days" : "Status: Disabled"
+            return SystemCommandOutput(status: 0, stdout: status + "\n", stderr: "")
+        }
+        if arguments == ["-s", "References"] {
+            if failReferences {
+                return SystemCommandOutput(status: 1, stdout: "", stderr: "pfctl: ioctl failed")
+            }
+            let rows = pfTokens.map { "1  pfctl  \($0)  0 days" }
+            return SystemCommandOutput(status: 0, stdout: (["TOKENS:"] + rows).joined(separator: "\n"), stderr: "")
+        }
+        if arguments == ["-E"] {
+            let token = String(nextToken)
+            nextToken += 1
+            pfTokens.append(token)
+            pfEnabled = true
+            return SystemCommandOutput(status: 0, stdout: "", stderr: "pf enabled\nToken : \(token)\n")
+        }
+        if arguments.count == 2, arguments[0] == "-X" {
+            if failReleases {
+                return SystemCommandOutput(status: 1, stdout: "", stderr: "pfctl: release failed")
+            }
+            pfTokens.removeAll { $0 == arguments[1] }
+            if pfTokens.isEmpty { pfEnabled = false }
+            return SystemCommandOutput(status: 0, stdout: "", stderr: "")
+        }
+        if arguments.count == 4, arguments[0] == "-k", arguments[2] == "-k" {
+            if failKills {
+                return SystemCommandOutput(status: 1, stdout: "", stderr: "pfctl: kill failed")
+            }
+            killedStates.append([arguments[1], arguments[3]])
             return SystemCommandOutput(status: 0, stdout: "", stderr: "")
         }
         return SystemCommandOutput(status: 1, stdout: "", stderr: "unexpected pfctl \(arguments)")

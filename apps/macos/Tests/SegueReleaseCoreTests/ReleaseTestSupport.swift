@@ -16,6 +16,8 @@ final class RecordingReleaseCommands: SystemCommands {
     private(set) var invocations: [String] = []
     /// A label that the next matching invocation fails with, e.g. "setdnsservers".
     var failNext: String?
+    /// `pfctl -E` tokens PF still lists under References.
+    var pfTokens: [String] = []
 
     init(anchorLoaded: Bool = false) {
         self.anchorLoaded = anchorLoaded
@@ -111,6 +113,17 @@ final class RecordingReleaseCommands: SystemCommands {
         }
         if arguments == ["-a", PFAnchorRenderer.anchorName, "-F", "all"] {
             anchorLoaded = false
+            return SystemCommandOutput(status: 0, stdout: "", stderr: "")
+        }
+        if arguments == ["-s", "References"] {
+            let rows = pfTokens.map { "1  pfctl  \($0)  0 days" }
+            return SystemCommandOutput(status: 0, stdout: (["TOKENS:"] + rows).joined(separator: "\n"), stderr: "")
+        }
+        if arguments.count == 2, arguments[0] == "-X" {
+            guard pfTokens.contains(arguments[1]) else {
+                return SystemCommandOutput(status: 1, stdout: "", stderr: "pfctl: no such token")
+            }
+            pfTokens.removeAll { $0 == arguments[1] }
             return SystemCommandOutput(status: 0, stdout: "", stderr: "")
         }
         return SystemCommandOutput(status: 1, stdout: "", stderr: "unexpected pfctl \(arguments)")
@@ -221,7 +234,9 @@ func decodeReleaseEnvelope(_ data: Data) throws -> ReleaseEnvelope {
     try JSONDecoder().decode(ReleaseEnvelope.self, from: data)
 }
 
-/// A daemon wired to the recording fake, on a temp socket.
+/// A daemon wired to the recording fake, on a temp socket. `stopKernel` is
+/// injectable so no test ever signals a real process; the default claims the
+/// kernel is already gone.
 final class ReleaseHarness {
     let directory: URL
     let socketPath: String
@@ -232,7 +247,10 @@ final class ReleaseHarness {
     let server: ReleaseSocketServer
     let paths: ReleasePaths
 
-    init() throws {
+    init(
+        stopKernel: @escaping ReleaseRestorer.KernelStop = { true },
+        failureStore: LastFailureStore? = nil
+    ) throws {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("r-\(UUID().uuidString.prefix(8))", isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -247,9 +265,15 @@ final class ReleaseHarness {
             intentPath: intentPath,
             snapshotPath: directory.appendingPathComponent("dns-snapshot.json").path,
             resolverDirectory: directory.appendingPathComponent("resolver").path,
-            allowedUIDFile: directory.appendingPathComponent("segue.allowed-uid").path
+            allowedUIDFile: directory.appendingPathComponent("segue.allowed-uid").path,
+            kernelPIDPath: directory.appendingPathComponent("kernel.pid").path
         )
-        let restorer = ReleaseRestorer(commands: commands, paths: paths)
+        let restorer = ReleaseRestorer(
+            commands: commands,
+            paths: paths,
+            stopKernel: stopKernel,
+            failureStore: failureStore
+        )
         let peers = StaticReleasePeers()
         peers.set(PeerIdentity(uid: getuid(), codeSigningSatisfied: true))
         let server = ReleaseSocketServer(

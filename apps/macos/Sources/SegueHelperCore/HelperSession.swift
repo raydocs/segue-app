@@ -1,5 +1,30 @@
+import Darwin
 import Foundation
+import SegueAILayer
 import SegueHelperProtocol
+
+/// Paths written when the menu delivers a verified `/bootstrap` bundle.
+public struct HelperBundlePaths: Equatable, Sendable {
+    public var configPath: String
+    public var aiLockExtraPath: String
+
+    public init(configPath: String, aiLockExtraPath: String) {
+        self.configPath = configPath
+        self.aiLockExtraPath = aiLockExtraPath
+    }
+
+    /// The policy-added list sits next to the intent file, which survives a
+    /// build swap. Under `bin/current` (beside the built-in list) it was left
+    /// behind in the old build's directory, and the new helper loaded a
+    /// narrower anchor while the signed policy and armed intent survived.
+    public static func from(helperPaths: HelperPaths) -> HelperBundlePaths {
+        let extra = URL(fileURLWithPath: helperPaths.intentPath)
+            .deletingLastPathComponent()
+            .appendingPathComponent("ai-lock.extra.txt")
+            .path
+        return HelperBundlePaths(configPath: helperPaths.configPath, aiLockExtraPath: extra)
+    }
+}
 
 /// Arm, disarm, and status for one helper.
 ///
@@ -11,10 +36,28 @@ import SegueHelperProtocol
 /// reports `last_error`; it does not roll the bit back. While armed the
 /// status is never `system`: a missed hold is `degraded`.
 ///
-/// Disarm persists the clear bit, releases the layer (legacy per-service
-/// DNS restored while the resolver files still hold names, then the files
+/// Disarm persists the clear bit, releases the layer (resolver files
 /// removed, then the anchor flushed), then stops the kernel: SIGTERM,
 /// `stopGrace`, SIGKILL.
+///
+/// Rules this type keeps (`docs/design/macos.md`, the rebuild plan):
+///
+/// 1. The `disarm` envelope is the only code here that writes `armed:
+///    false`. A crash, a restart, a kernel failure, a bundle install, the
+///    watchdog, and a corrupt intent file all leave the stored bit alone.
+///    The release daemon's `restore` is the only other writer.
+///    The watchdog (`watchdogTick`) may only stop a kernel that has been
+///    in `reconnecting` for `reconnectDeadline`. It never touches intent
+///    or the layer's release.
+/// 2. Protection is the anchor and the resolver files, tied to the intent
+///    file. A new helper reads the file at start and converges
+///    (`reconcileArmedIntent`); no other process hands it anything.
+/// 4. Nothing here stores that a state was verified. `currentStatus`
+///    reads the kernel and the layer every time it is asked.
+/// 5. Every failure is also written, as a stage and an allowlisted reason
+///    code, to the helper's last-failure file (`LastFailureStore`).
+/// 8. No update state is consulted here. A `status_read`, `arm`, or
+///    `disarm` is answered the same while an update runs.
 ///
 /// A kernel crash restarts inside the supervisor's budget; whenever the
 /// kernel goes down while the intent is armed, the layer converges to the
@@ -32,9 +75,28 @@ public final class HelperSession {
     /// `--requirement` or `--paths-root`. Disarm remains the only way a
     /// production helper stops the kernel, and that path releases the layer.
     private let allowDevVerbs: Bool
+    private let bundlePaths: HelperBundlePaths?
+    private let failures: LastFailureStore?
+    private let reconnectDeadline: TimeInterval
+    private let now: () -> Date
     private let lock = NSLock()
+    /// Serializes intent/layer/kernel state transitions (`arm`, `disarm`,
+    /// `installBundle` restart, `reloadIntentFromDisk`, `convergeTowardTunnel`)
+    /// so a background `pollTunnel`, `kernelStateChanged`, or `intentWatch`
+    /// tick can never re-arm PF/DNS after `disarm` clears intent.
+    private let transitionLock = NSRecursiveLock()
     private var intent: StoredIntent
     private var layerError: String?
+    /// Set by the watchdog when it stops the kernel; cleared by the next
+    /// kernel start. Reported as `last_error` until then.
+    private var watchdogError: String?
+    /// When the watchdog first saw the kernel in `reconnecting` in this
+    /// stretch. Nil whenever the kernel is anything else.
+    private var reconnectingSince: Date?
+    private var watchdog: DispatchSourceTimer?
+    private var lastDriftRepair: Date?
+    /// A Restore cleared the intent file but releasing the layer failed.
+    private var releasePending = false
     private var convergingTunnel = false
     /// Bumped every time a poll is requested, including when one is already
     /// running. The in-flight loop adopts the new generation and extends
@@ -56,7 +118,11 @@ public final class HelperSession {
         reconcileOnInit: Bool = true,
         tunnelTimeout: TimeInterval = 20,
         pollInterval: TimeInterval = 0.25,
-        allowDevVerbs: Bool = false
+        allowDevVerbs: Bool = false,
+        bundlePaths: HelperBundlePaths? = nil,
+        failures: LastFailureStore? = nil,
+        reconnectDeadline: TimeInterval = HelperSession.defaultReconnectDeadline,
+        now: @escaping () -> Date = Date.init
     ) {
         self.store = store
         self.kernel = kernel
@@ -65,7 +131,18 @@ public final class HelperSession {
         self.tunnelTimeout = tunnelTimeout
         self.pollInterval = pollInterval
         self.allowDevVerbs = allowDevVerbs
-        intent = (try? store.load()) ?? .disarmed
+        self.bundlePaths = bundlePaths
+        self.failures = failures
+        self.reconnectDeadline = reconnectDeadline
+        self.now = now
+        // An unreadable file is a clear bit in memory only. Nothing here
+        // writes it back (rule 1); the next explicit arm replaces it.
+        do {
+            intent = try store.load() ?? .disarmed
+        } catch {
+            intent = .disarmed
+            failures?.record(.intentLoad, .intentUnreadable)
+        }
         kernel.onStateChange = { [weak self] in self?.kernelStateChanged() }
         if reconcileOnInit, intent.armed {
             converge { try layer.reconcileOnLaunch() }
@@ -104,33 +181,166 @@ public final class HelperSession {
         timer.resume()
     }
 
+    /// The kernel's own reconnect deadline (`docs/design/macos.md` §3,
+    /// 12 s). The source is `WAIT_DEADLINE` in segue-core's `killswitch.rs`,
+    /// which is not in this repo, so the value is copied here and must change
+    /// with it. The helper does not carry a second policy: a kernel that has
+    /// not recovered by then is stopped, the utun goes away, and ordinary
+    /// traffic is direct while the AI layer stays on the guard.
+    public static let defaultReconnectDeadline: TimeInterval = 12
+
+    /// Poll the kernel's carrier state for the watchdog. `interval <= 0`
+    /// does not start it.
+    public func startWatchdog(interval: TimeInterval = 1) {
+        guard interval > 0 else { return }
+        lock.lock()
+        if watchdog != nil {
+            lock.unlock()
+            return
+        }
+        let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
+        watchdog = timer
+        lock.unlock()
+        timer.schedule(deadline: .now() + interval, repeating: interval)
+        timer.setEventHandler { [weak self] in
+            self?.watchdogTick()
+            self?.repairDriftTick()
+        }
+        timer.resume()
+    }
+
+    /// One watchdog pass. The only thing it can do is `kernel.stop()` on a
+    /// kernel that stayed `reconnecting` for `reconnectDeadline`. It does
+    /// not write the intent file and does not release the layer; with the
+    /// utun gone the layer converges to the guard like any other kernel
+    /// stop. The supervisor's stop flag keeps it from restarting the
+    /// kernel, so the next explicit connect starts a fresh one.
+    func watchdogTick() {
+        let carrier = kernel.snapshot().carrierState
+        lock.lock()
+        guard carrier == "reconnecting" else {
+            reconnectingSince = nil
+            lock.unlock()
+            return
+        }
+        let since = reconnectingSince ?? now()
+        reconnectingSince = since
+        let expired = now().timeIntervalSince(since) >= reconnectDeadline
+        if expired { reconnectingSince = nil }
+        lock.unlock()
+        guard expired else { return }
+        transitionLock.lock()
+        defer { transitionLock.unlock() }
+        kernel.stop()
+        lock.lock()
+        watchdogError = HelperStatusError.kernelReconnectTimeout
+        lock.unlock()
+        failures?.record(.watchdog, .kernelReconnectTimeout)
+        convergeTowardTunnel()
+    }
+
+    /// How often the watchdog timer re-converges an armed layer on its
+    /// own. Without it, a flushed anchor or a deleted resolver file was only
+    /// repaired when a client happened to read status.
+    static let driftRepairInterval: TimeInterval = 5
+
+    /// One drift pass: while armed, converge at most every
+    /// `driftRepairInterval`. The converge itself re-proves the live anchor
+    /// once its cache expires, and the resolver files every time.
+    func repairDriftTick() {
+        lock.lock()
+        let due = (intent.armed || releasePending)
+            && now().timeIntervalSince(lastDriftRepair ?? .distantPast) >= Self.driftRepairInterval
+        if due { lastDriftRepair = now() }
+        lock.unlock()
+        guard due else { return }
+        transitionLock.lock()
+        retryPendingReleaseLocked()
+        transitionLock.unlock()
+        convergeTowardTunnel()
+    }
+
     deinit {
         intentWatch?.cancel()
+        watchdog?.cancel()
     }
 
     public func handle(_ envelope: HelperEnvelope) throws -> HelperEnvelope {
         switch envelope.kind {
         case .arm:
             guard let arm = envelope.arm else { throw HelperProtocolError.malformed }
-            try remember(StoredIntent(
+            transitionLock.lock()
+            defer { transitionLock.unlock() }
+            // An arm always moves the generation forward, so a disarm that
+            // was computed before it carries a lower generation and is stale.
+            lock.lock()
+            let stored = intent.generation
+            lock.unlock()
+            if let refusal = rememberOrRefuse(StoredIntent(
                 armed: true,
-                generation: arm.generation,
+                generation: max(arm.generation, stored &+ 1),
                 name: arm.intent.rawValue
-            ))
+            )) {
+                return refusal
+            }
+            lock.lock()
+            releasePending = false
+            lock.unlock()
             converge { try layer.arm() }
             startKernel()
         case .disarm:
             guard let disarm = envelope.disarm else { throw HelperProtocolError.malformed }
-            try remember(StoredIntent(
+            // Quitting the app keeps the hold (design §1, "App quit"). A
+            // `quit` disarm comes only from an older client; refuse it.
+            if disarm.intent == .quit {
+                return HelperEnvelope.failure(
+                    code: HelperErrorCode.disarmReasonRefused,
+                    message: "quit does not release the AI lock"
+                )
+            }
+            transitionLock.lock()
+            defer { transitionLock.unlock() }
+            lock.lock()
+            let current = intent
+            lock.unlock()
+            // A disarm issued before a newer arm landed must not undo it.
+            // The client sends the generation it saw armed; every arm moves
+            // the stored generation past the previous one, so an older
+            // disarm is refused. The client re-reads status and retries.
+            if current.armed, disarm.generation < current.generation {
+                return HelperEnvelope.failure(
+                    code: HelperErrorCode.staleGeneration,
+                    message: "disarm generation \(disarm.generation) is older than \(current.generation)"
+                )
+            }
+            // The one place the bit is cleared (rule 1). A write that
+            // fails refuses the request and releases nothing.
+            if current.armed, let refusal = rememberOrRefuse(StoredIntent(
                 armed: false,
                 generation: disarm.generation,
                 name: disarm.intent.rawValue
-            ))
-            // Layer first: resolver files removed (and any legacy DNS
-            // snapshot restored) before the anchor flushes, then the
-            // tunnel it was protecting goes away.
-            converge { try layer.disarm() }
+            )) {
+                return refusal
+            }
+            lock.lock()
+            releasePending = true
+            lock.unlock()
+            // Layer first: resolver files removed before the anchor
+            // flushes, then the tunnel it was protecting goes away. A
+            // release that fails stays pending (the drift timer retries it)
+            // and the caller gets an error, not a status, so Restore can
+            // fall back to the release daemon.
+            retryPendingReleaseLocked()
             kernel.stop()
+            lock.lock()
+            let stillPending = releasePending
+            lock.unlock()
+            if stillPending {
+                return HelperEnvelope.failure(
+                    code: HelperErrorCode.releaseFailed,
+                    message: "intent is clear but the AI layer could not be released yet"
+                )
+            }
         case .kernelPause:
             // Dev verb. `stop` sets the supervisor's stop flag, so this
             // clean exit is not restarted. The layer stays armed and
@@ -138,7 +348,7 @@ public final class HelperSession {
             // Disarm is the wrong tool: it releases the anchor and the files.
             guard allowDevVerbs else {
                 return HelperEnvelope.failure(
-                    code: HelperErrorCode.unauthorized,
+                    code: HelperErrorCode.devVerbRefused,
                     message: "kernel_pause requires --requirement or --paths-root"
                 )
             }
@@ -150,10 +360,191 @@ public final class HelperSession {
             if isArmed() {
                 convergeTowardTunnel()
             }
+        case .installBundle:
+            guard let req = envelope.installBundle else { throw HelperProtocolError.malformed }
+            transitionLock.lock()
+            defer { transitionLock.unlock() }
+            if let rejection = validateAndInstallBundle(req) {
+                return rejection
+            }
+            if isArmed() {
+                // Keep the AI lock held across bundle rotation; reload the updated
+                // extra AI list and restart the kernel with the new artifacts.
+                converge { try layer.arm() }
+                kernel.stop()
+                startKernel()
+            }
+        case .selectExit:
+            guard let req = envelope.selectExit else { throw HelperProtocolError.malformed }
+            guard Self.isValidExitName(req.exit) else {
+                return HelperEnvelope.failure(
+                    code: HelperErrorCode.exitInvalid,
+                    message: "invalid exit name"
+                )
+            }
+            guard let updatedJSON = control?.selectExit(req.exit) else {
+                return HelperEnvelope.failure(
+                    code: HelperErrorCode.exitSelectFailed,
+                    message: "could not switch exit"
+                )
+            }
+            if isArmed() {
+                convergeTowardTunnel()
+            }
+            return HelperEnvelope.status(currentStatus(overrideKernelStatusJSON: updatedJSON))
         case .status, .error:
             throw HelperProtocolError.malformed
         }
         return HelperEnvelope.status(currentStatus())
+    }
+
+    private static func isValidExitName(_ raw: String) -> Bool {
+        guard raw == "auto" || (1...32).contains(raw.count) else { return false }
+        return raw.unicodeScalars.allSatisfy { s in
+            (s.value >= 0x61 && s.value <= 0x7a) ||
+                (s.value >= 0x30 && s.value <= 0x39) ||
+                s == "-"
+        }
+    }
+
+    // MARK: - bundle install
+
+    private func validateAndInstallBundle(_ req: InstallBundleRequest) -> HelperEnvelope? {
+        guard let bundlePaths else {
+            return HelperEnvelope.failure(
+                code: HelperErrorCode.bundleNotConfigured,
+                message: "bundle installation is not configured"
+            )
+        }
+        let maxKernelConfigBytes = 2 * 1024 * 1024
+        let maxPolicyBundleBytes = 8 * 1024 * 1024
+        let maxTicketBytes = 2048
+
+        let kernelData = Data(req.kernelConfigJSON.utf8)
+        guard !kernelData.isEmpty, kernelData.count <= maxKernelConfigBytes,
+              (try? JSONSerialization.jsonObject(with: kernelData)) as? [String: Any] != nil
+        else {
+            return HelperEnvelope.failure(
+                code: HelperErrorCode.bundleKernelConfigInvalid,
+                message: "kernel config is not a valid JSON object"
+            )
+        }
+
+        let policyData = Data(req.policyBundleJSON.utf8)
+        guard !policyData.isEmpty, policyData.count <= maxPolicyBundleBytes,
+              (try? JSONSerialization.jsonObject(with: policyData)) as? [String: Any] != nil
+        else {
+            return HelperEnvelope.failure(
+                code: HelperErrorCode.bundlePolicyInvalid,
+                message: "policy bundle is not a valid JSON object"
+            )
+        }
+
+        let ticketBytes = req.deviceTicket.utf8.count
+        let ticketValid = !req.deviceTicket.isEmpty &&
+            ticketBytes <= maxTicketBytes &&
+            req.deviceTicket.hasPrefix("SGT1.") &&
+            req.deviceTicket.unicodeScalars.allSatisfy { $0.value >= 0x21 && $0.value <= 0x7e }
+        guard ticketValid else {
+            return HelperEnvelope.failure(
+                code: HelperErrorCode.bundleTicketInvalid,
+                message: "device ticket is invalid"
+            )
+        }
+
+        do {
+            _ = try AILockList.parse(req.aiLockExtraText)
+        } catch {
+            return HelperEnvelope.failure(
+                code: HelperErrorCode.bundleAIListInvalid,
+                message: "ai lock extra list is malformed"
+            )
+        }
+
+        let configURL = URL(fileURLWithPath: bundlePaths.configPath)
+        let configDir = configURL.deletingLastPathComponent()
+        let extraURL = URL(fileURLWithPath: bundlePaths.aiLockExtraPath)
+        let extraDir = extraURL.deletingLastPathComponent()
+
+        do {
+            let fm = FileManager.default
+            try fm.createDirectory(at: configDir, withIntermediateDirectories: true)
+            try fm.createDirectory(at: extraDir, withIntermediateDirectories: true)
+
+            try Self.writeAtomic(
+                path: configDir.appendingPathComponent("policy.bundle").path,
+                data: policyData,
+                mode: 0o644
+            )
+            try Self.writeAtomic(
+                path: configDir.appendingPathComponent("device.ticket").path,
+                data: Data(req.deviceTicket.utf8),
+                mode: 0o600
+            )
+            try Self.writeAtomic(
+                path: configURL.path,
+                data: kernelData,
+                mode: 0o600
+            )
+            try Self.writeAtomic(
+                path: extraURL.path,
+                data: Data(req.aiLockExtraText.utf8),
+                mode: 0o644
+            )
+        } catch {
+            failures?.record(.bundleInstall, .ioFailed)
+            return HelperEnvelope.failure(
+                code: HelperErrorCode.bundleWriteFailed,
+                message: "bundle files could not be written"
+            )
+        }
+        return nil
+    }
+
+    private static func writeAtomic(path: String, data: Data, mode: mode_t) throws {
+        let tmp = "\(path).tmp.\(UUID().uuidString)"
+        let fd = tmp.withCString { cPath in
+            Darwin.open(cPath, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, mode)
+        }
+        guard fd >= 0 else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+        var closed = false
+        defer {
+            if !closed {
+                _ = Darwin.close(fd)
+                _ = tmp.withCString { Darwin.unlink($0) }
+            }
+        }
+        try data.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            var written = 0
+            while written < raw.count {
+                let n = Darwin.write(fd, base.advanced(by: written), raw.count - written)
+                if n < 0 {
+                    if errno == EINTR { continue }
+                    throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+                }
+                written += n
+            }
+        }
+        if Darwin.fchmod(fd, mode) != 0 {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+        if Darwin.fsync(fd) != 0 {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+        if Darwin.close(fd) != 0 {
+            closed = true
+            _ = tmp.withCString { Darwin.unlink($0) }
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+        closed = true
+        if path.withCString({ dst in tmp.withCString { src in Darwin.rename(src, dst) } }) != 0 {
+            let err = Int(errno)
+            _ = tmp.withCString { Darwin.unlink($0) }
+            throw NSError(domain: NSPOSIXErrorDomain, code: err)
+        }
     }
 
     // MARK: - kernel convergence
@@ -164,7 +555,15 @@ public final class HelperSession {
     /// then the background poll that follows a just-started kernel to
     /// "connected with a utun".
     private func startKernel() {
-        try? kernel.start()
+        lock.lock()
+        watchdogError = nil
+        reconnectingSince = nil
+        lock.unlock()
+        do {
+            try kernel.start()
+        } catch {
+            failures?.record(.kernelStart, .kernelStartFailed)
+        }
         convergeTowardTunnel()
         scheduleTunnelConvergence()
     }
@@ -175,6 +574,8 @@ public final class HelperSession {
     /// Never called with a clear intent — a release only ever follows the
     /// disarm envelope.
     private func convergeTowardTunnel() {
+        transitionLock.lock()
+        defer { transitionLock.unlock() }
         guard isArmed() else { return }
         converge { try layer.kernelChanged() }
     }
@@ -245,6 +646,9 @@ public final class HelperSession {
     /// we already applied: persist it (no-op when the bytes match), install
     /// the layer, and start the kernel. `start` leaves a live child alone.
     private func reloadIntentFromDisk() {
+        transitionLock.lock()
+        defer { transitionLock.unlock() }
+        if adoptClearedIntentLocked() { return }
         guard let loaded = try? store.load(), loaded.armed else { return }
         lock.lock()
         let previous = intent
@@ -265,9 +669,62 @@ public final class HelperSession {
     /// kernel is down or coming back) and the poll loop keeps watching a
     /// restarted kernel.
     private func kernelStateChanged() {
+        if kernel.snapshot().state == "kernel_failed" {
+            failures?.record(.kernelRun, .kernelFailed)
+        }
+        // A kernel exit while paused is how Restore looks from here: the
+        // release daemon stopped the kernel and cleared the intent file.
+        // Re-arming from the in-memory bit would undo it.
+        if adoptClearedIntent() { return }
         guard isArmed() else { return }
         convergeTowardTunnel()
         scheduleTunnelConvergence()
+    }
+
+    /// The release daemon is the other writer of the intent file: Restore
+    /// clears it without asking the helper. When the file now says clear and
+    /// memory says armed, take the file's word: release the layer (a no-op
+    /// on what Restore already removed) and stop the kernel. The file is not
+    /// rewritten. Returns true when it adopted a clear.
+    @discardableResult
+    private func adoptClearedIntent() -> Bool {
+        // Cheap check first. Then `try`: this runs on the kernel's exit
+        // thread, and a transition holding the lock may be waiting for that
+        // very exit (disarm's `kernel.stop`). That transition settles the
+        // intent itself.
+        guard isArmed(), let loaded = try? store.load(), !loaded.armed else { return false }
+        guard transitionLock.try() else { return false }
+        defer { transitionLock.unlock() }
+        return adoptClearedIntentLocked()
+    }
+
+    /// Caller holds `transitionLock`.
+    /// Memory goes clear first so no converge path can re-arm, then the
+    /// kernel stops and the layer is released. A release that fails is
+    /// retried by the drift timer until it succeeds or intent is armed again.
+    private func adoptClearedIntentLocked() -> Bool {
+        guard isArmed(), let loaded = try? store.load(), !loaded.armed else { return false }
+        lock.lock()
+        intent = loaded
+        releasePending = true
+        lock.unlock()
+        kernel.stop()
+        retryPendingReleaseLocked()
+        return true
+    }
+
+    /// Caller holds `transitionLock`.
+    private func retryPendingReleaseLocked() {
+        lock.lock()
+        let pending = releasePending && !intent.armed
+        lock.unlock()
+        guard pending else { return }
+        converge {
+            try layer.disarm()
+            lock.lock()
+            releasePending = false
+            lock.unlock()
+        }
     }
 
     // MARK: - state
@@ -277,7 +734,30 @@ public final class HelperSession {
             try body()
             setLayerError(nil)
         } catch {
-            setLayerError(AILayerError.code(of: error))
+            let code = AILayerError.code(of: error)
+            setLayerError(code)
+            // A list file that will not parse is its own reason; the
+            // layer reports it as a generic `io_failed`.
+            failures?.record(
+                .converge,
+                layer.listError() != nil ? .aiListInvalid : FailureReason(layerCode: code)
+            )
+        }
+    }
+
+    /// Persist an intent, or answer with the refusal for a write that did
+    /// not land. A refused request changed nothing: the in-memory intent is
+    /// only replaced after the save succeeds.
+    private func rememberOrRefuse(_ updated: StoredIntent) -> HelperEnvelope? {
+        do {
+            try remember(updated)
+            return nil
+        } catch {
+            failures?.record(.intentWrite, .intentWriteFailed)
+            return HelperEnvelope.failure(
+                code: HelperErrorCode.intentWriteFailed,
+                message: "intent could not be saved; nothing changed"
+            )
         }
     }
 
@@ -300,15 +780,26 @@ public final class HelperSession {
         lock.unlock()
     }
 
-    private func currentStatus() -> HelperStatus {
+    private func currentStatus(overrideKernelStatusJSON: String? = nil) -> HelperStatus {
         lock.lock()
         let intent = self.intent
-        let layerError = self.layerError
+        let layerError = self.layerError ?? self.watchdogError
         lock.unlock()
-        let kernelSnap = kernel.snapshot()
+        // One `/v1/status` read feeds both the snapshot fields and the raw
+        // body proxied to the menu, instead of two requests for the same
+        // bytes. An armed intent without a body still falls back to a
+        // standalone read for older supervisors/clients.
+        let readback = kernel.snapshotWithStatusJSON()
+        let kernelSnap = readback.snapshot
+        let kernelJSON = overrideKernelStatusJSON
+            ?? readback.statusJSON
+            ?? (intent.armed ? control?.readStatusJSON() : nil)
         let observed = (try? layer.observe()) ?? .unknown
-        let lastError = layerError ?? (kernelSnap.state == "kernel_failed" ? "kernel_failed" : nil)
-        let held = intent.armed && (observed.anchorLoaded || observed.namesHeld)
+        let lastError = layerError
+            ?? (kernelSnap.state == "kernel_failed" ? HelperStatusError.kernelFailed : nil)
+        // Held means both layers: names on Segue's ports and the anchor
+        // blocking every listed CIDR. One of the two is degraded.
+        let held = intent.armed && observed.anchorLoaded && observed.namesHeld
         // Armed and not actually held is degraded, never system. A write
         // that never landed, or an observe that could not run, must not
         // look like ordinary DNS.
@@ -340,7 +831,8 @@ public final class HelperSession {
             resolverFilesPresent: observed.resolverFilesPresent,
             guardListening: observed.guardListening,
             dnsMode: dnsMode,
-            aiListError: intent.armed ? layer.listError() : nil
+            aiListError: intent.armed ? layer.listError() : nil,
+            kernelStatusJSON: kernelJSON
         )
     }
 }

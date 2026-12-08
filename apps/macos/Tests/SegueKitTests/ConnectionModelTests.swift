@@ -161,7 +161,73 @@ final class ConnectionModelTests: XCTestCase {
         let model = makeModel(client: fake, helper: helper)
         await model.refresh()
         XCTAssertFalse(model.showsConnected)
+        XCTAssertTrue(model.isRevoked)
+        XCTAssertFalse(model.isGuarding)
+        XCTAssertEqual(model.helperKernelState, "running")
         XCTAssertEqual(model.statusLine, "This device was revoked.")
+    }
+
+    func testReadyDisarmedHelperWithoutKernelClearsNoHelperReason() async {
+        let fake = FakeControlClient()
+        fake.statusHandler = { throw KernelControlError.tokenFileUnreadable }
+        let helper = FakeHelper()
+        let disarmed = HelperStatus(
+            armed: false,
+            generation: 1,
+            held: false,
+            tunInterface: nil,
+            rulesDigest: "",
+            evidence: StatusEvidence(tcpProofMs: nil, dnsReadback: false),
+            lastError: nil,
+            aiLayer: "off",
+            helper: HelperProcessReport(state: "running"),
+            kernel: KernelReport(state: "stopped", pid: nil, lastExit: nil)
+        )
+        helper.statusHandler = { disarmed }
+        let model = makeModel(client: fake, helper: helper)
+        await model.refresh()
+        XCTAssertEqual(model.helperAvailability, .ready)
+        XCTAssertFalse(model.helperArmed)
+        XCTAssertFalse(model.isGuarding)
+        XCTAssertEqual(model.helperKernelState, "stopped")
+        XCTAssertEqual(model.reasonText, "")
+    }
+
+    func testDegradedHelperAndControlRefusalExposeReadbacks() async throws {
+        let connected = try Fixtures.status("status-connected")
+        let fake = FakeControlClient()
+        fake.statusHandler = { connected }
+        let helper = FakeHelper()
+        let degraded = HelperStatus(
+            armed: true,
+            generation: 5,
+            held: false,
+            tunInterface: "utun4",
+            rulesDigest: "",
+            evidence: StatusEvidence(tcpProofMs: nil, dnsReadback: false),
+            lastError: "resolver_write_failed",
+            aiLayer: AILayerState.degraded,
+            helper: HelperProcessReport(state: "running"),
+            kernel: KernelReport(
+                state: "kernel_failed",
+                pid: nil,
+                lastExit: "exit 4",
+                lastStderr: "utun setup failed"
+            ),
+            anchorLoaded: true,
+            resolverFilesPresent: false,
+            guardListening: false,
+            dnsMode: AILayerState.guardMode,
+            aiListError: "ai list missing"
+        )
+        helper.statusHandler = { degraded }
+        let model = makeModel(client: fake, helper: helper)
+        await model.refresh()
+        XCTAssertTrue(model.hasControlRefusal)
+        XCTAssertEqual(model.helperLastError, "resolver_write_failed")
+        XCTAssertEqual(model.aiListError, "ai list missing")
+        XCTAssertEqual(model.helperKernelState, "kernel_failed")
+        XCTAssertEqual(model.helperKernelLastStderr, "utun setup failed")
     }
 
     func testQuitDoesNotDisarm() async throws {
@@ -301,6 +367,168 @@ final class ConnectionModelTests: XCTestCase {
         return (model, helper)
     }
 
+    func testHelperBackedControlClientAndExitSelection() async throws {
+        let disconnectedHelper = HelperStatus(
+            armed: false,
+            generation: 1,
+            held: false,
+            tunInterface: nil,
+            rulesDigest: "",
+            evidence: StatusEvidence(tcpProofMs: nil, dnsReadback: false),
+            lastError: nil,
+            aiLayer: AILayerState.system,
+            helper: HelperProcessReport(state: "running"),
+            kernel: KernelReport(state: "stopped", pid: nil, lastExit: nil)
+        )
+        let kernelJSONAuto = #"""
+        {"state":"connected","posture":"connected","exit_choice":"auto","current_exit":"sjc-cs-reality","exits":[{"name":"sjc-cs-reality","quality":{"loss":0.0,"srtt_ms":24,"stalls":0}},{"name":"sjc-cs-hy2","quality":{"loss":0.0,"srtt_ms":25,"stalls":0}}],"revoked":false,"control_refused":[],"policy":{"source":"signed","valid":true,"version":1,"expires_at":1800000000,"high_water":1},"tun":{"interface":"utun4","routes":"installed"}}
+        """#
+        let kernelJSONHy2 = kernelJSONAuto
+            .replacingOccurrences(of: #""exit_choice":"auto""#, with: #""exit_choice":"sjc-cs-hy2""#)
+            .replacingOccurrences(of: #""current_exit":"sjc-cs-reality""#, with: #""current_exit":"sjc-cs-hy2""#)
+
+        let helper = FakeHelper()
+        let armedStatus = HelperStatus(
+            armed: true,
+            generation: 2,
+            held: true,
+            tunInterface: "utun4",
+            rulesDigest: "",
+            evidence: StatusEvidence(tcpProofMs: nil, dnsReadback: true),
+            lastError: nil,
+            aiLayer: AILayerState.tunnel,
+            helper: HelperProcessReport(state: "running"),
+            kernel: KernelReport(state: "running", pid: 42, lastExit: nil),
+            kernelStatusJSON: kernelJSONAuto
+        )
+        helper.statusHandler = { disconnectedHelper }
+        helper.armHandler = { _ in
+            helper.statusHandler = { armedStatus }
+            return armedStatus
+        }
+        helper.selectHandler = { exitName in
+            XCTAssertEqual(exitName, "sjc-cs-hy2")
+            var switched = armedStatus
+            switched.kernelStatusJSON = kernelJSONHy2
+            helper.statusHandler = { switched }
+            return switched
+        }
+        helper.disarmHandler = { _ in
+            helper.statusHandler = { disconnectedHelper }
+            return disconnectedHelper
+        }
+
+        let folder = URL(fileURLWithPath: home, isDirectory: true)
+            .appendingPathComponent("Library/Application Support/Segue", isDirectory: true)
+        let model = ConnectionModel(
+            client: HelperBackedControlClient(helper: helper, connectPollAttempts: 2, connectPollDelayNs: 0),
+            configFolder: folder,
+            homePath: home,
+            helper: helper
+        )
+
+        await model.refresh()
+        XCTAssertFalse(model.showsConnected)
+        XCTAssertEqual(model.statusLine, "Not connected.")
+
+        await model.connect()
+        XCTAssertTrue(model.showsConnected)
+        XCTAssertEqual(model.exitDetails.map(\.name), ["sjc-cs-reality", "sjc-cs-hy2"])
+        XCTAssertEqual(model.exitChoice, "auto")
+        XCTAssertEqual(model.currentExit, "sjc-cs-reality")
+
+        await model.selectExit("sjc-cs-hy2")
+        XCTAssertEqual(model.exitChoice, "sjc-cs-hy2")
+        XCTAssertEqual(model.currentExit, "sjc-cs-hy2")
+        XCTAssertNil(model.lastError)
+
+        await model.disconnect()
+        XCTAssertFalse(model.showsConnected)
+    }
+
+    func testSelectExitAppliesReadbackAndKeepsStateOnFailure() async throws {
+        let initial = try Fixtures.status("status-connected-live-exits")
+        var switched = initial
+        switched.exitChoice = "jp-tokyo"
+        switched.currentExit = "jp-tokyo"
+        let switchedSnapshot = switched
+
+        let fake = FakeControlClient()
+        fake.connectHandler = { initial }
+        fake.selectHandler = { exit in
+            XCTAssertEqual(exit, "jp-tokyo")
+            return switchedSnapshot
+        }
+        let helper = FakeHelper()
+        let up = Self.helperStatus(armed: true, utun: true)
+        helper.armHandler = { _ in up }
+        helper.statusHandler = { up }
+
+        let model = makeModel(client: fake, helper: helper)
+        await model.connect()
+        XCTAssertTrue(model.showsConnected)
+        XCTAssertEqual(model.exitChoice, "auto")
+        XCTAssertEqual(model.currentExit, "us-west")
+        XCTAssertEqual(model.exitDetails.count, 3)
+        XCTAssertEqual(model.exitDetails[1].quality?.srttMs, 68)
+        XCTAssertEqual(model.policyVersion, 41)
+        XCTAssertTrue(model.policyValid)
+        XCTAssertEqual(model.tunInterface, "utun4")
+        XCTAssertNotNil(model.connectedSince)
+
+        await model.selectExit("jp-tokyo")
+        XCTAssertEqual(model.exitChoice, "jp-tokyo")
+        XCTAssertEqual(model.currentExit, "jp-tokyo")
+        XCTAssertNil(model.lastError)
+
+        fake.selectHandler = { _ in throw KernelControlError.transport }
+        await model.selectExit("sg-edge")
+        XCTAssertEqual(model.exitChoice, "jp-tokyo")
+        XCTAssertEqual(model.currentExit, "jp-tokyo")
+        XCTAssertEqual(model.lastError, "Couldn't reach the kernel on this Mac.")
+    }
+
+    /// `helper.readStatus()` already carries the kernel's `/v1/status` body.
+    /// A refresh decodes that body instead of asking the control client,
+    /// so a poll with a helper is one round-trip, not two.
+    func testPollDecodesKernelStatusJSONWithoutASecondRead() async throws {
+        var connected = try Fixtures.status("status-connected")
+        connected.revoked = false
+        let json = String(decoding: try JSONEncoder().encode(connected), as: UTF8.self)
+
+        let fake = FakeControlClient()
+        fake.statusHandler = { throw KernelControlError.transport }
+        let helper = FakeHelper()
+        var status = Self.helperStatus(armed: true, utun: true)
+        status.kernelStatusJSON = json
+        helper.statusHandler = { status }
+        let model = makeModel(client: fake, helper: helper)
+
+        await model.refresh()
+        XCTAssertTrue(model.showsConnected, "the helper body supplied the kernel readback")
+        XCTAssertEqual(model.currentExit, "ny")
+        XCTAssertNil(model.lastError)
+        XCTAssertEqual(fake.statusCalls, 0, "the helper body skipped the second control read")
+    }
+
+    /// An older helper omits `kernelStatusJSON`. The poll keeps its direct
+    /// control read so the readback still arrives.
+    func testPollFallsBackToTheControlReadWhenTheHelperOmitsTheBody() async throws {
+        var connected = try Fixtures.status("status-connected")
+        connected.revoked = false
+        let fake = FakeControlClient()
+        fake.statusHandler = { connected }
+        let helper = FakeHelper()
+        let up = Self.helperStatus(armed: true, utun: true)
+        helper.statusHandler = { up }
+        let model = makeModel(client: fake, helper: helper)
+
+        await model.refresh()
+        XCTAssertTrue(model.showsConnected)
+        XCTAssertEqual(model.currentExit, "ny")
+        XCTAssertEqual(fake.statusCalls, 1, "no body: the poll still reads the control API")
+    }
+
     private func makeModel(
         client: FakeControlClient,
         helper: FakeHelper? = nil,
@@ -343,11 +571,18 @@ final class FakeControlClient: ControlClient, @unchecked Sendable {
     var refreshHandler: (() async throws -> KernelStatus)?
     private let lock = NSLock()
     private var connects = 0
+    private var statusReads = 0
 
     var connectCalls: Int {
         lock.lock()
         defer { lock.unlock() }
         return connects
+    }
+
+    var statusCalls: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return statusReads
     }
 
     init() {
@@ -359,6 +594,7 @@ final class FakeControlClient: ControlClient, @unchecked Sendable {
     }
 
     func status() async throws -> KernelStatus {
+        noteStatusRead()
         if let refreshHandler {
             return try await refreshHandler()
         }
@@ -377,6 +613,12 @@ final class FakeControlClient: ControlClient, @unchecked Sendable {
         lock.unlock()
     }
 
+    private func noteStatusRead() {
+        lock.lock()
+        statusReads += 1
+        lock.unlock()
+    }
+
     func disconnect() async throws -> KernelStatus {
         try await disconnectHandler()
     }
@@ -390,9 +632,12 @@ final class FakeHelper: HelperControlling, @unchecked Sendable {
     var statusHandler: () async throws -> HelperStatus
     var armHandler: (ArmIntent) async throws -> HelperStatus
     var disarmHandler: (DisarmIntent) async throws -> HelperStatus
+    var installBundleHandler: (InstallBundleRequest) async throws -> HelperStatus
+    var selectHandler: (String) async throws -> HelperStatus = { _ in throw HelperClientError.transport }
     private let lock = NSLock()
     private var arms: [ArmIntent] = []
     private var disarms: [DisarmIntent] = []
+    private var installedBundles: [InstallBundleRequest] = []
 
     var armIntents: [ArmIntent] {
         lock.lock()
@@ -406,11 +651,18 @@ final class FakeHelper: HelperControlling, @unchecked Sendable {
         return disarms
     }
 
+    var installBundleRequests: [InstallBundleRequest] {
+        lock.lock()
+        defer { lock.unlock() }
+        return installedBundles
+    }
+
     init() {
         let fail: () async throws -> HelperStatus = { throw HelperClientError.transport }
         statusHandler = fail
         armHandler = { _ in throw HelperClientError.transport }
         disarmHandler = { _ in throw HelperClientError.transport }
+        installBundleHandler = { _ in throw HelperClientError.transport }
     }
 
     func readStatus() async throws -> HelperStatus {
@@ -427,6 +679,15 @@ final class FakeHelper: HelperControlling, @unchecked Sendable {
         return try await disarmHandler(intent)
     }
 
+    func installBundle(_ bundle: InstallBundleRequest) async throws -> HelperStatus {
+        recordInstallBundle(bundle)
+        return try await installBundleHandler(bundle)
+    }
+
+    func selectExit(_ exit: String) async throws -> HelperStatus {
+        try await selectHandler(exit)
+    }
+
     private func recordArm(_ intent: ArmIntent) {
         lock.lock()
         arms.append(intent)
@@ -436,6 +697,12 @@ final class FakeHelper: HelperControlling, @unchecked Sendable {
     private func recordDisarm(_ intent: DisarmIntent) {
         lock.lock()
         disarms.append(intent)
+        lock.unlock()
+    }
+
+    private func recordInstallBundle(_ bundle: InstallBundleRequest) {
+        lock.lock()
+        installedBundles.append(bundle)
         lock.unlock()
     }
 }

@@ -119,9 +119,30 @@ final class FakeLauncher: ProcessLauncher {
 /// whatever it is told, so tests drive "connected with a utun" by hand.
 final class FakeControlClient: KernelControlClient {
     var status: KernelControlStatus?
+    var statusJSON: String?
+    var selectedExits: [String] = []
+    var selectExitHandler: ((String) -> String?)?
     private(set) var connectCalls = 0
+    private(set) var readStatusCalls = 0
+    private(set) var readStatusJSONCalls = 0
 
-    func readStatus() -> KernelControlStatus? { status }
+    func readStatus() -> KernelControlStatus? {
+        readStatusCalls += 1
+        return status
+    }
+
+    func readStatusJSON() -> String? {
+        readStatusJSONCalls += 1
+        return statusJSON
+    }
+
+    func selectExit(_ exit: String) -> String? {
+        selectedExits.append(exit)
+        if let selectExitHandler {
+            return selectExitHandler(exit)
+        }
+        return statusJSON
+    }
 
     func connect() { connectCalls += 1 }
 }
@@ -220,9 +241,7 @@ final class HelperHarness {
                 cidrs: [try CIDR(parsing: "192.0.2.0/24")]
             ),
             paths: AILayerPaths(
-                pfConfPath: "/etc/pf.conf",
                 resolverDirectory: "/etc/resolver",
-                snapshotPath: directory.appendingPathComponent("dns-snapshot.json").path,
                 guardAddress: "127.0.0.1",
                 guardPort: AILayerPaths.defaultGuardPort
             )

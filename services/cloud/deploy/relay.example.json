@@ -1,0 +1,47 @@
+{
+  "listen": "127.0.0.1:7443",
+  "dgram_listen": "127.0.0.1:7444",
+  "node_id": 1,
+  "ticket_keys": [
+    {
+      "key_id": 1,
+      "public_key": "<BASE64_ED25519_TICKET_PUBKEY>"
+    }
+  ],
+  "revocation_file": "/var/lib/segue-relay/revocations.txt",
+  "policy": {
+    "public_keys": [
+      {
+        "key_id": 1,
+        "public_key": "<BASE64_ED25519_POLICY_PUBKEY>"
+      }
+    ],
+    "bundle": "/var/lib/segue-relay/policy.bundle"
+  },
+  "home_assignments_file": "/var/lib/segue-relay/home_assignments.json",
+  "home_lines": [
+    {
+      "id": "us-home-01",
+      "server": "198.51.100.10:1080",
+      "isp": "residential-a",
+      "credentials_file": "/etc/segue-relay/home-01.cred"
+    },
+    {
+      "id": "us-home-02",
+      "server": "203.0.113.10:1080",
+      "isp": "residential-b",
+      "credentials_file": "/etc/segue-relay/home-02.cred"
+    }
+  ],
+  "limits": {
+    "line_units": 10,
+    "line_units_failover": 14,
+    "line_fail_threshold": 3
+  },
+  "cloud_sync": {
+    "url": "https://api-1.example.com/api/v1/relay/sync",
+    "token_file": "/etc/segue-relay/sync.token",
+    "interval_secs": 30,
+    "timeout_secs": 10
+  }
+}

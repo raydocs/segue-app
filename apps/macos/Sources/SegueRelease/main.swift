@@ -7,14 +7,24 @@ do {
     try runReleaseDaemon()
 } catch {
     FileHandle.standardError.write(Data("segue-release: \(error)\n".utf8))
+    // Rule 5: stage and allowlisted reason on disk before the exit.
+    LastFailureStore(
+        fileURL: LastFailureStore.url(
+            daemon: LastFailureStore.releaseDaemon,
+            besideIntentPath: ReleasePaths.parse(CommandLine.arguments).intentPath
+        ),
+        daemon: LastFailureStore.releaseDaemon
+    ).record(.startup, error is ReleaseSocketError ? .socketBindFailed : .unexpected)
     exit(1)
 }
 
 /// Root release daemon, the escape hatch of `docs/design/macos.md` §3. It
 /// listens on its own socket, checks the peer the same way the helper does,
-/// and answers `restore` by clearing the anchor, the marked resolver files,
-/// the DNS snapshot, and the arm intent. It never talks to the helper, so a
-/// stuck helper cannot delay it.
+/// and answers `restore` by stopping a `segue-kernel` the helper left
+/// running, then clearing the anchor, the marked resolver files, the DNS
+/// snapshot, and the arm intent. It never talks to the helper, so a stuck
+/// helper cannot delay it. The kernel's PID file is `--kernel-pid`, default
+/// `HelperPaths.production.stateDir + "/kernel.pid"`.
 private func runReleaseDaemon() throws {
     let paths = ReleasePaths.parse(CommandLine.arguments)
     let uidText = (try? String(contentsOfFile: paths.allowedUIDFile, encoding: .utf8)) ?? ""

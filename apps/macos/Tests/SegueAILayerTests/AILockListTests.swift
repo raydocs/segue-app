@@ -9,11 +9,16 @@ final class AILockListTests: XCTestCase {
     func testParsesTheKernelListFixture() throws {
         let text = try AIFixtures.text(named: "ai-lock")
         let list = try AILockList.parse(text)
-        XCTAssertEqual(list.suffixes.count, 42)
+        XCTAssertEqual(list.suffixes.count, 55)
         XCTAssertEqual(list.suffixes.first, "anthropic.com")
         XCTAssertTrue(list.suffixes.contains("claude.com"))
         XCTAssertTrue(list.suffixes.contains("generativelanguage.googleapis.com"))
         XCTAssertTrue(list.suffixes.contains("o33249.ingest.us.sentry.io"))
+        // All 25 of Tono's AI names are in the built-in list. grok.x.com is not
+        // covered by x.ai, so it is listed on its own.
+        for name in AILockListTests.tonoNames {
+            XCTAssertTrue(list.suffixes.contains(name), name)
+        }
         XCTAssertEqual(list.cidrs.map(\.text), [
             "160.79.104.0/23", "153.61.224.0/22", "2607:6bc0::/48",
         ])
@@ -184,5 +189,87 @@ final class AILockListTests: XCTestCase {
         let list = try AILockList.parse("# nothing armed\n\n")
         XCTAssertEqual(list.suffixes, [])
         XCTAssertEqual(list.cidrs, [])
+    }
+
+    static let tonoNames = [
+        "anthropic.com", "claude.ai", "claude.com", "claude.app", "claude.site", "clau.de",
+        "anthropic.ai", "claudestudio.com", "claudemcpclient.com", "claudemcpcontent.com",
+        "claudeusercontent.com", "chatgpt.com", "openai.com", "oaistatic.com",
+        "oaiusercontent.com", "grok.com", "grok.x.com", "grokipedia.com", "x.ai",
+        "perplexity.ai", "perplexity.com", "pplx.ai", "dashscope-intl.aliyuncs.com",
+        "dashscope-us.aliyuncs.com", "maas.aliyuncs.com",
+    ]
+
+    // MARK: - Rule 9: a direct rule must not cover an AI destination
+
+    private func direct(_ matcher: [String: Any]) -> [String: Any] {
+        var rule = matcher
+        rule["action"] = ["type": "direct"]
+        return rule
+    }
+
+    func testDirectRuleCoveringAnAINameIsRefusedInBothDirections() throws {
+        let list = try AILockList.parse(try AIFixtures.text(named: "ai-lock"))
+            .merging(suffixes: ["new-ai.example"], cidrs: [])
+        for matcher in [
+            ["domain_suffix": "Claude.AI."],  // equal
+            ["domain_suffix": "api.claude.ai"],  // child
+            ["domain_suffix": "ai"],  // parent
+            ["domain": "www.grok.x.com"],
+            ["domain": "x.new-ai.example"],  // name only the bundle carries
+            ["domain_keyword": "perplexity"],
+        ] {
+            XCTAssertNotNil(list.firstDirectRuleConflict(rules: [direct(matcher)]), "\(matcher)")
+        }
+        for matcher in [
+            ["domain_suffix": "notclaude.ai"],
+            ["domain_suffix": "example.com"],
+            ["domain_keyword": "zzz-not-an-ai"],
+        ] {
+            XCTAssertNil(list.firstDirectRuleConflict(rules: [direct(matcher)]), "\(matcher)")
+        }
+    }
+
+    func testDirectRuleOverlappingAnAICIDRIsRefusedWiderOrNarrower() throws {
+        let list = try AILockList.parse(try AIFixtures.text(named: "ai-lock"))
+        XCTAssertEqual(
+            list.firstDirectRuleConflict(rules: [direct(["ip_cidr": "160.79.105.0/24"])])?.ai,
+            "160.79.104.0/23")
+        XCTAssertEqual(
+            list.firstDirectRuleConflict(rules: [direct(["ip_cidr": "160.0.0.0/8"])])?.ai,
+            "160.79.104.0/23")
+        XCTAssertNotNil(list.firstDirectRuleConflict(rules: [direct(["ip_cidr": "2607:6bc0::/64"])]))
+        XCTAssertNil(list.firstDirectRuleConflict(rules: [direct(["ip_cidr": "160.79.106.0/24"])]))
+        XCTAssertNil(list.firstDirectRuleConflict(rules: [direct(["ip_cidr": "198.51.100.0/24"])]))
+        XCTAssertNil(list.firstDirectRuleConflict(rules: [direct(["ip_cidr": "2001:db8::/32"])]))
+    }
+
+    func testOnlyDirectRulesAreChecked() throws {
+        let list = try AILockList.parse("suffix claude.ai")
+        let proxied: [String: Any] = [
+            "domain_suffix": "claude.ai", "action": ["type": "proxy", "outbound": "overseas"],
+        ]
+        XCTAssertNil(list.firstDirectRuleConflict(rules: [proxied]))
+        let conflict = list.firstDirectRuleConflict(
+            rules: [proxied, direct(["domain_suffix": "claude.ai"])])
+        XCTAssertEqual(conflict, DirectRuleConflict(ruleIndex: 1, rule: "claude.ai", ai: "claude.ai"))
+    }
+
+    /// Packaging reads `scripts/ai-lock.floor.txt`; the app checks the Swift
+    /// constants. Both name segue-core's whole built-in list, and a list
+    /// missing any one entry (here `cursor.com`) does not carry the floor.
+    func testProductFloorMatchesThePackagingFloorFile() throws {
+        let url = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("scripts/ai-lock.floor.txt")
+        let list = try AILockList.parse(String(contentsOf: url, encoding: .utf8))
+        XCTAssertEqual(list.suffixes, AILockList.productFloorSuffixes)
+        XCTAssertEqual(list.cidrs.map(\.text), AILockList.productFloorCIDRs)
+        XCTAssertTrue(list.carriesProductFloor)
+        XCTAssertTrue(list.suffixes.contains("cursor.com"))
+        let missing = AILockList(
+            suffixes: list.suffixes.filter { $0 != "cursor.com" }, cidrs: list.cidrs
+        )
+        XCTAssertFalse(missing.carriesProductFloor)
     }
 }

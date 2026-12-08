@@ -27,10 +27,14 @@ final class KernelRig {
         armedIntent: Bool = false,
         restartLimit: Int = 10,
         dnsListen: String? = KernelRig.kernelDNS,
-        externalProbe: @escaping (Int32, String) -> Bool = { _, _ in false }
+        externalProbe: @escaping (Int32, String) -> Bool = { _, _ in false },
+        intentPath: String = "ai-lock.intent",
+        failures: LastFailureStore? = nil,
+        reconnectDeadline: TimeInterval = HelperSession.defaultReconnectDeadline,
+        now: @escaping () -> Date = Date.init
     ) throws {
         let directory = try temporaryDirectory("segue-kernel-rig")
-        let intentURL = directory.appendingPathComponent("ai-lock.intent")
+        let intentURL = directory.appendingPathComponent(intentPath)
         let configURL = directory.appendingPathComponent("kernel.json")
         if let dnsListen {
             let config: [String: Any] = ["dns": ["listen": dnsListen]]
@@ -65,12 +69,11 @@ final class KernelRig {
                 cidrs: [try CIDR(parsing: "192.0.2.0/24")]
             ),
             paths: AILayerPaths(
-                pfConfPath: directory.appendingPathComponent("pf.conf").path,
                 resolverDirectory: directory.appendingPathComponent("resolver").path,
-                snapshotPath: directory.appendingPathComponent("dns-snapshot.json").path,
                 guardAddress: "127.0.0.1",
                 guardPort: AILayerPaths.defaultGuardPort
-            )
+            ),
+            now: now
         )
         // No background loop: every convergence below is driven by hand.
         let session = HelperSession(
@@ -79,7 +82,10 @@ final class KernelRig {
             layer: layer,
             control: control,
             reconcileOnInit: true,
-            tunnelTimeout: 0
+            tunnelTimeout: 0,
+            failures: failures,
+            reconnectDeadline: reconnectDeadline,
+            now: now
         )
         self.directory = directory
         self.commands = commands
@@ -125,6 +131,41 @@ final class KernelRig {
 
 final class HelperSessionKernelTests: XCTestCase {
     // MARK: arm
+
+    /// Restore with the helper paused: the release daemon clears the intent
+    /// file and the layer, and stops the kernel. When the helper sees that
+    /// exit it must not put the guard back from its in-memory armed bit.
+    func testKernelExitAfterReleaseRestoreDoesNotReArm() throws {
+        let rig = try KernelRig()
+        _ = try rig.session.handle(rig.armEnvelope())
+        XCTAssertTrue(rig.resolverFilePresent())
+        // What segue-release does.
+        try IntentStore(fileURL: rig.intentURL).save(.disarmed)
+        try rig.commands.removeFile(rig.directory.appendingPathComponent("resolver/example.com").path)
+        rig.commands.seedAnchor(nil)
+        // segue-release SIGTERMs it: a clean stop, not a crash restart.
+        rig.launcher.latest.finish(.signal(SIGTERM))
+
+        XCTAssertFalse(rig.resolverFilePresent())
+        XCTAssertNil(rig.commands.anchorRules)
+        XCTAssertEqual(rig.launcher.procs.count, 1, "no kernel restart")
+        XCTAssertEqual(try IntentStore(fileURL: rig.intentURL).load()?.armed, false)
+        let status = try XCTUnwrap(try rig.session.handle(
+            JSONDecoder().decode(HelperEnvelope.self, from: Data(#"{"version":1,"kind":"status_read"}"#.utf8))
+        ).status)
+        XCTAssertFalse(status.armed)
+    }
+
+    func testQuitDisarmIsRefused() throws {
+        let rig = try KernelRig()
+        _ = try rig.session.handle(rig.armEnvelope())
+        let reply = try rig.session.handle(
+            HelperEnvelope.disarm(DisarmIntent(generation: 5, intent: .quit))
+        )
+        XCTAssertEqual(reply.error?.code, HelperErrorCode.disarmReasonRefused)
+        XCTAssertEqual(try IntentStore(fileURL: rig.intentURL).load()?.armed, true)
+        XCTAssertTrue(rig.resolverFilePresent())
+    }
 
     func testArmStartsTheKernelThenConvergesToTheTunnel() throws {
         let rig = try KernelRig()
@@ -305,9 +346,7 @@ final class HelperSessionKernelTests: XCTestCase {
             kernel: supervisor,
             list: AILockList(suffixes: ["example.com"], cidrs: []),
             paths: AILayerPaths(
-                pfConfPath: rig.directory.appendingPathComponent("pf.conf").path,
                 resolverDirectory: rig.directory.appendingPathComponent("resolver").path,
-                snapshotPath: rig.directory.appendingPathComponent("dns-snapshot.json").path,
                 guardAddress: "127.0.0.1",
                 guardPort: AILayerPaths.defaultGuardPort
             )
@@ -368,10 +407,185 @@ final class HelperSessionKernelTests: XCTestCase {
             return false
         })
         try Data("31338\n".utf8).write(to: URL(fileURLWithPath: rig.pidFile))
-        try rig.session.handle(rig.armEnvelope())
+        _ = try rig.session.handle(rig.armEnvelope())
         XCTAssertEqual(probes, 1, "the stale pid was probed once and dropped")
         XCTAssertEqual(rig.launcher.procs.count, 1)
         let rewritten = try String(contentsOfFile: rig.pidFile, encoding: .utf8)
         XCTAssertEqual(rewritten.trimmingCharacters(in: .whitespacesAndNewlines), "\(rig.launcher.latest.pid)")
+    }
+
+    func testInstallBundleWritesArtifactsMergesExtraAIListAndRestartsArmedKernel() throws {
+        let dir = try temporaryDirectory("segue-install-bundle")
+        let intentURL = dir.appendingPathComponent("ai-lock.intent")
+        let configURL = dir.appendingPathComponent("kernel.json")
+        let baseLockURL = dir.appendingPathComponent("ai-lock.txt")
+        let extraLockURL = dir.appendingPathComponent("ai-lock.extra.txt")
+        let stateDir = dir.appendingPathComponent("kernel").path
+        try FileManager.default.createDirectory(atPath: stateDir, withIntermediateDirectories: true)
+        try "suffix builtin-ai.example\ncidr 198.51.100.0/24\n".write(
+            to: baseLockURL,
+            atomically: true,
+            encoding: .utf8
+        )
+        try Data(#"{"dns":{"listen":"127.0.0.1:53"}}"#.utf8).write(to: configURL)
+
+        let commands = RecordingSystemCommands()
+        let launcher = FakeLauncher()
+        let control = FakeControlClient()
+        let supervisor = KernelSupervisor(
+            kernelPath: "/bin/segue-kernel",
+            configPath: configURL.path,
+            stateDir: stateDir,
+            launcher: launcher,
+            logPath: dir.appendingPathComponent("kernel.log").path,
+            control: control,
+            restartLimit: 10,
+            stopGrace: 0.2
+        )
+        let layer = AILayerController(
+            commands: commands,
+            kernel: supervisor,
+            list: AILockList(),
+            paths: AILayerPaths(
+                resolverDirectory: dir.appendingPathComponent("resolver").path,
+                guardAddress: "127.0.0.1",
+                guardPort: AILayerPaths.defaultGuardPort
+            ),
+            listPath: baseLockURL.path,
+            extraListPath: extraLockURL.path
+        )
+        let session = HelperSession(
+            store: IntentStore(fileURL: intentURL),
+            kernel: supervisor,
+            layer: layer,
+            control: control,
+            reconcileOnInit: true,
+            tunnelTimeout: 0,
+            bundlePaths: HelperBundlePaths(
+                configPath: configURL.path,
+                aiLockExtraPath: extraLockURL.path
+            )
+        )
+
+        // Arm first: kernel launches once and resolver file holds built-in suffix.
+        let armReply = try session.handle(try HelperEnvelope.arm(ArmIntent(
+            generation: 1,
+            anchorRevision: 1,
+            manifestDigest: "m1",
+            egress: [],
+            exitIfaces: [],
+            strict: false,
+            evidence: ArmEvidence(policyVersion: nil, posture: "off")
+        )))
+        XCTAssertEqual(armReply.status?.armed, true)
+        XCTAssertEqual(launcher.procs.count, 1)
+
+        // Malformed ticket must fail closed without overwriting kernel.json or disarming.
+        let badReq = InstallBundleRequest(
+            kernelConfigJSON: #"{"listen":"127.0.0.1:1080","dns":{"listen":"127.0.0.1:15353"}}"#,
+            policyBundleJSON: #"{"key_id":1,"body":"e30=","sig":"AA=="}"#,
+            deviceTicket: "BAD_TICKET_NO_PREFIX secret-should-not-leak",
+            aiLockExtraText: "suffix bundle-ai.example\n"
+        )
+        let badReply = try session.handle(try HelperEnvelope.installBundle(badReq))
+        XCTAssertEqual(badReply.kind, .error)
+        XCTAssertEqual(badReply.error?.code, HelperErrorCode.bundleTicketInvalid)
+        XCTAssertFalse(badReply.error?.message.contains("secret-should-not-leak") ?? true)
+        XCTAssertEqual(launcher.procs.count, 1)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: dir.appendingPathComponent("device.ticket").path))
+
+        // Valid bundle writes files (ticket & kernel.json 0600), keeps built-in AI suffixes,
+        // adds extra AI suffixes/CIDRs, keeps AI lock armed, and restarts the kernel cleanly.
+        let validReq = InstallBundleRequest(
+            kernelConfigJSON: #"{"listen":"127.0.0.1:1080","dns":{"listen":"127.0.0.1:15353"}}"#,
+            policyBundleJSON: #"{"key_id":1,"body":"e30=","sig":"AA=="}"#,
+            deviceTicket: "SGT1.eyJ2IjoxfQ.valid_sig_part",
+            aiLockExtraText: "suffix bundle-ai.example\ncidr 203.0.113.0/24\n"
+        )
+        let okReply = try session.handle(try HelperEnvelope.installBundle(validReq))
+        XCTAssertEqual(okReply.kind, .status)
+        XCTAssertEqual(okReply.status?.armed, true)
+        XCTAssertEqual(okReply.status?.held, true)
+        XCTAssertEqual(launcher.procs.count, 2, "armed kernel restarts to load new bundle")
+
+        let ticketURL = dir.appendingPathComponent("device.ticket")
+        let policyURL = dir.appendingPathComponent("policy.bundle")
+        XCTAssertEqual(try String(contentsOf: ticketURL, encoding: .utf8), validReq.deviceTicket)
+        XCTAssertEqual(try String(contentsOf: policyURL, encoding: .utf8), validReq.policyBundleJSON)
+        XCTAssertEqual(try String(contentsOf: configURL, encoding: .utf8), validReq.kernelConfigJSON)
+        XCTAssertEqual(try String(contentsOf: extraLockURL, encoding: .utf8), validReq.aiLockExtraText)
+
+        let ticketMode = try FileManager.default.attributesOfItem(atPath: ticketURL.path)[.posixPermissions] as? NSNumber
+        let configMode = try FileManager.default.attributesOfItem(atPath: configURL.path)[.posixPermissions] as? NSNumber
+        XCTAssertEqual((ticketMode?.intValue ?? -1) & 0o777, 0o600)
+        XCTAssertEqual((configMode?.intValue ?? -1) & 0o777, 0o600)
+
+        let resolverDir = dir.appendingPathComponent("resolver").path
+        XCTAssertNotNil(commands.files[resolverDir + "/builtin-ai.example"], "built-in AI suffix must remain locked")
+        XCTAssertNotNil(commands.files[resolverDir + "/bundle-ai.example"], "bundle AI suffix must be locked too")
+    }
+
+    func testStatusReadIncludesKernelStatusJSONAndSelectExitRoutesToControl() throws {
+        let rig = try KernelRig()
+        rig.control.status = KernelControlStatus(
+            state: "connected", tunInterface: "utun4", routes: "installed"
+        )
+        rig.control.statusJSON = #"{"state":"connected","exit_choice":"auto","current_exit":"sjc-cs-reality"}"#
+        _ = try rig.session.handle(rig.armEnvelope())
+
+        let statusReply = try rig.session.handle(HelperEnvelope.statusRead())
+        XCTAssertEqual(statusReply.status?.kernelStatusJSON, rig.control.statusJSON)
+
+        rig.control.selectExitHandler = { exitName in
+            #"{"state":"connected","exit_choice":"\#(exitName)","current_exit":"\#(exitName)"}"#
+        }
+        let selectReply = try rig.session.handle(
+            try HelperEnvelope.selectExit(SelectExitRequest(exit: "sjc-cs-hy2"))
+        )
+        XCTAssertEqual(selectReply.kind, .status)
+        XCTAssertEqual(rig.control.selectedExits, ["sjc-cs-hy2"])
+        XCTAssertTrue(selectReply.status?.kernelStatusJSON?.contains(#""exit_choice":"sjc-cs-hy2""#) ?? false)
+
+        let badSelect = try rig.session.handle(
+            try HelperEnvelope.selectExit(SelectExitRequest(exit: "../bad exit"))
+        )
+        XCTAssertEqual(badSelect.kind, .error)
+        XCTAssertEqual(badSelect.error?.code, HelperErrorCode.exitInvalid)
+    }
+
+    func testSteadyStateStatusReadSkipsRedundantPfctlAndParsedStatusFallback() throws {
+        let rig = try KernelRig()
+        rig.control.status = KernelControlStatus(
+            state: "connected", tunInterface: "utun4", routes: "installed"
+        )
+        rig.control.statusJSON = #"{"state":"connected","tun":{"interface":"utun4","routes":"installed"}}"#
+        _ = try rig.session.handle(rig.armEnvelope())
+
+        // Seed steady-state convergence with one poll, then snapshot baseline counters.
+        _ = try rig.session.handle(HelperEnvelope.statusRead())
+        let invocationsBefore = rig.commands.invocations.count
+        let readCallsBefore = rig.control.readStatusCalls
+        let jsonCallsBefore = rig.control.readStatusJSONCalls
+
+        let poll1 = try rig.session.handle(HelperEnvelope.statusRead())
+        let poll2 = try rig.session.handle(HelperEnvelope.statusRead())
+        XCTAssertEqual(poll1.status?.held, true)
+        XCTAssertEqual(poll2.status?.held, true)
+
+        let newInvocations = Array(rig.commands.invocations.dropFirst(invocationsBefore))
+        XCTAssertFalse(
+            newInvocations.contains(where: { $0.contains("pfctl") }),
+            "steady-state status_read should not fork pfctl: \(newInvocations)"
+        )
+        XCTAssertEqual(
+            rig.control.readStatusCalls,
+            readCallsBefore,
+            "currentStatus must parse raw statusJSON instead of issuing a parsed readStatus() fallback"
+        )
+        XCTAssertLessThanOrEqual(
+            rig.control.readStatusJSONCalls - jsonCallsBefore,
+            6,
+            "two status_read polls must not issue extra /v1/status fallbacks inside currentStatus"
+        )
     }
 }

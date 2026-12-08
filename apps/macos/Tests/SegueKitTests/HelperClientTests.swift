@@ -47,6 +47,65 @@ final class HelperClientTests: XCTestCase {
             server.received.dropFirst(2).map { $0.disarm?.intent },
             [.userDisconnect, .quit, .signOut]
         )
+
+        let bundle = InstallBundleRequest(
+            kernelConfigJSON: #"{"listen":"127.0.0.1:1080"}"#,
+            policyBundleJSON: #"{"key_id":1,"body":"e30=","sig":"AA=="}"#,
+            deviceTicket: "SGT1.eyJ2IjoxfQ.socket_pair_sig",
+            aiLockExtraText: "suffix example.org\n"
+        )
+        let bundleStatus = try await client.installBundle(bundle)
+        XCTAssertEqual(bundleStatus.generation, 1)
+        XCTAssertEqual(server.received.last?.kind, .installBundle)
+        XCTAssertEqual(server.received.last?.installBundle, bundle)
+
+        let exitStatus = try await client.selectExit("sjc-cs-hy2")
+        XCTAssertEqual(exitStatus.generation, 1)
+        XCTAssertEqual(server.received.last?.kind, .selectExit)
+        XCTAssertEqual(server.received.last?.selectExit?.exit, "sjc-cs-hy2")
+    }
+
+    func testHelperLineIOLargePayloadAndCRLF() throws {
+        let (readFD, writeFD) = try socketPair()
+        defer {
+            _ = Darwin.close(readFD)
+            _ = Darwin.close(writeFD)
+        }
+        let big = Data(repeating: 0x7A, count: 2 * 1024 * 1024)
+        let writer = Thread {
+            try? HelperLineIO.writeLine(fd: writeFD, big)
+        }
+        writer.start()
+
+        XCTAssertEqual(try HelperLineIO.readLine(fd: readFD, limit: 4 * 1024 * 1024), big)
+
+        let (crlfRead, crlfWrite) = try socketPair()
+        defer {
+            _ = Darwin.close(crlfRead)
+            _ = Darwin.close(crlfWrite)
+        }
+        try HelperLineIO.writeAll(crlfWrite, Data("reply\r\n".utf8))
+        XCTAssertEqual(try HelperLineIO.readLine(fd: crlfRead), Data("reply".utf8))
+    }
+
+    func testHelperLineIOLimitAndEmptyEOF() throws {
+        let (readFD, writeFD) = try socketPair()
+        defer {
+            _ = Darwin.close(readFD)
+            _ = Darwin.close(writeFD)
+        }
+        try HelperLineIO.writeLine(fd: writeFD, Data("12345".utf8))
+        XCTAssertThrowsError(try HelperLineIO.readLine(fd: readFD, limit: 4)) { error in
+            XCTAssertEqual(error as? HelperSocketFailure, .failed)
+        }
+
+        let (emptyRead, emptyWrite) = try socketPair()
+        defer {
+            _ = Darwin.close(emptyRead)
+            _ = Darwin.close(emptyWrite)
+        }
+        _ = Darwin.close(emptyWrite)
+        XCTAssertNil(try HelperLineIO.readLine(fd: emptyRead))
     }
 
     func testVersionMismatchAndUnauthorized() async throws {

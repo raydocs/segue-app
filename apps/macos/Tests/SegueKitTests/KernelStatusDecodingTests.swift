@@ -30,6 +30,28 @@ final class KernelStatusDecodingTests: XCTestCase {
         XCTAssertEqual(quiet.statusLine, "The tunnel is not up.")
     }
 
+    func testConnectedLiveExitQualityFixture() throws {
+        let status = try Fixtures.status("status-connected-live-exits")
+        XCTAssertEqual(status.state, .connected)
+        XCTAssertEqual(status.exitChoice, "auto")
+        XCTAssertEqual(status.currentExit, "us-west")
+        XCTAssertEqual(status.exits, ["us-west", "jp-tokyo", "sg-edge"])
+        XCTAssertEqual(status.exitDetails.count, 3)
+        XCTAssertEqual(status.exitDetails[0].name, "us-west")
+        XCTAssertEqual(status.exitDetails[0].quality?.srttMs, 142)
+        XCTAssertEqual(status.exitDetails[0].quality?.loss, 0.0)
+        XCTAssertEqual(status.exitDetails[0].quality?.stalls, 0)
+        XCTAssertEqual(status.exitDetails[1].name, "jp-tokyo")
+        XCTAssertEqual(status.exitDetails[1].quality?.srttMs, 68)
+        XCTAssertNil(status.exitDetails[2].quality?.srttMs)
+        XCTAssertEqual(status.exitDetails[2].quality?.stalls, 1)
+
+        // Round-trip through JSON retains quality objects.
+        let encoded = try JSONEncoder().encode(status)
+        let decoded = try JSONDecoder().decode(KernelStatus.self, from: encoded)
+        XCTAssertEqual(decoded, status)
+    }
+
     func testReconnectingFixture() throws {
         let status = try Fixtures.status("status-reconnecting")
         XCTAssertEqual(status.state, .reconnecting)
@@ -88,6 +110,100 @@ final class KernelStatusDecodingTests: XCTestCase {
         object.removeValue(forKey: "tun")
         let data = try JSONSerialization.data(withJSONObject: object)
         XCTAssertThrowsError(try JSONDecoder().decode(KernelStatus.self, from: data))
+    }
+
+    func testStructuredCoreExitsWithQualityDecodeCleanly() throws {
+        let json = #"""
+        {
+          "state": "connected",
+          "posture": "connected",
+          "exit_choice": "auto",
+          "current_exit": "la-1",
+          "exits": [
+            {"name": "la-1", "quality": {"srtt_ms": 42, "loss": 0.0, "stalls": 0}},
+            {"name": "tyo-1", "quality": {"srtt_ms": null, "loss": 0.125, "stalls": 2}}
+          ],
+          "revoked": false,
+          "control_refused": [],
+          "policy": {
+            "source": "signed",
+            "valid": true,
+            "version": 3,
+            "expires_at": 1893456000,
+            "high_water": 3
+          },
+          "tun": {
+            "interface": "utun6",
+            "routes": "installed"
+          }
+        }
+        """#
+        let status = try JSONDecoder().decode(KernelStatus.self, from: Data(json.utf8))
+        XCTAssertEqual(status.exits, ["la-1", "tyo-1"])
+        XCTAssertEqual(status.exitDetails.count, 2)
+        XCTAssertEqual(status.exitDetails[0].name, "la-1")
+        XCTAssertEqual(status.exitDetails[0].quality?.srttMs, 42)
+        XCTAssertEqual(status.exitDetails[1].name, "tyo-1")
+        XCTAssertNil(status.exitDetails[1].quality?.srttMs)
+        XCTAssertEqual(status.exitDetails[1].quality?.stalls, 2)
+        XCTAssertTrue(status.showsConnected)
+
+        let roundTripped = try JSONDecoder().decode(
+            KernelStatus.self,
+            from: JSONEncoder().encode(status)
+        )
+        XCTAssertEqual(roundTripped, status)
+    }
+
+    func testStatusWithMovesAndWarmPoolFieldsDecodesCleanly() throws {
+        let json = #"""
+        {
+          "state": "connected",
+          "posture": "connected",
+          "exit_choice": "auto",
+          "current_exit": "la-1",
+          "exits": [
+            {"name": "la-1", "quality": {"srtt_ms": 28, "loss": 0.0, "stalls": 0}}
+          ],
+          "revoked": false,
+          "control_refused": [],
+          "policy": {
+            "source": "signed",
+            "valid": true,
+            "version": 4,
+            "expires_at": 1893456000,
+            "high_water": 4
+          },
+          "tun": {
+            "interface": "utun6",
+            "routes": "installed"
+          },
+          "moves": {
+            "stall": 0,
+            "hold": 0,
+            "relay_stall": 0,
+            "closed": 0,
+            "io": 0,
+            "reject": 0,
+            "attach": 0,
+            "slow_path": 1,
+            "swaps": 0,
+            "promotions": 0,
+            "resumes": 1
+          },
+          "warm_pool": {
+            "hits": 3,
+            "misses": 1,
+            "parked": 4,
+            "expired": 0,
+            "replenish_started": 2,
+            "replenish_ok": 2
+          }
+        }
+        """#
+        let status = try JSONDecoder().decode(KernelStatus.self, from: Data(json.utf8))
+        XCTAssertTrue(status.showsConnected)
+        XCTAssertEqual(status.currentExit, "la-1")
     }
 
     private func fixtureURL(_ name: String) throws -> URL {

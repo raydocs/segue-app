@@ -53,8 +53,42 @@ public enum SystemText {
         }
     }
 
-    /// `pfctl -a segue.ailock -sr`. The pf.conf hook keeps the name in
-    /// `pfctl -s Anchors` after `-F all`, so a listed name is not a hold.
+    /// `pfctl -sr` on the main ruleset lists `anchor "<name>" all` for each
+    /// anchor it calls, such as stock `com.apple/*`.
+    public static func mainRulesetCallsAnchor(_ text: String, name: String) -> Bool {
+        text.split(whereSeparator: \.isNewline).contains { raw in
+            raw.trimmingCharacters(in: .whitespaces).hasPrefix("anchor \"\(name)\"")
+        }
+    }
+
+    /// `pfctl -s info`: `Status: Enabled for …`.
+    public static func pfIsEnabled(_ text: String) -> Bool {
+        text.split(whereSeparator: \.isNewline).contains { raw in
+            raw.trimmingCharacters(in: .whitespaces).hasPrefix("Status: Enabled")
+        }
+    }
+
+    /// `pfctl -E` prints `Token : <digits>`.
+    public static func pfEnableToken(_ text: String) -> String? {
+        for raw in text.split(whereSeparator: \.isNewline) {
+            let line = raw.trimmingCharacters(in: .whitespaces)
+            guard line.hasPrefix("Token") else { continue }
+            let value = line.split(separator: ":", maxSplits: 1).last?
+                .trimmingCharacters(in: .whitespaces) ?? ""
+            if !value.isEmpty, value.allSatisfy(\.isNumber) { return value }
+        }
+        return nil
+    }
+
+    /// `pfctl -s References` lists each held token as a column.
+    public static func listsPFToken(_ text: String, token: String) -> Bool {
+        text.split(whereSeparator: \.isNewline).contains { line in
+            line.split(whereSeparator: { $0 == " " || $0 == "\t" }).contains { $0 == token }
+        }
+    }
+
+    /// `pfctl -a com.apple/segue.ailock -sr`. `pfctl -s Anchors` can keep
+    /// the name after `-F all`, so a listed name is not a hold.
     /// ALTQ banners that some pfctl builds mix into the rule listing are not rules.
     public static func anchorHasRules(_ text: String) -> Bool {
         text.split(whereSeparator: \.isNewline).contains { raw in
@@ -63,6 +97,34 @@ public enum SystemText {
             if line.hasPrefix("No ALTQ") || line.hasPrefix("ALTQ related") { return false }
             return true
         }
+    }
+
+    /// The destination prefixes of the `block` rules in a `pfctl -sr`
+    /// listing. pfctl prints a host route without its length, so a bare
+    /// address is read as /32 or /128.
+    public static func blockedCIDRs(_ text: String) -> Set<CIDR> {
+        var found = Set<CIDR>()
+        for raw in text.split(whereSeparator: \.isNewline) {
+            let tokens = raw.split(whereSeparator: { $0 == " " || $0 == "\t" }).map(String.init)
+            // Only an outbound quick drop counts: `block in`, a non-quick
+            // block a later pass could override, or one limited to a single
+            // interface (`on en0`) is not a hold. `on ! <if>` (skip the
+            // utun) still covers every other interface.
+            guard tokens.first == "block", tokens.contains("out"), tokens.contains("quick"),
+                  let to = tokens.firstIndex(of: "to"), to + 1 < tokens.count
+            else { continue }
+            if let on = tokens.firstIndex(of: "on"), on + 1 < tokens.count, tokens[on + 1] != "!" {
+                continue
+            }
+            var target = tokens[to + 1]
+            if !target.contains("/") {
+                target += target.contains(":") ? "/128" : "/32"
+            }
+            if let cidr = try? CIDR(parsing: target) {
+                found.insert(cidr)
+            }
+        }
+        return found
     }
 
     /// `networksetup -listnetworkserviceorder`. Disabled services (a leading

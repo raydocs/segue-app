@@ -3,8 +3,9 @@
 //! The kernel is the verifier of the rule table. This module checks the
 //! envelope (size, key id, Ed25519 over [`POLICY_SIG_CONTEXT`]), reads
 //! `version` and `expires_at` for ordering, and forwards the original bytes.
-//! It does not read rules, domains, or the default action, and it does not
-//! treat the peek as a compiled policy.
+//! The one rule it reads is rule 9: a `direct` rule that covers an AI name or
+//! prefix is refused with `direct_rule_covers_ai`. It does not otherwise read
+//! rules, domains, or the default action.
 //!
 //! Expiry uses the last observed server time when one has been recorded, so a
 //! fast or slow device clock cannot by itself expire or extend a bundle. With
@@ -13,6 +14,7 @@
 use serde::Deserialize;
 use serde_json::Value;
 
+use crate::ai_lock;
 use crate::canonical::canonical_json;
 use crate::envelope::{self, MAX_POLICY_BYTES, POLICY_SIG_CONTEXT};
 use crate::keys::TrustedKey;
@@ -58,6 +60,8 @@ pub enum PolicyError {
     Oversized,
     #[error("the protection rules are malformed")]
     Malformed,
+    #[error("a direct rule covers an AI destination")]
+    DirectRuleCoversAi,
     #[error("no policy key is configured")]
     NoKey,
     #[error("a policy key id is configured twice")]
@@ -83,6 +87,7 @@ impl PolicyError {
         match self {
             PolicyError::Oversized => "oversized",
             PolicyError::Malformed => "malformed",
+            PolicyError::DirectRuleCoversAi => "direct_rule_covers_ai",
             PolicyError::NoKey => "no_key",
             PolicyError::DuplicateKey => "duplicate_key",
             PolicyError::BadKey => "bad_key",
@@ -103,6 +108,9 @@ impl PolicyError {
             }
             PolicyError::BadSignature | PolicyError::UnknownKey | PolicyError::NoKey => {
                 "Couldn't verify the protection rules."
+            }
+            PolicyError::DirectRuleCoversAi => {
+                "These protection rules would let an AI service bypass the lock, so they were refused."
             }
             PolicyError::Oversized
             | PolicyError::Malformed
@@ -172,8 +180,12 @@ fn peek(bytes: &[u8], keys: &[TrustedKey]) -> Result<Peeked, PolicyError> {
     if canonical_json(&value).as_bytes() != opened.body.as_slice() {
         return Err(PolicyError::Malformed);
     }
-    // Only version and expires_at are read. Other fields stay in the value
-    // for the canonical check and are not interpreted.
+    // Rule 9 is the one place the rule table is read: a signed bundle with a
+    // direct rule over an AI name or prefix is refused, never forwarded.
+    if ai_lock::find_direct_conflict(&value).is_some() {
+        return Err(PolicyError::DirectRuleCoversAi);
+    }
+    // Otherwise only version and expires_at are read.
     let header: Peek = serde_json::from_value(value).map_err(|_| PolicyError::Malformed)?;
     Ok(Peeked {
         version: header.version,
