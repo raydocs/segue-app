@@ -301,9 +301,9 @@ executables outright.
 | EV certificate | $400+/year | No SmartScreen advantage any more |
 
 Tono's Windows releases carry no Authenticode signature (only Tauri updater
-signatures), so there is no publisher reputation to inherit. Artifact
-Signing is preferred if the publisher is eligible. The publisher is still
-open (§8).
+signatures), so there is no publisher reputation to inherit. The publisher
+is in the US, so Segue signs with Azure Artifact Signing from GitHub
+Actions (§8).
 
 ## 6. Tests
 
@@ -365,16 +365,16 @@ Settled by the owner, 2026-12-08:
    app, Tono uninstalled on the user's click, accounts imported into
    `segue-cloud`, users told by email. Tono's Windows update feed stays up
    until the last Windows user has moved.
+5. **Signing.** The publisher is in the US, so Segue for Windows signs with
+   Azure Artifact Signing ($9.99/month plus a paid Azure subscription),
+   from GitHub Actions (§5).
 
 Assumed without asking: x64 only, Windows 10 22H2 and Windows 11, no
 Microsoft Store, no per-app filtering.
 
 Open:
 
-1. **Signing publisher.** Who signs (person or company) and in which country
-   decides between Artifact Signing and an OV certificate (§5). W4 and the
-   beta stall without it.
-2. **Windows test machine.** A Windows PC or Hyper-V host the owner
+1. **Windows test machine.** A Windows PC or Hyper-V host the owner
    provides, or an Azure VM (about $70/month for a small one) until hardware
    exists. W3's VM rows and W7 need it.
 

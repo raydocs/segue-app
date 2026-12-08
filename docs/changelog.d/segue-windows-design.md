@@ -7,5 +7,5 @@
   versioned folders and one pointer file instead of a symlink swap, Windows
   gets its own release route so macOS clients are untouched, and §9 moves
   Tono users with Tono's own recovery commands. Lanes W0–W7, the settled
-  owner decisions, and the two open ones (signing publisher, test machine)
-  close the document.
+  owner decisions (including Azure Artifact Signing for Authenticode), and
+  the open one (the Windows test machine) close the document.
