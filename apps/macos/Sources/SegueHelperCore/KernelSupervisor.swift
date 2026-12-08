@@ -124,6 +124,11 @@ public struct KernelSnapshot: Equatable, Sendable {
     /// aims `/etc/resolver` at `127.0.0.1` and this port. An address that
     /// is not loopback `host:port` is unpublished and the guard port is used.
     public var dnsAddress: String?
+    /// The carrier state the kernel's control API reported on this read
+    /// (`connected`, `reconnecting`, `disconnected`). Nil while the child is
+    /// not running or does not answer. The helper's watchdog reads it; it is
+    /// never stored.
+    public var carrierState: String?
 
     public init(
         state: String,
@@ -131,7 +136,8 @@ public struct KernelSnapshot: Equatable, Sendable {
         lastExit: String?,
         lastStderr: String? = nil,
         tunInterface: String? = nil,
-        dnsAddress: String? = nil
+        dnsAddress: String? = nil,
+        carrierState: String? = nil
     ) {
         self.state = state
         self.pid = pid
@@ -139,6 +145,7 @@ public struct KernelSnapshot: Equatable, Sendable {
         self.lastStderr = lastStderr
         self.tunInterface = tunInterface
         self.dnsAddress = dnsAddress
+        self.carrierState = carrierState
     }
 }
 
@@ -274,12 +281,14 @@ public final class KernelSupervisor: KernelControlling {
         }
         var tunInterface: String?
         var dnsAddress: String?
+        var carrierState: String?
         var statusJSON: String?
         if case .running = phase, let control {
             statusJSON = control.readStatusJSON()
             let parsed = statusJSON.flatMap(Self.parseControlStatus)
             if let status = parsed ?? control.readStatus() {
                 tunInterface = status.tunInterface
+                carrierState = status.state
                 // The kernel answers DNS as soon as it boots, but the
                 // carrier is what makes that resolver the one armed names
                 // should use. Until then the layer keeps the guard port.
@@ -297,7 +306,8 @@ public final class KernelSupervisor: KernelControlling {
                 lastExit: lastExit?.stateName,
                 lastStderr: lastStderr,
                 tunInterface: tunInterface,
-                dnsAddress: dnsAddress
+                dnsAddress: dnsAddress,
+                carrierState: carrierState
             ),
             statusJSON: statusJSON
         )

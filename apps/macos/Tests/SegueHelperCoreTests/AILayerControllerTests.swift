@@ -49,7 +49,6 @@ final class LayerRig {
         let paths = AILayerPaths(
             pfConfPath: "/etc/pf.conf",
             resolverDirectory: "/etc/resolver",
-            snapshotPath: "/Library/Application Support/Segue/dns-snapshot.json",
             guardAddress: "127.0.0.1",
             guardPort: AILayerPaths.defaultGuardPort
         )
@@ -175,7 +174,6 @@ final class AILayerControllerTests: XCTestCase {
         XCTAssertEqual(Set(rig.commands.guardSuffixes), Set(LayerRig.suffixes))
         XCTAssertEqual(rig.servers("Wi-Fi"), ["192.0.2.1"])
         XCTAssertEqual(rig.servers("Ethernet"), [])
-        XCTAssertNil(rig.commands.files[rig.paths.snapshotPath])
         XCTAssertTrue(rig.commands.invocations.contains("/sbin/pfctl -a segue.ailock -f -"))
         XCTAssertFalse(rig.commands.invocations.contains { $0.contains(" -F all") })
 
@@ -202,7 +200,6 @@ final class AILayerControllerTests: XCTestCase {
         XCTAssertEqual(rig.commands.guardPort, 5354)
         XCTAssertEqual(rig.servers("Wi-Fi"), ["192.0.2.1"])
         XCTAssertEqual(rig.servers("Ethernet"), [])
-        XCTAssertNil(rig.commands.files[rig.paths.snapshotPath])
         XCTAssertFalse(rig.commands.invocations.contains { $0.contains("-setdnsservers") })
 
         let observed = try rig.controller.observe()
@@ -215,7 +212,6 @@ final class AILayerControllerTests: XCTestCase {
 
         try rig.controller.arm()
         XCTAssertEqual(rig.commands.files["/etc/resolver/example.com"], kernelBody)
-        XCTAssertNil(rig.commands.files[rig.paths.snapshotPath])
         let pf = try XCTUnwrap(rig.commands.files["/etc/pf.conf"])
         XCTAssertEqual(pf.components(separatedBy: "anchor \"segue.ailock\"").count - 1, 1)
     }
@@ -238,30 +234,25 @@ final class AILayerControllerTests: XCTestCase {
         XCTAssertEqual(try rig.controller.observe().dnsMode, AILayerState.guardMode)
     }
 
-    func testLegacySnapshotIsRestoredWithoutOpeningNames() throws {
+    /// Rule 3: the AI layer never reads or writes per-service DNS, so it never
+    /// has to decide whether a DNS setting is its own. A server list that looks
+    /// like a leftover of ours and a legacy snapshot file are both left alone.
+    func testRule3NeverTouchesPerServiceDNS() throws {
         let rig = try LayerRig(tunnelUp: true)
+        let legacySnapshot = "/Library/Application Support/Segue/dns-snapshot.json"
         rig.commands.replaceServers(name: "Wi-Fi", servers: ["127.0.0.1"])
-        let snapshot = DNSSnapshot(services: [
-            DNSServiceRecord(serviceID: "en0", name: "Wi-Fi", servers: ["192.0.2.1"]),
-            DNSServiceRecord(serviceID: "en1", name: "Ethernet", servers: []),
-        ])
-        let data = try JSONEncoder().encode(snapshot)
-        rig.commands.seedFile(rig.paths.snapshotPath, contents: String(decoding: data, as: UTF8.self))
-        try rig.controller.arm()
+        rig.commands.seedFile(legacySnapshot, contents: "{}")
 
-        let kernelBody = LayerRig.resolverBody(port: LayerRig.kernelPort)
-        XCTAssertEqual(rig.commands.files["/etc/resolver/example.com"], kernelBody)
-        XCTAssertEqual(rig.servers("Wi-Fi"), ["192.0.2.1"])
+        try rig.controller.arm()
+        try rig.controller.kernelChanged()
+        _ = try rig.controller.observe()
+        try rig.controller.disarm()
+
+        XCTAssertFalse(rig.commands.invocations.contains { $0.contains("networksetup") })
+        XCTAssertFalse(rig.commands.invocations.contains { $0.contains("dns-snapshot") })
+        XCTAssertEqual(rig.servers("Wi-Fi"), ["127.0.0.1"])
         XCTAssertEqual(rig.servers("Ethernet"), [])
-        XCTAssertNil(rig.commands.files[rig.paths.snapshotPath])
-        let write = try XCTUnwrap(
-            rig.commands.invocations.firstIndex { $0 == "write /etc/resolver/example.com" }
-        )
-        let restore = try XCTUnwrap(
-            rig.commands.invocations.firstIndex { $0.contains("-setdnsservers Wi-Fi 192.0.2.1") }
-        )
-        XCTAssertLessThan(write, restore)
-        XCTAssertFalse(rig.commands.invocations.contains { $0.hasPrefix("remove /etc/resolver/") })
+        XCTAssertNotNil(rig.commands.files[legacySnapshot])
     }
 
     func testDisarmRemovesResolverFilesBeforeFlushingTheAnchor() throws {

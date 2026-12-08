@@ -88,6 +88,29 @@ final class ReleaseRestorerTests: XCTestCase {
         XCTAssertFalse(harness.commands.invocations.contains { $0.contains("-setdnsservers") })
     }
 
+    /// Rule 5: a step that did not prove itself is on disk as a stage and an
+    /// allowlisted reason, with no service name and no command text.
+    func testRule5ReleaseRecordsTheFirstFailedStepAsACode() throws {
+        let failureDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("rf-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: failureDir) }
+        let failureURL = failureDir.appendingPathComponent("release.last-failure.json")
+        let store = LastFailureStore(fileURL: failureURL, daemon: LastFailureStore.releaseDaemon)
+        let harness = try ReleaseHarness(failureStore: store)
+        defer { harness.stop() }
+        try ArmedState.install(harness.commands, paths: harness.paths)
+        harness.commands.failNext = "-setdnsservers Wi-Fi"
+
+        _ = harness.restorer.restore()
+
+        let recorded = try XCTUnwrap(store.read())
+        XCTAssertEqual(recorded.daemon, "release")
+        XCTAssertEqual(recorded.stage, .restore)
+        XCTAssertEqual(recorded.reason, .dnsRestoreFailed)
+        let raw = try String(contentsOf: failureURL, encoding: .utf8)
+        XCTAssertFalse(raw.contains("Wi-Fi"), raw)
+    }
+
     func testFailedDNSRestoreKeepsTheSnapshotAndReportsPartial() throws {
         let harness = try ReleaseHarness()
         defer { harness.stop() }

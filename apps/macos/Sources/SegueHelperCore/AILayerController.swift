@@ -8,7 +8,6 @@ struct AILayerPaths: Equatable {
 
     var pfConfPath: String
     var resolverDirectory: String
-    var snapshotPath: String
     var guardAddress: String
     var guardPort: UInt16
 }
@@ -46,8 +45,6 @@ enum AILayerError: Error, Equatable {
     case command(program: String, status: Int32, message: String)
     case hookRejected
     case invalidInterface
-    case snapshotUnreadable
-    case snapshotRefused
     case dnsReadbackMismatch(service: String)
     case io(String)
 
@@ -56,8 +53,6 @@ enum AILayerError: Error, Equatable {
         case .command: return "command_failed"
         case .hookRejected: return "pf_hook_rejected"
         case .invalidInterface: return "invalid_interface"
-        case .snapshotUnreadable: return "dns_snapshot_unreadable"
-        case .snapshotRefused: return "dns_snapshot_refused"
         case .dnsReadbackMismatch: return "dns_readback_mismatch"
         case .io(let message):
             // Resolver writes put `errno N:` in the message so status_read
@@ -76,19 +71,17 @@ enum AILayerError: Error, Equatable {
 /// Installs and removes the narrow AI layer: PF anchor `segue.ailock`,
 /// `/etc/resolver` files, and the helper's loopback listener.
 ///
-/// Armed names are never steered by per-service DNS. `networksetup` cannot
-/// carry a port, and the kernel listens on `127.0.0.1:<port>` (15353 in
-/// production), so a service pointed at `127.0.0.1` would miss it and a
-/// failed read-back used to delete the resolver files. While intent is
+/// Per-service DNS is never read or written here (rule 3): this type makes
+/// no `networksetup` call, so it never has to decide whether a DNS setting
+/// is its own. The kernel listens on `127.0.0.1:<port>` (15353 in
+/// production), which only a resolver file can carry. While intent is
 /// armed every suffix file exists. Tunnel up replaces it, atomically, with
 /// `nameserver 127.0.0.1` and the kernel's port. Tunnel down, or an unknown
 /// kernel address, replaces it with the helper's guard port. A suffix is
 /// never unlinked to change its port. A write failure is `degraded`, not
 /// `system`.
 ///
-/// A leftover per-service snapshot from an older helper is restored only
-/// after the resolver files are in place. The anchor is flushed only after
-/// those files are gone. Startup (`reconcileOnLaunch`) re-arms the narrow
+/// The anchor is flushed only after those files are gone. Startup (`reconcileOnLaunch`) re-arms the narrow
 /// layer and never releases it.
 public final class AILayerController {
     private let commands: SystemCommands
@@ -170,13 +163,9 @@ public final class AILayerController {
         return aiListError
     }
 
-    /// Production wiring. Talks to pfctl, networksetup, and the real
+    /// Production wiring. Talks to pfctl and the real
     /// filesystem. Tests must not call this.
     public static func live(kernel: KernelSupervising, paths: HelperPaths) -> AILayerController {
-        let snapshot = URL(fileURLWithPath: paths.intentPath)
-            .deletingLastPathComponent()
-            .appendingPathComponent("dns-snapshot.json")
-            .path
         let extraList = URL(fileURLWithPath: paths.aiLockPath)
             .deletingLastPathComponent()
             .appendingPathComponent("ai-lock.extra.txt")
@@ -188,7 +177,6 @@ public final class AILayerController {
             paths: AILayerPaths(
                 pfConfPath: paths.pfConfPath,
                 resolverDirectory: paths.resolverDirectory,
-                snapshotPath: snapshot,
                 guardAddress: ResolverFiles.nameserver,
                 guardPort: paths.guardPort
             ),
@@ -275,11 +263,6 @@ public final class AILayerController {
             listenerError = error
         }
         try pointResolvers(port: port)
-        // An older helper rewrote per-service DNS and left a snapshot.
-        // Armed names are already on the resolver files, so putting the
-        // saved servers back cannot open them. Tunnel-up does not create
-        // a new snapshot.
-        try restoreLegacySnapshot()
         if let listenerError { throw listenerError }
         if let anchorError { throw anchorError }
         convergedTarget = target
@@ -293,15 +276,12 @@ public final class AILayerController {
         // removed (more closed than before, but not the prior state).
         convergedTarget = nil
         do {
-            // Legacy snapshot first, while the files still hold names.
-            try restoreLegacySnapshot()
             try removeResolverFiles()
             if commands.guardIsListening() {
                 try commands.stopGuardListener()
             }
             try flushAnchor()
             resolverWriteFailed = false
-            removeSnapshotBestEffort()
         } catch {
             try? install(allowTunnelDNS: true)
             throw error
@@ -445,86 +425,6 @@ public final class AILayerController {
                 try commands.removeFile(path)
             }
         }
-    }
-
-    /// Restore a snapshot left by an older helper, then delete it so a
-    /// later converge does not keep rewriting services. No snapshot is the
-    /// common case: tunnel-up does not create one.
-    private func restoreLegacySnapshot() throws {
-        guard commands.fileExists(paths.snapshotPath) else { return }
-        try restoreSnapshot()
-        removeSnapshotBestEffort()
-    }
-
-    private func restoreSnapshot() throws {
-        guard commands.fileExists(paths.snapshotPath) else { return }
-        let saved = try loadSnapshot()
-        let live = try captureServices()
-        let plan = saved.restorePlan(current: live)
-        for item in plan.restores {
-            let name = live.first { $0.serviceID == item.record.serviceID }?.name ?? item.record.name
-            try assign(name: name, current: item.currentServers, servers: item.record.servers)
-        }
-    }
-
-    private func loadSnapshot() throws -> DNSSnapshot {
-        let text = try commands.readTextFile(paths.snapshotPath)
-        guard let data = text.data(using: .utf8) else { throw AILayerError.snapshotUnreadable }
-        guard let snapshot = try? JSONDecoder().decode(DNSSnapshot.self, from: data) else {
-            throw AILayerError.snapshotUnreadable
-        }
-        return snapshot
-    }
-
-    private func removeSnapshotBestEffort() {
-        guard commands.fileExists(paths.snapshotPath) else { return }
-        try? commands.removeFile(paths.snapshotPath)
-    }
-
-    private func captureServices() throws -> [DNSServiceRecord] {
-        let output = try runChecked(
-            program: SystemPrograms.networksetup,
-            arguments: ["-listnetworkserviceorder"],
-            stdin: nil
-        )
-        let listed = SystemText.serviceOrder(output.stdout)
-        var filled: [DNSServiceRecord] = []
-        for service in listed {
-            let servers = try readDNS(name: service.name)
-            filled.append(DNSServiceRecord(
-                serviceID: service.serviceID,
-                name: service.name,
-                servers: servers
-            ))
-        }
-        return filled
-    }
-
-    private func assign(name: String, current: [String], servers: [String]) throws {
-        if current == servers { return }
-        try writeDNS(name: name, servers: servers)
-        let readback = try readDNS(name: name)
-        guard readback == servers else { throw AILayerError.dnsReadbackMismatch(service: name) }
-    }
-
-    private func writeDNS(name: String, servers: [String]) throws {
-        guard servers.allSatisfy(SystemText.isDNSToken) else { throw AILayerError.io("dns server") }
-        var arguments = ["-setdnsservers", name]
-        if servers.isEmpty {
-            arguments.append("Empty")
-        } else {
-            arguments.append(contentsOf: servers)
-        }
-        _ = try runChecked(program: SystemPrograms.networksetup, arguments: arguments, stdin: nil)
-    }
-
-    private func readDNS(name: String) throws -> [String] {
-        let output = try runChecked(
-            program: SystemPrograms.networksetup,
-            arguments: ["-getdnsservers", name],
-            stdin: nil
-        )
-        return SystemText.dnsServers(output.stdout)
     }
 
     private func inspect() throws -> AILayerObservation {
