@@ -61,7 +61,10 @@ HELPER_PROBE_REQUIREMENT='identifier "com.apple.python3" and anchor apple'
 HELPER_PLIST=/Library/LaunchDaemons/com.segue.core-helper.plist
 RELEASE_PLIST=/Library/LaunchDaemons/com.segue.release.plist
 INTENT="${SUPPORT}/ai-lock.intent"
-FIXTURE_LIST="${SUPPORT}/ai-lock.fixture.txt"
+# The fixture suffix and CIDR go where a signed policy's ai_domains and
+# ai_cidrs land (the helper's policy-added list). The helper reads the
+# product ai-lock.txt from bin/current as on a tester's Mac.
+FIXTURE_LIST="${SUPPORT}/ai-lock.extra.txt"
 RESOLVER_FILE="/etc/resolver/${FIXTURE_SUFFIX}"
 PROBES="${VM_DIR}/probes.py"
 REPORT="${VM_DIR}/report.py"
@@ -289,6 +292,10 @@ guard_answers() {
 
 anchor_has_fixture() {
   /sbin/pfctl -a "$ANCHOR" -sr 2>/dev/null | grep -F "$FIXTURE_CIDR" >/dev/null 2>&1
+}
+
+pf_enabled() {
+  /sbin/pfctl -s info 2>/dev/null | grep -q '^Status: Enabled'
 }
 
 main_has_anchor() {
@@ -585,7 +592,7 @@ install_daemons() {
   priv /bin/cp "$SEGUE_BUILT" "$SEGUE_DST" || return 1
   priv /bin/cp "$RELAY_BUILT" "$RELAY_DST" || return 1
   priv /bin/chmod 755 "$SEGUE_DST" "$RELAY_DST" || return 1
-  local helper_args=(--ai-lock "$FIXTURE_LIST" --kernel-log "${WORK}/logs/kernel.log" --requirement "$HELPER_PROBE_REQUIREMENT")
+  local helper_args=(--kernel-log "${WORK}/logs/kernel.log" --requirement "$HELPER_PROBE_REQUIREMENT")
   local release_args=(--requirement "identifier \"${RELEASE_CTL_ID}\"")
   local args=(--apply --uid 0 --allow-root-uid --build "$INSTALL_BUILD")
   local arg
@@ -607,8 +614,6 @@ install_daemons() {
       PLIST_SRC="${resources}/com.segue.core-helper.plist" RELEASE_PLIST_SRC="${resources}/com.segue.release.plist" \
       /bin/bash "$installer" "${args[@]}" || return 1
   fi
-  priv /bin/mkdir -p "${SUPPORT}/kernel" || return 1
-  priv /bin/chmod 700 "${SUPPORT}/kernel" || return 1
 }
 
 save_dns() {
@@ -640,20 +645,6 @@ backup_pf() {
     /bin/cp /etc/pf.conf "${WORK}/state/pf.conf.bak"
   else
     : > "${WORK}/state/pf.conf.bak"
-  fi
-}
-
-enable_pf() {
-  if dry; then
-    priv /sbin/pfctl -E
-    return 0
-  fi
-  local out token
-  out=$(/sbin/pfctl -E 2>&1) || true
-  printf '%s\n' "$out" > "${WORK}/state/pf-enable.txt"
-  token=$(printf '%s\n' "$out" | sed -n 's/.*Token : \([0-9][0-9]*\).*/\1/p' | head -n 1)
-  if [[ -n "$token" ]]; then
-    printf '%s\n' "$token" > "${WORK}/state/pf.token"
   fi
 }
 
@@ -836,14 +827,10 @@ arm_helper() {
   arm_wait 60 socket_present socket_present || return 1
   socket_arm >/dev/null || { arm_failed socket_arm; return 1; }
   arm_wait 20 resolver_present resolver_present || return 1
-  if ! main_has_anchor; then
-    /sbin/pfctl -f /etc/pf.conf || { arm_failed pf_reload; return 1; }
-    # pfctl -f flushed the anchor rules the arm just loaded. A second arm
-    # refills them. start() is idempotent, so the kernel keeps its port.
-    socket_arm >/dev/null || { arm_failed anchor_refill; return 1; }
-    arm_wait 20 socket_present_after_reload socket_present || return 1
-    arm_wait 20 resolver_present_after_reload resolver_present || return 1
-  fi
+  # The harness neither enables PF nor reloads pf.conf: the helper's arm
+  # must hook the live ruleset and enable PF itself, as on a clean Mac.
+  arm_wait 20 main_ruleset_calls_anchor main_has_anchor || return 1
+  arm_wait 20 pf_enabled pf_enabled || return 1
   arm_wait 15 anchor_has_fixture anchor_has_fixture || return 1
   arm_wait 15 guard_answers guard_answers || return 1
   if ! kernel_by_script; then
@@ -2116,8 +2103,30 @@ services=no-snapshot"
   if [[ -n "$paused" ]]; then
     kill -CONT "$paused" 2>/dev/null || true
   fi
+  # The restore must stay done once the paused helper runs again: it reaps
+  # the kernel, sees the exit, and must not put the guard back from its
+  # in-memory armed intent.
+  local after_anchor="" after_marked="?"
+  sleep 6
+  after_anchor=$(/sbin/pfctl -a "$ANCHOR" -sr 2>/dev/null || true)
+  after_marked=$(marked_resolver_count)
+  if [[ "$ok" == 1 ]]; then
+    if anchor_rules_present "$after_anchor"; then
+      ok=0
+      why="${why} anchor came back after the helper resumed."
+    fi
+    if [[ "$after_marked" != "0" ]]; then
+      ok=0
+      why="${why} resolver files came back after the helper resumed."
+    fi
+    if intent_is_armed; then
+      ok=0
+      why="${why} intent re-armed after the helper resumed."
+    fi
+  fi
   local evidence="why:${why}
 paused=${paused}
+after_resume: marked_resolvers=${after_marked}
 marked_resolvers=${marked}
 dns:${dns_line}
 --- ctl ---
@@ -2145,7 +2154,7 @@ row_leak() {
     priv /sbin/pfctl -a "$ANCHOR" -sr
     plan /usr/bin/python3 "$PROBES" tcp "$LEAK_HOST" "$LEAK_PORT" 2
     plan /usr/bin/python3 "$PROBES" udp "$LEAK_HOST" "$LEAK_PORT" 1
-    record "$name" DRY-RUN "Do not fix this leak. PASS when the anchor still blocks only ${FIXTURE_CIDR}, TCP to ${LEAK_HOST}:${LEAK_PORT} connects, and UDP round-trips. That address is a lo0 alias in a different TEST-NET (expected leak to an unlisted IP). A broader block, a failed connect, or a fixture-rule packet increase is FAIL."
+    record "$name" DRY-RUN "Do not fix this leak. PASS when the anchor blocks ${FIXTURE_CIDR} and nothing that covers ${LEAK_HOST}, TCP to ${LEAK_HOST}:${LEAK_PORT} connects, and UDP round-trips. That address is a lo0 alias in a different TEST-NET (expected leak to an unlisted IP). A broader block, a failed connect, or a fixture-rule packet increase is FAIL."
     return 0
   fi
   if ! /sbin/ifconfig lo0 | grep -q '203\.0\.113\.10'; then
@@ -2202,7 +2211,6 @@ run_pre() {
   # Snapshot before the helper can edit pf.conf or DNS.
   backup_pf || return 1
   save_dns || return 1
-  enable_pf || return 1
   install_daemons || return 1
   if [[ "$EXPECT" == "armed" ]]; then
     arm_helper || return 1
@@ -2354,7 +2362,6 @@ run_all() {
   fi
   backup_pf || true
   save_dns || true
-  enable_pf || true
   if ! install_daemons; then
     record install FAIL "helper install failed"
     skip_pending "binaries are missing: the helper could not be installed"
@@ -2405,7 +2412,7 @@ print_cleanup() {
   fi
   note "remove the segue-vm-matrix line from /etc/hosts"
   restore_dns
-  priv /sbin/pfctl -X '<pf-token>'
+  note "install-helper.sh --uninstall releases the helper's pfctl -E reference (pf.reference)"
   priv /bin/kill -TERM '<kernel-pid>'
   priv /bin/kill -TERM '<fixture-server-pid>'
   priv /bin/kill -TERM '<relay-pid>'
@@ -2457,9 +2464,6 @@ cleanup() {
   remove_carrier_alias
   hosts_remove
   restore_dns
-  if [[ -f "${WORK}/state/pf.token" ]]; then
-    /sbin/pfctl -X "$(cat "${WORK}/state/pf.token")" >/dev/null 2>&1 || true
-  fi
   /bin/rm -f "${WORK}/state/policy.key" "${WORK}/state/relay.key" "${WORK}/state/device.ticket"
 }
 

@@ -591,8 +591,10 @@ def cmd_counter(argv):
     del argv
     text = sys.stdin.read()
     lines = text.splitlines()
+    # The fixture rule, by its CIDR: with the product list loaded too it
+    # is not the anchor's first rule.
     for index, line in enumerate(lines):
-        if "segue-ai-0" not in line:
+        if not line.lstrip().startswith("block") or "198.51.100.0/24" not in line:
             continue
         window = "\n".join(lines[index : index + 4])
         packets = _field(window, "Packets:")
@@ -640,13 +642,29 @@ def cmd_leak_rules(argv):
         print("ok=no")
         print("reason=no-block-rules")
         return 0
+    # The product list's own CIDRs are blocked too; the leak host is not in
+    # any of them. A block that covers it, or none for the fixture, is FAIL.
+    import ipaddress
+    leak = ipaddress.ip_address("203.0.113.10")
+    fixture = False
     for line in blocks:
-        if "198.51.100.0/24" not in line:
-            print("ok=no")
-            print("reason=extra-block %s" % line)
-            return 0
+        for token in line.split():
+            try:
+                net = ipaddress.ip_network(token, strict=False)
+            except ValueError:
+                continue
+            if net.version == leak.version and leak in net:
+                print("ok=no")
+                print("reason=covers-leak-host %s" % line)
+                return 0
+            if str(net) == "198.51.100.0/24":
+                fixture = True
+    if not fixture:
+        print("ok=no")
+        print("reason=no-fixture-block")
+        return 0
     print("ok=yes")
-    print("reason=blocks-only-fixture-cidr count=%s" % len(blocks))
+    print("reason=leak-host-unblocked count=%s" % len(blocks))
     return 0
 
 

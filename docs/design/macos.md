@@ -143,7 +143,16 @@ Two different layers, both owned by the helper, neither of them
    not run there (`KillSwitchPF.swift:709-726`,
    `docs/decisions/034-2026-09-30-pf-conf-does-not-load-rules-at-boot.md`).
    While intent is armed the helper loads the child in one `pfctl -f`
-   transaction (`kernelMainConfiguration` in the same file). Rules, in order:
+   transaction (`kernelMainConfiguration` in the same file). The declaration
+   does nothing until pfctl reads the file, so on every arm the helper checks
+   that the live main ruleset calls `segue.ailock` and reloads `pf.conf` when
+   it does not. It holds a `pfctl -E` reference while armed (`pf.reference`,
+   §4) and releases it with `pfctl -X` on disarm. On a Mac that never ran PF,
+   loaded rules would otherwise match nothing. A CIDR new to the anchor has
+   its states killed (`pfctl -k 0.0.0.0/0 -k <cidr>`), never `-F states`. The
+   steady-state skip lasts at most 30 s and only while the resolver files on
+   disk match; after that the arm re-proves the hook, the live anchor and the
+   PF state, so a flushed anchor or deleted file is repaired. Rules, in order:
    pass on `lo0`, pass on the current utun if one exists, then
    `block drop out quick` to each AI CIDR, with its own `label` so pfctl
    cannot collapse rules (`HelperProtocolVersion.swift:52-63` is the bug that
@@ -162,6 +171,11 @@ Two different layers, both owned by the helper, neither of them
    a failed read-back used to remove the resolver files and leave armed names
    on system DNS. That is more open, so tunnel-up does not rewrite per-service
    DNS at all. Other names keep whatever the system already uses.
+   - A resolver file without Segue's marker belongs to someone else (Tono,
+     a VPN, MDM). The helper neither overwrites nor removes it, and reports
+     `resolver_file_foreign`; that name is not held. If the guard listener
+     cannot bind its port, the files are not pointed at it
+     (`guard_port_taken`), because another listener there could answer.
    - While intent is armed, every suffix has an `/etc/resolver/<suffix>` file
      (`resolver(5)`): `nameserver 127.0.0.1` and `port <n>`. Armed names take
      that listener; other names never see it. The built-in list is the
@@ -339,8 +353,15 @@ any more: binaries go to `bin/<build>` (§4) and the allowed-uid file is
 `/Library/Application Support/Segue/allowed-uid`. The installer removes the
 legacy `/Library/PrivilegedHelperTools/segue-*` files it finds. It verifies
 each staged binary with `codesign --verify --strict` before the swap,
-treats the same complete build as a no-op, and refuses a lower build
-(exit 3). It clears extended attributes from the staged binaries and the
+treats the same complete build as a no-op only when the installed files
+match the app's byte for byte, and refuses a lower build (exit 3). One
+installer runs at a time (a lock under `Application Support/Segue`). A
+same-build repair points `current` at the staged copy before it replaces the
+build directory, so `current` never dangles. A release installer
+(`DEV_FLAGS=0`) installs only from inside a signed `Segue.app`: it refuses
+`--build` and the source overrides, requires a Developer ID team on the app,
+and checks the app and every staged binary against that team
+(`anchor apple generic and certificate leaf[subject.OU] = "<team>"`). It clears extended attributes from the staged binaries and the
 plists it writes, because files copied out of a downloaded DMG carry
 `com.apple.quarantine` and launchd refuses a quarantined plist
 (`Bootstrap failed: 5: Input/output error`).
