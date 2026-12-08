@@ -1,0 +1,592 @@
+//! What the window shows, derived from the last service read-back the same
+//! way the macOS `ConnectionModel` and `SeguePopoverView` derive it. The
+//! window keeps no state machine of its own: every field of [`View`] comes
+//! from the read-back, the last error, and whether a request is in flight.
+
+use segue_client::Phase;
+use serde::Serialize;
+
+use crate::protocol::{
+    ai_layer, release, HelperStatus, KernelStatus, KERNEL_FAILED, PROTOCOL_VERSION,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Availability {
+    Unknown,
+    Ready,
+    NotInstalled,
+    VersionMismatch,
+    Unauthorized,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClientError {
+    NotInstalled,
+    VersionMismatch(Option<i64>),
+    Unauthorized,
+    Malformed,
+    Rejected(String),
+    Transport,
+    TimedOut,
+}
+
+impl ClientError {
+    /// SegueRelease takes over Restore only when the service gave no answer.
+    /// A definitive refusal (version, caller check) would be repeated by the
+    /// release service, which checks callers the same way.
+    pub fn release_takes_over(&self) -> bool {
+        matches!(
+            self,
+            ClientError::TimedOut | ClientError::Transport | ClientError::NotInstalled
+        )
+    }
+}
+
+pub const RESTORED_NOTICE: &str = "SegueRelease 服务已恢复本机网络。";
+pub const PARTIAL_RESTORE_NOTICE: &str =
+    "SegueRelease 服务已恢复本机网络，但部分项目没有读回干净。请导出诊断信息。";
+
+pub struct Model {
+    availability: Availability,
+    mismatched_version: Option<i64>,
+    helper: Option<HelperStatus>,
+    kernel: Option<KernelStatus>,
+    /// From the last status poll; the next good poll clears it.
+    poll_error: Option<String>,
+    /// From the last button the user pressed; kept until the next one, so a
+    /// refusal does not vanish on the next poll.
+    action_error: Option<String>,
+    notice: Option<String>,
+    pub restore_needs_confirmation: bool,
+    pub busy: bool,
+    pub connect_in_flight: bool,
+    read_serial: u64,
+}
+
+impl Default for Model {
+    fn default() -> Self {
+        Self {
+            availability: Availability::Unknown,
+            mismatched_version: None,
+            helper: None,
+            kernel: None,
+            poll_error: None,
+            action_error: None,
+            notice: None,
+            restore_needs_confirmation: false,
+            busy: false,
+            connect_in_flight: false,
+            read_serial: 0,
+        }
+    }
+}
+
+impl Model {
+    /// Starts a user action. Returns false while another one is in flight.
+    pub fn begin(&mut self) -> bool {
+        if self.busy {
+            return false;
+        }
+        self.busy = true;
+        self.notice = None;
+        self.action_error = None;
+        true
+    }
+
+    /// A read started later wins; replies to older reads are dropped.
+    pub fn begin_read(&mut self) -> u64 {
+        self.read_serial += 1;
+        self.read_serial
+    }
+
+    pub fn next_generation(&self) -> u64 {
+        self.helper.as_ref().map_or(0, |h| h.generation) + 1
+    }
+
+    pub fn settle_poll(&mut self, serial: u64, result: Result<HelperStatus, ClientError>) {
+        if serial != self.read_serial {
+            return;
+        }
+        match result {
+            Ok(status) => {
+                self.apply(status);
+                self.poll_error = None;
+            }
+            Err(error) => {
+                if let Some(message) = self.note(error) {
+                    self.poll_error = Some(message);
+                }
+            }
+        }
+    }
+
+    pub fn settle_action(&mut self, serial: u64, result: Result<HelperStatus, ClientError>) {
+        if serial != self.read_serial {
+            return;
+        }
+        match result {
+            Ok(status) => {
+                self.apply(status);
+                self.poll_error = None;
+            }
+            Err(error) => self.action_error = self.note(error),
+        }
+    }
+
+    pub fn restored(&mut self, report: release::Report) {
+        let clean = report.outcome == release::RESTORED;
+        if clean {
+            self.helper = None;
+            self.kernel = None;
+        }
+        self.notice = Some(
+            if clean {
+                RESTORED_NOTICE
+            } else {
+                PARTIAL_RESTORE_NOTICE
+            }
+            .into(),
+        );
+    }
+
+    pub fn release_failed(&mut self, error: ClientError) {
+        self.action_error = Some(release_error_copy(&error).into());
+    }
+
+    fn apply(&mut self, status: HelperStatus) {
+        self.availability = Availability::Ready;
+        self.mismatched_version = None;
+        self.kernel = status
+            .kernel_status_json
+            .as_deref()
+            .and_then(|json| serde_json::from_str(json).ok());
+        self.helper = Some(status);
+    }
+
+    /// An unavailable service replaces the whole read-back; anything else is
+    /// a message beside the read-back that still stands.
+    fn note(&mut self, error: ClientError) -> Option<String> {
+        let availability = match error {
+            ClientError::NotInstalled => Availability::NotInstalled,
+            ClientError::VersionMismatch(version) => {
+                self.mismatched_version = version;
+                Availability::VersionMismatch
+            }
+            ClientError::Unauthorized => Availability::Unauthorized,
+            other => return Some(service_error_copy(&other)),
+        };
+        if availability != Availability::VersionMismatch {
+            self.mismatched_version = None;
+        }
+        self.availability = availability;
+        self.helper = None;
+        self.kernel = None;
+        self.poll_error = None;
+        None
+    }
+
+    pub fn view(&self) -> View {
+        let h = self.helper.as_ref();
+        let k = self.kernel.as_ref();
+        let unavailable = matches!(
+            self.availability,
+            Availability::NotInstalled | Availability::VersionMismatch | Availability::Unauthorized
+        );
+        let armed = h.is_some_and(|h| h.armed);
+        let helper_tun = h
+            .and_then(|h| h.tun_interface.as_deref())
+            .filter(|t| !t.is_empty());
+        let revoked = k.is_some_and(|k| k.revoked);
+        let kernel_connected = k.is_some_and(|k| k.state == "connected") && !revoked;
+        let shows_connected = self.availability == Availability::Ready
+            && kernel_connected
+            && helper_tun.is_some()
+            && armed;
+        let connecting = !unavailable
+            && !shows_connected
+            && !revoked
+            && (self.connect_in_flight || k.is_some_and(|k| k.posture == "connecting"));
+        let layer = h.and_then(|h| h.ai_layer.as_deref());
+        let dns = h.and_then(|h| h.dns_mode.as_deref());
+        let guarding = !unavailable
+            && !shows_connected
+            && !connecting
+            && !revoked
+            && (armed
+                || layer == Some(ai_layer::GUARD)
+                || k.is_some_and(|k| k.state == "reconnecting"));
+        let ai_list_error = h.and_then(|h| h.ai_list_error.as_deref());
+        let degraded = layer == Some(ai_layer::DEGRADED) || ai_list_error.is_some();
+        let kernel_report = h.and_then(|h| h.kernel.as_ref());
+        let kernel_failed = kernel_report.is_some_and(|r| r.state == KERNEL_FAILED);
+        let service_error = h
+            .and_then(|h| h.last_error.as_deref())
+            .filter(|e| !e.is_empty());
+        let control_refused = k.is_some_and(|k| !k.control_refused.is_empty());
+        let current_exit = k.and_then(|k| k.current_exit.as_deref());
+        let tun = helper_tun.or_else(|| k.and_then(|k| k.tun.as_ref()?.interface.as_deref()));
+        let error = self.action_error.as_deref().or(self.poll_error.as_deref());
+
+        let phase = if unavailable || revoked || degraded {
+            Phase::Failed
+        } else if shows_connected {
+            Phase::Connected
+        } else if connecting {
+            Phase::Connecting
+        } else if kernel_failed {
+            Phase::Failed
+        } else if guarding {
+            Phase::ProtectedOffline
+        } else if error.is_some() && (self.availability == Availability::Ready || k.is_none()) {
+            Phase::Failed
+        } else {
+            Phase::Off
+        };
+
+        let chip = match phase {
+            Phase::Connected => "AI 锁已生效",
+            Phase::Connecting => "正在锁定 AI",
+            Phase::ProtectedOffline => "仅锁 AI · 不泄漏",
+            Phase::Failed => "需要处理",
+            _ => "未开启",
+        };
+
+        let (title, subtitle): (&str, String) = match phase {
+            Phase::Connected => (
+                "已保护连接",
+                current_exit.map_or(
+                    "AI 流量已锁定隧道 · 普通流量智能分流".into(),
+                    |exit| format!("AI 固定走 {exit} · 普通流量智能分流"),
+                ),
+            ),
+            Phase::Connecting => (
+                "正在跃动建连…",
+                "本地 Guard 已先接管 AI 域名，正在建立载波".into(),
+            ),
+            Phase::ProtectedOffline => (
+                "隧道重连中",
+                "AI 域名已被安全护盾拦住，普通网页照常访问".into(),
+            ),
+            Phase::Failed => match self.availability {
+                _ if revoked => (
+                    "设备已吊销",
+                    "此设备访问权限已被撤销，请解除保护或重新配置".into(),
+                ),
+                _ if degraded => (
+                    "AI 护盾降级",
+                    "规则未能完整写入系统，请查看下方详情或恢复网络".into(),
+                ),
+                Availability::NotInstalled => (
+                    "未安装保护服务",
+                    "请先运行 Segue 安装程序安装系统保护服务".into(),
+                ),
+                Availability::VersionMismatch => (
+                    "保护服务版本不匹配",
+                    "App 与后台保护服务协议版本不一致，请同步更新".into(),
+                ),
+                Availability::Unauthorized => (
+                    "保护服务拒绝连接",
+                    "系统保护服务拒绝了当前应用的签名授权".into(),
+                ),
+                _ if kernel_failed => (
+                    "内核服务异常",
+                    "内核未能正常启动，可先重新连接或恢复网络".into(),
+                ),
+                _ => ("连接出现异常", "请按上方提示处理".into()),
+            },
+            _ => ("保护已关闭", "当前全部流量直连，拨动开关唤醒灵鳐".into()),
+        };
+
+        let (ai_badge, ai_detail): (&str, String) = match phase {
+            Phase::Connected => (
+                "隧道锁定",
+                current_exit.map_or("固定 IDC 出口".into(), |exit| {
+                    format!("固定 {exit} 出口")
+                }),
+            ),
+            Phase::Connecting => ("先锁后连", "Guard 防泄漏拦截中".into()),
+            Phase::ProtectedOffline => ("Guard 拦截", "空 NOERROR · 绝不直连".into()),
+            Phase::Failed if degraded => ("护盾降级", "规则未完整生效".into()),
+            Phase::Failed if armed => ("内核级保持", "规则仍在保护中".into()),
+            Phase::Failed => ("未就绪", "等待保护服务就绪".into()),
+            _ => ("已解除", "未拦截 AI 流量".into()),
+        };
+        let (ordinary_badge, ordinary_detail) = match phase {
+            Phase::Connected => ("智能分流", "国内直连 · 海外加速"),
+            Phase::Connecting | Phase::ProtectedOffline => ("直连可用", "未拖垮整机网络"),
+            _ => ("系统默认", "全部直接连接"),
+        };
+
+        let exit_choice = k.and_then(|k| k.exit_choice.as_deref()).unwrap_or("auto");
+        let exit = match (exit_choice, current_exit) {
+            ("auto", Some(current)) => format!("自动优选 · {current}"),
+            ("auto", None) => "自动优选 (auto)".into(),
+            (named, _) => named.into(),
+        };
+
+        let detail = if let Some(list_error) = ai_list_error {
+            Some(format!("AI 名单异常：{list_error}"))
+        } else if layer == Some(ai_layer::DEGRADED) {
+            Some(service_error.map_or(
+                "AI 护盾处于降级状态，部分规则未完整生效。".into(),
+                |e| format!("AI 护盾降级（{e}），请恢复网络或导出诊断信息。"),
+            ))
+        } else if let Some(line) = kernel_report
+            .filter(|_| kernel_failed)
+            .and_then(|r| r.last_stderr.as_deref())
+            .and_then(|s| s.trim().lines().last())
+        {
+            Some(format!(
+                "内核退出详情：{}",
+                line.chars().take(120).collect::<String>()
+            ))
+        } else {
+            service_error
+                .filter(|e| *e != KERNEL_FAILED)
+                .map(|e| format!("保护服务报错：{e}"))
+        };
+        let reason = match self.availability {
+            Availability::NotInstalled => Some(
+                "Segue 保护服务未安装。请运行 Segue 安装程序，然后重新打开此窗口。本应用不会自行安装服务。".into(),
+            ),
+            Availability::VersionMismatch => Some(match self.mismatched_version {
+                Some(v) => format!(
+                    "保护服务使用协议 v{v}，本应用使用 v{PROTOCOL_VERSION}。请同时更新两者。"
+                ),
+                None => "本应用与保护服务的协议版本不同。请同时更新两者。".into(),
+            }),
+            Availability::Unauthorized => Some("保护服务没有接受这个应用。请重新运行 Segue 安装程序修复。".into()),
+            _ if revoked => Some("此设备已被吊销。".into()),
+            _ if kernel_connected && !shows_connected => Some(
+                [
+                    (helper_tun.is_none(), "保护服务没有看到隧道。"),
+                    (!armed, "AI 锁尚未开启。"),
+                ]
+                .iter()
+                .filter(|(missing, _)| *missing)
+                .map(|(_, text)| *text)
+                .collect::<String>(),
+            ),
+            _ => None,
+        };
+        let warning = (shows_connected && control_refused)
+            .then(|| "部分中继拒绝了控制通道，建议重新连接或更新 Segue。".to_owned());
+        let confirm = self.restore_needs_confirmation;
+        let offer_reconnect = !confirm
+            && !unavailable
+            && !revoked
+            && ((shows_connected && control_refused) || (armed && !shows_connected && !connecting));
+        let offer_restore = !confirm
+            && (unavailable
+                || kernel_failed
+                || degraded
+                || (error.is_some() && armed)
+                || (revoked && armed));
+        let alert = (unavailable
+            || error.is_some()
+            || self.notice.is_some()
+            || reason.is_some()
+            || warning.is_some()
+            || detail.is_some()
+            || offer_reconnect)
+            .then(|| Alert {
+                danger: error.is_some() || unavailable || revoked || kernel_failed || degraded,
+                notice: self.notice.clone(),
+                warning,
+                error: error.map(Into::into),
+                reason,
+                detail,
+                offer_reconnect,
+                offer_recheck: unavailable && !confirm,
+                offer_restore,
+            });
+
+        let health = vec![
+            HealthRow {
+                label: "系统保护服务 (SegueService)",
+                value: match self.availability {
+                    Availability::Ready => format!("运行中 · v{PROTOCOL_VERSION}"),
+                    Availability::NotInstalled => "未安装".into(),
+                    Availability::VersionMismatch => "版本不匹配".into(),
+                    Availability::Unauthorized => "未授权".into(),
+                    Availability::Unknown => "检测中".into(),
+                },
+                tone: match self.availability {
+                    Availability::Ready => Tone::Ok,
+                    Availability::Unknown => Tone::Muted,
+                    _ => Tone::Danger,
+                },
+            },
+            HealthRow {
+                label: "AI 护盾 / DNS (NRPT)",
+                value: match (layer, dns) {
+                    (Some(layer), Some(dns)) => format!("{layer} · dns:{dns}"),
+                    (Some(layer), None) => layer.into(),
+                    _ if armed => "armed".into(),
+                    _ => "未启用".into(),
+                },
+                tone: if degraded {
+                    Tone::Danger
+                } else if layer == Some(ai_layer::TUNNEL) {
+                    Tone::Ok
+                } else if layer == Some(ai_layer::GUARD) || armed {
+                    Tone::Warning
+                } else {
+                    Tone::Muted
+                },
+            },
+            HealthRow {
+                label: "签名策略 (Ed25519)",
+                value: match k.and_then(|k| k.policy.as_ref()) {
+                    Some(p) => match (p.valid, p.version) {
+                        (true, Some(v)) => format!("有效 · v{v}"),
+                        (false, Some(v)) => format!("已失效 · v{v}"),
+                        (true, None) => "内置策略有效".into(),
+                        (false, None) => "未载入".into(),
+                    },
+                    None => "未载入".into(),
+                },
+                tone: match k.and_then(|k| k.policy.as_ref()) {
+                    Some(p) if p.valid => Tone::Ok,
+                    Some(p) if p.version.is_some() => Tone::Warning,
+                    _ => Tone::Muted,
+                },
+            },
+            HealthRow {
+                label: "隧道接口 (WinTun)",
+                value: tun.unwrap_or("未建立").into(),
+                tone: if tun.is_some() { Tone::Ok } else { Tone::Muted },
+            },
+        ];
+
+        let switch_on = shows_connected || connecting || guarding || armed;
+        View {
+            phase,
+            chip,
+            title: title.into(),
+            subtitle,
+            switch_on,
+            switch_disabled: self.busy || unavailable || confirm,
+            busy: self.busy,
+            ai_badge,
+            ai_detail,
+            ordinary_badge,
+            ordinary_detail,
+            exit,
+            alert,
+            restore_confirm: confirm,
+            restore_disabled: self.busy || confirm,
+            health,
+            footer: match tun {
+                Some(tun) if shows_connected => format!("WinTun {tun} · 托盘常驻"),
+                _ => format!("托盘常驻 · 服务协议 v{PROTOCOL_VERSION}"),
+            },
+            protocol_version: PROTOCOL_VERSION,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Tone {
+    Ok,
+    Warning,
+    Danger,
+    Muted,
+}
+
+#[derive(Debug, Serialize)]
+pub struct HealthRow {
+    pub label: &'static str,
+    pub value: String,
+    pub tone: Tone,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Alert {
+    pub danger: bool,
+    pub notice: Option<String>,
+    pub warning: Option<String>,
+    pub error: Option<String>,
+    pub reason: Option<String>,
+    pub detail: Option<String>,
+    pub offer_reconnect: bool,
+    pub offer_recheck: bool,
+    pub offer_restore: bool,
+}
+
+/// The window's one input. `phase` is `segue-client`'s `Phase`, derived the
+/// way the macOS popover derives its visual state; the copy mirrors the popover.
+#[derive(Debug, Serialize)]
+pub struct View {
+    pub phase: Phase,
+    pub chip: &'static str,
+    pub title: String,
+    pub subtitle: String,
+    pub switch_on: bool,
+    pub switch_disabled: bool,
+    pub busy: bool,
+    pub ai_badge: &'static str,
+    pub ai_detail: String,
+    pub ordinary_badge: &'static str,
+    pub ordinary_detail: &'static str,
+    pub exit: String,
+    pub alert: Option<Alert>,
+    pub restore_confirm: bool,
+    pub restore_disabled: bool,
+    pub health: Vec<HealthRow>,
+    pub footer: String,
+    pub protocol_version: i64,
+}
+
+fn service_error_copy(error: &ClientError) -> String {
+    match error {
+        ClientError::Rejected(code) => refusal_copy(code),
+        ClientError::Malformed => "无法理解保护服务的回复。请导出诊断信息。".into(),
+        ClientError::TimedOut => "保护服务没有及时回应。".into(),
+        _ => "无法连接本机的保护服务。".into(),
+    }
+}
+
+/// One refusal code, one action (rule 6). Codes are the macOS
+/// `HelperErrorCode` table plus the codes the Windows plan adds.
+pub fn refusal_copy(code: &str) -> String {
+    let action = match code {
+        "intent_write_failed" => {
+            "未能保存 AI 锁意图，系统状态没有改变。请重试；仍失败时使用「急救恢复网络」。"
+        }
+        "internal" => "保护服务内部出错。请导出诊断信息。",
+        "dev_verb_refused" => "正式版保护服务不接受此开发命令。",
+        "bundle_not_configured" => "保护服务缺少配置目录。请重新运行 Segue 安装程序修复。",
+        "bundle_kernel_config_invalid"
+        | "bundle_policy_invalid"
+        | "bundle_ticket_invalid"
+        | "bundle_ai_list_invalid" => "配置包无效。请重新同步配置。",
+        "bundle_write_failed" => "配置包写入失败。请重试，仍失败时导出诊断信息。",
+        "exit_invalid" => "出口名称无效。请换一个出口。",
+        "exit_select_failed" => "内核没有切换出口。请重新连接。",
+        "disarm_reason_refused" => "保护服务不接受这个解除原因。",
+        "nrpt_rule_foreign" => {
+            "另一个程序已为 AI 域名写入 NRPT 规则，Segue 无法接管这些名称。请移除冲突规则后重试。"
+        }
+        "nrpt_overridden_by_policy" => {
+            "组策略的 NRPT 表覆盖了本机规则，AI 域名锁无法生效。请联系管理员。"
+        }
+        "guard_port_taken" => "本机 DNS 守卫地址已被其他程序占用。请关闭占用 53 端口的程序后重试。",
+        "wintun_failed" => "无法创建 WinTun 虚拟网卡。请重新运行 Segue 安装程序修复。",
+        "tono_active" => "Tono 仍在运行或正在更新。请等 Tono 完成或先卸载 Tono，再开启 Segue。",
+        _ => "保护服务拒绝了请求。",
+    };
+    format!("{action}（{code}）")
+}
+
+fn release_error_copy(error: &ClientError) -> &'static str {
+    match error {
+        ClientError::NotInstalled => "SegueRelease 服务未安装。",
+        ClientError::VersionMismatch(_) => "SegueRelease 服务的协议版本不同。请更新 Segue。",
+        ClientError::Unauthorized => "SegueRelease 服务拒绝了此应用。",
+        ClientError::Malformed => "无法理解 SegueRelease 服务的回复。",
+        ClientError::Rejected(_) => "SegueRelease 服务拒绝了请求。",
+        ClientError::Transport | ClientError::TimedOut => "无法连接本机的 SegueRelease 服务。",
+    }
+}
