@@ -1,9 +1,16 @@
 name: CI
 
+# Full CI runs on pull requests into main and by hand (`gh workflow run CI
+# --ref <branch>`). Integration branches such as feat/segue-rebuild do not
+# run it on every push; run it once before merging into main.
 on:
   pull_request:
+    branches: [main]
+    paths-ignore: ["docs/**"]
   push:
-    branches: [main, "quick/**"]
+    branches: [main]
+    paths-ignore: ["docs/**"]
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -99,7 +106,7 @@ jobs:
   # stays queued until the mini's runner (labels self-hosted, macOS, ARM64,
   # segue-mac-xcode27) is online, and queue time does not count toward timeout.
   macos-xcode27:
-    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: [self-hosted, macOS, ARM64, segue-mac-xcode27]
     timeout-minutes: 20
     steps:
