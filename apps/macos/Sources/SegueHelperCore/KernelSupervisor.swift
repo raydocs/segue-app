@@ -503,23 +503,29 @@ public final class KernelSupervisor: KernelControlling {
 
     /// True when `pid` is alive and its executable name is `name`
     /// (`kern.proc.pid` `p_comm`, the short name `ps -o comm` prints).
+    /// A zombie is not alive: it has exited and holds no routes, sockets or
+    /// utun, but `kill(pid, 0)` and `p_comm` still see it until its parent
+    /// reaps it. Restore with the helper paused (SIGSTOP) leaves the kernel
+    /// exactly there.
     public static func probeExternalProcess(pid: Int32, name: String) -> Bool {
         if Darwin.kill(pid, 0) != 0, errno == ESRCH { return false }
-        guard let comm = processName(pid: pid) else { return false }
-        return comm == name
+        guard let process = processName(pid: pid), !process.zombie else { return false }
+        return process.comm == name
     }
 
-    private static func processName(pid: Int32) -> String? {
+    private static func processName(pid: Int32) -> (comm: String, zombie: Bool)? {
         var info = kinfo_proc()
         var size = MemoryLayout<kinfo_proc>.size
         var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_PID, pid]
         guard mib.withUnsafeMutableBufferPointer({ buffer -> Int32 in
             sysctl(buffer.baseAddress, 4, &info, &size, nil, 0)
         }) == 0, size >= MemoryLayout<kinfo_proc>.size else { return nil }
-        return withUnsafeBytes(of: info.kp_proc.p_comm) { raw in
+        let comm = withUnsafeBytes(of: info.kp_proc.p_comm) { raw in
             let bytes = raw.prefix(while: { $0 != 0 })
             return String(bytes: bytes, encoding: .utf8)
         }
+        guard let comm else { return nil }
+        return (comm, Int32(info.kp_proc.p_stat) == SZOMB)
     }
 
     private func sync(_ body: () throws -> Void) throws {
