@@ -175,7 +175,9 @@ public final class HelperSession {
     }
 
     /// The kernel's own reconnect deadline (`docs/design/macos.md` §3,
-    /// 12 s). The helper does not carry a second policy: a kernel that has
+    /// 12 s). The source is `WAIT_DEADLINE` in segue-core's `killswitch.rs`,
+    /// which is not in this repo, so the value is copied here and must change
+    /// with it. The helper does not carry a second policy: a kernel that has
     /// not recovered by then is stopped, the utun goes away, and ordinary
     /// traffic is direct while the AI layer stays on the guard.
     public static let defaultReconnectDeadline: TimeInterval = 12
