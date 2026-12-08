@@ -245,6 +245,60 @@ resolver files on the guard port until `state` is `connected`, then points
 them at the kernel DNS port. `--kernel-by-script` is the debug fallback
 that execs the kernel itself.
 
+## App end to end
+
+`vm-app-e2e.sh` tests the installed `Segue.app` against the installed
+helper and release daemon. The matrix above drives the helper socket with a
+python probe; this script never opens a daemon socket. Every Connect,
+Disconnect, Quit and Restore is a press in the app's menu-bar popover,
+made through the Accessibility API by `segue_ui.swift`, which the script
+compiles and runs as the console user. Each result is read back from the
+system (intent file, `/etc/resolver`, the `com.apple/segue.ailock` anchor,
+`segue-kernel`) and from the popover's own text.
+
+It needs a logged-in console user, root, `SEGUE_VM_MATRIX=throwaway`, and
+Accessibility trust for the shell that runs it (a Satellite's `bash` and
+`osascript` already have it). Package an ad-hoc DMG and build the fixture
+exit from segue-core, then:
+
+```bash
+bash apps/macos/scripts/package-macos.sh --kernel-bin <segue-kernel> \
+  --ai-lock <segue-core>/crates/segue-kernel/data/ai-lock.txt \
+  --build <n> --dmg /var/tmp/Segue.dmg
+(cd <segue-core> && cargo build --release -p segue-cli -p segue-relay)
+sudo SEGUE_VM_MATRIX=throwaway bash apps/macos/scripts/vm-app-e2e.sh \
+  --dmg /var/tmp/Segue.dmg --fixture-bin <segue-core>/target/release
+```
+
+It copies the app out of the DMG into `/Applications`, installs with the
+app's own `install-helper.sh`, writes `<work-dir>/app-e2e.json` (default
+`/var/tmp/segue-app-e2e`), prints the same `ROW`, `SUMMARY` and
+`BEGIN-MATRIX-JSON` lines as the matrix, and uninstalls on exit. A run
+takes about five minutes.
+
+A VM has no Developer ID identity, so an ad-hoc app can never pass
+`SegueCodeSigning.requirement`. The first row installs with that
+requirement unchanged and checks that it refuses the app. The other rows
+install with `--dev-requirement 'identifier "com.raydocs.segue" and
+entitlement["com.apple.security.get-task-allow"] absent'`: the production
+string without its Apple anchor and team. The rest of the peer check runs
+as in production: the allowed uid is the console user, the audit token is
+read, and the code identity is checked. The release daemon gets the same
+requirement. A notarized build passing the unmodified requirement stays
+a manual check (docs/design/macos.md §5).
+
+| Row | Pass |
+| --- | --- |
+| `production-requirement-refuses-app` | Daemons run with no `--requirement`. The popover says 保护服务拒绝连接, the power switch is disabled, no Restore is offered (both daemons would refuse it), and nothing is armed |
+| `app-admitted` | Reinstalled with the relaxed requirement. The popover reaches 保护已关闭; the same python probe, run as the console user, is refused with `peer denied: code_signing` |
+| `connect` | Pressing 开启保护 arms intent, points the fixture resolver file at the kernel DNS port, loads the fixture CIDR into the anchor, starts `segue-kernel`, and `getaddrinfo` of the fixture name is a fake-IP. The popover says 已保护连接 |
+| `disconnect` | Pressing 断开保护 clears intent, removes every marked resolver file, empties the anchor and stops the kernel. The popover says 保护已关闭 |
+| `quit-keeps-lock` | 退出图标 then 确认退出 quits the app; intent, resolver files and anchor stay. A relaunched app reads back 已保护连接 |
+| `restore-helper-paused` | With the helper in `SIGSTOP`, 保护自检与故障工具 → 网络急救 → 确认恢复网络 shows the release daemon's notice, and intent, resolver files, anchor and kernel are cleared. 6 s after `SIGCONT` all of it is still clear, `pf.reference` is gone, and the popover says 保护已关闭 |
+
+The row checks name the popover's Chinese copy in `SeguePopoverView.swift`.
+Change both together.
+
 ## Archive the thread right after
 
 Copy the JSON out, then archive the Amp Satellite thread. Do not leave the

@@ -165,6 +165,10 @@ final class RestoreNetworkTests: XCTestCase {
         XCTAssertEqual(parts.release.restoreCalls, 0)
         XCTAssertEqual(parts.model.helperAvailability, .unauthorized)
         XCTAssertNil(parts.model.notice)
+        // Restore cannot succeed now, so it is not offered again (rule 6).
+        XCTAssertFalse(parts.model.canRestoreNetwork)
+        parts.model.requestRestoreNetwork()
+        XCTAssertFalse(parts.model.restoreNeedsConfirmation)
     }
 
     func testFailedReleaseSurfacesItsOwnError() async throws {

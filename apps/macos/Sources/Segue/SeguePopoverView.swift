@@ -597,7 +597,7 @@ struct SeguePopoverView: View {
                                 foreground: dangerColor
                             )
                         )
-                        .disabled(model.isBusy || model.restoreNeedsConfirmation)
+                        .disabled(model.isBusy || model.restoreNeedsConfirmation || !model.canRestoreNetwork)
                     }
                     .padding(.top, 2)
                 }
@@ -694,7 +694,7 @@ struct SeguePopoverView: View {
     }
 
     private var canOfferDirectEmergencyRestore: Bool {
-        guard !model.restoreNeedsConfirmation else { return false }
+        guard !model.restoreNeedsConfirmation, model.canRestoreNetwork else { return false }
         return helperUnavailable
             || model.helperKernelState == "kernel_failed"
             || model.aiLayerMode == AILayerState.degraded
