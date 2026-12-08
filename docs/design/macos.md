@@ -72,7 +72,7 @@ when it breaks (stage 1, §6).
 | Socket server and HTTP layer | Dropped. `HelperSocketServer` exists. |
 | Kill-switch manager and PF renderer | Dropped; Segue has no block-everything mode. Kept as lessons: one `label` per rule, no `load anchor … from` in `pf.conf`, and kill states only for the armed CIDRs. |
 | Protected DNS manager | Dropped (rule 3). Migration only reads per-service DNS. |
-| Selective fail-open layer | Dropped. Its 25 AI suffixes are now the lock's list (§2). Its hard-coded Anthropic prefix stays out. |
+| Selective fail-open layer | Dropped. Its 25 AI suffixes join the built-in list (§2). |
 | Core manager, release worker | Already rewritten as `KernelSupervisor` and `segue-release`. |
 | Sleep/wake gate | Ported only if the VM sleep row fails. |
 | Peer check, `osascript` install script | Same checks and shape, written fresh (`PeerAuthorization.swift`, `install-helper.sh`). |
@@ -134,16 +134,12 @@ Two different layers, both owned by the helper, neither of them
    cannot collapse rules (`HelperProtocolVersion.swift:52-63` is the bug that
    taught that). No `user` match: the kernel reaches the IDC exit by IP, never
    by dialling an AI address (`renderAIHomeRules`, `KillSwitchPF.swift:625-649`).
-   The CIDR list is the kernel's list: built-in `crates/segue-kernel/data/ai-lock.txt`
-   plus the signed bundle's `ai_cidrs`. The built-in file ships **no** CIDRs
-   on purpose (CDN ranges are shared; OpenAI's published ranges are egress,
-   not destinations). Until a bundle adds a prefix, this anchor blocks
-   nothing and the DNS guard is the whole OS lock. Do not copy Tono's
-   hard-coded `160.79.104.0/23` (`SelectiveFailOpen.swift:14-15`, decision
-   `docs/decisions/036-2026-09-30-crash-hang-releases-then-ai-layer.md`). The
-   kernel authors rejected inventing it (`ai-lock.txt` TODO: `api.anthropic.com`
-   is behind a CDN). A bundle may add a prefix later; the renderer must not
-   grow a second list.
+   The CIDR list is the kernel's list: the 3 CIDRs in segue-core's
+   built-in `crates/segue-kernel/data/ai-lock.txt` (`160.79.104.0/23`,
+   `153.61.224.0/22`, `2607:6bc0::/48`) plus the signed bundle's
+   `ai_cidrs`. The bundle can only add; it cannot remove a built-in entry.
+   Shared CDN ranges stay out (OpenAI's published ranges are egress, not
+   destinations). The renderer must not grow a second list.
 
 2. **DNS guard.** Not a machine-wide resolver. `networksetup -setdnsservers`
    cannot carry a port, and the kernel's DNS listens on `127.0.0.1:15353`
@@ -153,19 +149,18 @@ Two different layers, both owned by the helper, neither of them
    DNS at all. Other names keep whatever the system already uses.
    - While intent is armed, every suffix has an `/etc/resolver/<suffix>` file
      (`resolver(5)`): `nameserver 127.0.0.1` and `port <n>`. Armed names take
-     that listener; other names never see it. Suffixes are the 25 AI names
-     the owner chose from Tono's list, delivered in the signed policy
-     bundle's `ai_domains` from day one. The built-in list carries the same
-     25, so a Mac without a bundle still holds them: Anthropic and Claude
-     (`anthropic.com`, `anthropic.ai`, `claude.ai`, `claude.com`,
-     `claude.app`, `claude.site`, `clau.de`, `claudestudio.com`,
-     `claudemcpclient.com`, `claudemcpcontent.com`,
-     `claudeusercontent.com`), OpenAI (`openai.com`, `chatgpt.com`,
-     `oaistatic.com`, `oaiusercontent.com`), xAI (`x.ai`, `grok.com`,
-     `grok.x.com`, `grokipedia.com`), Perplexity (`perplexity.ai`,
-     `perplexity.com`, `pplx.ai`), and Alibaba's model APIs
-     (`dashscope-intl.aliyuncs.com`, `dashscope-us.aliyuncs.com`,
-     `maas.aliyuncs.com`). Rule 9 keeps every direct rule off these names.
+     that listener; other names never see it. The built-in list is the
+     union of segue-core's `ai-lock.txt` (42 suffixes: Anthropic, OpenAI,
+     Cursor, xAI, GitHub Copilot, Gemini) and the 25 AI names the owner
+     chose from Tono. Twelve of Tono's names are already in the 42. The
+     other 13 are added: `anthropic.ai`, `claude.app`, `claude.site`,
+     `clau.de`, `claudestudio.com`, `claudemcpclient.com`, `grok.x.com`
+     (already covered by `x.ai`), `perplexity.ai`, `perplexity.com`,
+     `pplx.ai`, `dashscope-intl.aliyuncs.com`, `dashscope-us.aliyuncs.com`,
+     `maas.aliyuncs.com`. The signed bundle's `ai_domains` also carries
+     Tono's 25 from day one. The bundle can only add names; a Mac without a
+     bundle still holds the whole built-in list. Rule 9 keeps every direct
+     rule off all of these names.
    - Tunnel up: the port is the kernel's DNS listen port, read from
      `dns.listen` in the kernel.json the helper owns, and published on the
      kernel snapshot only while `GET /v1/status` reports a connected carrier.
@@ -438,9 +433,9 @@ a test that touches `/etc`, `pfctl` or launchd does not belong there.
 - `bash -n` / a small shell test that the install script refuses a helper
   whose code requirement does not match, without running it as root
   (Tono's `HelperInstallScriptTests`).
-- A fixture test that the suffix list the helper embeds equals
-  `crates/segue-kernel/data/ai-lock.txt` plus an empty CIDR set. Drift fails
-  the build. The kernel crate's posture tests stay where they are.
+- A fixture test that the helper's built-in list contains every suffix and
+  CIDR in `crates/segue-kernel/data/ai-lock.txt` plus Tono's 25 names.
+  Drift fails the build. The kernel crate's posture tests stay where they are.
 
 **Not on this runner.** A VM (Tart or UTM on the same mini, a different
 user, admin) runs the privileged matrix below. Nightly, not per PR. It is allowed to touch PF, resolver
@@ -477,7 +472,7 @@ them. Sizes are one person, estimated.
 | 0 | This document: rules, Tono verdicts, updater, migration, stages. | Merged. | 1 day |
 | 1 | Helper rules (lane L1, helper, release and AI-layer sources and tests). A test per rule 1, 2, 4, 5, 8. Durable last-failure files. Kernel-reconnect watchdog at the kernel's `WAIT_DEADLINE` (12 s) that stops the kernel and never touches intent. Delete the legacy per-service DNS restore. | Tests green; VM matrix still green. | 3 days |
 | 2 | Versioned install and DMG (lane L2, scripts, plists, `HelperPaths`, `Package.swift`). `bin/<build>` plus `bin/current`; launchd output to log files; Developer ID, notarization, DMG. | A Mac that has never seen Segue installs with one prompt; installing the same DMG twice is a no-op. Owner beta. | 4 days |
-| 3 | Policy and cloud (lane L3, `segue-client`, `services/cloud`, `AILockList.swift`). The 25 AI names; rule 9 in the compiler and in bundle admission; the release feed endpoint. | A bundle with a direct rule over an AI name or CIDR is refused at publish and on the Mac. | 4 days |
+| 3 | Policy and cloud (lane L3, `segue-client`, `services/cloud`, `AILockList.swift`). The built-in AI list as the union of segue-core's 42 suffixes and 3 CIDRs with Tono's 25 names; rule 9 in the compiler and in bundle admission; the release feed endpoint. | A bundle with a direct rule over an AI name or CIDR is refused at publish and on the Mac. | 4 days |
 | 4 | App: refusal-code-to-action map (rule 6), update button, migration screen. | The owner uses it daily. | 1 week |
 | 5 | Tono migration (§8) and `segue-update` (§4). | VM rows for updates and migration pass. | 2.5 weeks |
 | 6 | Move Tono customers: owner's Macs, then tianqin0414, then everyone. Tono's control plane serves until the last macOS user has moved. | No active Tono macOS installs. | ongoing |
@@ -499,7 +494,7 @@ Settled by the owner, 2026-12-08:
 5. **Exits.** The catalog points at Tono's existing VLESS REALITY nodes
    during the move if `segue-kernel` dials them unchanged; otherwise
    `segue-relay` runs on those hosts first.
-6. **AI names.** All 25 from day one, in the signed bundle (§2).
+6. **AI names.** Tono's 25 join segue-core's built-in list from day one, and the signed bundle carries them too. The bundle can only add (§2).
 7. **Updates** install on click; automatic after a month.
 8. **No final Tono release** announcing the move; users are told by email.
    Whether Tono's macOS appcast is pulled back to 0.0.88 is the owner's
@@ -509,7 +504,7 @@ Still as before: re-arm the narrow layer across reboot from
 `ai-lock.intent`, never a full block; full tunnel while healthy; bundle id
 `com.raydocs.segue` and team `YY57758GS7`; install with the `osascript`
 script, reading `SMAppService.statusForLegacyPlist` only to explain "Allow
-in the Background". No CIDR ships unless the signed bundle names it.
+in the Background".
 
 ## 8. Moving Tono users
 
