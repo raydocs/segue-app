@@ -1241,7 +1241,7 @@ struct SeguePopoverView: View {
             case .notInstalled:
                 return installer.hasInstaller
                     ? "点击下方「安装保护服务」，按系统提示输入管理员密码"
-                    : "请在终端运行 sudo /Applications/Segue.app/Contents/Resources/install-helper.sh --apply"
+                    : "请在终端用 sudo 运行 App 内的 install-helper.sh --apply"
             case .versionMismatch:
                 return "App 与后台保护服务协议版本不一致，请同步更新"
             case .unauthorized:

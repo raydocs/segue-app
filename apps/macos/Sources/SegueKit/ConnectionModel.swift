@@ -43,7 +43,7 @@ public final class ConnectionModel: ObservableObject {
     public static let notFullyConnectedLine = "Not fully connected."
     public static let helperNotInstalledLine = "Helper not installed."
     public static let helperInstallInstructions =
-        "The Segue helper is not installed. Choose Install below; macOS asks for an administrator password."
+        "The Segue helper is not installed. Use Install below, or without it run Contents/Resources/install-helper.sh --apply with sudo."
     public static let versionMismatchLine = "Helper version mismatch."
     public static let unauthorizedLine = "The helper refused this app."
     public static let unauthorizedReason = "The helper did not accept this app."
