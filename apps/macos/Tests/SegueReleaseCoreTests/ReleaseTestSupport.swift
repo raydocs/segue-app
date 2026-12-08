@@ -234,7 +234,10 @@ final class ReleaseHarness {
     let server: ReleaseSocketServer
     let paths: ReleasePaths
 
-    init(stopKernel: @escaping ReleaseRestorer.KernelStop = { true }) throws {
+    init(
+        stopKernel: @escaping ReleaseRestorer.KernelStop = { true },
+        failureStore: LastFailureStore? = nil
+    ) throws {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("r-\(UUID().uuidString.prefix(8))", isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -252,7 +255,12 @@ final class ReleaseHarness {
             allowedUIDFile: directory.appendingPathComponent("segue.allowed-uid").path,
             kernelPIDPath: directory.appendingPathComponent("kernel.pid").path
         )
-        let restorer = ReleaseRestorer(commands: commands, paths: paths, stopKernel: stopKernel)
+        let restorer = ReleaseRestorer(
+            commands: commands,
+            paths: paths,
+            stopKernel: stopKernel,
+            failureStore: failureStore
+        )
         let peers = StaticReleasePeers()
         peers.set(PeerIdentity(uid: getuid(), codeSigningSatisfied: true))
         let server = ReleaseSocketServer(

@@ -17,11 +17,66 @@ public enum HelperProtocolError: Error, Equatable {
     case malformed
 }
 
+/// Refusal codes: the `error.code` of a `kind: "error"` reply. They are wire
+/// strings and never change once shipped; a new refusal gets a new code.
+/// The app maps each code to at most one action and offers that action only
+/// when the next status read-back says it can succeed (rule 6).
+///
+/// | code | meaning | action the app can map |
+/// | --- | --- | --- |
+/// | `unsupported_version` | envelope `version` is not the helper's | update the app or helper |
+/// | `malformed` | not a valid envelope for this verb | none; a bug, export diagnostics |
+/// | `unauthorized` | the peer failed the uid or code-signing check | repair the helper install |
+/// | `internal` | the request failed in a way with no code of its own | export diagnostics |
+/// | `dev_verb_refused` | `kernel_pause` on a production helper | none |
+/// | `intent_write_failed` | `arm` or `disarm` could not persist intent, so nothing changed | retry, then Restore network |
+/// | `bundle_not_configured` | the helper has no bundle directory | repair the helper install |
+/// | `bundle_kernel_config_invalid` | kernel config is empty, too large, or not a JSON object | sync the bootstrap again |
+/// | `bundle_policy_invalid` | policy bundle is empty, too large, or not a JSON object | sync the bootstrap again |
+/// | `bundle_ticket_invalid` | device ticket is empty, too long, or not `SGT1.` printable ASCII | sync the bootstrap again |
+/// | `bundle_ai_list_invalid` | the extra AI lock list does not parse | sync the bootstrap again |
+/// | `bundle_write_failed` | a bundle file could not be written | retry, then export diagnostics |
+/// | `exit_invalid` | the exit name is not `auto` or 1 to 32 of `a-z0-9-` | choose another exit |
+/// | `exit_select_failed` | the kernel did not switch exit | reconnect |
+///
+/// Status `last_error` is a second, separate set of codes (the AI layer's
+/// `command_failed`, `pf_hook_rejected`, `invalid_interface`,
+/// `dns_readback_mismatch`, `io_failed errno N: …`, plus `kernel_failed`
+/// and `kernel_reconnect_timeout`). They describe the machine, not a refused
+/// request, and every one of them keeps the AI lock held.
 public enum HelperErrorCode {
     public static let unsupportedVersion = "unsupported_version"
     public static let malformed = "malformed"
     public static let unauthorized = "unauthorized"
     public static let internalError = "internal"
+    public static let devVerbRefused = "dev_verb_refused"
+    public static let intentWriteFailed = "intent_write_failed"
+    public static let bundleNotConfigured = "bundle_not_configured"
+    public static let bundleKernelConfigInvalid = "bundle_kernel_config_invalid"
+    public static let bundlePolicyInvalid = "bundle_policy_invalid"
+    public static let bundleTicketInvalid = "bundle_ticket_invalid"
+    public static let bundleAIListInvalid = "bundle_ai_list_invalid"
+    public static let bundleWriteFailed = "bundle_write_failed"
+    public static let exitInvalid = "exit_invalid"
+    public static let exitSelectFailed = "exit_select_failed"
+
+    /// Every refusal code, for a client that must map them exhaustively.
+    public static let all: [String] = [
+        unsupportedVersion, malformed, unauthorized, internalError, devVerbRefused,
+        intentWriteFailed, bundleNotConfigured, bundleKernelConfigInvalid,
+        bundlePolicyInvalid, bundleTicketInvalid, bundleAIListInvalid, bundleWriteFailed,
+        exitInvalid, exitSelectFailed,
+    ]
+}
+
+/// `last_error` values the helper reports in a status read-back besides the
+/// AI layer's own codes.
+public enum HelperStatusError {
+    /// The supervisor gave up on the kernel (restart budget spent).
+    public static let kernelFailed = "kernel_failed"
+    /// The watchdog stopped a kernel that stayed in reconnect past its
+    /// deadline. Intent is still armed and the AI layer is on the guard.
+    public static let kernelReconnectTimeout = "kernel_reconnect_timeout"
 }
 
 /// Status strings for the AI layer. `ai_layer` is `tunnel` (resolver

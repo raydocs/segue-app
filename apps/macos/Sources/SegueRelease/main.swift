@@ -7,6 +7,14 @@ do {
     try runReleaseDaemon()
 } catch {
     FileHandle.standardError.write(Data("segue-release: \(error)\n".utf8))
+    // Rule 5: stage and allowlisted reason on disk before the exit.
+    LastFailureStore(
+        fileURL: LastFailureStore.url(
+            daemon: LastFailureStore.releaseDaemon,
+            besideIntentPath: ReleasePaths.parse(CommandLine.arguments).intentPath
+        ),
+        daemon: LastFailureStore.releaseDaemon
+    ).record(.startup, error is ReleaseSocketError ? .socketBindFailed : .unexpected)
     exit(1)
 }
 

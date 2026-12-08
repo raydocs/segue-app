@@ -48,16 +48,19 @@ public final class ReleaseRestorer {
     private let commands: SystemCommands
     private let paths: ReleasePaths
     private let stopKernel: KernelStop
+    private let failureStore: LastFailureStore?
     private let lock = NSLock()
 
     init(
         commands: SystemCommands,
         paths: ReleasePaths,
-        stopKernel: @escaping KernelStop = { true }
+        stopKernel: @escaping KernelStop = { true },
+        failureStore: LastFailureStore? = nil
     ) {
         self.commands = commands
         self.paths = paths
         self.stopKernel = stopKernel
+        self.failureStore = failureStore
     }
 
     /// Production wiring. Talks to pfctl, networksetup, the real filesystem,
@@ -66,7 +69,14 @@ public final class ReleaseRestorer {
         ReleaseRestorer(
             commands: LiveSystemCommands(),
             paths: paths,
-            stopKernel: { ReleaseKernelStop.stop(pidPath: paths.kernelPIDPath) }
+            stopKernel: { ReleaseKernelStop.stop(pidPath: paths.kernelPIDPath) },
+            failureStore: LastFailureStore(
+                fileURL: LastFailureStore.url(
+                    daemon: LastFailureStore.releaseDaemon,
+                    besideIntentPath: paths.intentPath
+                ),
+                daemon: LastFailureStore.releaseDaemon
+            )
         )
     }
 
@@ -96,6 +106,10 @@ public final class ReleaseRestorer {
             && intentCleared
             && dnsMode == AILayerState.system
 
+        // Rule 5: the first step that did not prove itself, as its code.
+        if let first = failures.first {
+            failureStore?.record(.restore, FailureReason(releaseFailure: first))
+        }
         return ReleaseReport(
             anchorLoaded: anchorLoaded,
             resolverFilesRemoved: removed.sorted(),

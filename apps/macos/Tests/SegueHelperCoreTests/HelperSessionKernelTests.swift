@@ -27,10 +27,14 @@ final class KernelRig {
         armedIntent: Bool = false,
         restartLimit: Int = 10,
         dnsListen: String? = KernelRig.kernelDNS,
-        externalProbe: @escaping (Int32, String) -> Bool = { _, _ in false }
+        externalProbe: @escaping (Int32, String) -> Bool = { _, _ in false },
+        intentPath: String = "ai-lock.intent",
+        failures: LastFailureStore? = nil,
+        reconnectDeadline: TimeInterval = HelperSession.defaultReconnectDeadline,
+        now: @escaping () -> Date = Date.init
     ) throws {
         let directory = try temporaryDirectory("segue-kernel-rig")
-        let intentURL = directory.appendingPathComponent("ai-lock.intent")
+        let intentURL = directory.appendingPathComponent(intentPath)
         let configURL = directory.appendingPathComponent("kernel.json")
         if let dnsListen {
             let config: [String: Any] = ["dns": ["listen": dnsListen]]
@@ -67,7 +71,6 @@ final class KernelRig {
             paths: AILayerPaths(
                 pfConfPath: directory.appendingPathComponent("pf.conf").path,
                 resolverDirectory: directory.appendingPathComponent("resolver").path,
-                snapshotPath: directory.appendingPathComponent("dns-snapshot.json").path,
                 guardAddress: "127.0.0.1",
                 guardPort: AILayerPaths.defaultGuardPort
             )
@@ -79,7 +82,10 @@ final class KernelRig {
             layer: layer,
             control: control,
             reconcileOnInit: true,
-            tunnelTimeout: 0
+            tunnelTimeout: 0,
+            failures: failures,
+            reconnectDeadline: reconnectDeadline,
+            now: now
         )
         self.directory = directory
         self.commands = commands
@@ -307,7 +313,6 @@ final class HelperSessionKernelTests: XCTestCase {
             paths: AILayerPaths(
                 pfConfPath: rig.directory.appendingPathComponent("pf.conf").path,
                 resolverDirectory: rig.directory.appendingPathComponent("resolver").path,
-                snapshotPath: rig.directory.appendingPathComponent("dns-snapshot.json").path,
                 guardAddress: "127.0.0.1",
                 guardPort: AILayerPaths.defaultGuardPort
             )
@@ -410,7 +415,6 @@ final class HelperSessionKernelTests: XCTestCase {
             paths: AILayerPaths(
                 pfConfPath: dir.appendingPathComponent("pf.conf").path,
                 resolverDirectory: dir.appendingPathComponent("resolver").path,
-                snapshotPath: dir.appendingPathComponent("dns-snapshot.json").path,
                 guardAddress: "127.0.0.1",
                 guardPort: AILayerPaths.defaultGuardPort
             ),
@@ -452,7 +456,7 @@ final class HelperSessionKernelTests: XCTestCase {
         )
         let badReply = try session.handle(try HelperEnvelope.installBundle(badReq))
         XCTAssertEqual(badReply.kind, .error)
-        XCTAssertEqual(badReply.error?.code, HelperErrorCode.malformed)
+        XCTAssertEqual(badReply.error?.code, HelperErrorCode.bundleTicketInvalid)
         XCTAssertFalse(badReply.error?.message.contains("secret-should-not-leak") ?? true)
         XCTAssertEqual(launcher.procs.count, 1)
         XCTAssertFalse(FileManager.default.fileExists(atPath: dir.appendingPathComponent("device.ticket").path))
@@ -513,7 +517,7 @@ final class HelperSessionKernelTests: XCTestCase {
             try HelperEnvelope.selectExit(SelectExitRequest(exit: "../bad exit"))
         )
         XCTAssertEqual(badSelect.kind, .error)
-        XCTAssertEqual(badSelect.error?.code, HelperErrorCode.malformed)
+        XCTAssertEqual(badSelect.error?.code, HelperErrorCode.exitInvalid)
     }
 
     func testSteadyStateStatusReadSkipsRedundantPfctlAndParsedStatusFallback() throws {

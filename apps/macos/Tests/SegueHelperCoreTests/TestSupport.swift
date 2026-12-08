@@ -243,7 +243,6 @@ final class HelperHarness {
             paths: AILayerPaths(
                 pfConfPath: "/etc/pf.conf",
                 resolverDirectory: "/etc/resolver",
-                snapshotPath: directory.appendingPathComponent("dns-snapshot.json").path,
                 guardAddress: "127.0.0.1",
                 guardPort: AILayerPaths.defaultGuardPort
             )
