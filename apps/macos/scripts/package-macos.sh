@@ -12,8 +12,13 @@ AI_LOCK=""
 SIGN_ID="-"
 BUNDLE_ID="com.raydocs.segue"
 ZIP_PATH=""
+DMG_PATH=""
+NOTARY_PROFILE=""
+VERSION="0.1.0"
+BUILD="1"
 SKIP_SWIFT_BUILD=0
 ALLOW_MISSING_KERNEL=0
+RELEASE=0
 
 usage() {
   cat <<'EOF'
@@ -25,7 +30,19 @@ usage: package-macos.sh [options]
   --ai-lock <path>         Path to built-in ai-lock.txt
   --sign-identity <id>     codesign identity (default: "-" ad-hoc)
   --bundle-id <id>         CFBundleIdentifier (default: com.raydocs.segue)
+  --version <x.y.z>        CFBundleShortVersionString (default: 0.1.0)
+  --build <n>              CFBundleVersion, a positive integer (default: 1). The installer
+                           uses it as the bin/<build> directory and refuses a lower one.
   --zip <path>             Write zipped bundle via ditto and verify with unzip -t
+  --dmg <path>             Write a DMG holding Segue.app and an Applications link
+                           (signed with --sign-identity when it is not "-")
+  --notarize <profile>     Notarize and staple the app (and the DMG with --dmg) with
+                           `xcrun notarytool` and this keychain profile. Needs a
+                           Developer ID --sign-identity.
+  --release                Bundle install-helper.sh with its test-only flags disabled
+                           (--helper-arg, --release-arg, --allow-root-uid,
+                           --dev-requirement, --sandbox-root). Implied by a
+                           Developer ID --sign-identity; ad-hoc builds keep them.
   --skip-swift-build       Reuse existing apps/macos/.build/release binaries
   --allow-missing-kernel   Allow packaging without segue-kernel (for Swift-only smoke checks)
 EOF
@@ -40,7 +57,12 @@ while [[ $# -gt 0 ]]; do
     --ai-lock) AI_LOCK="${2:?}"; shift 2 ;;
     --sign-identity) SIGN_ID="${2:?}"; shift 2 ;;
     --bundle-id) BUNDLE_ID="${2:?}"; shift 2 ;;
+    --version) VERSION="${2:?}"; shift 2 ;;
+    --build) BUILD="${2:?}"; shift 2 ;;
     --zip) ZIP_PATH="${2:?}"; shift 2 ;;
+    --dmg) DMG_PATH="${2:?}"; shift 2 ;;
+    --notarize) NOTARY_PROFILE="${2:?}"; shift 2 ;;
+    --release) RELEASE=1; shift ;;
     --skip-swift-build) SKIP_SWIFT_BUILD=1; shift ;;
     --allow-missing-kernel) ALLOW_MISSING_KERNEL=1; shift ;;
     -h|--help) usage; exit 0 ;;
@@ -51,6 +73,45 @@ while [[ $# -gt 0 ]]; do
       ;;
   esac
 done
+
+if [[ ! "$BUILD" =~ ^[1-9][0-9]{0,17}$ ]]; then
+  echo "error: --build must be a positive integer without leading zeros, got '$BUILD'" >&2
+  exit 2
+fi
+if [[ -n "$NOTARY_PROFILE" && "$SIGN_ID" == "-" ]]; then
+  echo "error: --notarize needs a Developer ID --sign-identity, not ad-hoc" >&2
+  exit 2
+fi
+
+# The LaunchDaemon plists must name bin/current and log under /Library/Logs/Segue
+# (never /dev/null); the installer and the stage-5 updater rely on both.
+check_daemon_plist() {
+  local plist="$1" binary="$2" exe out err
+  exe="$(plutil -extract ProgramArguments.0 raw -o - "$plist")"
+  out="$(plutil -extract StandardOutPath raw -o - "$plist")"
+  err="$(plutil -extract StandardErrorPath raw -o - "$plist")"
+  if [[ "$exe" != "/Library/Application Support/Segue/bin/current/$binary" \
+      || "$out" != /Library/Logs/Segue/* || "$err" != /Library/Logs/Segue/* ]]; then
+    echo "error: $plist must run bin/current/$binary and log under /Library/Logs/Segue" >&2
+    exit 1
+  fi
+}
+check_daemon_plist "$MACOS_DIR/Resources/com.segue.core-helper.plist" segue-core-helper
+check_daemon_plist "$MACOS_DIR/Resources/com.segue.release.plist" segue-release
+
+notarize() {
+  local path="$1" out
+  echo "Notarizing $path ..."
+  out="$(xcrun notarytool submit "$path" --keychain-profile "$NOTARY_PROFILE" --wait 2>&1)" || {
+    echo "$out" >&2
+    exit 1
+  }
+  echo "$out"
+  if ! grep -q "status: Accepted" <<<"$out"; then
+    echo "error: notarization of $path was not accepted" >&2
+    exit 1
+  fi
+}
 
 if [[ "$SKIP_SWIFT_BUILD" -eq 0 ]]; then
   echo "Building macOS Swift release products..."
@@ -113,9 +174,9 @@ cat >"$APP_PATH/Contents/Info.plist" <<EOF
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>0.1.0</string>
+	<string>${VERSION}</string>
 	<key>CFBundleVersion</key>
-	<string>1</string>
+	<string>${BUILD}</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>13.0</string>
 	<key>LSUIElement</key>
@@ -138,6 +199,22 @@ fi
 install -m 644 "$MACOS_DIR/Resources/com.segue.core-helper.plist" "$APP_PATH/Contents/Resources/com.segue.core-helper.plist"
 install -m 644 "$MACOS_DIR/Resources/com.segue.release.plist" "$APP_PATH/Contents/Resources/com.segue.release.plist"
 install -m 755 "$MACOS_DIR/scripts/install-helper.sh" "$APP_PATH/Contents/Resources/install-helper.sh"
+if [[ "$SIGN_ID" != "-" ]]; then
+  RELEASE=1
+fi
+if [[ "$RELEASE" -eq 1 ]]; then
+  # The bundled installer runs as root. Its test-only flags (extra daemon
+  # arguments, a root allowed-uid, a weaker code requirement) must not exist in
+  # a build that is signed and handed out. The code signature seals the edit.
+  INSTALLER_COPY="$APP_PATH/Contents/Resources/install-helper.sh"
+  sed 's/^DEV_FLAGS=1$/DEV_FLAGS=0/' "$INSTALLER_COPY" > "$INSTALLER_COPY.tmp"
+  mv "$INSTALLER_COPY.tmp" "$INSTALLER_COPY"
+  chmod 755 "$INSTALLER_COPY"
+  if ! grep -qx 'DEV_FLAGS=0' "$INSTALLER_COPY" || grep -qx 'DEV_FLAGS=1' "$INSTALLER_COPY"; then
+    echo "error: could not disable the test-only flags in $INSTALLER_COPY" >&2
+    exit 1
+  fi
+fi
 
 if [[ -n "$AI_LOCK" ]]; then
   install -m 644 "$AI_LOCK" "$APP_PATH/Contents/Resources/ai-lock.txt"
@@ -163,7 +240,16 @@ else
 fi
 
 codesign --verify --deep --strict --verbose=2 "$APP_PATH"
-echo "Packaged: $APP_PATH"
+echo "Packaged: $APP_PATH (version $VERSION, build $BUILD)"
+
+if [[ -n "$NOTARY_PROFILE" ]]; then
+  NOTARY_TMP="$(mktemp -d "${TMPDIR:-/tmp}/segue-notarize.XXXXXX")"
+  trap 'rm -rf "$NOTARY_TMP"' EXIT
+  ditto -c -k --sequesterRsrc --keepParent "$APP_PATH" "$NOTARY_TMP/Segue.zip"
+  notarize "$NOTARY_TMP/Segue.zip"
+  xcrun stapler staple "$APP_PATH"
+  xcrun stapler validate "$APP_PATH"
+fi
 
 if [[ -n "$ZIP_PATH" ]]; then
   mkdir -p "$(dirname "$ZIP_PATH")"
@@ -171,4 +257,28 @@ if [[ -n "$ZIP_PATH" ]]; then
   ditto -c -k --sequesterRsrc --keepParent "$APP_PATH" "$ZIP_PATH"
   unzip -t "$ZIP_PATH" | tail -n 5
   echo "Zipped: $ZIP_PATH ($(stat -f%z "$ZIP_PATH" 2>/dev/null || wc -c < "$ZIP_PATH") bytes)"
+fi
+
+if [[ -n "$DMG_PATH" ]]; then
+  # The DMG holds the stapled app. The helper is installed from inside the app
+  # (Contents/Resources/install-helper.sh --apply), which lays down
+  # bin/<build> and the current symlink the same way an update does.
+  DMG_STAGE="$(mktemp -d "${TMPDIR:-/tmp}/segue-dmg.XXXXXX")"
+  trap 'rm -rf "$DMG_STAGE" "${NOTARY_TMP:-}"' EXIT
+  ditto "$APP_PATH" "$DMG_STAGE/Segue.app"
+  ln -s /Applications "$DMG_STAGE/Applications"
+  mkdir -p "$(dirname "$DMG_PATH")"
+  rm -f "$DMG_PATH"
+  hdiutil create -volname Segue -srcfolder "$DMG_STAGE" -ov -format UDZO "$DMG_PATH" >/dev/null
+  if [[ "$SIGN_ID" != "-" ]]; then
+    codesign --force --timestamp --sign "$SIGN_ID" "$DMG_PATH"
+    codesign --verify --strict --verbose=2 "$DMG_PATH"
+  fi
+  if [[ -n "$NOTARY_PROFILE" ]]; then
+    notarize "$DMG_PATH"
+    xcrun stapler staple "$DMG_PATH"
+    xcrun stapler validate "$DMG_PATH"
+  fi
+  hdiutil verify "$DMG_PATH" >/dev/null
+  echo "DMG: $DMG_PATH ($(stat -f%z "$DMG_PATH" 2>/dev/null || wc -c < "$DMG_PATH") bytes)"
 fi
