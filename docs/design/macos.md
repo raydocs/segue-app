@@ -241,7 +241,7 @@ is acceptable only because the helper's watchdog must **exit the kernel**
 on a deadline and fall through to "kernel dead", where ordinary traffic is
 direct and AI stays locked. Tono's non-strict watchdog releases everything
 (`docs/decisions/036`); Segue's watchdog releases the utun only. The deadline
-should be the kernel's own `WAIT_DEADLINE`, not a second policy.
+should be segue-core's own `WAIT_DEADLINE` (`killswitch.rs`), not a second policy.
 
 **Limits, said in the product copy:**
 
@@ -523,7 +523,7 @@ them. Sizes are one person, estimated.
 | | What | Done when | Size |
 | --- | --- | --- | --- |
 | 0 | This document: rules, Tono verdicts, updater, migration, stages. | Merged. | 1 day |
-| 1 | Helper rules (lane L1, helper, release and AI-layer sources and tests). A test per rule 1, 2, 4, 5, 8. Durable last-failure files. Kernel-reconnect watchdog at 12 s, the kernel's `WAIT_DEADLINE` (a constant in the helper, since `segue-kernel` is not a dependency), reporting `kernel_reconnect_timeout`, that stops the kernel and never touches intent. Delete the legacy per-service DNS restore. | Tests green; VM matrix still green. | 3 days |
+| 1 | Helper rules (lane L1, helper, release and AI-layer sources and tests). A test per rule 1, 2, 4, 5, 8. Durable last-failure files. Kernel-reconnect watchdog at 12 s, `WAIT_DEADLINE` in segue-core's `killswitch.rs` (copied as a constant in the helper, since that crate is not a dependency; change both together), reporting `kernel_reconnect_timeout`, that stops the kernel and never touches intent. Delete the legacy per-service DNS restore. | Tests green; VM matrix still green. | 3 days |
 | 2 | Versioned install and DMG (lane L2, scripts, plists, `HelperPaths`, `Package.swift`). `bin/<build>` plus `bin/current` swapped by `rename(2)`; allowed-uid under `Application Support/Segue`; launchd output to `/Library/Logs/Segue`; `vm/lib.sh` moved to the new layout; Developer ID, notarization, DMG. | A Mac that has never seen Segue installs with one prompt; installing the same DMG twice is a no-op. Owner beta. | 4 days |
 | 3 | Policy and cloud (lane L3, `segue-client`, `services/cloud`, `AILockList.swift`). The built-in AI list as the union of segue-core's 42 suffixes and 3 CIDRs with Tono's 25 names; rule 9 in the compiler and in bundle admission; the release feed endpoint. | A bundle with a direct rule over an AI name or CIDR is refused at publish and on the Mac. | 4 days |
 | 4 | App: refusal-code-to-action map (rule 6), update button, migration screen. | The owner uses it daily. | 1 week |
