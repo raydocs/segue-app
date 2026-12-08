@@ -125,6 +125,21 @@ final class RestoreNetworkTests: XCTestCase {
         XCTAssertEqual(parts.model.lastError, "Couldn't reach the release daemon on this Mac.")
     }
 
+    /// A failed Restore stays on screen through a later failed poll too.
+    func testLaterFailedPollKeepsAFailedRestoreError() async throws {
+        let parts = try await makeParts(
+            helperDisarm: { _ in throw HelperClientError.transport },
+            releaseHandler: { throw ReleaseClientError.transport }
+        )
+        await parts.model.confirmRestoreAfterAsking()
+        parts.helper.statusHandler = { throw HelperClientError.notInstalled }
+        await parts.model.pollRefresh()
+        XCTAssertEqual(parts.model.lastError, "Couldn't reach the release daemon on this Mac.")
+        parts.helper.statusHandler = { throw HelperClientError.transport }
+        await parts.model.pollRefresh()
+        XCTAssertEqual(parts.model.lastError, "Couldn't reach the release daemon on this Mac.")
+    }
+
     /// A disarm computed before a reconnect is refused as stale; the app
     /// re-reads the generation and sends it once more.
     func testStaleDisarmIsRetriedWithTheCurrentGeneration() async throws {

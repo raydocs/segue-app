@@ -254,4 +254,22 @@ final class AILockListTests: XCTestCase {
             rules: [proxied, direct(["domain_suffix": "claude.ai"])])
         XCTAssertEqual(conflict, DirectRuleConflict(ruleIndex: 1, rule: "claude.ai", ai: "claude.ai"))
     }
+
+    /// Packaging reads `scripts/ai-lock.floor.txt`; the app checks the Swift
+    /// constants. Both name segue-core's whole built-in list, and a list
+    /// missing any one entry (here `cursor.com`) does not carry the floor.
+    func testProductFloorMatchesThePackagingFloorFile() throws {
+        let url = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("scripts/ai-lock.floor.txt")
+        let list = try AILockList.parse(String(contentsOf: url, encoding: .utf8))
+        XCTAssertEqual(list.suffixes, AILockList.productFloorSuffixes)
+        XCTAssertEqual(list.cidrs.map(\.text), AILockList.productFloorCIDRs)
+        XCTAssertTrue(list.carriesProductFloor)
+        XCTAssertTrue(list.suffixes.contains("cursor.com"))
+        let missing = AILockList(
+            suffixes: list.suffixes.filter { $0 != "cursor.com" }, cidrs: list.cidrs
+        )
+        XCTAssertFalse(missing.carriesProductFloor)
+    }
 }

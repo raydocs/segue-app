@@ -33,6 +33,11 @@ usage:
   sudo install-helper.sh --apply [--app <Segue.app>] [--uid <uid>] [--build <n>] [--dev-requirement <req>]
     Not in release builds: [--allow-root-uid] [--helper-arg <arg>]... [--release-arg <arg>]...
   sudo install-helper.sh --uninstall
+
+Run it as root only from a copy you trust that no other user can write:
+the script inside /Applications/Segue.app (installed from a verified DMG),
+or one you checked out and own. Its signature checks happen after sudo
+and cannot vouch for the script itself.
 EOF
 }
 
@@ -363,7 +368,10 @@ release_pf_reference() {
     if pfctl -X "$token" >/dev/null 2>&1; then
       continue
     fi
-    if pfctl -s References 2>/dev/null | grep -qw -- "$token"; then
+    # Dropped only when References was read and no longer lists it; a
+    # failed query proves nothing.
+    local refs
+    if ! refs=$(pfctl -s References 2>/dev/null) || printf '%s\n' "$refs" | grep -qw -- "$token"; then
       kept+=("$token")
     fi
   done < "$PF_REFERENCE"

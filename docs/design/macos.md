@@ -260,7 +260,9 @@ path; `docs/research/tono-and-segue-app-suite.md` §6 item 12). The
 kernel being down is not a reason to clear intent.
 
 **Disarm.** Only an explicit user action: Disconnect, or Restore network.
-The helper clears intent, deletes its marked resolver files, then
+The helper clears intent, deletes every resolver file carrying its marker
+(not only the current list's, so a dropped suffix or a list still empty
+after a restart is covered; an unreadable file fails the release), then
 flushes the anchor and releases its PF token. Arm and disarm carry a
 generation: arm stores one above the last, and a disarm older than the
 stored generation while armed is refused with `stale_generation`, so a
@@ -401,8 +403,14 @@ root-owned 0700 directory under `/private/tmp`, signals only a
 any PF token it cannot prove released, flushes the pre-`com.apple`
 top-level `segue.ailock` anchor, and clears the old mkdir lock directory if
 its owner is gone. A packaged `ai-lock.txt` must carry the product floor
-(the three built-in CIDRs and `anthropic.com`, `claude.ai`, `openai.com`, `chatgpt.com`); `package-macos.sh` and the app
-refuse a list without it. A release
+(every entry of segue-core main's built-in list, in
+`apps/macos/scripts/ai-lock.floor.txt`); `package-macos.sh` (whole-line,
+fixed-string match) and the app refuse a list without it. The installer
+keeps a PF token unless `pfctl -X` succeeded or a References read no
+longer lists it. Manual testers run `install-helper.sh` as root only from a
+copy no other user can write (the one inside `/Applications/Segue.app`, or
+their own checkout): its checks run after elevation and cannot vouch for
+the script itself. A release
 `package-macos.sh` requires `--ai-lock` and `--cloud-json`, and a packaged
 app with either file missing neither falls back to the user's `cloud.json`
 nor admits a policy against an empty AI list. It clears extended attributes from the staged binaries and the

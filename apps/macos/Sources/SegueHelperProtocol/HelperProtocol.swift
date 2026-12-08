@@ -70,7 +70,7 @@ public enum HelperErrorCode {
         unsupportedVersion, malformed, unauthorized, internalError, devVerbRefused,
         intentWriteFailed, bundleNotConfigured, bundleKernelConfigInvalid,
         bundlePolicyInvalid, bundleTicketInvalid, bundleAIListInvalid, bundleWriteFailed,
-        exitInvalid, exitSelectFailed, disarmReasonRefused,
+        exitInvalid, exitSelectFailed, disarmReasonRefused, staleGeneration, releaseFailed,
     ]
 }
 

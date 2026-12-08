@@ -477,18 +477,25 @@ public final class AccountSessionModel: ObservableObject {
     ) -> ServerLogoutOutcome {
         // Queue this token for a retry, but never over a record that
         // belongs to another token.
+        var queued = false
         if let configuration {
             let existing = Result { try credentialStore.loadPendingServerLogout(accountKey: configuration.accountKey) }
             if case .success(let pending) = existing, pending == nil || pending?.refreshToken == refreshToken {
-                try? credentialStore.savePendingServerLogout(
+                queued = (try? credentialStore.savePendingServerLogout(
                     PendingServerLogout(refreshToken: refreshToken, installationId: installationId),
                     accountKey: configuration.accountKey
-                )
+                )) != nil
             }
         }
         // The old token stays queued for a retry; the newer session stays.
         if onlyIfStillCurrent, isNewerSession(than: refreshToken) {
             return .idle
+        }
+        // Without a saved retry the local refresh token is the only handle
+        // on the server session. Keep it; the user can sign out again.
+        guard queued else {
+            errorMessage = "Couldn't reach the cloud or save the sign-out for later, so you are still signed in. Try again."
+            return .rejected
         }
         clearLocalSession()
         statusMessage = "Couldn't reach the cloud. Sign-out will finish when it is reachable. Protection stays on."

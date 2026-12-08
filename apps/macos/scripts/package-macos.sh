@@ -156,15 +156,20 @@ if [[ -n "$AI_LOCK" && ! -f "$AI_LOCK" ]]; then
   exit 1
 fi
 # A valid but empty or truncated list must not ship: it has to carry
-# segue-core's floor (AILockList.productFloor* in SegueAILayer).
+# every entry of ai-lock.floor.txt (AILockList.productFloor* in SegueAILayer).
+# Whole-line fixed-string match, so a dot is a dot.
 if [[ -n "$AI_LOCK" ]]; then
-  for entry in "suffix anthropic.com" "suffix claude.ai" "suffix openai.com" "suffix chatgpt.com" \
-      "cidr 160.79.104.0/23" "cidr 153.61.224.0/22" "cidr 2607:6bc0::/48"; do
-    if ! grep -Eq "^[[:space:]]*${entry}[[:space:]]*(#.*)?$" "$AI_LOCK"; then
+  FLOOR_FILE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/ai-lock.floor.txt"
+  [[ -f "$FLOOR_FILE" ]] || { echo "error: missing $FLOOR_FILE" >&2; exit 1; }
+  # Normalized copy of the list: comments and surrounding blanks removed.
+  NORMALIZED_LOCK=$(sed -e 's/#.*//' -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e 's/[[:space:]][[:space:]]*/ /g' "$AI_LOCK")
+  while IFS= read -r entry; do
+    [[ -z "$entry" || "$entry" == \#* ]] && continue
+    if ! printf '%s\n' "$NORMALIZED_LOCK" | grep -Fxq -- "$entry"; then
       echo "error: $AI_LOCK lacks '$entry'; refusing to package a truncated AI list" >&2
       exit 1
     fi
-  done
+  done < "$FLOOR_FILE"
 fi
 if [[ -n "$CLOUD_JSON" ]]; then
   python3 -m json.tool "$CLOUD_JSON" >/dev/null

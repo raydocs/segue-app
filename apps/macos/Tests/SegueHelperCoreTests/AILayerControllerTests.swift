@@ -825,6 +825,79 @@ final class AILayerControllerTests: XCTestCase {
     /// The matrix writes the fixture after the helper is already up. Arm
     /// must read it then. A later parse error is `ai_list_error` and must
     /// not replace the loaded anchor with an empty list.
+    /// A suffix the list drops while armed still left its resolver file;
+    /// the release must remove it too.
+    func testReleaseRemovesTheFileOfASuffixTheListDropped() throws {
+        let directory = try temporaryDirectory("list-drop")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let listURL = directory.appendingPathComponent("ai-lock.txt")
+        try Data("suffix kept.example\nsuffix dropped.example\ncidr 198.51.100.0/24\n".utf8).write(to: listURL)
+        let rig = try LayerRig(tunnelUp: false)
+        let controller = AILayerController(
+            commands: rig.commands, kernel: rig.kernel, list: AILockList(),
+            paths: rig.paths, listPath: listURL.path
+        )
+        let session = HelperSession(
+            store: IntentStore(fileURL: directory.appendingPathComponent("ai-lock.intent")),
+            kernel: rig.kernel, layer: controller, tunnelTimeout: 0
+        )
+        let armed = try XCTUnwrap(try session.handle(try armEnvelope(generation: 5)).status)
+        XCTAssertNotNil(rig.commands.files["/etc/resolver/dropped.example"])
+
+        try Data("suffix kept.example\ncidr 198.51.100.0/24\n".utf8).write(to: listURL)
+        _ = try session.handle(HelperEnvelope.statusRead())
+        let reply = try session.handle(try HelperEnvelope.disarm(
+            DisarmIntent(generation: armed.generation, intent: .userDisconnect)
+        ))
+        XCTAssertNotNil(reply.status, "\(reply)")
+        let marked = rig.commands.files.filter { $0.key.hasPrefix("/etc/resolver/") }
+        XCTAssertEqual(marked, [:], "a disarm that answers status left Segue's files")
+    }
+
+    /// The helper crashed after saving the clear intent and before tearing
+    /// the layer down. After the restart (empty list until a converge reads
+    /// it), a Restore through the helper must not answer status while
+    /// Segue's files and anchor are still installed.
+    func testRestoreAfterACrashMidDisarmReleasesOrFails() throws {
+        let directory = try temporaryDirectory("crash-mid-disarm")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let listURL = directory.appendingPathComponent("ai-lock.txt")
+        try Data("suffix kept.example\ncidr 198.51.100.0/24\n".utf8).write(to: listURL)
+        let intentURL = directory.appendingPathComponent("ai-lock.intent")
+        let rig = try LayerRig(tunnelUp: false)
+        let first = HelperSession(
+            store: IntentStore(fileURL: intentURL), kernel: rig.kernel,
+            layer: AILayerController(
+                commands: rig.commands, kernel: rig.kernel, list: AILockList(),
+                paths: rig.paths, listPath: listURL.path
+            ),
+            tunnelTimeout: 0
+        )
+        let armed = try XCTUnwrap(try first.handle(try armEnvelope(generation: 5)).status)
+        XCTAssertNotNil(rig.commands.files["/etc/resolver/kept.example"])
+        // The crash: intent saved clear, nothing torn down.
+        try IntentStore(fileURL: intentURL).save(
+            StoredIntent(armed: false, generation: armed.generation, name: "user_disconnect")
+        )
+
+        let restarted = HelperSession(
+            store: IntentStore(fileURL: intentURL), kernel: rig.kernel,
+            layer: AILayerController(
+                commands: rig.commands, kernel: rig.kernel, list: AILockList(),
+                paths: rig.paths, listPath: listURL.path
+            ),
+            reconcileOnInit: false, tunnelTimeout: 0
+        )
+        restarted.reconcileArmedIntent()
+        let reply = try restarted.handle(try HelperEnvelope.disarm(
+            DisarmIntent(generation: armed.generation, intent: .userDisconnect)
+        ))
+        if reply.status != nil {
+            XCTAssertNil(rig.commands.files["/etc/resolver/kept.example"], "status, but the file is still there")
+            XCTAssertNil(rig.commands.anchorRules, "status, but the anchor is still loaded")
+        }
+    }
+
     func testFixtureArrivingAfterStartIsArmedAndABadListIsNotEmptied() throws {
         let directory = try temporaryDirectory("list-late")
         defer { try? FileManager.default.removeItem(at: directory) }

@@ -630,12 +630,23 @@ public final class AILayerController {
         )
     }
 
+    /// Every file in the resolver directory that carries Segue's marker,
+    /// not only the current list's: a suffix the list has since dropped, or
+    /// a list that is still empty after a restart, left its file too. A file
+    /// that cannot be read may be Segue's, so it fails the release instead of
+    /// being skipped. Another service's file stays.
     private func removeResolverFiles() throws {
-        for suffix in list.suffixes.sorted() {
-            let path = resolverPath(suffix)
-            // Only files this layer wrote; another service's file stays.
-            if commands.fileExists(path),
-               let text = try? commands.readTextFile(path), ResolverFiles.carriesMarker(text) {
+        let names = Set(try commands.listDirectory(paths.resolverDirectory)).union(list.suffixes)
+        for name in names.sorted() {
+            let path = resolverPath(name)
+            guard commands.fileExists(path) else { continue }
+            let text: String
+            do {
+                text = try commands.readTextFile(path)
+            } catch {
+                throw AILayerError.io("resolver \(name)")
+            }
+            if ResolverFiles.carriesMarker(text) {
                 try commands.removeFile(path)
             }
         }

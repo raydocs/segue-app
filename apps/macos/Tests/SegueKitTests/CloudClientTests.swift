@@ -552,7 +552,7 @@ final class CloudClientTests: XCTestCase {
             ticketPublicKeys: keys.ticket_public_keys
         )
         let client = LiveCloudClient(configuration: config, session: stubSession())
-        let credStore = InMemoryCredentialStore()
+        let credStore = PendingSaveFailingStore()
         let tempFolder = FileManager.default.temporaryDirectory
             .appendingPathComponent("segue-cloud-logout-test-\(UUID().uuidString)", isDirectory: true)
         addTeardownBlock {
@@ -674,6 +674,17 @@ final class CloudClientTests: XCTestCase {
         XCTAssertTrue(model.isSignedIn)
         XCTAssertNotNil(try credStore.loadRefreshToken(accountKey: config.accountKey))
         XCTAssertTrue(FileManager.default.fileExists(atPath: ticketURL.path))
+
+        // Unreachable cloud, and the retry record cannot be saved: the local
+        // refresh token is the only handle on the server session, so it stays.
+        credStore.failPendingSave = true
+        recorder.setFailure(.offline)
+        let unsaved = await model.signOutFromServerAndClearLocal()
+        XCTAssertEqual(unsaved, .rejected)
+        XCTAssertTrue(model.isSignedIn)
+        XCTAssertEqual(try credStore.loadRefreshToken(accountKey: config.accountKey), "ref-lo-1")
+        XCTAssertNil(try credStore.loadPendingServerLogout(accountKey: config.accountKey))
+        credStore.failPendingSave = false
 
         // Unreachable cloud queues the refresh token and clears the signed-in session.
         recorder.setFailure(.offline)
@@ -817,5 +828,31 @@ private final class MutableClock: @unchecked Sendable {
         lock.lock()
         now = val
         lock.unlock()
+    }
+}
+
+/// The in-memory store, with a switch that makes saving the queued logout
+/// fail (a Keychain write error).
+final class PendingSaveFailingStore: CloudCredentialStore, @unchecked Sendable {
+    private let inner = InMemoryCredentialStore()
+    var failPendingSave = false
+
+    func loadRefreshToken(accountKey: String) throws -> String? { try inner.loadRefreshToken(accountKey: accountKey) }
+    func saveRefreshToken(_ token: String, accountKey: String) throws {
+        try inner.saveRefreshToken(token, accountKey: accountKey)
+    }
+    func deleteRefreshToken(accountKey: String) throws { try inner.deleteRefreshToken(accountKey: accountKey) }
+    func loadOrCreateInstallationId(accountKey: String) throws -> String {
+        try inner.loadOrCreateInstallationId(accountKey: accountKey)
+    }
+    func loadPendingServerLogout(accountKey: String) throws -> PendingServerLogout? {
+        try inner.loadPendingServerLogout(accountKey: accountKey)
+    }
+    func savePendingServerLogout(_ pending: PendingServerLogout, accountKey: String) throws {
+        if failPendingSave { throw CocoaError(.fileWriteUnknown) }
+        try inner.savePendingServerLogout(pending, accountKey: accountKey)
+    }
+    func deletePendingServerLogout(accountKey: String) throws {
+        try inner.deletePendingServerLogout(accountKey: accountKey)
     }
 }

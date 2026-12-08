@@ -795,8 +795,13 @@ public final class ConnectionModel: ObservableObject {
     }
 
     private func note(_ error: Error) {
+        // Every user action resets `restoreFailed` in `begin()`, so while it
+        // is set the error comes from a background poll. That poll may update
+        // what it learned about the helper, but must not replace or clear the
+        // failed Restore the user has to see.
+        let keepError = restoreFailed
         guard let helperError = error as? HelperClientError else {
-            lastError = Self.userMessage(for: error)
+            if !keepError { lastError = Self.userMessage(for: error) }
             return
         }
         switch helperError {
@@ -804,22 +809,22 @@ public final class ConnectionModel: ObservableObject {
             helperAvailability = .notInstalled
             mismatchedVersion = nil
             latestHelper = nil
-            lastError = nil
+            if !keepError { lastError = nil }
             recompute()
         case let .versionMismatch(version):
             helperAvailability = .versionMismatch
             mismatchedVersion = version
             latestHelper = nil
-            lastError = nil
+            if !keepError { lastError = nil }
             recompute()
         case .unauthorized:
             helperAvailability = .unauthorized
             mismatchedVersion = nil
             latestHelper = nil
-            lastError = nil
+            if !keepError { lastError = nil }
             recompute()
         case .malformed, .rejected, .transport:
-            lastError = Self.userMessage(for: error)
+            if !keepError { lastError = Self.userMessage(for: error) }
         }
     }
 
