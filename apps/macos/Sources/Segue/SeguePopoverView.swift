@@ -577,6 +577,22 @@ struct SeguePopoverView: View {
                         tone: model.tunInterface != nil ? .ok : .muted
                     )
 
+                    if installer.canInstall || installer.isInstalling {
+                        HStack {
+                            Text("重装保护服务")
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(mutedText)
+                            Spacer()
+                            Button(installer.isInstalling ? "修复中…" : "修复") {
+                                Task { await installer.install() }
+                            }
+                            .buttonStyle(SegueSecondaryButtonStyle(fill: surfaceFill, hairline: hairlineColor))
+                            .fixedSize()
+                            .disabled(!installer.canInstall || model.isBusy)
+                            .help("需要管理员密码；同一版本已完整安装时不做任何改动")
+                        }
+                    }
+
                     HStack(spacing: 6) {
                         Button("配置目录") {
                             openConfigFolder()
@@ -587,15 +603,6 @@ struct SeguePopoverView: View {
                             exportDiagnostics()
                         }
                         .buttonStyle(SegueSecondaryButtonStyle(fill: surfaceFill, hairline: hairlineColor))
-
-                        if installer.canInstall || installer.isInstalling {
-                            Button(installer.isInstalling ? "修复中…" : "修复") {
-                                Task { await installer.install() }
-                            }
-                            .buttonStyle(SegueSecondaryButtonStyle(fill: surfaceFill, hairline: hairlineColor))
-                            .disabled(!installer.canInstall || model.isBusy)
-                            .help("重新安装本 App 自带的保护服务与网络急救服务，需要管理员密码")
-                        }
 
                         Button("网络急救") {
                             requestEmergencyRestore()
