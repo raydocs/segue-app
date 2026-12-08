@@ -645,6 +645,14 @@ vendor networks:
 | Tono migration: clean, armed, stuck ledger, foreign loopback proxy (§8) | ends online; Tono's ledger byte-identical; no Tono label loaded |
 | Hard-coded DoH and QUIC to an unlisted IP | **expected leak**, asserted so nobody "fixes" the test by claiming the lock |
 
+The same VM runs the app end to end (`apps/macos/scripts/vm-app-e2e.sh`,
+rows in `apps/macos/scripts/vm/README.md`). It installs the ad-hoc DMG and
+presses the popover's own buttons for Connect, Disconnect, Quit and Restore
+with the helper paused. It then checks intent, resolver files, the anchor
+and the kernel. It also checks that the production peer requirement refuses
+an app without Segue's Developer ID; the other rows relax only the anchor
+and team clauses.
+
 Sleep, Safe Mode and a real notarized signature are manual on that VM, once,
 before a beta is handed out. They are not CI.
 

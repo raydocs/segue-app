@@ -255,8 +255,24 @@ public final class ConnectionModel: ObservableObject {
         }
     }
 
+    /// Whether Restore network can succeed from here (rule 6). A helper that
+    /// refused this app or speaks another protocol refuses the disarm, and
+    /// the release daemon is not asked then (`releaseShouldTakeOver`): it
+    /// checks peers the same way. A missing helper still falls back to it.
+    public var canRestoreNetwork: Bool {
+        switch helperAvailability {
+        case .unauthorized, .versionMismatch:
+            return false
+        case .unknown, .ready, .notInstalled:
+            return true
+        }
+    }
+
     /// Shows the confirm step. Does not disarm.
     public func requestRestoreNetwork() {
+        guard canRestoreNetwork else {
+            return
+        }
         restoreNeedsConfirmation = true
     }
 
