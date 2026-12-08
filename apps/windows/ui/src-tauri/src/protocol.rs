@@ -1,0 +1,503 @@
+//! The service pipe contract: the same versioned JSON envelopes as the macOS
+//! helper socket (`apps/macos/Sources/SegueHelperProtocol`). One message is one
+//! JSON object on one line. The app sends `status_read`, `arm`, and `disarm`;
+//! the service answers `status` or `error`. The release pipe speaks the
+//! separate one-verb `restore` contract.
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+pub const PROTOCOL_VERSION: i64 = 1;
+
+/// `ai_layer` and `dns_mode` strings from the service read-back.
+pub mod ai_layer {
+    pub const TUNNEL: &str = "tunnel";
+    pub const GUARD: &str = "guard";
+    pub const DEGRADED: &str = "degraded";
+    pub const SYSTEM: &str = "system";
+    pub const KERNEL: &str = "kernel";
+}
+
+/// `kernel.state` the service reports once it gave up restarting the kernel.
+pub const KERNEL_FAILED: &str = "kernel_failed";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProtocolError {
+    UnsupportedVersion(i64),
+    Malformed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Kind {
+    Arm,
+    Disarm,
+    StatusRead,
+    KernelPause,
+    InstallBundle,
+    SelectExit,
+    Status,
+    Error,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Egress {
+    pub ip: String,
+    pub port: u16,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArmEvidence {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_version: Option<u64>,
+    pub posture: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ArmIntentName {
+    UserConnect,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArmIntent {
+    #[serde(rename = "schemaVersion")]
+    pub schema_version: i64,
+    pub generation: u64,
+    pub intent: ArmIntentName,
+    pub anchor_revision: u64,
+    pub manifest_digest: String,
+    pub egress: Vec<Egress>,
+    pub exit_ifaces: Vec<String>,
+    pub strict: bool,
+    pub evidence: ArmEvidence,
+}
+
+impl ArmIntent {
+    /// An explicit Connect. The service owns the kernel plan; the app only
+    /// names the intent, as the Mac menu does (`HelperRequests.userConnect`).
+    pub fn user_connect(generation: u64) -> Self {
+        Self {
+            schema_version: PROTOCOL_VERSION,
+            generation,
+            intent: ArmIntentName::UserConnect,
+            anchor_revision: 0,
+            manifest_digest: String::new(),
+            egress: Vec::new(),
+            exit_ifaces: Vec::new(),
+            strict: false,
+            evidence: ArmEvidence {
+                policy_version: None,
+                posture: "connecting".into(),
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DisarmReason {
+    UserDisconnect,
+    SignOut,
+    Quit,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DisarmIntent {
+    #[serde(rename = "schemaVersion")]
+    pub schema_version: i64,
+    pub generation: u64,
+    pub intent: DisarmReason,
+}
+
+impl DisarmIntent {
+    pub fn new(generation: u64, intent: DisarmReason) -> Self {
+        Self {
+            schema_version: PROTOCOL_VERSION,
+            generation,
+            intent,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StatusEvidence {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tcp_proof_ms: Option<u64>,
+    pub dns_readback: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProcessReport {
+    pub state: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KernelReport {
+    pub state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_exit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_stderr: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ErrorBody {
+    pub code: String,
+    pub message: String,
+}
+
+/// The service read-back. Everything after `last_error` is omitted by older
+/// peers, as on the Mac.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HelperStatus {
+    pub armed: bool,
+    pub generation: u64,
+    pub held: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tun_interface: Option<String>,
+    pub rules_digest: String,
+    pub evidence: StatusEvidence,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ai_layer: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub helper: Option<ProcessReport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kernel: Option<KernelReport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anchor_loaded: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolver_files: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guard_listening: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dns_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ai_list_error: Option<String>,
+    /// The kernel's `GET /v1/status` body, proxied by the service so the app
+    /// never reads the kernel's control token.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kernel_status_json: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Envelope {
+    pub version: i64,
+    pub kind: Kind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arm: Option<ArmIntent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disarm: Option<DisarmIntent>,
+    /// Never sent by this app; kept so a reply that carries one fails the
+    /// shape check instead of being silently ignored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub install_bundle: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub select_exit: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<HelperStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<ErrorBody>,
+}
+
+impl Envelope {
+    fn bare(kind: Kind) -> Self {
+        Self {
+            version: PROTOCOL_VERSION,
+            kind,
+            arm: None,
+            disarm: None,
+            install_bundle: None,
+            select_exit: None,
+            status: None,
+            error: None,
+        }
+    }
+
+    pub fn status_read() -> Self {
+        Self::bare(Kind::StatusRead)
+    }
+
+    pub fn arm(body: ArmIntent) -> Self {
+        Self {
+            arm: Some(body),
+            ..Self::bare(Kind::Arm)
+        }
+    }
+
+    pub fn disarm(body: DisarmIntent) -> Self {
+        Self {
+            disarm: Some(body),
+            ..Self::bare(Kind::Disarm)
+        }
+    }
+
+    pub fn status(body: HelperStatus) -> Self {
+        Self {
+            status: Some(body),
+            ..Self::bare(Kind::Status)
+        }
+    }
+
+    pub fn failure(code: &str, message: &str) -> Self {
+        Self {
+            error: Some(ErrorBody {
+                code: code.into(),
+                message: message.into(),
+            }),
+            ..Self::bare(Kind::Error)
+        }
+    }
+
+    pub fn encode(&self) -> Vec<u8> {
+        serde_json::to_vec(self).expect("envelope serializes")
+    }
+
+    /// Version first, as the Mac decoder does: a peer on another version gets
+    /// `UnsupportedVersion` even when the rest of its envelope is unknown.
+    pub fn decode(bytes: &[u8]) -> Result<Self, ProtocolError> {
+        let value: Value = serde_json::from_slice(bytes).map_err(|_| ProtocolError::Malformed)?;
+        let version = value
+            .get("version")
+            .and_then(Value::as_i64)
+            .ok_or(ProtocolError::Malformed)?;
+        if version != PROTOCOL_VERSION {
+            return Err(ProtocolError::UnsupportedVersion(version));
+        }
+        let envelope: Self = serde_json::from_value(value).map_err(|_| ProtocolError::Malformed)?;
+        for schema in [
+            envelope.arm.as_ref().map(|a| a.schema_version),
+            envelope.disarm.as_ref().map(|d| d.schema_version),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if schema != PROTOCOL_VERSION {
+                return Err(ProtocolError::UnsupportedVersion(schema));
+            }
+        }
+        if !envelope.shape_is_valid() {
+            return Err(ProtocolError::Malformed);
+        }
+        Ok(envelope)
+    }
+
+    fn shape_is_valid(&self) -> bool {
+        let present = [
+            self.arm.is_some(),
+            self.disarm.is_some(),
+            self.install_bundle.is_some(),
+            self.select_exit.is_some(),
+            self.status.is_some(),
+            self.error.is_some(),
+        ];
+        let expected = match self.kind {
+            Kind::Arm => Some(0),
+            Kind::Disarm => Some(1),
+            Kind::InstallBundle => Some(2),
+            Kind::SelectExit => Some(3),
+            Kind::Status => Some(4),
+            Kind::Error => Some(5),
+            Kind::StatusRead | Kind::KernelPause => None,
+        };
+        present
+            .iter()
+            .enumerate()
+            .all(|(i, &p)| p == (Some(i) == expected))
+    }
+}
+
+/// The kernel status the service proxies in `kernel_status_json`. Only the
+/// fields the window shows; unknown fields are ignored.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct KernelStatus {
+    pub state: String,
+    pub posture: String,
+    #[serde(default)]
+    pub exit_choice: Option<String>,
+    #[serde(default)]
+    pub current_exit: Option<String>,
+    #[serde(default)]
+    pub revoked: bool,
+    #[serde(default)]
+    pub control_refused: Vec<Value>,
+    #[serde(default)]
+    pub policy: Option<KernelPolicy>,
+    #[serde(default)]
+    pub tun: Option<KernelTun>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct KernelPolicy {
+    pub valid: bool,
+    #[serde(default)]
+    pub version: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct KernelTun {
+    #[serde(default)]
+    pub interface: Option<String>,
+}
+
+pub mod release {
+    //! `\\.\pipe\segue-release`: one verb, `restore`, answered by a read-back
+    //! of the machine. The Mac report names PF and resolver files; Windows
+    //! will name WFP and NRPT, so the app reads only `outcome` and `failures`.
+
+    use super::{ErrorBody, ProtocolError, PROTOCOL_VERSION};
+    use serde::{Deserialize, Serialize};
+    use serde_json::Value;
+
+    pub const RESTORED: &str = "restored";
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum Kind {
+        Restore,
+        Report,
+        Error,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct Report {
+        pub outcome: String,
+        #[serde(default)]
+        pub failures: Vec<String>,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct Envelope {
+        pub version: i64,
+        pub kind: Kind,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub report: Option<Report>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub error: Option<ErrorBody>,
+    }
+
+    impl Envelope {
+        pub fn restore() -> Self {
+            Self {
+                version: PROTOCOL_VERSION,
+                kind: Kind::Restore,
+                report: None,
+                error: None,
+            }
+        }
+
+        pub fn report(report: Report) -> Self {
+            Self {
+                version: PROTOCOL_VERSION,
+                kind: Kind::Report,
+                report: Some(report),
+                error: None,
+            }
+        }
+
+        pub fn encode(&self) -> Vec<u8> {
+            serde_json::to_vec(self).expect("envelope serializes")
+        }
+
+        pub fn decode(bytes: &[u8]) -> Result<Self, ProtocolError> {
+            let value: Value =
+                serde_json::from_slice(bytes).map_err(|_| ProtocolError::Malformed)?;
+            let version = value
+                .get("version")
+                .and_then(Value::as_i64)
+                .ok_or(ProtocolError::Malformed)?;
+            if version != PROTOCOL_VERSION {
+                return Err(ProtocolError::UnsupportedVersion(version));
+            }
+            let envelope: Self =
+                serde_json::from_value(value).map_err(|_| ProtocolError::Malformed)?;
+            let valid = match envelope.kind {
+                Kind::Restore => envelope.report.is_none() && envelope.error.is_none(),
+                Kind::Report => envelope.report.is_some() && envelope.error.is_none(),
+                Kind::Error => envelope.error.is_some() && envelope.report.is_none(),
+            };
+            if !valid {
+                return Err(ProtocolError::Malformed);
+            }
+            Ok(envelope)
+        }
+    }
+}
+
+/// The macOS helper fixtures, read in place so the two apps cannot drift.
+pub mod fixtures {
+    pub const HELPER_STATUS: &str =
+        include_str!("../../../../macos/Tests/SegueKitTests/Fixtures/helper-status.json");
+    pub const KERNEL_CONNECTED: &str =
+        include_str!("../../../../macos/Tests/SegueKitTests/Fixtures/status-connected.json");
+    pub const KERNEL_RECONNECTING: &str =
+        include_str!("../../../../macos/Tests/SegueKitTests/Fixtures/status-reconnecting.json");
+    pub const HELPER_VERSION_2: &str =
+        include_str!("../../../../macos/Tests/SegueKitTests/Fixtures/helper-version-2.json");
+    #[cfg(test)]
+    pub const HELPER_ARM: &str =
+        include_str!("../../../../macos/Tests/SegueKitTests/Fixtures/helper-arm.json");
+    #[cfg(test)]
+    pub const HELPER_DISARM: &str =
+        include_str!("../../../../macos/Tests/SegueKitTests/Fixtures/helper-disarm.json");
+    #[cfg(test)]
+    pub const HELPER_STATUS_READ: &str =
+        include_str!("../../../../macos/Tests/SegueKitTests/Fixtures/helper-status-read.json");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn json(bytes: &[u8]) -> Value {
+        serde_json::from_slice(bytes).unwrap()
+    }
+
+    #[test]
+    fn requests_encode_byte_for_byte_like_the_mac_fixtures() {
+        assert_eq!(
+            json(&Envelope::status_read().encode()),
+            json(fixtures::HELPER_STATUS_READ.as_bytes())
+        );
+        assert_eq!(
+            json(&Envelope::disarm(DisarmIntent::new(4, DisarmReason::UserDisconnect)).encode()),
+            json(fixtures::HELPER_DISARM.as_bytes())
+        );
+        // Arm round-trips every field of the fixture, including the
+        // camelCase `schemaVersion` beside snake_case keys.
+        let arm = Envelope::decode(fixtures::HELPER_ARM.as_bytes()).unwrap();
+        assert_eq!(arm.arm.as_ref().unwrap().evidence.policy_version, Some(7));
+        assert_eq!(json(&arm.encode()), json(fixtures::HELPER_ARM.as_bytes()));
+        // A user Connect omits `policy_version`, as Swift's encoder does.
+        let connect = json(&Envelope::arm(ArmIntent::user_connect(5)).encode());
+        assert!(connect["arm"]["evidence"].get("policy_version").is_none());
+        assert_eq!(connect["arm"]["intent"], "user_connect");
+    }
+
+    #[test]
+    fn status_fixture_decodes_and_other_versions_are_refused() {
+        let reply = Envelope::decode(fixtures::HELPER_STATUS.as_bytes()).unwrap();
+        let status = reply.status.unwrap();
+        assert!(status.armed && status.held);
+        assert_eq!(status.tun_interface.as_deref(), Some("utun4"));
+        assert_eq!(status.last_error, None);
+        assert_eq!(
+            Envelope::decode(fixtures::HELPER_VERSION_2.as_bytes()),
+            Err(ProtocolError::UnsupportedVersion(2))
+        );
+        // A status reply that also carries an arm body is not a status reply.
+        let mut mixed = json(fixtures::HELPER_STATUS.as_bytes());
+        mixed["arm"] = json(fixtures::HELPER_ARM.as_bytes())["arm"].clone();
+        assert_eq!(
+            Envelope::decode(&serde_json::to_vec(&mixed).unwrap()),
+            Err(ProtocolError::Malformed)
+        );
+        let kernel: KernelStatus = serde_json::from_str(fixtures::KERNEL_CONNECTED).unwrap();
+        assert_eq!(kernel.current_exit.as_deref(), Some("ny"));
+        assert_eq!(kernel.policy.unwrap().version, Some(7));
+    }
+}
