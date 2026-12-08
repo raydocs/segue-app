@@ -6,6 +6,19 @@ Run it only on a throwaway volume. An Amp Satellite is one command and no
 reboots (the volume is deleted, not restarted). Reboot cycles run only on a
 persistent VM such as Tart.
 
+The matrix installs through `apps/macos/scripts/install-helper.sh` from the
+app checkout under test, so it runs on the product layout: binaries in
+`/Library/Application Support/Segue/bin/<build>/`, the `bin/current`
+symlink, plists naming `bin/current/...`, and launchd logs in
+`/Library/Logs/Segue/` (`core-helper.err.log`, `release.err.log`). The build
+number is the clock. Only the VM's needs differ, and they are daemon flags
+passed to the installer: the fixture ai-lock list, the probe's code
+requirement, the kernel log under the work dir, and root as the allowed uid.
+The fixture tools (`segue`, `segue-relay`, `segue-release-ctl`) are not part of
+the product and live under `<work-dir>/bin`. Cleanup runs
+`install-helper.sh --uninstall`. The release daemon now runs for the whole
+matrix, not only for the restore row.
+
 The script never reboots and never calls `shutdown`. `--dry-run` prints every
 privileged command and does not run it. A real run refuses unless
 `SEGUE_VM_MATRIX=throwaway` and `sysctl kern.hv_vmm_present` is `1`, and it
@@ -156,7 +169,7 @@ It is `KernelSupervisor.stop` (SIGTERM, then SIGKILL if needed) followed by
 the same converge disarm does **not** get: the intent stays armed, the anchor
 stays loaded, and the resolver file is pointed back at the guard port. Disarm
 is the wrong tool for `armed-kernel-not-running` because it releases the layer.
-Production launchd passes neither flag, so the verb is `unauthorized` there.
+Production launchd passes neither flag, so the verb is refused there with `dev_verb_refused`.
 An external SIGTERM is not a pause: the kernel exits 0, the supervisor's
 `stopRequested` flag is clear, and a clean exit is not restarted (a crash
 still is). Run 10's `gone=no` on the kill-kernel row is that variable's

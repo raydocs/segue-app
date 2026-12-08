@@ -24,6 +24,7 @@ usage:
   install-helper.sh --dry-run [--app <Segue.app>] [--build <n>]
   install-helper.sh --uninstall --dry-run   # preview the cleanup, no root needed
   sudo install-helper.sh --apply [--app <Segue.app>] [--uid <uid>] [--build <n>] [--dev-requirement <req>]
+    VM matrix only: [--allow-root-uid] [--helper-arg <arg>]... [--release-arg <arg>]...
   sudo install-helper.sh --uninstall
 EOF
 }
@@ -33,6 +34,12 @@ APP_PATH=""
 TARGET_UID="${SUDO_UID:-}"
 DEV_REQUIREMENT=""
 BUILD_ARG=""
+# VM matrix only: extra daemon flags (each --helper-arg is one argv entry
+# appended to ProgramArguments) and a root allowed-uid, because the matrix
+# probes run as root. A production install never passes these.
+HELPER_ARGS=()
+RELEASE_ARGS=()
+ALLOW_ROOT_UID=0
 # Test only: prefix every system path with this directory, stub launchctl, and
 # skip chown and pf. Refused when running as root so it cannot touch the host.
 SANDBOX=""
@@ -50,6 +57,9 @@ while [[ $# -gt 0 ]]; do
     --uid) TARGET_UID="${2:?}"; shift 2 ;;
     --build) BUILD_ARG="${2:?}"; shift 2 ;;
     --dev-requirement) DEV_REQUIREMENT="${2:?}"; shift 2 ;;
+    --helper-arg) HELPER_ARGS+=("${2:?}"); shift 2 ;;
+    --release-arg) RELEASE_ARGS+=("${2:?}"); shift 2 ;;
+    --allow-root-uid) ALLOW_ROOT_UID=1; shift ;;
     --sandbox-root) SANDBOX="${2:?}"; shift 2 ;;
     -h|--help) usage; exit 0 ;;
     *)
@@ -227,16 +237,20 @@ bootstrap_daemon() {
   return 1
 }
 
-# Source plist with --requirement appended for dev builds (PlistBuddy is part
-# of macOS; python3 is not on a clean Mac).
+# Source plist with the extra arguments appended (plutil is part of macOS;
+# python3 is not on a clean Mac). Each is one argv entry, so a value
+# with spaces or quotes stays whole. The first argument is `--requirement`
+# for dev builds.
 render_plist() {
-  local src="$1" dst="$2"
+  local src="$1" dst="$2" arg
+  shift 2
   cp "$src" "$dst"
   if [[ -n "$DEV_REQUIREMENT" ]]; then
-    /usr/libexec/PlistBuddy \
-      -c "Add :ProgramArguments: string --requirement" \
-      -c "Add :ProgramArguments: string $DEV_REQUIREMENT" "$dst" >/dev/null
+    set -- --requirement "$DEV_REQUIREMENT" "$@"
   fi
+  for arg in "$@"; do
+    plutil -insert ProgramArguments -string "$arg" -append "$dst"
+  done
   plutil -lint "$dst" >/dev/null
 }
 
@@ -330,7 +344,7 @@ if [[ "$MODE" == "uninstall" ]]; then
   exit 0
 fi
 
-if [[ ! "$TARGET_UID" =~ ^[0-9]+$ ]] || [[ "$TARGET_UID" -eq 0 ]]; then
+if [[ ! "$TARGET_UID" =~ ^[0-9]+$ ]] || { [[ "$TARGET_UID" -eq 0 ]] && [[ "$ALLOW_ROOT_UID" -ne 1 ]]; }; then
   echo "error: pass --uid <non-root-uid> (or invoke via sudo as your desktop user)" >&2
   exit 2
 fi
@@ -356,8 +370,8 @@ cleanup() {
 }
 trap cleanup EXIT
 
-render_plist "$PLIST_SRC" "$WORK/$HELPER_LABEL.plist"
-render_plist "$RELEASE_PLIST_SRC" "$WORK/$RELEASE_LABEL.plist"
+render_plist "$PLIST_SRC" "$WORK/$HELPER_LABEL.plist" ${HELPER_ARGS[@]+"${HELPER_ARGS[@]}"}
+render_plist "$RELEASE_PLIST_SRC" "$WORK/$RELEASE_LABEL.plist" ${RELEASE_ARGS[@]+"${RELEASE_ARGS[@]}"}
 
 if install_complete; then
   echo "Segue build $BUILD is already installed; nothing to do."

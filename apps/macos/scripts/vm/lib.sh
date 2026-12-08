@@ -31,18 +31,27 @@ LOOPBACK_PORT=18099
 ANCHOR=segue.ailock
 HELPER_LABEL=com.segue.core-helper
 SUPPORT="/Library/Application Support/Segue"
-HELPER_DST=/Library/PrivilegedHelperTools/segue-core-helper
-KERNEL_DST=/Library/PrivilegedHelperTools/segue-kernel
-SEGUE_DST=/Library/PrivilegedHelperTools/segue
-RELAY_DST=/Library/PrivilegedHelperTools/segue-relay
-RELEASE_DST=/Library/PrivilegedHelperTools/segue-release
-RELEASE_CTL_DST=/Library/PrivilegedHelperTools/segue-release-ctl
+# The product layout, installed by apps/macos/scripts/install-helper.sh from
+# the app checkout under test: bin/<build>/ holds the helper, release daemon,
+# kernel and ai-lock.txt, and bin/current is the symlink the plists name.
+# The matrix never copies those files itself.
+BIN_CURRENT="${SUPPORT}/bin/current"
+KERNEL_DST="${BIN_CURRENT}/segue-kernel"
+RELEASE_DST="${BIN_CURRENT}/segue-release"
+# launchd stdout and stderr, as in production (never /dev/null).
+LOG_DIR=/Library/Logs/Segue
+HELPER_ERR_LOG="${LOG_DIR}/core-helper.err.log"
+RELEASE_ERR_LOG="${LOG_DIR}/release.err.log"
+# Fixture tools the product does not install. They live under the work dir.
+SEGUE_DST="${WORK}/bin/segue"
+RELAY_DST="${WORK}/bin/segue-relay"
+RELEASE_CTL_DST="${WORK}/bin/segue-release-ctl"
 RELEASE_SOCK=/var/run/segue-release.sock
 # Ad-hoc identifier signed onto segue-release-ctl. The matrix daemon is
 # started with a matching identifier requirement because a throwaway VM has
 # no Developer ID. Production plists omit --requirement.
 RELEASE_CTL_ID=com.raydocs.segue.vm-matrix
-UID_DST=/Library/PrivilegedHelperTools/segue.allowed-uid
+UID_DST="${SUPPORT}/allowed-uid"
 # The matrix probe is /usr/bin/python3, which execs Xcode's interpreter
 # (identifier com.apple.python3, anchor apple). The production helper has
 # no --requirement and only admits the Developer ID app. Without this,
@@ -381,8 +390,8 @@ capture_fail_context() {
     /bin/launchctl print "system/${HELPER_LABEL}" 2>&1 | /usr/bin/head -n 80 || true
     printf '%s\n' "--- launchctl release ---"
     /bin/launchctl print "system/${RELEASE_LABEL:-com.segue.release}" 2>&1 | /usr/bin/head -n 80 || true
-    printf '%s\n' "--- helper.err ---"
-    log_tail "${WORK}/logs/helper.err"
+    printf '%s\n' "--- core-helper.err.log ---"
+    log_tail "$HELPER_ERR_LOG"
     printf '%s\n' "--- kernel.log ---"
     log_tail "${WORK}/logs/kernel.log"
     printf '%s\n' "--- kernel.stdout ---"
@@ -421,7 +430,7 @@ plan_fail_probes() {
   plan /usr/sbin/scutil --dns
   plan /usr/bin/python3 "$PROBES" kernel-status "${SUPPORT}/kernel/control.json"
   plan /usr/bin/python3 "$PROBES" relay-metrics "$RELAY_METRICS_PORT"
-  note "FAIL rows also include the tails of helper.err, kernel.log, kernel.stdout, kernel.stderr and relay.pid.log, plus the full kernel /v1/status JSON"
+  note "FAIL rows also include the tails of core-helper.err.log, kernel.log, kernel.stdout, kernel.stderr and relay.pid.log, plus the full kernel /v1/status JSON"
 }
 
 toolchain() {
@@ -471,6 +480,8 @@ prepare_tree() {
     SEGUE_BUILT="${CARGO_TARGET_DIR}/release/segue"
     RELAY_BUILT="${CARGO_TARGET_DIR}/release/segue-relay"
     HELPER_BIN="${APP_SRC}/apps/macos/.build/release/segue-core-helper"
+    RELEASE_BIN="${APP_SRC}/apps/macos/.build/release/segue-release"
+    RELEASE_CTL_BIN="${APP_SRC}/apps/macos/.build/release/segue-release-ctl"
     return 0
   fi
   if [[ "$SKIP_BUILD" == 1 ]]; then
@@ -496,8 +507,14 @@ prepare_tree() {
   SEGUE_BUILT="${CARGO_TARGET_DIR}/release/segue"
   RELAY_BUILT="${CARGO_TARGET_DIR}/release/segue-relay"
   HELPER_BIN="${APP_SRC}/apps/macos/.build/release/segue-core-helper"
-  if [[ ! -x "$KERNEL_BUILT" || ! -x "$SEGUE_BUILT" || ! -x "$RELAY_BUILT" || ! -x "$HELPER_BIN" ]]; then
-    echo "missing segue-kernel, segue, segue-relay, or segue-core-helper" >&2
+  RELEASE_BIN="${APP_SRC}/apps/macos/.build/release/segue-release"
+  RELEASE_CTL_BIN="${APP_SRC}/apps/macos/.build/release/segue-release-ctl"
+  if [[ ! -x "$KERNEL_BUILT" || ! -x "$SEGUE_BUILT" || ! -x "$RELAY_BUILT" || ! -x "$HELPER_BIN" || ! -x "$RELEASE_BIN" || ! -x "$RELEASE_CTL_BIN" ]]; then
+    echo "missing segue-kernel, segue, segue-relay, segue-core-helper, segue-release, or segue-release-ctl" >&2
+    return 1
+  fi
+  if [[ ! -f "${APP_SRC}/apps/macos/scripts/install-helper.sh" ]]; then
+    echo "the app checkout has no apps/macos/scripts/install-helper.sh; the matrix installs through it" >&2
     return 1
   fi
 }
@@ -525,51 +542,18 @@ EOF
   priv /bin/chmod 644 "$FIXTURE_LIST" || return 1
 }
 
-write_helper_plist() {
-  mkdir -p "${WORK}/state" "${WORK}/logs"
-  cat > "${WORK}/state/helper.plist" <<EOF
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-	<key>Label</key>
-	<string>${HELPER_LABEL}</string>
-	<key>ProgramArguments</key>
-	<array>
-		<string>${HELPER_DST}</string>
-		<string>--ai-lock</string>
-		<string>${FIXTURE_LIST}</string>
-		<string>--kernel</string>
-		<string>${KERNEL_DST}</string>
-		<string>--config</string>
-		<string>${SUPPORT}/kernel.json</string>
-		<string>--state-dir</string>
-		<string>${SUPPORT}/kernel</string>
-		<string>--kernel-log</string>
-		<string>${WORK}/logs/kernel.log</string>
-		<string>--intent</string>
-		<string>${INTENT}</string>
-		<string>--socket</string>
-		<string>/var/run/segue/service.sock</string>
-		<string>--allowed-uids</string>
-		<string>${UID_DST}</string>
-		<string>--requirement</string>
-		<string>${HELPER_PROBE_REQUIREMENT}</string>
-	</array>
-	<key>RunAtLoad</key>
-	<true/>
-	<key>KeepAlive</key>
-	<true/>
-	<key>StandardOutPath</key>
-	<string>${WORK}/logs/helper.out</string>
-	<key>StandardErrorPath</key>
-	<string>${WORK}/logs/helper.err</string>
-</dict>
-</plist>
-EOF
-}
-
+# Installs through the product installer, so the matrix runs on the real
+# layout: bin/<build>/, the bin/current symlink, plists naming bin/current,
+# launchd logs under /Library/Logs/Segue. Only what the VM needs differs,
+# and it is passed as daemon flags: the fixture ai-lock list, the probe's
+# code requirement, the kernel log under the work dir, and root as the
+# allowed uid (the probes run as root). The build number is the clock, so a
+# rerun on the same VM is a newer build and a rerun inside one run is a no-op.
 install_daemons() {
+  local installer="${APP_SRC}/apps/macos/scripts/install-helper.sh"
+  local resources="${APP_SRC}/apps/macos/Resources"
+  local ailock_src="${CORE_SRC}/crates/segue-kernel/data/ai-lock.txt"
+  : "${INSTALL_BUILD:=$(/bin/date +%s)}"
   note "the fixture exit is segue-relay on 127.0.0.1:${RELAY_PORT}. The kernel's AI route is that relay (segue exit_class ai)."
   if exit_via_alias; then
     note "exit-via alias: the kernel dials ${CARRIER_HOST}:${RELAY_PORT}, an alias of the physical NIC; a forwarder there splices the carrier to the relay, because IP_BOUND_IF cannot dial loopback."
@@ -579,29 +563,36 @@ install_daemons() {
   note "the helper captures the kernel child's stdout and stderr to ${WORK}/logs/kernel.stdout and kernel.stderr (mode 0600, rotated at 1 MiB next to kernel.log); while the kernel state is kernel_failed, status_read also carries the redacted tail as kernel_last_stderr."
   note "fixture AI suffix and CIDR are added by a signed policy bundle. The product ai-lock.txt is not edited."
   note "arm starts segue-kernel via the helper: it supervises the child, restarts it on crash, and polls /v1/status (control section in kernel.json, token under ${SUPPORT}/kernel) for the utun. --kernel-by-script execs the kernel here instead, for debugging."
+  note "install-helper.sh --apply lays down ${SUPPORT}/bin/${INSTALL_BUILD}/ and the bin/current symlink; the plists name bin/current and log under ${LOG_DIR}."
   note "helper --requirement admits ${HELPER_PROBE_REQUIREMENT} so the python probe can status_read and re-arm. Production plists omit --requirement."
-  write_helper_plist
-  printf '0\n' > "${WORK}/state/allowed-uid"
-  priv /bin/mkdir -p /Library/PrivilegedHelperTools /Library/LaunchDaemons /var/run/segue "$SUPPORT" "${SUPPORT}/kernel" "${WORK}/logs" || return 1
-  priv /bin/cp "$HELPER_BIN" "$HELPER_DST" || return 1
-  priv /bin/chmod 755 "$HELPER_DST" || return 1
-  priv /bin/cp "$KERNEL_BUILT" "$KERNEL_DST" || return 1
-  priv /bin/chmod 755 "$KERNEL_DST" || return 1
-  priv /bin/cp "$SEGUE_BUILT" "$SEGUE_DST" || return 1
-  priv /bin/chmod 755 "$SEGUE_DST" || return 1
-  priv /bin/cp "$RELAY_BUILT" "$RELAY_DST" || return 1
-  priv /bin/chmod 755 "$RELAY_DST" || return 1
-  priv /bin/cp "${WORK}/state/allowed-uid" "$UID_DST" || return 1
-  priv /bin/chmod 644 "$UID_DST" || return 1
-  priv /bin/cp "${WORK}/state/helper.plist" "$HELPER_PLIST" || return 1
-  priv /bin/chmod 644 "$HELPER_PLIST" || return 1
-  priv /bin/chmod 700 "${SUPPORT}/kernel" || return 1
-  if dry; then
-    priv /bin/launchctl bootout system "$HELPER_PLIST"
-  else
-    /bin/launchctl bootout system "$HELPER_PLIST" >/dev/null 2>&1 || true
+  if ! dry && [[ ! -f "$ailock_src" ]]; then
+    # The installer needs a product list for bin/<build>/ai-lock.txt. The
+    # helper reads the fixture list, so any valid list works here.
+    ailock_src="$FIXTURE_LIST"
   fi
-  priv /bin/launchctl bootstrap system "$HELPER_PLIST" || return 1
+  copy_fixture_list || return 1
+  priv /bin/mkdir -p "${WORK}/bin" "${WORK}/logs" || return 1
+  priv /bin/cp "$SEGUE_BUILT" "$SEGUE_DST" || return 1
+  priv /bin/cp "$RELAY_BUILT" "$RELAY_DST" || return 1
+  priv /bin/chmod 755 "$SEGUE_DST" "$RELAY_DST" || return 1
+  local helper_args=(--ai-lock "$FIXTURE_LIST" --kernel-log "${WORK}/logs/kernel.log" --requirement "$HELPER_PROBE_REQUIREMENT")
+  local release_args=(--requirement "identifier \"${RELEASE_CTL_ID}\"")
+  local args=(--apply --uid 0 --allow-root-uid --build "$INSTALL_BUILD")
+  local arg
+  for arg in "${helper_args[@]}"; do args+=(--helper-arg "$arg"); done
+  for arg in "${release_args[@]}"; do args+=(--release-arg "$arg"); done
+  if dry; then
+    quote_cmd PRIV env "HELPER_SRC=${HELPER_BIN}" "RELEASE_SRC=${RELEASE_BIN}" "KERNEL_SRC=${KERNEL_BUILT}" \
+      "AILOCK_SRC=${ailock_src}" \
+      "PLIST_SRC=${resources}/com.segue.core-helper.plist" "RELEASE_PLIST_SRC=${resources}/com.segue.release.plist" \
+      /bin/bash "$installer" "${args[@]}"
+  else
+    HELPER_SRC="$HELPER_BIN" RELEASE_SRC="$RELEASE_BIN" KERNEL_SRC="$KERNEL_BUILT" AILOCK_SRC="$ailock_src" \
+      PLIST_SRC="${resources}/com.segue.core-helper.plist" RELEASE_PLIST_SRC="${resources}/com.segue.release.plist" \
+      /bin/bash "$installer" "${args[@]}" || return 1
+  fi
+  priv /bin/mkdir -p "${SUPPORT}/kernel" || return 1
+  priv /bin/chmod 700 "${SUPPORT}/kernel" || return 1
 }
 
 save_dns() {
@@ -1671,7 +1662,7 @@ row_kill_kernel() {
   if [[ ! -f "${WORK}/state/kernel.pid" ]]; then
     blocked_fail "$name" "no kernel pid file: the arm never brought the kernel up, and this row's own retry did not either
 $(helper_kernel_status)
-$(log_tail "${WORK}/logs/helper.err")"
+$(log_tail "$HELPER_ERR_LOG")"
     return 0
   fi
   local pid utun i dead=no gap_res gap_direct=0 gap_real=0
@@ -1880,7 +1871,7 @@ row_kill_helper() {
   if [[ -z "$pid" ]]; then
     blocked_fail "$name" "helper is not running and launchd did not restart it
 $(/bin/launchctl print "system/${HELPER_LABEL}" 2>&1 | /usr/bin/head -n 40 || true)
-$(log_tail "${WORK}/logs/helper.err")"
+$(log_tail "$HELPER_ERR_LOG")"
     return 0
   fi
   kill -9 "$pid" 2>/dev/null || true
@@ -1995,51 +1986,16 @@ anchor_rules_present() {
   printf '%s\n' "$1" | /usr/bin/grep -Eq '^(pass|block|match|scrub|nat|rdr|anchor)[[:space:]]|198\.51\.100\.0/24'
 }
 
-write_release_plist() {
-  mkdir -p "${WORK}/state" "${WORK}/logs"
-  cat > "${WORK}/state/release.plist" <<EOF
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-	<key>Label</key>
-	<string>com.segue.release</string>
-	<key>ProgramArguments</key>
-	<array>
-		<string>${RELEASE_DST}</string>
-		<string>--allowed-uids</string>
-		<string>${UID_DST}</string>
-		<string>--requirement</string>
-		<string>identifier "${RELEASE_CTL_ID}"</string>
-	</array>
-	<key>RunAtLoad</key>
-	<true/>
-	<key>KeepAlive</key>
-	<true/>
-	<key>StandardOutPath</key>
-	<string>${WORK}/logs/release.out</string>
-	<key>StandardErrorPath</key>
-	<string>${WORK}/logs/release.err</string>
-</dict>
-</plist>
-EOF
-}
-
 row_restore() {
   local name=restore-via-release-daemon
-  local built="${APP_SRC}/apps/macos/.build/release/segue-release"
-  local built_ctl="${APP_SRC}/apps/macos/.build/release/segue-release-ctl"
-  write_release_plist
+  local built_ctl="${RELEASE_CTL_BIN:-${APP_SRC}/apps/macos/.build/release/segue-release-ctl}"
   if dry; then
-    note "SKIP when ${built} or ${built_ctl} is absent"
-    priv /bin/cp "$built" "$RELEASE_DST"
+    note "SKIP when ${built_ctl} is absent"
+    note "the release daemon is already running from ${RELEASE_DST}: install-helper.sh bootstrapped it with the helper, with --requirement identifier \"${RELEASE_CTL_ID}\" so the ad-hoc ctl is admitted. Production plists omit --requirement."
     priv /bin/cp "$built_ctl" "$RELEASE_CTL_DST"
-    priv /bin/chmod 755 "$RELEASE_DST" "$RELEASE_CTL_DST"
+    priv /bin/chmod 755 "$RELEASE_CTL_DST"
     priv /usr/bin/codesign -s - -f -i "$RELEASE_CTL_ID" "$RELEASE_CTL_DST"
-    note "daemon --requirement is identifier \"${RELEASE_CTL_ID}\" so the ad-hoc ctl is admitted. Production plists omit --requirement."
-    priv /bin/cp "${WORK}/state/release.plist" "$RELEASE_PLIST"
-    priv /bin/launchctl bootout system "$RELEASE_PLIST"
-    priv /bin/launchctl bootstrap system "$RELEASE_PLIST"
+    priv /bin/launchctl print "system/com.segue.release"
     priv /bin/kill -STOP '<helper-pid>'
     plan "$RELEASE_CTL_DST" restore --socket "$RELEASE_SOCK"
     priv /sbin/pfctl -a "$ANCHOR" -sr
@@ -2050,36 +2006,27 @@ row_restore() {
     record "$name" DRY-RUN "SIGSTOP the helper, then segue-release-ctl restore (ReleaseClient's restore envelope) on ${RELEASE_SOCK}. PASS only when outcome=restored, anchor_loaded=false, no Segue resolver files remain, DNS matches the pre-arm snapshot, and intent is cleared."
     return 0
   fi
-  if [[ ! -x "$built" || ! -x "$built_ctl" ]]; then
-    record "$name" SKIP "need both ${built} and ${built_ctl}"
-    return 0
-  fi
-  if ! /bin/cp "$built" "$RELEASE_DST"; then
-    record "$name" FAIL "could not install ${RELEASE_DST}"
+  if [[ ! -x "$built_ctl" ]]; then
+    record "$name" SKIP "need ${built_ctl}"
     return 0
   fi
   if ! /bin/cp "$built_ctl" "$RELEASE_CTL_DST"; then
     record "$name" FAIL "could not install ${RELEASE_CTL_DST}"
     return 0
   fi
-  /bin/chmod 755 "$RELEASE_DST" "$RELEASE_CTL_DST" || true
+  /bin/chmod 755 "$RELEASE_CTL_DST" || true
   local sign_err
   sign_err=$(/usr/bin/codesign -s - -f -i "$RELEASE_CTL_ID" "$RELEASE_CTL_DST" 2>&1) || {
     record "$name" FAIL "codesign -s - -i ${RELEASE_CTL_ID} failed for ${RELEASE_CTL_DST}: ${sign_err}"
     return 0
   }
-  /bin/cp "${WORK}/state/release.plist" "$RELEASE_PLIST" || {
-    record "$name" FAIL "could not install ${RELEASE_PLIST}"
+  # install-helper.sh bootstrapped the release daemon with the helper. A
+  # daemon that is not loaded here is an install failure, not a skipped row.
+  if ! /bin/launchctl print "system/com.segue.release" >/dev/null 2>&1; then
+    record "$name" FAIL "com.segue.release is not loaded
+$(log_tail "$RELEASE_ERR_LOG")"
     return 0
-  }
-  /bin/chmod 644 "$RELEASE_PLIST" || true
-  /bin/launchctl bootout system "$RELEASE_PLIST" >/dev/null 2>&1 || true
-  local boot_err
-  boot_err=$(/bin/launchctl bootstrap system "$RELEASE_PLIST" 2>&1) || {
-    record "$name" FAIL "launchctl bootstrap of segue-release failed: ${boot_err}
-$(log_tail "${WORK}/logs/release.err")"
-    return 0
-  }
+  fi
   local paused=""
   paused=$(helper_pid)
   if [[ -n "$paused" ]]; then
@@ -2157,8 +2104,8 @@ dns:${dns_line}
 ${reply}
 --- anchor rules ---
 ${anchor_text}
---- release.err ---
-$(log_tail "${WORK}/logs/release.err")"
+--- release.err.log ---
+$(log_tail "$RELEASE_ERR_LOG")"
   if [[ "$ok" == 1 ]]; then
     record "$name" PASS "$evidence"
   else
@@ -2403,7 +2350,7 @@ run_all() {
   if ! arm_helper; then
     record armed-kernel-not-running FAIL "helper did not arm (step ${ARM_FAIL_STEP:-unknown})
 ${ARM_FAIL_DUMP}
-$(log_tail "${WORK}/logs/helper.err")"
+$(log_tail "$HELPER_ERR_LOG")"
     ARM_BLOCK="${ARM_FAIL_STEP:-unknown}"
     note "arm failed; the rows below still run best-effort, each retrying its own preconditions"
   else
@@ -2422,9 +2369,9 @@ $(log_tail "${WORK}/logs/helper.err")"
 
 print_cleanup() {
   printf '\nPLAN cleanup on exit (not run after a successful pre-reboot)\n'
-  priv /bin/launchctl bootout system "$HELPER_PLIST"
-  priv /bin/launchctl bootout system "$RELEASE_PLIST"
-  priv /bin/rm -f "$HELPER_PLIST" "$RELEASE_PLIST" "$HELPER_DST" "$KERNEL_DST" "$SEGUE_DST" "$RELAY_DST" "$RELEASE_DST" "$RELEASE_CTL_DST" "$UID_DST"
+  priv /bin/bash "${APP_SRC:-<app-src>}/apps/macos/scripts/install-helper.sh" --uninstall
+  note "--uninstall boots out both daemons, removes the plists, allowed-uid and every bin/<build> with the current symlink, and flushes ${ANCHOR}. ${LOG_DIR} is kept."
+  priv /bin/rm -rf "${WORK:?}/bin"
   priv /sbin/pfctl -a "$ANCHOR" -F all
   priv /bin/cp "${WORK}/state/pf.conf.bak" /etc/pf.conf
   priv /sbin/pfctl -f /etc/pf.conf
@@ -2469,9 +2416,15 @@ cleanup() {
   kill_pidfile "${WORK}/state/loopback.pid" probes.py
   kill_pidfile "${WORK}/state/leak-tcp.pid" probes.py
   kill_pidfile "${WORK}/state/leak-udp.pid" probes.py
-  /bin/launchctl bootout system "$HELPER_PLIST" >/dev/null 2>&1 || true
-  /bin/launchctl bootout system "$RELEASE_PLIST" >/dev/null 2>&1 || true
-  /bin/rm -f "$HELPER_PLIST" "$RELEASE_PLIST" "$HELPER_DST" "$KERNEL_DST" "$SEGUE_DST" "$RELAY_DST" "$RELEASE_DST" "$RELEASE_CTL_DST" "$UID_DST"
+  if [[ -n "${APP_SRC:-}" && -f "${APP_SRC}/apps/macos/scripts/install-helper.sh" ]]; then
+    /bin/bash "${APP_SRC}/apps/macos/scripts/install-helper.sh" --uninstall >/dev/null 2>&1 || true
+  else
+    /bin/launchctl bootout system "$HELPER_PLIST" >/dev/null 2>&1 || true
+    /bin/launchctl bootout system "$RELEASE_PLIST" >/dev/null 2>&1 || true
+    /bin/rm -f "$HELPER_PLIST" "$RELEASE_PLIST" "$UID_DST"
+    /bin/rm -rf "${SUPPORT:?}/bin"
+  fi
+  /bin/rm -rf "${WORK:?}/bin"
   /sbin/pfctl -a "$ANCHOR" -F all >/dev/null 2>&1 || true
   if [[ -f "${WORK}/state/pf.conf.bak" ]]; then
     /bin/cp "${WORK}/state/pf.conf.bak" /etc/pf.conf || true
