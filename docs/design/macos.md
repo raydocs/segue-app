@@ -306,11 +306,16 @@ not from a local "I called connect" flag (Tono's
 (`statusForLegacyPlist`), not how it installs. sing-box installs with
 `SMAppService.daemon(plistName:)` (`HelperServiceManager.swift:10-22`). That
 API is the wrong port for this helper: Tono's installer copies a signed
-binary to `/Library/PrivilegedHelperTools`, writes the allowed-uid file, and
-checks the Developer ID requirement before the `osascript` prompt
-(`HelperManager.swift:284-310`). `SMAppService.daemon` would throw that
-away for a shorter install. Keep the script. Rename the label, the socket,
-the plist and the requirement's bundle id.
+signed binary into place, writes the allowed-uid file, and checks the
+Developer ID requirement before the `osascript` prompt. `SMAppService.daemon`
+would throw that away for a shorter install. Segue keeps that shape in
+`install-helper.sh`, but nothing goes to `/Library/PrivilegedHelperTools`
+any more: binaries go to `bin/<build>` (§4) and the allowed-uid file is
+`/Library/Application Support/Segue/allowed-uid`. The installer removes the
+legacy `/Library/PrivilegedHelperTools/segue-*` files it finds. It verifies
+each staged binary with `codesign --verify --strict` before the swap,
+treats the same complete build as a no-op, and refuses a lower build
+(exit 3).
 
 **Kernel embedding.** Not the FFI. `segue-kernel run` must grow a tun mode:
 open a utun, install the default route with the exit address on the physical
@@ -349,13 +354,17 @@ only thing the app writes, and the helper accepts only that path
 | `pf.segue.conf` and the anchor rules | helper | the file yes, the loaded anchor no (decision 034) | yes |
 | `bin/<build>/` and the `bin/current` symlink | installer, `segue-update` | yes | no |
 | `update/plan.json`, `update/result.json` | helper, `segue-update` | yes; deleting them is always safe | no |
-| `<daemon>.last-failure` (stage, code, time) | each daemon | yes | no |
+| `allowed-uid` | installer | yes | no |
+| `<daemon>.last-failure.json` (stage, allowlisted reason, time), next to `ai-lock.intent`, mode 0644 so the app can read it | each daemon | yes | no |
 | `/etc/resolver/<suffix>` | helper | yes, including Safe Mode | yes |
 | `pf.reference` (the `pfctl -E` token) | helper | bound to the boot, as Tono's | yes |
 | kernel fake-IP journal, control token | kernel, in the helper's runtime dir | journal yes, token no | token no; journal kept so addresses are not reused |
 | user config + policy bundle | app | yes | no |
 
-**Logs.** Helper log and kernel log under that directory. The kernel JSON
+**Logs.** launchd writes each daemon's stdout and stderr to
+`/Library/Logs/Segue/<daemon>.{out,err}.log` (for example
+`core-helper.err.log`), never `/dev/null` (rule 5). The kernel log stays
+under the state directory. Log rotation is a later task. The kernel JSON
 and tickets are never written (the FFI plan's rule,
 `docs/design/ffi-kernel-embedding.md` §3.4; the kernel's `Debug` for tickets
 already redacts). Export is a zip the user asks for: those two logs, the
@@ -363,6 +372,44 @@ intent bit, the helper status snapshot, passed through a redaction of home
 paths and utun peer addresses. No upload in the beta. Tono's uploader talks
 to the control plane (`DiagnosticsLogUploader.swift`); there is nothing to
 send to.
+
+**Refusal codes.** These are the input to stage 4's code-to-action map
+(rule 6). The source of truth is `HelperErrorCode` in
+`SegueHelperProtocol/HelperProtocol.swift`; a shipped code never changes,
+and a new refusal gets a new code. The app offers an action only when the
+next status read-back says it can succeed.
+
+| `error.code` | Meaning | Action |
+| --- | --- | --- |
+| `unsupported_version` | envelope version is not the helper's | update the app or helper |
+| `malformed` | not a valid envelope for this verb | none; export diagnostics |
+| `unauthorized` | peer failed the uid or code-signing check | repair the helper install |
+| `internal` | failed with no code of its own | export diagnostics |
+| `dev_verb_refused` | `kernel_pause` on a production helper | none |
+| `intent_write_failed` | arm or disarm could not persist intent; nothing changed | retry, then Restore network |
+| `bundle_not_configured` | helper has no bundle directory | repair the helper install |
+| `bundle_kernel_config_invalid` | kernel config empty, too large, or not a JSON object | sync the bootstrap again |
+| `bundle_policy_invalid` | policy bundle empty, too large, or not a JSON object | sync the bootstrap again |
+| `bundle_ticket_invalid` | device ticket empty, too long, or not `SGT1.` printable ASCII | sync the bootstrap again |
+| `bundle_ai_list_invalid` | extra AI list does not parse | sync the bootstrap again |
+| `bundle_write_failed` | a bundle file could not be written | retry, then export diagnostics |
+| `exit_invalid` | exit name is not `auto` or 1–32 of `a-z0-9-` | choose another exit |
+| `exit_select_failed` | kernel did not switch exit | reconnect |
+
+Status `last_error` is a separate set that describes the machine, not a
+refused request, and every value keeps the AI lock held: the AI layer's
+`command_failed`, `pf_hook_rejected`, `invalid_interface`,
+`dns_readback_mismatch` and `io_failed errno N: …`, plus `kernel_failed`
+(restart budget spent; action: reconnect) and `kernel_reconnect_timeout`
+(the watchdog stopped a kernel that stayed reconnecting past 12 s; intent
+is still armed and the AI layer is on the guard; action: reconnect).
+
+**Later cleanup.** `ReleaseRestorer` still restores a leftover per-service
+DNS snapshot, because its `ReleaseReport` fields (`snapshotCleared`,
+`dns_snapshot_*` codes) are read by SegueKit and the VM scripts. The helper
+no longer writes that snapshot (rule 3), so this path only serves an early
+unshipped helper. Remove it together with those report fields in a later
+PR.
 
 ## 4. Updater
 
@@ -377,6 +424,12 @@ lives in `/Library/Application Support/Segue/bin/<build>/`, and
 `bin/current` is a symlink. The LaunchDaemon plists name `bin/current/…`.
 Moving to a new build is one `rename(2)` of that symlink, so the installed
 set is always entirely old or entirely new.
+
+Every swap is a direct `rename(2)` of a temporary symlink onto `current`,
+from Swift or `/usr/bin/perl -e 'rename(...)'`. Never `mv -fh`: on macOS
+26.5 it is not atomic, and a stress test saw `current` missing 4 to 19 times
+in about 4,800 reads under load. `rename(2)` showed none in 6,817. The
+installer, `segue-update` and the rollback path all use the same swap.
 
 1. The app reads the release feed, downloads `Segue-<build>.zip` to the
    user's cache, and sends its path to the helper with `update_stage`.
@@ -470,8 +523,8 @@ them. Sizes are one person, estimated.
 | | What | Done when | Size |
 | --- | --- | --- | --- |
 | 0 | This document: rules, Tono verdicts, updater, migration, stages. | Merged. | 1 day |
-| 1 | Helper rules (lane L1, helper, release and AI-layer sources and tests). A test per rule 1, 2, 4, 5, 8. Durable last-failure files. Kernel-reconnect watchdog at the kernel's `WAIT_DEADLINE` (12 s) that stops the kernel and never touches intent. Delete the legacy per-service DNS restore. | Tests green; VM matrix still green. | 3 days |
-| 2 | Versioned install and DMG (lane L2, scripts, plists, `HelperPaths`, `Package.swift`). `bin/<build>` plus `bin/current`; launchd output to log files; Developer ID, notarization, DMG. | A Mac that has never seen Segue installs with one prompt; installing the same DMG twice is a no-op. Owner beta. | 4 days |
+| 1 | Helper rules (lane L1, helper, release and AI-layer sources and tests). A test per rule 1, 2, 4, 5, 8. Durable last-failure files. Kernel-reconnect watchdog at 12 s, the kernel's `WAIT_DEADLINE` (a constant in the helper, since `segue-kernel` is not a dependency), reporting `kernel_reconnect_timeout`, that stops the kernel and never touches intent. Delete the legacy per-service DNS restore. | Tests green; VM matrix still green. | 3 days |
+| 2 | Versioned install and DMG (lane L2, scripts, plists, `HelperPaths`, `Package.swift`). `bin/<build>` plus `bin/current` swapped by `rename(2)`; allowed-uid under `Application Support/Segue`; launchd output to `/Library/Logs/Segue`; `vm/lib.sh` moved to the new layout; Developer ID, notarization, DMG. | A Mac that has never seen Segue installs with one prompt; installing the same DMG twice is a no-op. Owner beta. | 4 days |
 | 3 | Policy and cloud (lane L3, `segue-client`, `services/cloud`, `AILockList.swift`). The built-in AI list as the union of segue-core's 42 suffixes and 3 CIDRs with Tono's 25 names; rule 9 in the compiler and in bundle admission; the release feed endpoint. | A bundle with a direct rule over an AI name or CIDR is refused at publish and on the Mac. | 4 days |
 | 4 | App: refusal-code-to-action map (rule 6), update button, migration screen. | The owner uses it daily. | 1 week |
 | 5 | Tono migration (§8) and `segue-update` (§4). | VM rows for updates and migration pass. | 2.5 weeks |
