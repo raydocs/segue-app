@@ -106,6 +106,64 @@ private func armEnvelope(generation: UInt64 = 4) throws -> HelperEnvelope {
 }
 
 final class AILayerControllerTests: XCTestCase {
+    /// A clean Mac: pf.conf never loaded with the hook and PF disabled. The
+    /// arm alone must make the anchor reachable and PF enforcing.
+    func testArmOnACleanMacHooksTheParentAndEnablesPF() throws {
+        let rig = try LayerRig(tunnelUp: false)
+        XCTAssertFalse(rig.commands.mainCallsAnchor)
+        XCTAssertFalse(rig.commands.pfEnabled)
+        try rig.controller.arm()
+        XCTAssertTrue(rig.commands.mainCallsAnchor)
+        XCTAssertTrue(rig.commands.pfEnabled)
+        XCTAssertEqual(rig.commands.pfTokens.count, 1)
+        // The parent reload replaced the child; the rules are back after it.
+        XCTAssertTrue(try XCTUnwrap(rig.commands.anchorRules).contains("block drop out quick inet to 192.0.2.0/24"))
+        XCTAssertEqual(rig.commands.killedStates, [["0.0.0.0/0", "192.0.2.0/24"]])
+
+        try rig.controller.disarm()
+        XCTAssertTrue(rig.commands.pfTokens.isEmpty)
+        XCTAssertFalse(rig.commands.pfEnabled)
+    }
+
+    func testArmRepairsAFlushedAnchorAndADeletedResolverFile() throws {
+        let rig = try LayerRig(tunnelUp: false)
+        try rig.controller.arm()
+        rig.commands.seedAnchor(nil)
+        try rig.commands.removeFile("/etc/resolver/example.com")
+        rig.commands.disablePF()
+        try rig.controller.kernelChanged()
+        XCTAssertNotNil(rig.commands.anchorRules)
+        XCTAssertTrue(rig.commands.pfEnabled)
+        XCTAssertEqual(
+            rig.commands.files["/etc/resolver/example.com"],
+            LayerRig.resolverBody(port: AILayerPaths.defaultGuardPort)
+        )
+    }
+
+    func testGuardPortTakenDoesNotPointNamesAtIt() throws {
+        let rig = try LayerRig(tunnelUp: false)
+        rig.commands.guardPortTaken = true
+        XCTAssertThrowsError(try rig.controller.arm()) { error in
+            XCTAssertEqual(error as? AILayerError, .guardPortTaken)
+        }
+        XCTAssertNil(rig.commands.files["/etc/resolver/example.com"])
+        XCTAssertNotEqual(try rig.controller.observe().aiLayer, AILayerState.guardMode)
+    }
+
+    func testForeignResolverFileIsNeitherOverwrittenNorRemoved() throws {
+        let rig = try LayerRig(tunnelUp: false)
+        let foreign = "nameserver 192.0.2.53\n"
+        rig.commands.seedFile("/etc/resolver/example.com", contents: foreign)
+        XCTAssertThrowsError(try rig.controller.arm()) { error in
+            XCTAssertEqual(error as? AILayerError, .foreignResolverFile(suffix: "example.com"))
+        }
+        XCTAssertEqual(rig.commands.files["/etc/resolver/example.com"], foreign)
+        XCTAssertNotNil(rig.commands.files["/etc/resolver/example.org"])
+        try rig.controller.disarm()
+        XCTAssertEqual(rig.commands.files["/etc/resolver/example.com"], foreign)
+        XCTAssertNil(rig.commands.files["/etc/resolver/example.org"])
+    }
+
     func testParsersSkipDisabledServicesAndEmptyDNS() {
         let text = """
         An asterisk (*) denotes that a network service is disabled.

@@ -468,7 +468,13 @@ public final class KernelSupervisor: KernelControlling {
 
     // MARK: - files and process facts
 
+    /// Creates the state directory (0700) when it is missing: restore finds
+    /// the kernel by this file, so a missing directory must not lose it.
     private static func writePIDFile(_ path: String, pid: Int32) {
+        let dir = (path as NSString).deletingLastPathComponent
+        try? FileManager.default.createDirectory(
+            atPath: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700]
+        )
         FileManager.default.createFile(
             atPath: path,
             contents: Data("\(pid)\n".utf8),
@@ -511,6 +517,28 @@ public final class KernelSupervisor: KernelControlling {
         if Darwin.kill(pid, 0) != 0, errno == ESRCH { return false }
         guard let process = processName(pid: pid), !process.zombie else { return false }
         return process.comm == name
+    }
+
+    /// Live (not zombie) processes whose `p_comm` is `name`.
+    public static func livePIDs(named name: String) -> [Int32] {
+        var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_ALL, 0]
+        var size = 0
+        guard sysctl(&mib, 4, nil, &size, nil, 0) == 0, size > 0 else { return [] }
+        let count = size / MemoryLayout<kinfo_proc>.stride + 16
+        var procs = [kinfo_proc](repeating: kinfo_proc(), count: count)
+        size = count * MemoryLayout<kinfo_proc>.stride
+        guard procs.withUnsafeMutableBytes({ raw in
+            sysctl(&mib, 4, raw.baseAddress, &size, nil, 0)
+        }) == 0 else { return [] }
+        let found = size / MemoryLayout<kinfo_proc>.stride
+        return procs.prefix(found).compactMap { info in
+            var info = info
+            let comm = withUnsafeBytes(of: &info.kp_proc.p_comm) { raw in
+                String(bytes: raw.prefix(while: { $0 != 0 }), encoding: .utf8)
+            }
+            guard comm == name, Int32(info.kp_proc.p_stat) != SZOMB else { return nil }
+            return info.kp_proc.p_pid
+        }
     }
 
     private static func processName(pid: Int32) -> (comm: String, zombie: Bool)? {

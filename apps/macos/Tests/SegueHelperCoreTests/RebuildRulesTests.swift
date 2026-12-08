@@ -148,8 +148,11 @@ final class RebuildRulesTests: XCTestCase {
         XCTAssertEqual(before.resolverFilesPresent, true)
         XCTAssertEqual(before.aiLayer, AILayerState.tunnel)
 
+        // The next read repairs a missing file; make that repair fail so the
+        // read has to report what is on disk.
         let path = rig.directory.appendingPathComponent("resolver/example.com").path
         try rig.commands.removeFile(path)
+        rig.commands.failResolverWrites = true
 
         let after = try statusRead(rig)
         XCTAssertEqual(after.resolverFilesPresent, false)
@@ -232,7 +235,7 @@ final class RebuildRulesTests: XCTestCase {
             "dev_verb_refused", "intent_write_failed", "bundle_not_configured",
             "bundle_kernel_config_invalid", "bundle_policy_invalid",
             "bundle_ticket_invalid", "bundle_ai_list_invalid", "bundle_write_failed",
-            "exit_invalid", "exit_select_failed",
+            "exit_invalid", "exit_select_failed", "disarm_reason_refused",
         ])
         XCTAssertEqual(Set(HelperErrorCode.all).count, HelperErrorCode.all.count)
     }

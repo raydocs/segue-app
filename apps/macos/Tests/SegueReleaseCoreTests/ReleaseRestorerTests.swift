@@ -213,7 +213,8 @@ final class ReleaseRestorerTests: XCTestCase {
             pidPath: pidPath,
             probe: { pid, name in pid == 4242 && name == "segue-kernel" && alive },
             signal: { pid, sig in signals.append(sig); alive = false; return 0 },
-            sleep: { _ in }
+            sleep: { _ in },
+            scan: { [] }
         )
 
         XCTAssertTrue(stopped)
@@ -235,12 +236,31 @@ final class ReleaseRestorerTests: XCTestCase {
             // The PID is alive but belongs to some other process.
             probe: { _, _ in false },
             signal: { _, sig in signals.append(sig); return 0 },
-            sleep: { _ in }
+            sleep: { _ in },
+            scan: { [] }
         )
 
         XCTAssertTrue(stopped)
         XCTAssertTrue(signals.isEmpty)
         XCTAssertFalse(FileManager.default.fileExists(atPath: pidPath))
+    }
+
+    /// The supervisor could not write its PID file. The live kernel still
+    /// owns the routes, so restore finds it by name.
+    func testKernelStopFindsAKernelWithoutAPIDFile() throws {
+        let pidPath = FileManager.default.temporaryDirectory
+            .appendingPathComponent("k-\(UUID().uuidString.prefix(8))/kernel.pid").path
+        var signaled: [Int32] = []
+        var alive = true
+        let stopped = ReleaseKernelStop.stop(
+            pidPath: pidPath,
+            probe: { pid, _ in pid == 4245 && alive },
+            signal: { pid, _ in signaled.append(pid); alive = false; return 0 },
+            sleep: { _ in },
+            scan: { alive ? [4245] : [] }
+        )
+        XCTAssertTrue(stopped)
+        XCTAssertEqual(signaled, [4245])
     }
 
     func testKernelStopEscalatesToSIGKILL() throws {
@@ -256,7 +276,8 @@ final class ReleaseRestorerTests: XCTestCase {
             pidPath: pidPath,
             probe: { _, _ in true },
             signal: { _, sig in signals.append(sig); return 0 },
-            sleep: { _ in }
+            sleep: { _ in },
+            scan: { [] }
         )
 
         XCTAssertFalse(stopped)

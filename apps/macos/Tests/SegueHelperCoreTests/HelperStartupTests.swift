@@ -544,6 +544,41 @@ final class HelperStartupTests: XCTestCase {
         except OSError:
             pass
         sys.exit(0)
+    hooked = os.path.join(logdir, "main.hooked")
+    enabled = os.path.join(logdir, "pf.enabled")
+    if args == ["-sr"]:
+        sys.stdout.write('anchor "com.apple/*" all\\n')
+        if os.path.exists(hooked):
+            sys.stdout.write('anchor "segue.ailock" all\\n')
+        sys.exit(0)
+    if len(args) == 2 and args[0] == "-f":
+        text = open(args[1]).read() if os.path.exists(args[1]) else ""
+        if 'anchor "segue.ailock"' in text:
+            open(hooked, "w").close()
+        try:
+            os.remove(rules)
+        except OSError:
+            pass
+        sys.exit(0)
+    if args == ["-s", "info"]:
+        sys.stdout.write("Status: Enabled for 0 days\\n" if os.path.exists(enabled) else "Status: Disabled\\n")
+        sys.exit(0)
+    if args == ["-s", "References"]:
+        if os.path.exists(enabled):
+            sys.stdout.write("TOKENS:\\n1 pfctl 4242 0 days\\n")
+        sys.exit(0)
+    if args == ["-E"]:
+        open(enabled, "w").close()
+        sys.stderr.write("pf enabled\\nToken : 4242\\n")
+        sys.exit(0)
+    if len(args) == 2 and args[0] == "-X":
+        try:
+            os.remove(enabled)
+        except OSError:
+            pass
+        sys.exit(0)
+    if len(args) == 4 and args[0] == "-k" and args[2] == "-k":
+        sys.exit(0)
     sys.stderr.write("unexpected %r\\n" % (args,))
     sys.exit(1)
     """

@@ -59,13 +59,14 @@ public enum HelperErrorCode {
     public static let bundleWriteFailed = "bundle_write_failed"
     public static let exitInvalid = "exit_invalid"
     public static let exitSelectFailed = "exit_select_failed"
+    public static let disarmReasonRefused = "disarm_reason_refused"
 
     /// Every refusal code, for a client that must map them exhaustively.
     public static let all: [String] = [
         unsupportedVersion, malformed, unauthorized, internalError, devVerbRefused,
         intentWriteFailed, bundleNotConfigured, bundleKernelConfigInvalid,
         bundlePolicyInvalid, bundleTicketInvalid, bundleAIListInvalid, bundleWriteFailed,
-        exitInvalid, exitSelectFailed,
+        exitInvalid, exitSelectFailed, disarmReasonRefused,
     ]
 }
 

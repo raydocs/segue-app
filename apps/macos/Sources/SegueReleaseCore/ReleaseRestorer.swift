@@ -365,28 +365,41 @@ enum ReleaseKernelStop {
         pidPath: String,
         probe: (Int32, String) -> Bool = KernelSupervisor.probeExternalProcess,
         signal: (Int32, Int32) -> Int32 = { Darwin.kill($0, $1) },
-        sleep: (TimeInterval) -> Void = { Thread.sleep(forTimeInterval: $0) }
+        sleep: (TimeInterval) -> Void = { Thread.sleep(forTimeInterval: $0) },
+        scan: () -> [Int32] = { KernelSupervisor.livePIDs(named: processName) }
     ) -> Bool {
-        guard let pid = readPIDFile(pidPath) else {
-            // No PID file: the supervisor is not holding a child here.
-            return true
+        var targets: [Int32] = []
+        if let pid = readPIDFile(pidPath), probe(pid, processName) {
+            targets.append(pid)
         }
-        guard probe(pid, processName) else {
-            // Stale PID (or a renamed process): clear it, never signal it.
+        // A missing or stale PID file does not prove there is no kernel: the
+        // supervisor may have failed to write it. Any live `segue-kernel`
+        // still owns the utun routes, so it is stopped too.
+        for pid in scan() where !targets.contains(pid) {
+            targets.append(pid)
+        }
+        var allGone = true
+        for pid in targets where !stopOne(pid, probe: probe, signal: signal, sleep: sleep) {
+            allGone = false
+        }
+        if allGone {
             try? FileManager.default.removeItem(atPath: pidPath)
-            return true
         }
+        return allGone
+    }
+
+    private static func stopOne(
+        _ pid: Int32,
+        probe: (Int32, String) -> Bool,
+        signal: (Int32, Int32) -> Int32,
+        sleep: (TimeInterval) -> Void
+    ) -> Bool {
         _ = signal(pid, SIGTERM)
         if waitUntilGone(pid, probe: probe, sleep: sleep, timeout: termGrace) {
-            try? FileManager.default.removeItem(atPath: pidPath)
             return true
         }
         _ = signal(pid, SIGKILL)
-        let gone = waitUntilGone(pid, probe: probe, sleep: sleep, timeout: killGrace)
-        if gone {
-            try? FileManager.default.removeItem(atPath: pidPath)
-        }
-        return gone
+        return waitUntilGone(pid, probe: probe, sleep: sleep, timeout: killGrace)
     }
 
     private static func waitUntilGone(

@@ -13,8 +13,12 @@ public struct HelperBundlePaths: Equatable, Sendable {
         self.aiLockExtraPath = aiLockExtraPath
     }
 
+    /// The policy-added list sits next to the intent file, which survives a
+    /// build swap. Under `bin/current` (beside the built-in list) it was left
+    /// behind in the old build's directory, and the new helper loaded a
+    /// narrower anchor while the signed policy and armed intent survived.
     public static func from(helperPaths: HelperPaths) -> HelperBundlePaths {
-        let extra = URL(fileURLWithPath: helperPaths.aiLockPath)
+        let extra = URL(fileURLWithPath: helperPaths.intentPath)
             .deletingLastPathComponent()
             .appendingPathComponent("ai-lock.extra.txt")
             .path
@@ -253,6 +257,14 @@ public final class HelperSession {
             startKernel()
         case .disarm:
             guard let disarm = envelope.disarm else { throw HelperProtocolError.malformed }
+            // Quitting the app keeps the hold (design §1, "App quit"). A
+            // `quit` disarm comes only from an older client; refuse it.
+            if disarm.intent == .quit {
+                return HelperEnvelope.failure(
+                    code: HelperErrorCode.disarmReasonRefused,
+                    message: "quit does not release the AI lock"
+                )
+            }
             transitionLock.lock()
             defer { transitionLock.unlock() }
             // The one place the bit is cleared (rule 1). A write that
@@ -575,6 +587,7 @@ public final class HelperSession {
     private func reloadIntentFromDisk() {
         transitionLock.lock()
         defer { transitionLock.unlock() }
+        if adoptClearedIntentLocked() { return }
         guard let loaded = try? store.load(), loaded.armed else { return }
         lock.lock()
         let previous = intent
@@ -598,9 +611,41 @@ public final class HelperSession {
         if kernel.snapshot().state == "kernel_failed" {
             failures?.record(.kernelRun, .kernelFailed)
         }
+        // A kernel exit while paused is how Restore looks from here: the
+        // release daemon stopped the kernel and cleared the intent file.
+        // Re-arming from the in-memory bit would undo it.
+        if adoptClearedIntent() { return }
         guard isArmed() else { return }
         convergeTowardTunnel()
         scheduleTunnelConvergence()
+    }
+
+    /// The release daemon is the other writer of the intent file: Restore
+    /// clears it without asking the helper. When the file now says clear and
+    /// memory says armed, take the file's word: release the layer (a no-op
+    /// on what Restore already removed) and stop the kernel. The file is not
+    /// rewritten. Returns true when it adopted a clear.
+    @discardableResult
+    private func adoptClearedIntent() -> Bool {
+        // Cheap check first. Then `try`: this runs on the kernel's exit
+        // thread, and a transition holding the lock may be waiting for that
+        // very exit (disarm's `kernel.stop`). That transition settles the
+        // intent itself.
+        guard isArmed(), let loaded = try? store.load(), !loaded.armed else { return false }
+        guard transitionLock.try() else { return false }
+        defer { transitionLock.unlock() }
+        return adoptClearedIntentLocked()
+    }
+
+    /// Caller holds `transitionLock`.
+    private func adoptClearedIntentLocked() -> Bool {
+        guard isArmed(), let loaded = try? store.load(), !loaded.armed else { return false }
+        lock.lock()
+        intent = loaded
+        lock.unlock()
+        converge { try layer.disarm() }
+        kernel.stop()
+        return true
     }
 
     // MARK: - state

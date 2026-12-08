@@ -53,6 +53,40 @@ public enum SystemText {
         }
     }
 
+    /// `pfctl -sr` on the main ruleset lists `anchor "<name>" all` once the
+    /// parent pf.conf with the hook has been loaded.
+    public static func mainRulesetCallsAnchor(_ text: String, name: String) -> Bool {
+        text.split(whereSeparator: \.isNewline).contains { raw in
+            raw.trimmingCharacters(in: .whitespaces).hasPrefix("anchor \"\(name)\"")
+        }
+    }
+
+    /// `pfctl -s info`: `Status: Enabled for …`.
+    public static func pfIsEnabled(_ text: String) -> Bool {
+        text.split(whereSeparator: \.isNewline).contains { raw in
+            raw.trimmingCharacters(in: .whitespaces).hasPrefix("Status: Enabled")
+        }
+    }
+
+    /// `pfctl -E` prints `Token : <digits>`.
+    public static func pfEnableToken(_ text: String) -> String? {
+        for raw in text.split(whereSeparator: \.isNewline) {
+            let line = raw.trimmingCharacters(in: .whitespaces)
+            guard line.hasPrefix("Token") else { continue }
+            let value = line.split(separator: ":", maxSplits: 1).last?
+                .trimmingCharacters(in: .whitespaces) ?? ""
+            if !value.isEmpty, value.allSatisfy(\.isNumber) { return value }
+        }
+        return nil
+    }
+
+    /// `pfctl -s References` lists each held token as a column.
+    public static func listsPFToken(_ text: String, token: String) -> Bool {
+        text.split(whereSeparator: \.isNewline).contains { line in
+            line.split(whereSeparator: { $0 == " " || $0 == "\t" }).contains { $0 == token }
+        }
+    }
+
     /// `pfctl -a segue.ailock -sr`. The pf.conf hook keeps the name in
     /// `pfctl -s Anchors` after `-F all`, so a listed name is not a hold.
     /// ALTQ banners that some pfctl builds mix into the rule listing are not rules.

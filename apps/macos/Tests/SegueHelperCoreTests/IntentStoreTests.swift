@@ -34,6 +34,11 @@ final class IntentStoreTests: XCTestCase {
 final class HelperPathsTests: XCTestCase {
     func testProductionDefaults() {
         XCTAssertEqual(HelperPaths.production.socketPath, "/var/run/segue/service.sock")
+        // Policy-added AI entries must outlive a build swap, so not bin/current.
+        XCTAssertEqual(
+            HelperBundlePaths.from(helperPaths: .production).aiLockExtraPath,
+            "/Library/Application Support/Segue/ai-lock.extra.txt"
+        )
         XCTAssertEqual(
             HelperPaths.production.intentPath,
             "/Library/Application Support/Segue/ai-lock.intent"

@@ -132,6 +132,41 @@ final class KernelRig {
 final class HelperSessionKernelTests: XCTestCase {
     // MARK: arm
 
+    /// Restore with the helper paused: the release daemon clears the intent
+    /// file and the layer, and stops the kernel. When the helper sees that
+    /// exit it must not put the guard back from its in-memory armed bit.
+    func testKernelExitAfterReleaseRestoreDoesNotReArm() throws {
+        let rig = try KernelRig()
+        _ = try rig.session.handle(rig.armEnvelope())
+        XCTAssertTrue(rig.resolverFilePresent())
+        // What segue-release does.
+        try IntentStore(fileURL: rig.intentURL).save(.disarmed)
+        try rig.commands.removeFile(rig.directory.appendingPathComponent("resolver/example.com").path)
+        rig.commands.seedAnchor(nil)
+        // segue-release SIGTERMs it: a clean stop, not a crash restart.
+        rig.launcher.latest.finish(.signal(SIGTERM))
+
+        XCTAssertFalse(rig.resolverFilePresent())
+        XCTAssertNil(rig.commands.anchorRules)
+        XCTAssertEqual(rig.launcher.procs.count, 1, "no kernel restart")
+        XCTAssertEqual(try IntentStore(fileURL: rig.intentURL).load()?.armed, false)
+        let status = try XCTUnwrap(try rig.session.handle(
+            JSONDecoder().decode(HelperEnvelope.self, from: Data(#"{"version":1,"kind":"status_read"}"#.utf8))
+        ).status)
+        XCTAssertFalse(status.armed)
+    }
+
+    func testQuitDisarmIsRefused() throws {
+        let rig = try KernelRig()
+        _ = try rig.session.handle(rig.armEnvelope())
+        let reply = try rig.session.handle(
+            HelperEnvelope.disarm(DisarmIntent(generation: 5, intent: .quit))
+        )
+        XCTAssertEqual(reply.error?.code, HelperErrorCode.disarmReasonRefused)
+        XCTAssertEqual(try IntentStore(fileURL: rig.intentURL).load()?.armed, true)
+        XCTAssertTrue(rig.resolverFilePresent())
+    }
+
     func testArmStartsTheKernelThenConvergesToTheTunnel() throws {
         let rig = try KernelRig()
         rig.control.status = KernelControlStatus(

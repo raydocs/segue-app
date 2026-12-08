@@ -11,6 +11,14 @@ struct RecordingFault: Error, Equatable {
 final class RecordingSystemCommands: SystemCommands {
     private(set) var files: [String: String] = [:]
     private(set) var anchorRules: String?
+    /// The live main ruleset calls `segue.ailock` (pf.conf with the hook was
+    /// loaded). False on a clean Mac.
+    var mainCallsAnchor = false
+    private(set) var pfEnabled = false
+    private(set) var pfTokens: [String] = []
+    /// `pfctl -k` pairs, in order.
+    private(set) var killedStates: [[String]] = []
+    private var nextToken = 4_000_000_000_000_000_001
     private(set) var services: [DNSServiceRecord]
     private(set) var guardPort: UInt16?
     private(set) var guardSuffixes: [String] = []
@@ -29,6 +37,8 @@ final class RecordingSystemCommands: SystemCommands {
     /// Fail every call, not just one index: a layer whose commands never
     /// succeed keeps its `last_error` instead of recovering on the retry.
     var failEveryCall = false
+    /// Another process owns the guard port: `startGuardListener` throws.
+    var guardPortTaken = false
     private var callsSoFar = 0
 
     init() {
@@ -64,6 +74,11 @@ final class RecordingSystemCommands: SystemCommands {
 
     func seedAnchor(_ rules: String?) {
         anchorRules = rules
+    }
+
+    /// `pfctl -d`: PF off, references kept.
+    func disablePF() {
+        pfEnabled = false
     }
 
     func run(program: String, arguments: [String], standardInput: String?) throws -> SystemCommandOutput {
@@ -115,6 +130,7 @@ final class RecordingSystemCommands: SystemCommands {
 
     func startGuardListener(address: String, port: UInt16, responder: GuardResponder) throws {
         try check("guard-start \(address):\(port)")
+        if guardPortTaken { throw RecordingFault(label: "guard port taken") }
         guardPort = port
         guardSuffixes = responder.armedSuffixes
     }
@@ -154,6 +170,41 @@ final class RecordingSystemCommands: SystemCommands {
         }
         if arguments == ["-a", PFAnchorRenderer.anchorName, "-f", "-"] {
             anchorRules = stdin ?? ""
+            return SystemCommandOutput(status: 0, stdout: "", stderr: "")
+        }
+        if arguments == ["-sr"] {
+            var lines = ["anchor \"com.apple/*\" all"]
+            if mainCallsAnchor { lines.append("anchor \"\(PFAnchorRenderer.anchorName)\" all") }
+            return SystemCommandOutput(status: 0, stdout: lines.joined(separator: "\n") + "\n", stderr: "")
+        }
+        if arguments.count == 2, arguments[0] == "-f" {
+            // Loading the parent replaces the child anchors too.
+            mainCallsAnchor = files[arguments[1]]?.contains(PFConfHook.hookLine) ?? false
+            anchorRules = nil
+            return SystemCommandOutput(status: 0, stdout: "", stderr: "")
+        }
+        if arguments == ["-s", "info"] {
+            let status = pfEnabled ? "Status: Enabled for 0 days" : "Status: Disabled"
+            return SystemCommandOutput(status: 0, stdout: status + "\n", stderr: "")
+        }
+        if arguments == ["-s", "References"] {
+            let rows = pfTokens.map { "1  pfctl  \($0)  0 days" }
+            return SystemCommandOutput(status: 0, stdout: (["TOKENS:"] + rows).joined(separator: "\n"), stderr: "")
+        }
+        if arguments == ["-E"] {
+            let token = String(nextToken)
+            nextToken += 1
+            pfTokens.append(token)
+            pfEnabled = true
+            return SystemCommandOutput(status: 0, stdout: "", stderr: "pf enabled\nToken : \(token)\n")
+        }
+        if arguments.count == 2, arguments[0] == "-X" {
+            pfTokens.removeAll { $0 == arguments[1] }
+            if pfTokens.isEmpty { pfEnabled = false }
+            return SystemCommandOutput(status: 0, stdout: "", stderr: "")
+        }
+        if arguments.count == 4, arguments[0] == "-k", arguments[2] == "-k" {
+            killedStates.append([arguments[1], arguments[3]])
             return SystemCommandOutput(status: 0, stdout: "", stderr: "")
         }
         return SystemCommandOutput(status: 1, stdout: "", stderr: "unexpected pfctl \(arguments)")
