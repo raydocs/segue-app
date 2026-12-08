@@ -1,0 +1,8 @@
+# Input for the WFP and NRPT golden sets: a short list in the
+# segue-kernel ai-lock.txt format with the three built-in prefixes.
+suffix anthropic.com
+suffix openai.com
+suffix claude.ai
+cidr 160.79.104.0/23
+cidr 153.61.224.0/22
+cidr 2607:6bc0::/48

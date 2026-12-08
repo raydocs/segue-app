@@ -44,6 +44,13 @@ jobs:
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Test
         run: cargo test --workspace --locked
+      # Compiles the cfg(windows) halves of the Windows crates on Linux.
+      # `check` does not link, so no MSVC toolchain is needed.
+      - name: Type-check the Windows crates
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          rustup target add x86_64-pc-windows-msvc
+          cargo check -p segue-helper --all-targets --locked --target x86_64-pc-windows-msvc
 
   cloud:
     runs-on: ubuntu-latest
