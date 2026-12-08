@@ -1,5 +1,6 @@
 import Combine
 import Foundation
+import SegueHelperProtocol
 
 /// How the helper socket looked on the last definitive reply.
 public enum HelperAvailability: Equatable, Sendable {
@@ -72,6 +73,12 @@ public final class ConnectionModel: ObservableObject {
     @Published public private(set) var policyValid: Bool
     @Published public private(set) var helperArmed: Bool
     @Published public private(set) var helperHeld: Bool
+
+    /// Armed, but the helper cannot prove the anchor and the names are both
+    /// in place. The menu must not show connected or guarding then.
+    public var holdUnproved: Bool {
+        helperAvailability == .ready && helperArmed && !helperHeld
+    }
     @Published public private(set) var aiLayerMode: String?
     @Published public private(set) var dnsMode: String?
     @Published public private(set) var tunInterface: String?
@@ -104,6 +111,8 @@ public final class ConnectionModel: ObservableObject {
     private var menuOpen = false
     private var closedSteps = 0
     private var readSerial = 0
+    /// A confirmed Restore failed. Polls keep its error on screen.
+    private var restoreFailed = false
     private var pollGeneration = 0
     private var pollTask: Task<Void, Never>?
     private var pollingStopped = false
@@ -390,9 +399,7 @@ public final class ConnectionModel: ObservableObject {
         let serial = beginRead()
         do {
             if let helper {
-                let generation = (latestHelper?.generation ?? 0) + 1
-                let intent = DisarmIntent(generation: generation, intent: reason)
-                let status = try await helper.disarm(intent)
+                let status = try await sendDisarm(helper, reason: reason)
                 guard serial == readSerial else {
                     return false
                 }
@@ -435,8 +442,10 @@ public final class ConnectionModel: ObservableObject {
             lastError = nil
         } catch {
             // The user confirmed Restore. A poll that bumped the serial
-            // while it ran must not hide that it failed.
+            // while it ran, or a later successful poll, must not hide that
+            // it failed; the next user action clears it.
             note(error)
+            restoreFailed = true
         }
     }
 
@@ -446,11 +455,10 @@ public final class ConnectionModel: ObservableObject {
             try await restoreViaRelease(serial: serial)
             return
         }
-        let generation = (latestHelper?.generation ?? 0) + 1
-        let intent = DisarmIntent(generation: generation, intent: .userDisconnect)
+        let known = latestHelper?.generation ?? 0
         do {
             let status = try await RestoreRace.withTimeout(seconds: restoreHelperTimeout) {
-                try await helper.disarm(intent)
+                try await Self.disarmFresh(helper, reason: .userDisconnect, known: known)
             }
             guard serial == readSerial else {
                 return
@@ -483,6 +491,29 @@ public final class ConnectionModel: ObservableObject {
             : Self.networkPartiallyRestoredNotice)
     }
 
+    private func sendDisarm(_ helper: any HelperControlling, reason: DisarmReason) async throws
+        -> HelperStatus
+    {
+        try await Self.disarmFresh(helper, reason: reason, known: latestHelper?.generation ?? 0)
+    }
+
+    /// A disarm names the armed generation it is releasing. The helper
+    /// refuses one older than its stored arm, so a disarm computed before a
+    /// reconnect cannot undo it. The user asked for this one just now: read
+    /// the current generation and send it once more.
+    nonisolated private static func disarmFresh(
+        _ helper: any HelperControlling,
+        reason: DisarmReason,
+        known: UInt64
+    ) async throws -> HelperStatus {
+        do {
+            return try await helper.disarm(DisarmIntent(generation: known, intent: reason))
+        } catch HelperClientError.rejected(code: HelperErrorCode.staleGeneration) {
+            let fresh = try await helper.readStatus()
+            return try await helper.disarm(DisarmIntent(generation: fresh.generation, intent: reason))
+        }
+    }
+
     /// The release daemon takes over only when the helper gave no answer:
     /// it timed out, its socket is dead, or it is not installed at all (it
     /// may have left the machine locked behind it). A definitive refusal —
@@ -498,6 +529,9 @@ public final class ConnectionModel: ObservableObject {
         switch helperError {
         case .transport, .notInstalled:
             return true
+        case .rejected(code: HelperErrorCode.releaseFailed):
+            // Intent is clear but the helper could not release the layer.
+            return true
         case .versionMismatch, .unauthorized, .malformed, .rejected:
             return false
         }
@@ -509,6 +543,7 @@ public final class ConnectionModel: ObservableObject {
         }
         isBusy = true
         notice = nil
+        restoreFailed = false
         return true
     }
 
@@ -546,7 +581,7 @@ public final class ConnectionModel: ObservableObject {
         guard serial == readSerial else {
             return
         }
-        if helperOK && kernelOK {
+        if helperOK && kernelOK && !restoreFailed {
             lastError = nil
         }
     }

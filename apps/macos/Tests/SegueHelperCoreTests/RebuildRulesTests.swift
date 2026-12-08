@@ -177,6 +177,44 @@ final class RebuildRulesTests: XCTestCase {
         XCTAssertEqual(try IntentStore(fileURL: rig.intentURL).load()?.armed, false)
     }
 
+    /// A disarm computed before a newer arm landed (the app reconnected
+    /// meanwhile) is refused instead of clearing the newer intent.
+    func testStaleDisarmDoesNotUndoANewerArm() throws {
+        let rig = try KernelRig()
+        connected(rig)
+        _ = try rig.session.handle(rig.armEnvelope(generation: 4))
+        _ = try rig.session.handle(rig.armEnvelope(generation: 4))
+        XCTAssertEqual(try IntentStore(fileURL: rig.intentURL).load()?.generation, 5)
+
+        let stale = try rig.session.handle(rig.disarmEnvelope(generation: 4))
+        XCTAssertEqual(stale.error?.code, HelperErrorCode.staleGeneration)
+        XCTAssertEqual(try IntentStore(fileURL: rig.intentURL).load()?.armed, true)
+        XCTAssertNotNil(rig.commands.anchorRules)
+
+        let fresh = try rig.session.handle(rig.disarmEnvelope(generation: 5))
+        XCTAssertEqual(fresh.status?.armed, false)
+    }
+
+    /// A disarm whose release fails clears intent, answers with an error
+    /// (so Restore falls back to the release daemon), and the drift timer
+    /// finishes the release later.
+    func testFailedReleaseIsAnErrorAndIsRetried() throws {
+        let clock = ManualClock(Date(timeIntervalSince1970: 1_000))
+        let rig = try KernelRig(now: clock.now)
+        connected(rig)
+        _ = try rig.session.handle(rig.armEnvelope())
+        rig.commands.failEveryCall = true
+        let reply = try rig.session.handle(rig.disarmEnvelope())
+        rig.commands.failEveryCall = false
+        XCTAssertEqual(reply.error?.code, HelperErrorCode.releaseFailed)
+        XCTAssertEqual(try IntentStore(fileURL: rig.intentURL).load()?.armed, false)
+
+        clock.advance(HelperSession.driftRepairInterval + 1)
+        rig.session.repairDriftTick()
+        XCTAssertNil(rig.commands.anchorRules)
+        XCTAssertFalse(rig.resolverFilePresent())
+    }
+
     // MARK: rule 4
 
     /// The status is read from the machine each time it is asked. Resolver

@@ -531,6 +531,11 @@ final class CloudClientTests: XCTestCase {
         let app = try XCTUnwrap(Bundle(url: appDir))
         XCTAssertNil(CloudConfiguration.loadOptional(from: userDir, bundle: app))
         XCTAssertThrowsError(try BootstrapAdmission.bundledAILock(bundle: app))
+        // A valid list without the product floor is refused too.
+        try Data("suffix claude.ai\n".utf8).write(
+            to: appDir.appendingPathComponent("Contents/Resources/ai-lock.txt"))
+        let truncated = try XCTUnwrap(Bundle(url: appDir))
+        XCTAssertThrowsError(try BootstrapAdmission.bundledAILock(bundle: truncated))
         XCTAssertEqual(try BootstrapAdmission.bundledAILock(bundle: bundle), AILockList())
     }
 

@@ -60,6 +60,10 @@ public enum HelperErrorCode {
     public static let exitInvalid = "exit_invalid"
     public static let exitSelectFailed = "exit_select_failed"
     public static let disarmReasonRefused = "disarm_reason_refused"
+    /// A disarm older than the stored arm; re-read status and retry.
+    public static let staleGeneration = "stale_generation"
+    /// Intent is clear, the layer release failed and is being retried.
+    public static let releaseFailed = "release_failed"
 
     /// Every refusal code, for a client that must map them exhaustively.
     public static let all: [String] = [

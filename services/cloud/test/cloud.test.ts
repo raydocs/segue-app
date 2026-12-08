@@ -1037,6 +1037,8 @@ describe('segue-cloud Worker e2e', () => {
       'https://downloads.example.test:0/a.zip',
       'https://downloads.example.test:00/a.zip',
       'https://downloads.example.test:/a.zip',
+      'https://down_loads.example.test/a.zip',
+      'https://-downloads.example.test/a.zip',
     ]) {
       expect(await put(await sign({ ...release, build: 43, url }))).toEqual([400, 'RELEASE_URL']);
     }
@@ -1048,7 +1050,7 @@ describe('segue-cloud Worker e2e', () => {
     const db = h.env.DB;
     const realPrepare = db.prepare.bind(db);
     db.prepare = ((sql: string) => {
-      if (sql.includes('INSERT INTO release_feed')) throw new Error('disk I/O error');
+      if (sql.includes('INSERT INTO release_feed')) throw new Error('CHECK constraint failed: disk');
       return realPrepare(sql);
     }) as typeof db.prepare;
     try {

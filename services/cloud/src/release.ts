@@ -54,13 +54,17 @@ export async function handleOpsPutRelease(
   } catch (error) {
     // Only a lost race on the same build answers as a conflict. Anything
     // else (database down, schema error) is a server error, not a rollback.
-    if (!/constraint/i.test(String((error as Error)?.message ?? error))) throw error;
+    if (!/UNIQUE constraint failed|PRIMARY KEY/i.test(String((error as Error)?.message ?? error))) throw error;
     inserted = false;
   }
   if (!inserted) {
     const latest = await env.DB.prepare(
       'SELECT build, envelope_json FROM release_feed ORDER BY build DESC LIMIT 1',
     ).first<ReleaseRow>();
+    // A conflict answer needs a row that actually beats this build.
+    if (!latest || latest.build < build) {
+      throw new Error('release insert failed without a newer release');
+    }
     if (latest && build === latest.build && validated.envelopeJson === latest.envelope_json) {
       return jsonResponse(200, { build, idempotent: true });
     }

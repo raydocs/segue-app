@@ -305,15 +305,19 @@ describe('ops-cli offline key and Worker control-plane flow', () => {
     const procInput = { ...input, ai_extra_processes: ['Example AI'] };
     expect(() => verifyPreviewMatchesRequest(procInput, preview(honest))).toThrow(/ai_processes/);
     // Server-added AI entries need the operator's approval.
-    for (const added of [
-      { ...honest, ai_domains: [...honest.ai_domains, 'added-ai.example'] },
-      { ...honest, ai_cidrs: ['198.51.100.0/24'] },
-      { ...honest, ai_processes: ['Added AI'] },
-    ]) {
+    for (const [added, entry] of [
+      [{ ...honest, ai_domains: [...honest.ai_domains, 'added-ai.example'] }, 'added-ai.example'],
+      [{ ...honest, ai_cidrs: ['198.51.100.0/24'] }, '198.51.100.0/24'],
+      [{ ...honest, ai_processes: ['Added AI'] }, 'Added AI'],
+    ] as const) {
       expect(() => verifyPreviewMatchesRequest(input, preview(added))).toThrow(/approve-server-additions/);
       expect(() =>
-        verifyPreviewMatchesRequest(input, preview(added), { approveServerAdditions: true }),
+        verifyPreviewMatchesRequest(input, preview(added), { approveServerAdditions: [entry] }),
       ).not.toThrow();
+      // Approval binds to what was reviewed, not to any later preview.
+      expect(() =>
+        verifyPreviewMatchesRequest(input, preview(added), { approveServerAdditions: ['other.example'] }),
+      ).toThrow(/approve-server-additions/);
     }
   });
 });

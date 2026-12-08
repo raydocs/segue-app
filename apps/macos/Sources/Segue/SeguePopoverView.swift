@@ -616,7 +616,7 @@ struct SeguePopoverView: View {
     }
 
     private var aiLayerHealthTone: HealthTone {
-        if model.aiLayerMode == AILayerState.degraded || model.aiListError != nil {
+        if model.aiLayerMode == AILayerState.degraded || model.aiListError != nil || model.holdUnproved {
             return .danger
         }
         if model.aiLayerMode == AILayerState.tunnel {
@@ -1121,7 +1121,7 @@ struct SeguePopoverView: View {
             if model.isRevoked {
                 return "设备已吊销"
             }
-            if model.aiLayerMode == AILayerState.degraded || model.aiListError != nil {
+            if model.aiLayerMode == AILayerState.degraded || model.aiListError != nil || model.holdUnproved {
                 return "AI 护盾降级"
             }
             if model.helperKernelState == "kernel_failed" {
@@ -1157,7 +1157,7 @@ struct SeguePopoverView: View {
             if model.isRevoked {
                 return "此设备访问权限已被撤销，请解除保护或重新配置"
             }
-            if model.aiLayerMode == AILayerState.degraded || model.aiListError != nil {
+            if model.aiLayerMode == AILayerState.degraded || model.aiListError != nil || model.holdUnproved {
                 return "规则未能完整写入系统，请查看下方详情或恢复网络"
             }
             if model.helperKernelState == "kernel_failed" {
@@ -1187,7 +1187,7 @@ struct SeguePopoverView: View {
         case .guarding:
             return "Guard 拦截"
         case .error:
-            if model.aiLayerMode == AILayerState.degraded || model.aiListError != nil {
+            if model.aiLayerMode == AILayerState.degraded || model.aiListError != nil || model.holdUnproved {
                 return "护盾降级"
             }
             return model.helperArmed ? "内核级保持" : "未就绪"
@@ -1212,7 +1212,7 @@ struct SeguePopoverView: View {
         case .guarding:
             return "空 NOERROR · 绝不直连"
         case .error:
-            if model.aiLayerMode == AILayerState.degraded || model.aiListError != nil {
+            if model.aiLayerMode == AILayerState.degraded || model.aiListError != nil || model.holdUnproved {
                 return "规则未完整生效"
             }
             return model.helperArmed ? "规则仍在保护中" : "等待保护服务就绪"

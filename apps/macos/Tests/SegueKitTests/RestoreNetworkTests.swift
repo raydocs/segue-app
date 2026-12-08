@@ -103,6 +103,44 @@ final class RestoreNetworkTests: XCTestCase {
         XCTAssertEqual(parts.model.notice, ConnectionModel.networkRestoredNotice)
     }
 
+    /// Intent cleared but the helper could not release the layer: the
+    /// release daemon finishes the job.
+    func testHelperReleaseFailureFallsBack() async throws {
+        let parts = try await makeParts(helperDisarm: { _ in
+            throw HelperClientError.rejected(code: "release_failed")
+        })
+        await parts.model.confirmRestoreAfterAsking()
+        XCTAssertEqual(parts.release.restoreCalls, 1)
+        XCTAssertEqual(parts.model.notice, ConnectionModel.networkRestoredNotice)
+    }
+
+    /// A failed Restore stays on screen through a later successful poll.
+    func testLaterPollKeepsAFailedRestoreError() async throws {
+        let parts = try await makeParts(
+            helperDisarm: { _ in throw HelperClientError.transport },
+            releaseHandler: { throw ReleaseClientError.transport }
+        )
+        await parts.model.confirmRestoreAfterAsking()
+        await parts.model.pollRefresh()
+        XCTAssertEqual(parts.model.lastError, "Couldn't reach the release daemon on this Mac.")
+    }
+
+    /// A disarm computed before a reconnect is refused as stale; the app
+    /// re-reads the generation and sends it once more.
+    func testStaleDisarmIsRetriedWithTheCurrentGeneration() async throws {
+        final class Count: @unchecked Sendable { var gens: [UInt64] = [] }
+        let count = Count()
+        let parts = try await makeParts(helperDisarm: { intent in
+            count.gens.append(intent.generation)
+            if count.gens.count == 1 { throw HelperClientError.rejected(code: "stale_generation") }
+            return Self.disarmedHelper
+        })
+        await parts.model.confirmRestoreAfterAsking()
+        XCTAssertEqual(count.gens.count, 2)
+        XCTAssertEqual(parts.release.restoreCalls, 0)
+        XCTAssertNil(parts.model.lastError)
+    }
+
     func testDefinitiveRefusalDoesNotFallBack() async throws {
         let parts = try await makeParts(helperDisarm: { _ in
             throw HelperClientError.unauthorized

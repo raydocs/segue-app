@@ -539,16 +539,29 @@ public final class KernelSupervisor: KernelControlling {
             sysctl(&mib, 4, raw.baseAddress, &size, nil, 0)
         }) == 0 else { return nil }
         let found = size / MemoryLayout<kinfo_proc>.stride
-        return procs.prefix(found).compactMap { info in
-            var info = info
+        var pids: [Int32] = []
+        for var info in procs.prefix(found) {
             let comm = withUnsafeBytes(of: &info.kp_proc.p_comm) { raw in
                 String(bytes: raw.prefix(while: { $0 != 0 }), encoding: .utf8)
             }
-            guard comm == name, Int32(info.kp_proc.p_stat) != SZOMB else { return nil }
+            guard comm == name, Int32(info.kp_proc.p_stat) != SZOMB else { continue }
             let pid = info.kp_proc.p_pid
-            guard let path = executablePath(pid: pid), path.hasPrefix(pathPrefix) else { return nil }
-            return pid
+            // A same-named process whose path cannot be read may be ours:
+            // the scan proves nothing then.
+            guard let path = executablePath(pid: pid) else {
+                if Darwin.kill(pid, 0) != 0, errno == ESRCH { continue }
+                return nil
+            }
+            if path.hasPrefix(pathPrefix) { pids.append(pid) }
         }
+        return pids
+    }
+
+    /// Live, not a zombie, named `name`, and running from under
+    /// `pathPrefix`. A stale PID now owned by another program is not ours.
+    public static func probeInstalledProcess(pid: Int32, name: String, pathPrefix: String) -> Bool {
+        guard probeExternalProcess(pid: pid, name: name) else { return false }
+        return executablePath(pid: pid)?.hasPrefix(pathPrefix) ?? false
     }
 
     /// `proc_pidpath`: the resolved executable path, or nil.

@@ -617,6 +617,11 @@ public enum BootstrapAdmission {
             }
             return AILockList()
         }
+        // A valid but empty or truncated list is no better than a missing
+        // one: the shipped list must carry segue-core's floor.
+        if bundle.isPackagedApp, !list.carriesProductFloor {
+            throw BootstrapAdmissionError.malformed("built-in AI list lacks the product floor")
+        }
         return list
     }
 

@@ -39,7 +39,7 @@ final class LayerRig {
     static let kernelPort: UInt16 = 15353
     static let suffixes = ["example.com", "example.org"]
 
-    static let sinkholeBody = "# managed by segue.ailock\nnameserver 192.0.2.1\n"
+    static let sinkholeBody = "# managed by segue.ailock\nnameserver 127.0.0.2\n"
 
     static func resolverBody(port: UInt16) -> String {
         "# managed by segue.ailock\nnameserver 127.0.0.1\nport \(port)\n"
@@ -206,13 +206,58 @@ final class AILayerControllerTests: XCTestCase {
         XCTAssertEqual(rig.commands.files[LayerRig.pfReferencePath], token + "\n")
 
         rig.commands.failReleases = true
-        try rig.controller.disarm()
+        XCTAssertThrowsError(try rig.controller.disarm(), "an unreleased token is not a clean disarm")
         XCTAssertEqual(rig.commands.files[LayerRig.pfReferencePath], token + "\n")
+        XCTAssertNil(rig.commands.anchorRules, "the layer is not put back for a token")
 
         rig.commands.failReleases = false
         try rig.controller.disarm()
         XCTAssertTrue(rig.commands.pfTokens.isEmpty)
         XCTAssertNil(rig.commands.files[LayerRig.pfReferencePath])
+    }
+
+    /// `held` needs the whole proof, not just the child's block lines:
+    /// PF disabled behind the helper, or a state kill that failed, is not
+    /// a hold until the next converge has fixed it.
+    func testAnchorLoadedNeedsPFEnabledAndKilledStates() throws {
+        let rig = try LayerRig(tunnelUp: false)
+        try rig.controller.arm()
+        XCTAssertTrue(try rig.controller.observe().anchorLoaded)
+
+        rig.commands.disablePF()
+        rig.clock.advance(AILayerController.anchorCacheTTL + 1)
+        XCTAssertFalse(try rig.controller.observe().anchorLoaded)
+        try rig.controller.kernelChanged()
+        XCTAssertTrue(try rig.controller.observe().anchorLoaded)
+
+        let failing = try LayerRig(tunnelUp: false)
+        failing.commands.failKills = true
+        try failing.controller.arm()
+        XCTAssertFalse(try failing.controller.observe().anchorLoaded)
+    }
+
+    func testBlockedCIDRsCountsOnlyOutboundQuickDrops() throws {
+        let listing = """
+            block drop in quick inet from any to 192.0.2.0/24
+            block drop out inet from any to 192.0.2.1
+            block drop out quick on en0 inet from any to 192.0.2.2
+            block drop out quick on ! utun4 inet from any to 192.0.2.3
+            """
+        XCTAssertEqual(SystemText.blockedCIDRs(listing), [try CIDR(parsing: "192.0.2.3/32")])
+    }
+
+    /// A record write that fails after `pfctl -E` is retried on the next
+    /// converge, not skipped because the token is in memory.
+    func testFailedTokenRecordWriteIsRetried() throws {
+        let rig = try LayerRig(tunnelUp: false, pfReference: true)
+        rig.commands.failWritesContaining = "pf.reference"
+        XCTAssertThrowsError(try rig.controller.arm())
+        XCTAssertNil(rig.commands.files[LayerRig.pfReferencePath])
+        rig.commands.failWritesContaining = nil
+        rig.clock.advance(AILayerController.anchorCacheTTL + 1)
+        try rig.controller.kernelChanged()
+        XCTAssertEqual(rig.commands.pfTokens.count, 1)
+        XCTAssertEqual(rig.commands.files[LayerRig.pfReferencePath], rig.commands.pfTokens[0] + "\n")
     }
 
     /// A replaced main ruleset without `anchor "com.apple/*"` would leave
@@ -345,7 +390,7 @@ final class AILayerControllerTests: XCTestCase {
 
         XCTAssertEqual(rig.commands.files["/etc/pf.conf"], "anchor \"com.apple/*\"\n")
         let rules = try XCTUnwrap(rig.commands.anchorRules)
-        XCTAssertTrue(rules.contains("pass quick on lo0"))
+        XCTAssertFalse(rules.contains("pass quick on lo0\n"))
         XCTAssertFalse(rules.contains("utun"))
         XCTAssertTrue(rules.contains(
             "block drop out quick inet to 192.0.2.0/24 label \"segue-ai-0\""
@@ -378,7 +423,8 @@ final class AILayerControllerTests: XCTestCase {
         try rig.controller.arm()
 
         let rules = try XCTUnwrap(rig.commands.anchorRules)
-        XCTAssertTrue(rules.contains("pass quick on utun4"))
+        XCTAssertTrue(rules.contains("block drop out quick on ! utun4 inet to 192.0.2.0/24"))
+        XCTAssertFalse(rules.contains("pass quick on utun4"))
         XCTAssertTrue(rules.contains("label \"segue-ai-0\""))
         XCTAssertFalse(rules.contains("block drop all"))
         let kernelBody = LayerRig.resolverBody(port: LayerRig.kernelPort)
@@ -762,7 +808,8 @@ final class AILayerControllerTests: XCTestCase {
                 try rig.controller.arm()
                 return rig
             },
-            { try $0.controller.disarm() }
+            { try $0.controller.disarm() },
+            tokenFailureAfterRelease: true
         )
         try assertFailuresNeverOpen(
             {
@@ -770,7 +817,8 @@ final class AILayerControllerTests: XCTestCase {
                 try rig.controller.arm()
                 return rig
             },
-            { try $0.controller.disarm() }
+            { try $0.controller.disarm() },
+            tokenFailureAfterRelease: true
         )
     }
 
@@ -876,6 +924,7 @@ final class AILayerControllerTests: XCTestCase {
     private func assertFailuresNeverOpen(
         _ prepare: () throws -> LayerRig,
         _ op: (LayerRig) throws -> Void,
+        tokenFailureAfterRelease: Bool = false,
         file: StaticString = #filePath,
         line: UInt = #line
     ) throws {
@@ -891,6 +940,17 @@ final class AILayerControllerTests: XCTestCase {
             } catch {
                 failures += 1
                 let after = rig.openness()
+                // Disarm drops its PF reference only after the anchor and the
+                // resolver files are gone. A failure there leaves the layer
+                // fully released (what disarm asked for) and the token record
+                // kept for the next release, so it is reported, not undone.
+                let released = Openness(anchorLoaded: false, namesHeld: false)
+                if tokenFailureAfterRelease, after == released,
+                   rig.commands.injected.allSatisfy({
+                       $0.contains(" -X ") || $0.contains("References") || $0.hasSuffix("pf.reference")
+                   }) {
+                    continue
+                }
                 XCTAssertFalse(
                     isMoreOpen(before, after),
                     "step \(step) \(rig.commands.injected) before \(before) after \(after)",

@@ -268,11 +268,12 @@ export interface PreviewCheckOptions {
   /** Signing time, for the `ttl_hours` window. Defaults to now. */
   nowSecs?: number;
   /**
-   * The operator reviewed and accepts AI names, CIDRs and processes the
-   * server added from its managed list. Without it, anything outside the
-   * request and the built-in lists is refused.
+   * The exact AI names, CIDRs and processes the server added from its
+   * managed list that the operator reviewed. The added set must equal this
+   * list, so a fresh preview with different additions is refused. Without
+   * it, anything outside the request and the built-in lists is refused.
    */
-  approveServerAdditions?: boolean;
+  approveServerAdditions?: string[];
 }
 
 /** Default ECH public name the policy validator fills in. */
@@ -350,7 +351,7 @@ export function verifyPreviewMatchesRequest(
     if (!processes.has(name)) fail(`ai_processes is missing ${name}`);
   }
 
-  if (!options.approveServerAdditions) {
+  {
     const trustedDomains = new Set(
       [...TONO_AI_SUFFIXES, ...KERNEL_AI_SUFFIXES, ...requestedDomains].map(domain),
     );
@@ -361,8 +362,12 @@ export function verifyPreviewMatchesRequest(
       ...[...cidrs].filter((x) => !trustedCidrs.has(x)),
       ...[...processes].filter((x) => !trustedProcesses.has(x)),
     ];
-    if (added.length > 0) {
-      fail(`server added AI entries ${added.join(', ')}; review them and pass --approve-server-additions`);
+    const approved = [...new Set(options.approveServerAdditions ?? [])].sort();
+    const got = [...new Set(added)].sort();
+    if (!same(got, approved)) {
+      fail(
+        `server added AI entries [${got.join(', ')}]; review them and pass exactly that list as --approve-server-additions`,
+      );
     }
   }
   return canonical;
@@ -373,7 +378,7 @@ export async function opsPublishPolicyTwoPhase(
     pkcs8Base64: string;
     keyId: number;
     preview: PolicyPreviewInput;
-    approveServerAdditions?: boolean;
+    approveServerAdditions?: string[];
     /** Signing time for the `ttl_hours` check. Defaults to now. */
     nowSecs?: number;
   },

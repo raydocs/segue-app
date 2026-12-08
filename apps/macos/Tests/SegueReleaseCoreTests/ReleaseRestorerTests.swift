@@ -129,6 +129,18 @@ final class ReleaseRestorerTests: XCTestCase {
         XCTAssertNil(harness.commands.files[record])
     }
 
+    /// A record that does not name a token is not deleted: it may be the
+    /// only handle on a token that keeps PF on.
+    func testMalformedPFReferenceIsKeptAndPartial() throws {
+        let harness = try ReleaseHarness()
+        defer { harness.stop() }
+        let record = harness.directory.appendingPathComponent("pf.reference").path
+        harness.commands.seedFile(record, contents: "garbage\n")
+        let report = harness.restorer.restore()
+        XCTAssertEqual(report.outcome, ReleaseOutcome.partial)
+        XCTAssertEqual(harness.commands.files[record], "garbage\n")
+    }
+
     func testUnreadableIntentIsReplacedWithADisarmedRecord() throws {
         let harness = try ReleaseHarness()
         defer { harness.stop() }

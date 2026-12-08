@@ -900,6 +900,18 @@ function isUsableHttpsUrl(raw: string): boolean {
       return false;
     }
   }
+  // Same host grammar as the Rust client (`release.rs`): letters, digits
+  // and inner hyphens per label, or a bracketed IPv6 literal. A host the
+  // client would refuse must not become the highest published release.
+  if (!hostPart.startsWith('[')) {
+    const labels = hostPart.split('.');
+    if (
+      hostPart.length > 253 ||
+      !labels.every((l) => /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$/.test(l))
+    ) {
+      return false;
+    }
+  }
   return (
     parsed.protocol === 'https:' &&
     parsed.username === '' &&

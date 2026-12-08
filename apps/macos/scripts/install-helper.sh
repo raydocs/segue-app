@@ -225,6 +225,19 @@ verify_publisher() {
 LOCK_FILE=""
 take_lock() {
   LOCK_FILE="$SUPPORT_DIR/.install.lock"
+  local holder
+  # Earlier builds locked with a directory of this name. Wait for a live
+  # holder; a dead one's directory is removed so the file lock can open.
+  for _ in $(seq 1 60); do
+    [[ -d "$LOCK_FILE" ]] || break
+    holder="$(cat "$LOCK_FILE/pid" 2>/dev/null || true)"
+    if [[ -n "$holder" ]] && kill -0 "$holder" 2>/dev/null; then
+      sleep 1
+      continue
+    fi
+    rm -rf "$LOCK_FILE"
+  done
+  [[ ! -d "$LOCK_FILE" ]] || fail "an older install-helper.sh is running (lock $LOCK_FILE)"
   exec 9>>"$LOCK_FILE"
   for _ in $(seq 1 60); do
     if /usr/bin/perl -e 'use Fcntl qw(:flock); open(my $fh, ">&=", 9) or die; flock($fh, LOCK_EX | LOCK_NB) or exit 1'; then
@@ -301,26 +314,73 @@ resolve_build() {
 }
 
 # Stops a kernel the helper left running; it still owns the utun default
-# routes, and a new build must not find its ports taken. Only a PID verified
-# as segue-kernel is signalled; a bare `pkill -x` is the last resort when no
-# PID file exists.
+# routes, and a new build must not find its ports taken. Only a process whose
+# executable runs from Segue's own bin directory is signalled: a stale PID or
+# a developer's segue-kernel elsewhere is left alone.
+INSTALLED_BIN_PREFIX="/Library/Application Support/Segue/bin/"
+is_segue_kernel() {
+  local path
+  path="$(ps -p "$1" -o comm= 2>/dev/null || true)"
+  [[ "$path" == "$INSTALLED_BIN_PREFIX"*"/segue-kernel" ]]
+}
+stop_one_kernel() {
+  local pid="$1"
+  is_segue_kernel "$pid" || return 0
+  kill -TERM "$pid" 2>/dev/null || true
+  for _ in 1 2 3 4 5 6 7 8 9 10; do
+    kill -0 "$pid" 2>/dev/null || return 0
+    sleep 0.1
+  done
+  kill -KILL "$pid" 2>/dev/null || true
+}
 stop_kernel() {
   [[ -z "$SANDBOX" ]] || return 0
-  local pid=""
+  local pid
   if [[ -f "$KERNEL_PID_DST" ]]; then
     pid="$(tr -dc '0-9' < "$KERNEL_PID_DST" || true)"
-    if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null \
-        && [[ "$(ps -p "$pid" -o comm= 2>/dev/null)" == *segue-kernel* ]]; then
-      kill -TERM "$pid" 2>/dev/null || true
-      for _ in 1 2 3 4 5 6 7 8 9 10; do
-        kill -0 "$pid" 2>/dev/null || break
-        sleep 0.1
-      done
-      kill -KILL "$pid" 2>/dev/null || true
-    fi
+    [[ -z "$pid" ]] || stop_one_kernel "$pid"
     rm -f "$KERNEL_PID_DST"
   fi
-  pkill -x segue-kernel 2>/dev/null || true
+  for pid in $(pgrep -x segue-kernel 2>/dev/null || true); do
+    stop_one_kernel "$pid"
+  done
+}
+
+# Releases every `pfctl -E` token in pf.reference (one per line). The record
+# is removed only when each token is released or no longer listed; it may be
+# the only handle on a token that keeps PF enabled.
+release_pf_reference() {
+  [[ -f "$PF_REFERENCE" ]] || return 0
+  [[ -z "$SANDBOX" ]] || { rm -f "$PF_REFERENCE"; return 0; }
+  local token kept=()
+  while IFS= read -r token; do
+    token="$(printf '%s' "$token" | tr -d '[:space:]')"
+    [[ -n "$token" ]] || continue
+    if [[ ! "$token" =~ ^[0-9]+$ ]]; then
+      kept+=("$token")
+      continue
+    fi
+    if pfctl -X "$token" >/dev/null 2>&1; then
+      continue
+    fi
+    if pfctl -s References 2>/dev/null | grep -qw -- "$token"; then
+      kept+=("$token")
+    fi
+  done < "$PF_REFERENCE"
+  if [[ ${#kept[@]} -eq 0 ]]; then
+    rm -f "$PF_REFERENCE"
+  else
+    printf '%s\n' "${kept[@]}" > "$PF_REFERENCE"
+    echo "warning: could not release PF reference(s) ${kept[*]}; kept $PF_REFERENCE" >&2
+  fi
+}
+
+# An older layout kept the policy-added AI list in bin/<build>/.
+migrate_extra_list() {
+  local old="$BIN_DIR/current/ai-lock.extra.txt"
+  if [[ -f "$old" && ! -e "$EXTRA_LIST" ]]; then
+    inst -m 644 "$old" "$EXTRA_LIST"
+  fi
 }
 
 bootstrap_daemon() {
@@ -384,7 +444,9 @@ if [[ "$MODE" == "dry-run" ]]; then
   if [[ "$UNINSTALL" == "1" ]]; then
     echo "launchctl bootout system/$HELPER_LABEL || true"
     echo "launchctl bootout system/$RELEASE_LABEL || true"
-    echo "stop segue-kernel if $KERNEL_PID_DST verifies as segue-kernel (SIGTERM, then SIGKILL); else pkill -x segue-kernel"
+    echo "stop each segue-kernel whose executable is under $INSTALLED_BIN_PREFIX (SIGTERM, then SIGKILL)"
+    echo "pfctl -a segue.ailock -F all (retire the older top-level anchor)"
+    echo "pfctl -X each token in $PF_REFERENCE; keep the record if one does not release"
     echo "pfctl -a com.apple/segue.ailock -F all 2>/dev/null || true"
     echo "remove /etc/resolver/* whose first line is '# managed by segue.ailock' (foreign files kept)"
     echo "rm -f $PLIST_DST $RELEASE_PLIST_DST $UID_DST"
@@ -442,18 +504,20 @@ if [[ "$MODE" == "uninstall" ]]; then
   # longer exists. Remove only files Segue wrote.
   if [[ -z "$SANDBOX" ]]; then
     pfctl -a com.apple/segue.ailock -F all 2>/dev/null || true
-    # The helper's `pfctl -E` reference; PF goes back off if nothing else
-    # holds one.
-    if [[ -f "$PF_REFERENCE" ]]; then
-      pfctl -X "$(tr -dc '0-9' < "$PF_REFERENCE")" 2>/dev/null || true
-    fi
+    # Older builds used a top-level anchor of this name.
+    pfctl -a segue.ailock -F all 2>/dev/null || true
   fi
-  rm -f "$PF_REFERENCE"
+  # The helper's `pfctl -E` reference; PF goes back off if nothing else
+  # holds one.
+  release_pf_reference
   # The policy-added AI list belongs with the signed policy and the intent,
   # which uninstall keeps. Dropping it alone would let a reinstall re-arm
-  # the same policy with a narrower list.
+  # the same policy with a narrower list. An older layout kept it inside
+  # bin/<build>/, which is removed below, so it is carried out first.
   if [[ ! -e "$SUPPORT_DIR/ai-lock.intent" && ! -e "$SUPPORT_DIR/policy.bundle" ]]; then
     rm -f "$EXTRA_LIST"
+  else
+    migrate_extra_list
   fi
   if [[ -d "$RESOLVER_DIR" ]]; then
     for f in "$RESOLVER_DIR"/*; do
@@ -482,9 +546,13 @@ for f in "$HELPER_SRC" "$RELEASE_SRC" "$KERNEL_SRC" "$PLIST_SRC" "$RELEASE_PLIST
   fi
 done
 
-# Root-owned and 0700 (mktemp), so nothing the user runs can edit the
-# verified copy of the app that lives here.
-WORK="$(mktemp -d "${TMPDIR:-/tmp}/segue-install.XXXXXX")"
+WORK="$(mktemp -d /private/tmp/segue-install.XXXXXX)"
+# `sudo` keeps the caller's $TMPDIR, a directory the desktop user owns; they
+# could swap the verified copy after the check. /private/tmp is sticky and
+# root-owned, so only root can rename or remove this root-owned 0700 entry.
+if [[ -z "$SANDBOX" ]]; then
+  [[ "$(stat -f '%u %Lp' "$WORK")" == "0 700" ]] || fail "work directory $WORK is not root-owned 0700"
+fi
 STAGE=""
 cleanup() {
   rm -rf "$WORK"
@@ -543,15 +611,17 @@ for name in "${BIN_NAMES[@]}"; do
   fi
 done
 
-# Carry an extra list from an older layout over before the new helper
-# starts, or it would load a narrower anchor under the same policy.
-if [[ -n "$INSTALLED" && -f "$BIN_DIR/$INSTALLED/ai-lock.extra.txt" && ! -e "$EXTRA_LIST" ]]; then
-  inst -m 644 "$BIN_DIR/$INSTALLED/ai-lock.extra.txt" "$EXTRA_LIST"
-fi
-
 lc bootout "system/$HELPER_LABEL" 2>/dev/null || true
 lc bootout "system/$RELEASE_LABEL" 2>/dev/null || true
 stop_kernel
+# Older builds loaded a top-level `segue.ailock` anchor. Nothing calls it
+# from the new layout and Restore no longer reads it, so it is retired here
+# rather than left filtering behind the new child.
+[[ -n "$SANDBOX" ]] || pfctl -a segue.ailock -F all 2>/dev/null || true
+# Carry an extra list from an older layout over now that its writer is
+# stopped, before the new helper starts; otherwise it would load a narrower
+# anchor under the same policy.
+migrate_extra_list
 
 # The one switch: a single rename(2) of a fresh symlink over `current`.
 # mv(1) is not used; `mv -fh` on macOS leaves a moment with no `current`.

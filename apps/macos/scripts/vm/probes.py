@@ -635,8 +635,18 @@ def product_cidrs(path):
     return nets
 
 
+# segue-core's floor, independent of the list under test, so a truncated
+# product list cannot pass by being its own reference.
+PRODUCT_FLOOR_CIDRS = ("160.79.104.0/23", "153.61.224.0/22", "2607:6bc0::/48")
+
+
 def cmd_leak_rules(argv):
+    import ipaddress
     required = product_cidrs(argv[0]) if argv else []
+    for text in PRODUCT_FLOOR_CIDRS:
+        net = ipaddress.ip_network(text)
+        if net not in required:
+            required.append(net)
     text = sys.stdin.read()
     blocks = []
     for raw in text.splitlines():

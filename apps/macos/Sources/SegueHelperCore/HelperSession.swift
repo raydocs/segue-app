@@ -271,13 +271,21 @@ public final class HelperSession {
             guard let arm = envelope.arm else { throw HelperProtocolError.malformed }
             transitionLock.lock()
             defer { transitionLock.unlock() }
+            // An arm always moves the generation forward, so a disarm that
+            // was computed before it carries a lower generation and is stale.
+            lock.lock()
+            let stored = intent.generation
+            lock.unlock()
             if let refusal = rememberOrRefuse(StoredIntent(
                 armed: true,
-                generation: arm.generation,
+                generation: max(arm.generation, stored &+ 1),
                 name: arm.intent.rawValue
             )) {
                 return refusal
             }
+            lock.lock()
+            releasePending = false
+            lock.unlock()
             converge { try layer.arm() }
             startKernel()
         case .disarm:
@@ -292,19 +300,47 @@ public final class HelperSession {
             }
             transitionLock.lock()
             defer { transitionLock.unlock() }
+            lock.lock()
+            let current = intent
+            lock.unlock()
+            // A disarm issued before a newer arm landed must not undo it.
+            // The client sends the generation it saw armed; every arm moves
+            // the stored generation past the previous one, so an older
+            // disarm is refused. The client re-reads status and retries.
+            if current.armed, disarm.generation < current.generation {
+                return HelperEnvelope.failure(
+                    code: HelperErrorCode.staleGeneration,
+                    message: "disarm generation \(disarm.generation) is older than \(current.generation)"
+                )
+            }
             // The one place the bit is cleared (rule 1). A write that
             // fails refuses the request and releases nothing.
-            if let refusal = rememberOrRefuse(StoredIntent(
+            if current.armed, let refusal = rememberOrRefuse(StoredIntent(
                 armed: false,
                 generation: disarm.generation,
                 name: disarm.intent.rawValue
             )) {
                 return refusal
             }
+            lock.lock()
+            releasePending = true
+            lock.unlock()
             // Layer first: resolver files removed before the anchor
-            // flushes, then the tunnel it was protecting goes away.
-            converge { try layer.disarm() }
+            // flushes, then the tunnel it was protecting goes away. A
+            // release that fails stays pending (the drift timer retries it)
+            // and the caller gets an error, not a status, so Restore can
+            // fall back to the release daemon.
+            retryPendingReleaseLocked()
             kernel.stop()
+            lock.lock()
+            let stillPending = releasePending
+            lock.unlock()
+            if stillPending {
+                return HelperEnvelope.failure(
+                    code: HelperErrorCode.releaseFailed,
+                    message: "intent is clear but the AI layer could not be released yet"
+                )
+            }
         case .kernelPause:
             // Dev verb. `stop` sets the supervisor's stop flag, so this
             // clean exit is not restarted. The layer stays armed and

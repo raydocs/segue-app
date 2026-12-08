@@ -37,11 +37,12 @@ public enum ResolverFiles {
         return files
     }
 
-    /// TEST-NET-1 (RFC 5737): never a real resolver, and no local process
-    /// can listen on it without root adding the address. A suffix pointed
-    /// here fails closed (the lookup times out) when the guard port is
-    /// owned by someone else.
-    public static let sinkholeNameserver = "192.0.2.1"
+    /// A loopback address macOS does not configure: lookups sent here stay
+    /// on `lo0` and time out, and no process can bind it without root
+    /// adding an alias. A suffix pointed here fails closed when the guard
+    /// port is owned by someone else. (TEST-NET `192.0.2.1` is routed out
+    /// the default gateway, so a query to it leaves the machine.)
+    public static let sinkholeNameserver = "127.0.0.2"
 
     /// The same files, pointed at the sinkhole instead of a loopback port.
     public static func renderClosed(suffixes: [String]) throws -> [String: String] {

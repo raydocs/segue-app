@@ -131,6 +131,23 @@ public final class ReleaseRestorer {
     /// Flush `com.apple/segue.ailock` if it is loaded. An unreadable anchor still
     /// counts as a failure: "clean" must be proved, not assumed.
     private func flushAnchorIfNeeded(_ failures: inout [String]) {
+        // Builds before the com.apple child used a top-level anchor of this
+        // name. The installer retires it on upgrade; flush it here too in
+        // case an upgrade was interrupted. Best effort, and only when it
+        // still has rules: pfctl refuses an anchor that was never created,
+        // and a clean Mac must see no flush at all.
+        if let legacy = try? commands.run(
+            program: SystemPrograms.pfctl,
+            arguments: ["-a", PFAnchorRenderer.legacyAnchorName, "-sr"],
+            standardInput: nil
+        ), legacy.status == 0,
+           !legacy.stdout.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            _ = try? commands.run(
+                program: SystemPrograms.pfctl,
+                arguments: ["-a", PFAnchorRenderer.legacyAnchorName, "-F", "all"],
+                standardInput: nil
+            )
+        }
         guard let loaded = anchorIsLoaded() else {
             failures.append(ReleaseFailure.anchorRead)
             return
@@ -170,31 +187,45 @@ public final class ReleaseRestorer {
 
     // MARK: - PF reference
 
-    /// Release the `pfctl -E` token the helper recorded in `pf.reference`
-    /// (beside the intent file). The record is removed only once the token
-    /// is proved gone: `-X` succeeded, or References no longer lists it.
+    /// Release every `pfctl -E` token the helper recorded in `pf.reference`
+    /// (beside the intent file, one per line). A token leaves the record only
+    /// once it is proved gone: `-X` succeeded, or References no longer lists
+    /// it. An unreadable or malformed record is a failure and stays: it may
+    /// be the only handle on a token that keeps PF enabled.
     private func releasePFReference(_ failures: inout [String]) {
         let path = URL(fileURLWithPath: paths.intentPath)
             .deletingLastPathComponent()
             .appendingPathComponent("pf.reference")
             .path
         guard commands.fileExists(path) else { return }
-        let token = ((try? commands.readTextFile(path)) ?? "")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        if !token.isEmpty, token.allSatisfy(\.isNumber) {
+        guard let text = try? commands.readTextFile(path) else {
+            failures.append(ReleaseFailure.pfReference)
+            return
+        }
+        let lines = text.split(whereSeparator: \.isNewline)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+        guard lines.allSatisfy({ $0.allSatisfy(\.isNumber) }) else {
+            failures.append(ReleaseFailure.pfReference)
+            return
+        }
+        let remaining = lines.filter { token in
             let released = (try? commands.run(
                 program: SystemPrograms.pfctl, arguments: ["-X", token], standardInput: nil
             ))?.status == 0
+            if released { return false }
             let listed = (try? runChecked(
                 program: SystemPrograms.pfctl, arguments: ["-s", "References"], standardInput: nil
             )).map { SystemText.listsPFToken($0.stdout, token: token) }
-            guard released || listed == false else {
-                failures.append(ReleaseFailure.pfReference)
-                return
-            }
+            return listed != false
         }
         do {
-            try commands.removeFile(path)
+            if remaining.isEmpty {
+                try commands.removeFile(path)
+            } else {
+                failures.append(ReleaseFailure.pfReference)
+                try commands.writeTextFile(path, remaining.joined(separator: "\n") + "\n")
+            }
         } catch {
             failures.append(ReleaseFailure.pfReference)
         }
@@ -403,7 +434,11 @@ enum ReleaseKernelStop {
 
     static func stop(
         pidPath: String,
-        probe: (Int32, String) -> Bool = KernelSupervisor.probeExternalProcess,
+        probe: (Int32, String) -> Bool = {
+            KernelSupervisor.probeInstalledProcess(
+                pid: $0, name: $1, pathPrefix: KernelSupervisor.installedBinPrefix
+            )
+        },
         signal: (Int32, Int32) -> Int32 = { Darwin.kill($0, $1) },
         sleep: (TimeInterval) -> Void = { Thread.sleep(forTimeInterval: $0) },
         scan: () -> [Int32]? = {

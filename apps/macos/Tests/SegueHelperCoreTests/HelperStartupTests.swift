@@ -350,7 +350,7 @@ final class HelperStartupTests: XCTestCase {
                 && status["tun_interface"] as? String == "utun9"
                 && file.contains("port 15353")
                 && file.contains("nameserver 127.0.0.1")
-                && rules.contains("block drop out quick inet to 198.51.100.0/24")
+                && rules.contains("block drop out quick on ! utun9 inet to 198.51.100.0/24")
             if ready { tunnelLine = line }
             return ready
         }

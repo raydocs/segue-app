@@ -334,3 +334,18 @@ extension AILockList {
         a == b || a.hasSuffix("." + b) || b.hasSuffix("." + a)
     }
 }
+
+extension AILockList {
+    /// The names and prefixes segue-core's `ai-lock.txt` must always carry
+    /// (the kernel's built-in CIDRs and the core AI suffixes). Packaging,
+    /// admission and the VM matrix check a shipped list against this, so a
+    /// truncated list cannot pass by being its own reference.
+    public static let productFloorSuffixes = ["anthropic.com", "claude.ai", "openai.com", "chatgpt.com"]
+    public static let productFloorCIDRs = ["160.79.104.0/23", "153.61.224.0/22", "2607:6bc0::/48"]
+
+    public var carriesProductFloor: Bool {
+        let cidrTexts = Set(cidrs.map(\.text))
+        return Self.productFloorSuffixes.allSatisfy(suffixes.contains)
+            && Self.productFloorCIDRs.allSatisfy(cidrTexts.contains)
+    }
+}

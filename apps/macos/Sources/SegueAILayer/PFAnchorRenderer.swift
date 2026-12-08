@@ -14,23 +14,28 @@ public enum PFAnchorError: Error, Equatable {
 }
 
 /// Renders the body of PF anchor `com.apple/segue.ailock` (design
-/// `docs/design/macos.md` §2). Rule order is fixed:
+/// `docs/design/macos.md` §2): one
+/// `block drop out quick [on ! <utun>] <family> to <cidr> label "segue-ai-<n>"`
+/// per armed CIDR, in list order, each with its own label so pfctl cannot
+/// collapse them. While a tunnel interface exists the block skips it, so
+/// the kernel's own AI traffic leaves through the utun.
 ///
-/// 1. `pass quick on lo0`
-/// 2. `pass quick on <utun>` — only while a tunnel interface exists
-/// 3. one `block drop out quick <family> to <cidr> label "segue-ai-<n>"` per
-///    armed CIDR, in list order, each with its own label so pfctl cannot
-///    collapse them
-///
-/// and nothing else: no `user` clause (the kernel reaches the AI exit by IP,
-/// never by dialling an AI address), no `block drop all`. An empty CIDR list
-/// arms the name guard only, and the anchor passes everything.
+/// Before each block, `pass out quick on lo0 <family> to <cidr>`: loopback
+/// delivery to an AI prefix never leaves the machine. Nothing broader: a
+/// `quick` pass in a child of `com.apple/*` ends evaluation for the whole
+/// ruleset, so an unscoped `pass quick on lo0` or `on <utun>` would
+/// override a VPN's or host firewall's later rules for all traffic. No
+/// `user` clause, no `block drop all`. An empty CIDR list renders no rules
+/// and arms the name guard only.
 public enum PFAnchorRenderer {
     /// A child of `com.apple`, so the stock `anchor "com.apple/*"` line in
     /// `/etc/pf.conf` already evaluates it. Segue never edits or reloads
     /// pf.conf: a reload drops every anchor call another product loaded at
     /// runtime (for example a VPN's top-level anchor).
     public static let anchorName = "com.apple/segue.ailock"
+    /// The top-level anchor builds before this one loaded. Retired on
+    /// upgrade and flushed by Restore.
+    public static let legacyAnchorName = "segue.ailock"
     /// The stock pf.conf wildcard that calls `anchorName`.
     public static let parentWildcard = "com.apple/*"
     static let headerComment = "# segue.ailock — managed by Segue; do not edit"
@@ -45,14 +50,14 @@ public enum PFAnchorRenderer {
             return headerComment + "\n"
         }
 
-        var lines = [headerComment, "pass quick on lo0"]
-        if let utun {
-            lines.append("pass quick on \(utun)")
-        }
+        var lines = [headerComment]
+        let on = utun.map { "on ! \($0) " } ?? ""
         for (index, cidr) in list.cidrs.enumerated() {
             let family = cidr.version == .ipv4 ? "inet" : "inet6"
             lines.append(
-                "block drop out quick \(family) to \(cidr.text) label \"segue-ai-\(index)\"")
+                "pass out quick on lo0 \(family) to \(cidr.text) label \"segue-ai-lo-\(index)\"")
+            lines.append(
+                "block drop out quick \(on)\(family) to \(cidr.text) label \"segue-ai-\(index)\"")
         }
         return lines.joined(separator: "\n") + "\n"
     }

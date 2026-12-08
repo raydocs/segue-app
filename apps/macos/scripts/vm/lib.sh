@@ -1374,7 +1374,7 @@ route_iface() {
 }
 
 # One sample of the fixture host. Sets CIDR_EVIDENCE. The lo0 alias is
-# removed first: the anchor passes lo0 before the CIDR block, so a local
+# removed first: the anchor passes lo0 to the CIDR before blocking it, so a local
 # listener would hide both a drop and a tunnel.
 cidr_sample() {
   local route tcp before after bp ap be ae
@@ -2051,12 +2051,18 @@ row_restore() {
 $(log_tail "$RELEASE_ERR_LOG")"
     return 0
   fi
-  local paused=""
+  local paused="" ok=1 why="" tokens_before=""
+  # The tokens the helper holds before Restore; each must be gone after it.
+  tokens_before=$(tr -dc '0-9\n' < "${SUPPORT}/pf.reference" 2>/dev/null | tr '\n' ' ' || true)
   paused=$(helper_pid)
-  if [[ -n "$paused" ]]; then
-    kill -STOP "$paused" 2>/dev/null || true
+  if [[ -z "$paused" ]]; then
+    ok=0
+    why="${why} no helper to pause."
+  elif ! kill -STOP "$paused" 2>/dev/null || [[ "$(ps -p "$paused" -o stat= 2>/dev/null)" != T* ]]; then
+    ok=0
+    why="${why} helper ${paused} did not stop (stat=$(ps -p "$paused" -o stat= 2>/dev/null))."
   fi
-  local reply="" anchor_text="" dns_line="" marked="?" ok=1 why=""
+  local reply="" anchor_text="" dns_line="" marked="?"
   if ! wait_until 10 release_socket_present; then
     ok=0
     why="${why} release socket did not appear."
@@ -2121,7 +2127,10 @@ services=no-snapshot"
     fi
   fi
   if [[ -n "$paused" ]]; then
-    kill -CONT "$paused" 2>/dev/null || true
+    if ! kill -CONT "$paused" 2>/dev/null || [[ "$(ps -p "$paused" -o stat= 2>/dev/null)" == T* ]]; then
+      ok=0
+      why="${why} helper ${paused} did not resume."
+    fi
   fi
   # The restore must stay done once the paused helper runs again: it reaps
   # the kernel, sees the exit, and must not put the guard back from its
@@ -2150,6 +2159,17 @@ services=no-snapshot"
       ok=0
       why="${why} pf.reference is still recorded after Restore."
     fi
+    local refs tok
+    if ! refs=$(/sbin/pfctl -s References 2>&1); then
+      ok=0
+      why="${why} pfctl could not read References after resume."
+    fi
+    for tok in $tokens_before; do
+      if printf '%s\n' "$refs" | grep -qw -- "$tok"; then
+        ok=0
+        why="${why} PF token ${tok} is still held after Restore."
+      fi
+    done
     if [[ "$after_marked" != "0" ]]; then
       ok=0
       why="${why} resolver files came back after the helper resumed."
@@ -2161,7 +2181,7 @@ services=no-snapshot"
   fi
   local evidence="why:${why}
 paused=${paused}
-after_resume: marked_resolvers=${after_marked} kernel=${after_kernel:-none} pf_reference=${after_ref:-gone}
+after_resume: marked_resolvers=${after_marked} kernel=${after_kernel:-none} pf_reference=${after_ref:-gone} tokens_before=${tokens_before:-none}
 marked_resolvers=${marked}
 dns:${dns_line}
 --- ctl ---

@@ -155,6 +155,17 @@ if [[ -n "$AI_LOCK" && ! -f "$AI_LOCK" ]]; then
   echo "missing ai-lock file: $AI_LOCK" >&2
   exit 1
 fi
+# A valid but empty or truncated list must not ship: it has to carry
+# segue-core's floor (AILockList.productFloor* in SegueAILayer).
+if [[ -n "$AI_LOCK" ]]; then
+  for entry in "suffix anthropic.com" "suffix claude.ai" "suffix openai.com" "suffix chatgpt.com" \
+      "cidr 160.79.104.0/23" "cidr 153.61.224.0/22" "cidr 2607:6bc0::/48"; do
+    if ! grep -Eq "^[[:space:]]*${entry}[[:space:]]*(#.*)?$" "$AI_LOCK"; then
+      echo "error: $AI_LOCK lacks '$entry'; refusing to package a truncated AI list" >&2
+      exit 1
+    fi
+  done
+fi
 if [[ -n "$CLOUD_JSON" ]]; then
   python3 -m json.tool "$CLOUD_JSON" >/dev/null
 fi

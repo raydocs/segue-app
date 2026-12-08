@@ -353,7 +353,7 @@ public final class AccountSessionModel: ObservableObject {
     private func performServerLogout(
         refreshToken: String,
         installationId: String,
-        onlyIfStillCurrent: Bool = false
+        onlyIfStillCurrent: Bool = true
     ) async -> ServerLogoutOutcome {
         guard let client = cloudClient else {
             try? credentialStore.deletePendingServerLogout(accountKey: configuration?.accountKey ?? "")
@@ -362,9 +362,7 @@ public final class AccountSessionModel: ObservableObject {
         }
         do {
             try await client.logout(refreshToken: refreshToken, installationId: installationId)
-            if let configuration {
-                try? credentialStore.deletePendingServerLogout(accountKey: configuration.accountKey)
-            }
+            dropPendingLogout(ifFor: refreshToken)
             // A queued logout belongs to an older session. If the user signed
             // in again while it was on the network, it must not sign out (and
             // disarm) the new one.
@@ -388,11 +386,28 @@ public final class AccountSessionModel: ObservableObject {
 
     /// A queued logout belongs to an older session when the stored refresh
     /// token is now a different one: the user signed in again meanwhile.
+    ///
+    /// A credential store that cannot be read proves nothing, so it counts
+    /// as newer: the session is left alone rather than cleared.
     private func isNewerSession(than refreshToken: String) -> Bool {
-        guard let configuration,
-              let current = try? credentialStore.loadRefreshToken(accountKey: configuration.accountKey)
-        else { return false }
+        guard let configuration else { return false }
+        let current: String?
+        do {
+            current = try credentialStore.loadRefreshToken(accountKey: configuration.accountKey)
+        } catch {
+            return true
+        }
+        guard let current else { return false }
         return current != refreshToken
+    }
+
+    /// Deletes the queued logout only when it is the one for this token.
+    private func dropPendingLogout(ifFor refreshToken: String) {
+        guard let configuration,
+              let pending = try? credentialStore.loadPendingServerLogout(accountKey: configuration.accountKey),
+              pending.refreshToken == refreshToken
+        else { return }
+        try? credentialStore.deletePendingServerLogout(accountKey: configuration.accountKey)
     }
 
     private func performAccessTokenLogout(
@@ -430,13 +445,11 @@ public final class AccountSessionModel: ObservableObject {
         _ error: CloudAPIError,
         refreshToken: String,
         installationId: String,
-        onlyIfStillCurrent: Bool = false
+        onlyIfStillCurrent: Bool = true
     ) -> ServerLogoutOutcome {
         switch error {
         case .sessionEnded:
-            if let configuration {
-                try? credentialStore.deletePendingServerLogout(accountKey: configuration.accountKey)
-            }
+            dropPendingLogout(ifFor: refreshToken)
             // The old session is gone server-side; a newer one is not.
             if onlyIfStillCurrent, isNewerSession(than: refreshToken) {
                 return .idle
@@ -460,13 +473,18 @@ public final class AccountSessionModel: ObservableObject {
     private func queueUnreachableLogout(
         refreshToken: String,
         installationId: String,
-        onlyIfStillCurrent: Bool = false
+        onlyIfStillCurrent: Bool = true
     ) -> ServerLogoutOutcome {
+        // Queue this token for a retry, but never over a record that
+        // belongs to another token.
         if let configuration {
-            try? credentialStore.savePendingServerLogout(
-                PendingServerLogout(refreshToken: refreshToken, installationId: installationId),
-                accountKey: configuration.accountKey
-            )
+            let existing = Result { try credentialStore.loadPendingServerLogout(accountKey: configuration.accountKey) }
+            if case .success(let pending) = existing, pending == nil || pending?.refreshToken == refreshToken {
+                try? credentialStore.savePendingServerLogout(
+                    PendingServerLogout(refreshToken: refreshToken, installationId: installationId),
+                    accountKey: configuration.accountKey
+                )
+            }
         }
         // The old token stays queued for a retry; the newer session stays.
         if onlyIfStillCurrent, isNewerSession(than: refreshToken) {

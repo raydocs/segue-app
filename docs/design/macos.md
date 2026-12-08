@@ -149,15 +149,24 @@ Two different layers, both owned by the helper, neither of them
    `com.apple/*`; if someone replaced Apple's ruleset, the arm reports
    `pf_hook_rejected` instead of reloading. It holds a `pfctl -E` reference
    while armed (`pf.reference`,
-   §4) and releases it with `pfctl -X` on disarm. On a Mac that never ran PF,
+   §4) and releases it with `pfctl -X` on disarm. The record lists every
+   token that may still be held, newest last; a token leaves it only once
+   `pfctl -X` succeeds or `pfctl -s References` no longer lists it, so an
+   interrupted release is retried by the next disarm or Restore. On a Mac that never ran PF,
    loaded rules would otherwise match nothing. A CIDR new to the anchor has
    its states killed (`pfctl -k 0.0.0.0/0 -k <cidr>`), never `-F states`. The
-   steady-state skip lasts at most 30 s and only while the resolver files on
+   steady-state skip lasts at most 5 s and only while the resolver files on
    disk match; after that the arm re-proves the parent call, the live anchor and the
-   PF state, so a flushed anchor or deleted file is repaired. Rules, in order:
-   pass on `lo0`, pass on the current utun if one exists, then
-   `block drop out quick` to each AI CIDR, with its own `label` so pfctl
-   cannot collapse rules (`HelperProtocolVersion.swift:52-63` is the bug that
+   PF state, so a flushed anchor or deleted file is repaired. The anchor
+   counts as held only when PF is enabled, the main ruleset calls
+   `com.apple/*`, the live rules block every listed CIDR, and every CIDR's
+   state kill succeeded; a status that is armed but not held shows the menu
+   as degraded. Rules, per CIDR: `pass out quick on lo0` to that CIDR
+   (label `segue-ai-lo-N`), then `block drop out quick` to it, scoped
+   `on ! <utun>` when a tunnel is up (label `segue-ai-N`). There is no
+   unconditional pass on `lo0` or the utun, because a `quick` pass there
+   would also pass traffic another product's later anchor meant to block.
+   Each rule has its own `label` so pfctl cannot collapse rules (`HelperProtocolVersion.swift:52-63` is the bug that
    taught that). No `user` match: the kernel reaches the IDC exit by IP, never
    by dialling an AI address (`renderAIHomeRules`, `KillSwitchPF.swift:625-649`).
    The CIDR list is the kernel's list: the 3 CIDRs in segue-core's
@@ -177,8 +186,10 @@ Two different layers, both owned by the helper, neither of them
      a VPN, MDM). The helper neither overwrites nor removes it, and reports
      `resolver_file_foreign`; that name is not held. If the guard listener
      cannot bind its port, another listener there could answer, so Segue's
-     own files are rewritten to `nameserver 192.0.2.1` (TEST-NET, nothing
-     listens) and armed lookups time out (`guard_port_taken`). The next
+     own files are rewritten to `nameserver 127.0.0.2` (loopback, nothing
+     listens; a TEST-NET address such as `192.0.2.1` routes out the
+     default gateway and leaves the Mac) and armed lookups time out
+     (`guard_port_taken`). A failed rewrite is an error, not ignored. The next
      converge points them back at the guard once the port is free.
    - The helper's watchdog timer re-converges an armed layer every 5 s, so a
      flushed anchor or a deleted resolver file is repaired without a client
@@ -249,7 +260,14 @@ kernel being down is not a reason to clear intent.
 
 **Disarm.** Only an explicit user action: Disconnect, or Restore network.
 The helper clears intent, deletes its marked resolver files, then
-flushes the anchor. A lost disarm reply is not a release; the app shows the helper's
+flushes the anchor and releases its PF token. Arm and disarm carry a
+generation: arm stores one above the last, and a disarm older than the
+stored generation while armed is refused with `stale_generation`, so a
+delayed Disconnect cannot undo a newer Connect (the app rereads the
+generation and retries once). If the release does not finish, the helper
+keeps it pending, retries it, stops the kernel and answers
+`release_failed`; the app then falls back to Restore network, and a failed
+Restore stays on screen until the next user action. A lost disarm reply is not a release; the app shows the helper's
 read-back. Restore network is the release daemon (§3), so a stuck helper
 cannot trap the user. Names are released before the anchor is flushed.
 
@@ -375,7 +393,15 @@ temporary directory, verifies that copy against Segue's pinned publisher
 Application leaf), and installs every binary, plist and `ai-lock.txt` from
 the verified copy. The team is never read from the app being installed. An
 `ai-lock.extra.txt` that an older build kept in `bin/<build>/` moves beside
-the intent; uninstall keeps it while the intent or policy remain. A release
+the intent, on apply and on uninstall, before `bin/` is touched; uninstall
+keeps it while the intent or policy remain. The installer works in a fresh
+root-owned 0700 directory under `/private/tmp`, signals only a
+`segue-kernel` whose path is under `Application Support/Segue/bin/`, keeps
+any PF token it cannot prove released, flushes the pre-`com.apple`
+top-level `segue.ailock` anchor, and clears the old mkdir lock directory if
+its owner is gone. A packaged `ai-lock.txt` must carry the product floor
+(the three built-in CIDRs and `anthropic.com`, `claude.ai`, `openai.com`, `chatgpt.com`); `package-macos.sh` and the app
+refuse a list without it. A release
 `package-macos.sh` requires `--ai-lock` and `--cloud-json`, and a packaged
 app with either file missing neither falls back to the user's `cloud.json`
 nor admits a policy against an empty AI list. It clears extended attributes from the staged binaries and the
@@ -468,6 +494,8 @@ next status read-back says it can succeed.
 | `internal` | failed with no code of its own | export diagnostics |
 | `dev_verb_refused` | `kernel_pause` on a production helper | none |
 | `intent_write_failed` | arm or disarm could not persist intent; nothing changed | retry, then Restore network |
+| `stale_generation` | disarm is older than the stored arm | read status, then disarm again |
+| `release_failed` | disarm could not finish the release; it stays pending and is retried | Restore network |
 | `bundle_not_configured` | helper has no bundle directory | repair the helper install |
 | `bundle_kernel_config_invalid` | kernel config empty, too large, or not a JSON object | sync the bootstrap again |
 | `bundle_policy_invalid` | policy bundle empty, too large, or not a JSON object | sync the bootstrap again |

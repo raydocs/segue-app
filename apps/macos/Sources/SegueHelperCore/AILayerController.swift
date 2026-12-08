@@ -147,7 +147,9 @@ public final class AILayerController {
     private var pfToken: String?
     private let now: () -> Date
     /// Re-read `pfctl -sr` when the cached answer is older than this.
-    static let anchorCacheTTL: TimeInterval = 30
+    /// Matches the drift timer, so PF-only drift is repaired within one
+    /// tick instead of waiting out a longer cache.
+    static let anchorCacheTTL: TimeInterval = 5
 
     private struct ConvergeTarget: Equatable {
         var utun: String?
@@ -292,7 +294,9 @@ public final class AILayerController {
             // Files from an earlier run may still name the guard port, which
             // another process now answers. Point Segue's own files at the
             // sinkhole so armed names fail closed instead.
-            try? writeResolvers(ResolverFiles.renderClosed(suffixes: list.suffixes))
+            // A write that fails leaves a file that may still name the
+            // foreign listener; that error is reported, not swallowed.
+            try writeResolvers(ResolverFiles.renderClosed(suffixes: list.suffixes))
             resolverWriteFailed = true
             throw AILayerError.guardPortTaken
         }
@@ -330,12 +334,14 @@ public final class AILayerController {
                 try commands.stopGuardListener()
             }
             try flushAnchor()
-            releasePFReference()
             resolverWriteFailed = false
         } catch {
             try? install(allowTunnelDNS: true)
             throw error
         }
+        // The layer is gone; a token that would not release is reported
+        // (and retried) without putting the layer back.
+        try releasePFReference()
     }
 
     // MARK: - pieces
@@ -357,67 +363,91 @@ public final class AILayerController {
     /// reference while armed (design §4, `pf.reference`) and release it on
     /// disarm, so PF goes back to what it was when nothing else holds one.
     /// A token that is no longer listed (reboot, `pfctl -d`) is replaced.
+    ///
+    /// `pf.reference` lists every token this helper may still hold, one per
+    /// line, current last. A token leaves it only once its release is
+    /// proved, so a restarted helper or a Restore can always release it.
     private func ensurePFEnabled() throws {
         let info = try runChecked(program: pfctlPath, arguments: ["-s", "info"], stdin: nil)
         let enabled = SystemText.pfIsEnabled(info.stdout)
-        let previous = pfToken ?? readPFReference()
-        if let previous {
+        var held = try readPFReferences()
+        if let pfToken, !held.contains(pfToken) { held.append(pfToken) }
+        if let current = held.last {
             // A References query that fails says nothing about the token.
             // Treat it as still held: taking a second token would leak the
             // first one for good.
             let refs = try? runChecked(program: pfctlPath, arguments: ["-s", "References"], stdin: nil)
-            let held = refs.map { SystemText.listsPFToken($0.stdout, token: previous) } ?? true
-            if held {
-                pfToken = previous
-                if enabled { return }
+            let listed = refs.map { SystemText.listsPFToken($0.stdout, token: current) } ?? true
+            if listed, enabled {
+                pfToken = current
+                // A record write that failed earlier is retried here, not
+                // skipped because the token is in memory.
+                try writePFReferences(held)
+                return
             }
+            if !listed { held.removeLast() }
         }
         let out = try runChecked(program: pfctlPath, arguments: ["-E"], stdin: nil)
         guard let token = SystemText.pfEnableToken(out.stdout + "\n" + out.stderr) else {
             throw AILayerError.command(program: pfctlPath, status: 0, message: "pfctl -E printed no token")
         }
         pfToken = token
-        if let previous, previous != token {
-            // PF was off with our old token still listed (someone ran
-            // `pfctl -d`). The new token keeps PF on; drop the old one.
-            _ = try? commands.run(program: pfctlPath, arguments: ["-X", previous], standardInput: nil)
+        // PF was off with an old token still listed (someone ran
+        // `pfctl -d`). The new token keeps PF on; an old one whose release
+        // is not proved stays recorded.
+        held = held.filter { $0 != token && !releasePFToken($0) } + [token]
+        try writePFReferences(held)
+    }
+
+    private func readPFReferences() throws -> [String] {
+        guard let path = paths.pfReferencePath, commands.fileExists(path) else { return [] }
+        let text: String
+        do {
+            text = try commands.readTextFile(path)
+        } catch {
+            throw AILayerError.io("pf.reference")
         }
-        if let path = paths.pfReferencePath {
-            // Without the record a restarted helper or a Restore cannot
-            // release this token, so a failed write is an error.
-            do {
-                try commands.writeTextFile(path, token + "\n")
-            } catch {
-                throw AILayerError.io("pf.reference")
+        return text.split(whereSeparator: \.isNewline)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty && $0.allSatisfy(\.isNumber) }
+    }
+
+    /// Without the record a restarted helper or a Restore cannot release a
+    /// token, so a failed write is an error.
+    private func writePFReferences(_ tokens: [String]) throws {
+        guard let path = paths.pfReferencePath else { return }
+        do {
+            if tokens.isEmpty {
+                if commands.fileExists(path) { try commands.removeFile(path) }
+                return
             }
+            let body = tokens.joined(separator: "\n") + "\n"
+            if commands.fileExists(path), (try? commands.readTextFile(path)) == body { return }
+            try commands.writeTextFile(path, body)
+        } catch {
+            throw AILayerError.io("pf.reference")
         }
     }
 
-    private func readPFReference() -> String? {
-        guard let path = paths.pfReferencePath, commands.fileExists(path),
-              let text = try? commands.readTextFile(path)
-        else { return nil }
-        let token = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        return token.isEmpty || !token.allSatisfy(\.isNumber) ? nil : token
-    }
-
-    /// Releases the token and drops its record only once the token is
-    /// proved gone: `-X` succeeded, or References no longer lists it (a
-    /// reboot). Otherwise the record stays, so the next release or a
-    /// Restore can try again.
-    private func releasePFReference() {
-        guard let token = pfToken ?? readPFReference() else { return }
+    /// True once the token is proved gone: `-X` succeeded, or References
+    /// (read successfully) no longer lists it, as after a reboot.
+    private func releasePFToken(_ token: String) -> Bool {
         let released = (try? commands.run(program: pfctlPath, arguments: ["-X", token], standardInput: nil))?.status == 0
-        let gone = released || {
-            guard let refs = try? runChecked(program: pfctlPath, arguments: ["-s", "References"], stdin: nil)
-            else { return false }
-            return !SystemText.listsPFToken(refs.stdout, token: token)
-        }()
-        guard gone else { return }
-        pfToken = nil
-        if let path = paths.pfReferencePath, commands.fileExists(path) {
-            try? commands.removeFile(path)
-        }
+        if released { return true }
+        guard let refs = try? runChecked(program: pfctlPath, arguments: ["-s", "References"], stdin: nil)
+        else { return false }
+        return !SystemText.listsPFToken(refs.stdout, token: token)
+    }
+
+    /// Releases every recorded token. Throws when one is not proved gone;
+    /// its record stays for the next release or a Restore.
+    private func releasePFReference() throws {
+        var tokens = try readPFReferences()
+        if let pfToken, !tokens.contains(pfToken) { tokens.append(pfToken) }
+        let remaining = tokens.filter { !releasePFToken($0) }
+        pfToken = remaining.last
+        try writePFReferences(remaining)
+        if !remaining.isEmpty { throw AILayerError.io("pf.reference") }
     }
 
     private func loadAnchor(utun: String?) throws {
@@ -446,10 +476,8 @@ public final class AILayerController {
         )
         loadedAnchorRules = rules
         killStates(forNewCIDRsIn: list)
-        // The write just loaded rules; `observe` can trust that until the
-        // cache expires instead of forking `pfctl -sr` right away.
-        anchorLoadedCache = true
-        anchorCheckedAt = now()
+        // The next observation proves the whole hold again.
+        anchorLoadedCache = nil
     }
 
     /// `pfctl -k 0.0.0.0/0 -k <cidr>` for each CIDR the anchor did not
@@ -506,9 +534,25 @@ public final class AILayerController {
     /// A foreign edit that keeps some rules but drops a block is drift, not
     /// a hold.
     private func anchorHolds() throws -> Bool {
+        if list.cidrs.isEmpty { return true }
         let live = try liveAnchorRules()
         guard SystemText.anchorHasRules(live) else { return false }
         return Set(list.cidrs).isSubset(of: SystemText.blockedCIDRs(live))
+    }
+
+    /// What `anchorLoaded` (and so `held`) reports: the child blocks every
+    /// listed CIDR outbound, the live main ruleset still calls
+    /// `com.apple/*` (so the child is evaluated at all), PF is enabled, and
+    /// every listed CIDR's old states were killed. Anything less is not a
+    /// hold, even when a retry is already scheduled.
+    private func layerProved() throws -> Bool {
+        guard try anchorHolds() else { return false }
+        guard armedCIDRs.isSuperset(of: list.cidrs.map(\.text)) else { return false }
+        let main = try runChecked(program: pfctlPath, arguments: ["-sr"], stdin: nil)
+        guard SystemText.mainRulesetCallsAnchor(main.stdout, name: PFAnchorRenderer.parentWildcard)
+        else { return false }
+        let info = try runChecked(program: pfctlPath, arguments: ["-s", "info"], stdin: nil)
+        return SystemText.pfIsEnabled(info.stdout)
     }
 
     /// Caller holds `lock`. `pfctl -sr` through a short-lived cache so the
@@ -521,7 +565,7 @@ public final class AILayerController {
         if fresh, let cached = anchorLoadedCache {
             return cached
         }
-        let loaded = try anchorHolds()
+        let loaded = try layerProved()
         anchorLoadedCache = loaded
         anchorCheckedAt = now()
         return loaded

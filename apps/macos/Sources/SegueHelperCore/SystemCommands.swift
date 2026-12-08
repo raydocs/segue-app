@@ -106,9 +106,16 @@ public enum SystemText {
         var found = Set<CIDR>()
         for raw in text.split(whereSeparator: \.isNewline) {
             let tokens = raw.split(whereSeparator: { $0 == " " || $0 == "\t" }).map(String.init)
-            guard tokens.first == "block", let to = tokens.firstIndex(of: "to"),
-                  to + 1 < tokens.count
+            // Only an outbound quick drop counts: `block in`, a non-quick
+            // block a later pass could override, or one limited to a single
+            // interface (`on en0`) is not a hold. `on ! <if>` (skip the
+            // utun) still covers every other interface.
+            guard tokens.first == "block", tokens.contains("out"), tokens.contains("quick"),
+                  let to = tokens.firstIndex(of: "to"), to + 1 < tokens.count
             else { continue }
+            if let on = tokens.firstIndex(of: "on"), on + 1 < tokens.count, tokens[on + 1] != "!" {
+                continue
+            }
             var target = tokens[to + 1]
             if !target.contains("/") {
                 target += target.contains(":") ? "/128" : "/32"

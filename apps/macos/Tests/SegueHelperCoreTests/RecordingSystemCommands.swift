@@ -43,6 +43,8 @@ final class RecordingSystemCommands: SystemCommands {
     var failReferences = false
     /// `pfctl -X` exits non-zero and releases nothing.
     var failReleases = false
+    /// `writeTextFile` throws for a path containing this text.
+    var failWritesContaining: String?
     /// Another process owns the guard port: `startGuardListener` throws.
     var guardPortTaken = false
     private var callsSoFar = 0
@@ -108,6 +110,9 @@ final class RecordingSystemCommands: SystemCommands {
         try check("write \(path)")
         if let resolverWriteErrno, path.contains("/resolver/") {
             throw SystemCommandError.io("errno \(resolverWriteErrno): Permission denied \(path)")
+        }
+        if let failWritesContaining, path.contains(failWritesContaining) {
+            throw RecordingFault(label: "write \(path)")
         }
         if failResolverWrites && path.contains("/resolver/") {
             throw RecordingFault(label: "resolver write \(path)")
