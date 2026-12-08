@@ -962,7 +962,11 @@ EOF
     note "relay.json: listen 127.0.0.1:${RELAY_PORT}, node_id 1, metrics 127.0.0.1:${RELAY_METRICS_PORT}, ticket key from keygen, same policy bundle, home line 127.0.0.1:${SOCKS_PORT}, dev_allow_cidrs ${FIXTURE_HOST}/32"
     return 0
   fi
-  rm -f "$key" "$relay_key"
+  # The relay keeps the last bundle it accepted beside the bundle and checks
+  # it against the configured keys at start. A copy signed with the previous
+  # run's key makes it refuse every bundle, so a rerun in the same work dir
+  # starts without it.
+  rm -f "$key" "$relay_key" "${WORK}/state/policy.bundle.accepted"
   pub=$("${KERNEL_DST}" policy-keygen "$key") || return 1
   pub=$(printf '%s' "$pub" | tr -d '[:space:]')
   printf '%s\n' "$pub" > "${WORK}/state/policy.pub"
