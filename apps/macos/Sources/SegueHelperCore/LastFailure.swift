@@ -44,6 +44,7 @@ public enum FailureReason: String, Codable, CaseIterable, Sendable {
     case dnsCaptureFailed = "dns_capture_failed"
     case dnsRestoreFailed = "dns_restore_failed"
     case dnsSnapshotRemoveFailed = "dns_snapshot_remove_failed"
+    case pfReferenceReleaseFailed = "pf_reference_release_failed"
     case unexpected
 
     /// The code the AI layer put in `last_error` (`io_failed errno 13: …`

@@ -137,21 +137,23 @@ the kernel the whole time the user is connected.
 Two different layers, both owned by the helper, neither of them
 `block drop all`:
 
-1. **PF anchor `segue.ailock`.** `/etc/pf.conf` gets the anchor declaration
-   only, never `load anchor "…" from`, for the same reason as Tono: Apple's
-   `pfctl` loads that file at boot, including Safe Mode, and this daemon does
-   not run there (`KillSwitchPF.swift:709-726`,
-   `docs/decisions/034-2026-09-30-pf-conf-does-not-load-rules-at-boot.md`).
-   While intent is armed the helper loads the child in one `pfctl -f`
-   transaction (`kernelMainConfiguration` in the same file). The declaration
-   does nothing until pfctl reads the file, so on every arm the helper checks
-   that the live main ruleset calls `segue.ailock` and reloads `pf.conf` when
-   it does not. It holds a `pfctl -E` reference while armed (`pf.reference`,
+1. **PF anchor `com.apple/segue.ailock`.** Stock `/etc/pf.conf` already
+   calls every `com.apple` child through `anchor "com.apple/*"`, so Segue
+   never edits or reloads `pf.conf`. A reload replaces the main ruleset and
+   drops anchors other products loaded at runtime (a VPN's top-level anchor
+   was lost this way on a test Mac). Nothing Segue owns is loaded at boot,
+   including Safe Mode, where this daemon does not run
+   (`docs/decisions/034-2026-09-30-pf-conf-does-not-load-rules-at-boot.md`).
+   While intent is armed the helper loads the child in one `pfctl -f -`
+   transaction. On every arm it checks that the live main ruleset still calls
+   `com.apple/*`; if someone replaced Apple's ruleset, the arm reports
+   `pf_hook_rejected` instead of reloading. It holds a `pfctl -E` reference
+   while armed (`pf.reference`,
    §4) and releases it with `pfctl -X` on disarm. On a Mac that never ran PF,
    loaded rules would otherwise match nothing. A CIDR new to the anchor has
    its states killed (`pfctl -k 0.0.0.0/0 -k <cidr>`), never `-F states`. The
    steady-state skip lasts at most 30 s and only while the resolver files on
-   disk match; after that the arm re-proves the hook, the live anchor and the
+   disk match; after that the arm re-proves the parent call, the live anchor and the
    PF state, so a flushed anchor or deleted file is repaired. Rules, in order:
    pass on `lo0`, pass on the current utun if one exists, then
    `block drop out quick` to each AI CIDR, with its own `label` so pfctl

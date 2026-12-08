@@ -6,7 +6,6 @@ import SegueHelperProtocol
 struct AILayerPaths: Equatable {
     static let defaultGuardPort: UInt16 = 5354
 
-    var pfConfPath: String
     var resolverDirectory: String
     var guardAddress: String
     var guardPort: UInt16
@@ -80,7 +79,7 @@ enum AILayerError: Error, Equatable {
     }
 }
 
-/// Installs and removes the narrow AI layer: PF anchor `segue.ailock`,
+/// Installs and removes the narrow AI layer: PF anchor `com.apple/segue.ailock`,
 /// `/etc/resolver` files, and the helper's loopback listener.
 ///
 /// Per-service DNS is never read or written here (rule 3): this type makes
@@ -194,7 +193,6 @@ public final class AILayerController {
             kernel: kernel,
             list: AILockList(),
             paths: AILayerPaths(
-                pfConfPath: paths.pfConfPath,
                 resolverDirectory: paths.resolverDirectory,
                 guardAddress: ResolverFiles.nameserver,
                 guardPort: paths.guardPort,
@@ -262,7 +260,7 @@ public final class AILayerController {
         // or edited file, or an expired window, takes the full path.
         if target == convergedTarget, loadedAnchorRules != nil, !resolverWriteFailed,
            let at = convergedAt, now().timeIntervalSince(at) < Self.anchorCacheTTL,
-           commands.guardIsListening(), commands.fileExists(paths.pfConfPath),
+           commands.guardIsListening(),
            resolverFilesMatch(port: port) {
             return
         }
@@ -271,8 +269,7 @@ public final class AILayerController {
         convergedTarget = nil
         var anchorError: Error?
         do {
-            try ensureHook()
-            try ensureParentHook()
+            try verifyParentCallsAnchor()
             try loadAnchor(utun: utun)
             try ensurePFEnabled()
         } catch {
@@ -292,6 +289,10 @@ public final class AILayerController {
             listenerError = error
         }
         if listenerError != nil, port == paths.guardPort {
+            // Files from an earlier run may still name the guard port, which
+            // another process now answers. Point Segue's own files at the
+            // sinkhole so armed names fail closed instead.
+            try? writeResolvers(ResolverFiles.renderClosed(suffixes: list.suffixes))
             resolverWriteFailed = true
             throw AILayerError.guardPortTaken
         }
@@ -339,39 +340,14 @@ public final class AILayerController {
 
     // MARK: - pieces
 
-    private func ensureHook() throws {
-        let current: String
-        if commands.fileExists(paths.pfConfPath) {
-            current = try commands.readTextFile(paths.pfConfPath)
-        } else {
-            current = ""
-        }
-        let result: PFConfHookResult
-        do {
-            result = try PFConfHook.ensure(current)
-        } catch {
-            throw AILayerError.hookRejected
-        }
-        if result.inserted {
-            try commands.writeTextFile(paths.pfConfPath, result.text)
-        }
-    }
-
-    /// The pf.conf line only takes effect when pfctl reads the file: at boot,
-    /// or a reload. On a Mac that has never loaded it, the live main ruleset
-    /// does not call `segue.ailock` and its rules match nothing. Reload the
-    /// parent when the live ruleset lacks the hook. A reload replaces the
-    /// child anchor too, so the rules are loaded again right after.
-    private func ensureParentHook() throws {
+    /// The anchor lives under `com.apple`, which stock pf.conf calls with
+    /// `anchor "com.apple/*"`. If the live main ruleset lacks that call,
+    /// someone replaced Apple's ruleset; the rules would match nothing, so
+    /// fail loudly instead of reloading pf.conf (a reload drops runtime
+    /// anchors other products loaded).
+    private func verifyParentCallsAnchor() throws {
         let main = try runChecked(program: pfctlPath, arguments: ["-sr"], stdin: nil)
-        if SystemText.mainRulesetCallsAnchor(main.stdout, name: PFAnchorRenderer.anchorName) {
-            return
-        }
-        _ = try runChecked(program: pfctlPath, arguments: ["-f", paths.pfConfPath], stdin: nil)
-        loadedAnchorRules = nil
-        armedCIDRs = []
-        let reloaded = try runChecked(program: pfctlPath, arguments: ["-sr"], stdin: nil)
-        guard SystemText.mainRulesetCallsAnchor(reloaded.stdout, name: PFAnchorRenderer.anchorName)
+        guard SystemText.mainRulesetCallsAnchor(main.stdout, name: PFAnchorRenderer.parentWildcard)
         else {
             throw AILayerError.hookRejected
         }
@@ -384,10 +360,15 @@ public final class AILayerController {
     private func ensurePFEnabled() throws {
         let info = try runChecked(program: pfctlPath, arguments: ["-s", "info"], stdin: nil)
         let enabled = SystemText.pfIsEnabled(info.stdout)
-        if let token = pfToken ?? readPFReference() {
+        let previous = pfToken ?? readPFReference()
+        if let previous {
+            // A References query that fails says nothing about the token.
+            // Treat it as still held: taking a second token would leak the
+            // first one for good.
             let refs = try? runChecked(program: pfctlPath, arguments: ["-s", "References"], stdin: nil)
-            if let refs, SystemText.listsPFToken(refs.stdout, token: token) {
-                pfToken = token
+            let held = refs.map { SystemText.listsPFToken($0.stdout, token: previous) } ?? true
+            if held {
+                pfToken = previous
                 if enabled { return }
             }
         }
@@ -396,8 +377,19 @@ public final class AILayerController {
             throw AILayerError.command(program: pfctlPath, status: 0, message: "pfctl -E printed no token")
         }
         pfToken = token
+        if let previous, previous != token {
+            // PF was off with our old token still listed (someone ran
+            // `pfctl -d`). The new token keeps PF on; drop the old one.
+            _ = try? commands.run(program: pfctlPath, arguments: ["-X", previous], standardInput: nil)
+        }
         if let path = paths.pfReferencePath {
-            try? commands.writeTextFile(path, token + "\n")
+            // Without the record a restarted helper or a Restore cannot
+            // release this token, so a failed write is an error.
+            do {
+                try commands.writeTextFile(path, token + "\n")
+            } catch {
+                throw AILayerError.io("pf.reference")
+            }
         }
     }
 
@@ -409,11 +401,19 @@ public final class AILayerController {
         return token.isEmpty || !token.allSatisfy(\.isNumber) ? nil : token
     }
 
-    /// Best effort: a token that is already gone (reboot) is not an error.
+    /// Releases the token and drops its record only once the token is
+    /// proved gone: `-X` succeeded, or References no longer lists it (a
+    /// reboot). Otherwise the record stays, so the next release or a
+    /// Restore can try again.
     private func releasePFReference() {
-        if let token = pfToken ?? readPFReference() {
-            _ = try? commands.run(program: pfctlPath, arguments: ["-X", token], standardInput: nil)
-        }
+        guard let token = pfToken ?? readPFReference() else { return }
+        let released = (try? commands.run(program: pfctlPath, arguments: ["-X", token], standardInput: nil))?.status == 0
+        let gone = released || {
+            guard let refs = try? runChecked(program: pfctlPath, arguments: ["-s", "References"], stdin: nil)
+            else { return false }
+            return !SystemText.listsPFToken(refs.stdout, token: token)
+        }()
+        guard gone else { return }
         pfToken = nil
         if let path = paths.pfReferencePath, commands.fileExists(path) {
             try? commands.removeFile(path)
@@ -427,13 +427,16 @@ public final class AILayerController {
         } catch {
             throw AILayerError.invalidInterface
         }
-        // The cached body only stands for the live anchor while the anchor
-        // still has rules; something else may have flushed it.
-        if loadedAnchorRules != nil, try !anchorIsLoaded() {
+        // The cached body only stands for the live anchor while the live
+        // rules still block every listed CIDR; something else may have
+        // flushed or replaced them.
+        if loadedAnchorRules != nil, try !anchorHolds() {
             loadedAnchorRules = nil
             armedCIDRs = []
         }
         if loadedAnchorRules == rules {
+            // A kill that failed last time is retried until it succeeds.
+            killStates(forNewCIDRsIn: list)
             return
         }
         _ = try runChecked(
@@ -451,21 +454,27 @@ public final class AILayerController {
 
     /// `pfctl -k 0.0.0.0/0 -k <cidr>` for each CIDR the anchor did not
     /// block before: only those, never `-F states` (design §2).
+    /// A CIDR counts as handled only once its `pfctl -k` succeeded; a
+    /// failed kill is retried on the next converge.
     private func killStates(forNewCIDRsIn list: AILockList) {
+        let listed = Set(list.cidrs.map(\.text))
+        armedCIDRs.formIntersection(listed)
         for cidr in list.cidrs where !armedCIDRs.contains(cidr.text) {
             let any = cidr.version == .ipv4 ? "0.0.0.0/0" : "::/0"
-            _ = try? commands.run(
+            let result = try? commands.run(
                 program: pfctlPath, arguments: ["-k", any, "-k", cidr.text], standardInput: nil
             )
+            if result?.status == 0 {
+                armedCIDRs.insert(cidr.text)
+            }
         }
-        armedCIDRs = Set(list.cidrs.map(\.text))
     }
 
     private func flushAnchor() throws {
         loadedAnchorRules = nil
         armedCIDRs = []
         convergedTarget = nil
-        guard try anchorIsLoaded() else {
+        guard try anchorHasRules() else {
             anchorLoadedCache = false
             anchorCheckedAt = now()
             return
@@ -479,15 +488,27 @@ public final class AILayerController {
         anchorCheckedAt = now()
     }
 
-    private func anchorIsLoaded() throws -> Bool {
-        // `pfctl -s Anchors` still lists segue.ailock after `-F all` because
-        // the pf.conf hook names it. An empty anchor is not a hold.
-        let output = try runChecked(
+    private func liveAnchorRules() throws -> String {
+        try runChecked(
             program: pfctlPath,
             arguments: ["-a", PFAnchorRenderer.anchorName, "-sr"],
             stdin: nil
-        )
-        return SystemText.anchorHasRules(output.stdout)
+        ).stdout
+    }
+
+    /// `pfctl -s Anchors` can still list the anchor after `-F all`. An
+    /// empty anchor is not a hold.
+    private func anchorHasRules() throws -> Bool {
+        SystemText.anchorHasRules(try liveAnchorRules())
+    }
+
+    /// The live anchor has rules and blocks every CIDR on the current list.
+    /// A foreign edit that keeps some rules but drops a block is drift, not
+    /// a hold.
+    private func anchorHolds() throws -> Bool {
+        let live = try liveAnchorRules()
+        guard SystemText.anchorHasRules(live) else { return false }
+        return Set(list.cidrs).isSubset(of: SystemText.blockedCIDRs(live))
     }
 
     /// Caller holds `lock`. `pfctl -sr` through a short-lived cache so the
@@ -500,7 +521,7 @@ public final class AILayerController {
         if fresh, let cached = anchorLoadedCache {
             return cached
         }
-        let loaded = try anchorIsLoaded()
+        let loaded = try anchorHolds()
         anchorLoadedCache = loaded
         anchorCheckedAt = now()
         return loaded
@@ -518,6 +539,12 @@ public final class AILayerController {
             resolverWriteFailed = true
             throw AILayerError.io("resolver")
         }
+        try writeResolvers(rendered)
+    }
+
+    /// Writes Segue's resolver files and reads each back. A foreign file
+    /// (no marker) is left alone and reported.
+    private func writeResolvers(_ rendered: [String: String]) throws {
         var foreign: [String] = []
         do {
             for name in rendered.keys.sorted() {

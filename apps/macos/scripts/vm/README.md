@@ -1,7 +1,7 @@
 # AI-lock matrix on a throwaway macOS VM
 
 This is the privileged self-test for `docs/design/macos.md` §5. It installs
-LaunchDaemons, loads PF anchor `segue.ailock`, and writes one resolver file.
+LaunchDaemons, loads PF anchor `com.apple/segue.ailock`, and writes one resolver file.
 Run it only on a throwaway volume. An Amp Satellite is one command and no
 reboots (the volume is deleted, not restarted). Reboot cycles run only on a
 persistent VM such as Tart.
@@ -48,10 +48,12 @@ must be root.
   The probe address is TEST-NET `198.51.100.10`, not a host you own.
 - Rust and Swift on `PATH`. If `/Volumes/dev/ci/cargo` exists, the script uses
   that cargo home and target dir.
-- The matrix does not enable PF or reload `/etc/pf.conf`. The helper's arm
-  must do both, as on a clean Mac: the arm step waits for the live main
-  ruleset to call `segue.ailock` and for PF to be enabled. The image's
-  `pf.conf` must not block the orchestrator's SSH.
+- The matrix does not enable PF or reload `/etc/pf.conf`, and neither does
+  the helper: stock `pf.conf` already calls `com.apple/*`, which includes
+  Segue's anchor. The arm step waits for the live main ruleset to call
+  `com.apple/*` and for PF to be enabled, and fails if `/etc/pf.conf`
+  differs from the snapshot taken before install. The image's `pf.conf`
+  must not block the orchestrator's SSH.
 
 ## Commands
 
@@ -247,8 +249,8 @@ that execs the kernel itself.
 
 Copy the JSON out, then archive the Amp Satellite thread. Do not leave the
 VM sitting, and do not start another thread on the same volume until you have
-read the cleanup. Exit runs cleanup (bootout, flush `segue.ailock`, delete
-`/etc/resolver/ai-fixture.test`, restore DNS and `pf.conf`). A successful
+read the cleanup. Exit runs cleanup (bootout, flush `com.apple/segue.ailock`, delete
+`/etc/resolver/ai-fixture.test`, restore DNS, and restore `pf.conf` only if it changed). A successful
 pre-reboot does not clean up, on purpose, so the reboot can see the intent.
 `SIGKILL` skips the trap and can leave the anchor and the resolver file in
 place. Archiving the thread is what stops that volume from being reused with

@@ -135,6 +135,48 @@ final class RebuildRulesTests: XCTestCase {
         XCTAssertEqual(status.held, true)
     }
 
+    /// Drift is repaired by the helper's own timer, not only when a client
+    /// reads status: a flushed anchor and a deleted resolver file come back
+    /// on the next drift pass once the anchor cache expires.
+    func testRule2DriftIsRepairedWithoutAStatusRead() throws {
+        let clock = ManualClock(Date(timeIntervalSince1970: 1_000))
+        let rig = try KernelRig(now: clock.now)
+        connected(rig)
+        _ = try rig.session.handle(rig.armEnvelope())
+        rig.session.repairDriftTick()
+
+        rig.commands.seedAnchor(nil)
+        try rig.commands.removeFile(rig.directory.appendingPathComponent("resolver/example.com").path)
+        clock.advance(AILayerController.anchorCacheTTL + 1)
+        rig.session.repairDriftTick()
+
+        XCTAssertTrue(try XCTUnwrap(rig.commands.anchorRules).contains("block drop out quick"))
+        XCTAssertTrue(rig.resolverFilePresent())
+    }
+
+    /// A Restore by the release daemon cleared the intent file. The helper
+    /// adopts it even when its own release fails, never re-arms from
+    /// memory, and finishes the release on a later drift pass.
+    func testAdoptedRestoreIsRetriedNotUndone() throws {
+        let clock = ManualClock(Date(timeIntervalSince1970: 1_000))
+        let rig = try KernelRig(now: clock.now)
+        connected(rig)
+        _ = try rig.session.handle(rig.armEnvelope())
+        try IntentStore(fileURL: rig.intentURL).save(.disarmed)
+
+        rig.commands.failEveryCall = true
+        rig.launcher.latest.finish(.code(0))
+        rig.commands.failEveryCall = false
+        XCTAssertEqual(try statusRead(rig).armed, false)
+        XCTAssertNotNil(rig.commands.anchorRules, "the failed release left the anchor")
+
+        clock.advance(HelperSession.driftRepairInterval + 1)
+        rig.session.repairDriftTick()
+        XCTAssertNil(rig.commands.anchorRules)
+        XCTAssertFalse(rig.resolverFilePresent())
+        XCTAssertEqual(try IntentStore(fileURL: rig.intentURL).load()?.armed, false)
+    }
+
     // MARK: rule 4
 
     /// The status is read from the machine each time it is asked. Resolver

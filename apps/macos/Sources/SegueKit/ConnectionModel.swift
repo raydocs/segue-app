@@ -434,9 +434,8 @@ public final class ConnectionModel: ObservableObject {
             apply(kernel: kernel)
             lastError = nil
         } catch {
-            guard serial == readSerial else {
-                return
-            }
+            // The user confirmed Restore. A poll that bumped the serial
+            // while it ran must not hide that it failed.
             note(error)
         }
     }
@@ -464,7 +463,6 @@ public final class ConnectionModel: ObservableObject {
             // helper stalled only means a newer read; it must not cancel the
             // fallback. The serial still guards what is shown afterwards.
             guard release != nil, Self.releaseShouldTakeOver(error) else {
-                guard serial == readSerial else { return }
                 throw error
             }
             try await restoreViaRelease(serial: serial)

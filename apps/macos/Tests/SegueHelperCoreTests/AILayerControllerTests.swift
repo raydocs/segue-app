@@ -22,7 +22,13 @@ final class FakeKernel: KernelControlling {
     func stop() { stops += 1 }
 }
 
+final class TestClock {
+    var date = Date(timeIntervalSince1970: 1_800_000_000)
+    func advance(_ seconds: TimeInterval) { date = date.addingTimeInterval(seconds) }
+}
+
 final class LayerRig {
+    let clock = TestClock()
     let commands: RecordingSystemCommands
     let kernel: FakeKernel
     let controller: AILayerController
@@ -33,11 +39,15 @@ final class LayerRig {
     static let kernelPort: UInt16 = 15353
     static let suffixes = ["example.com", "example.org"]
 
+    static let sinkholeBody = "# managed by segue.ailock\nnameserver 192.0.2.1\n"
+
     static func resolverBody(port: UInt16) -> String {
         "# managed by segue.ailock\nnameserver 127.0.0.1\nport \(port)\n"
     }
 
-    init(tunnelUp: Bool) throws {
+    static let pfReferencePath = "/var/segue/pf.reference"
+
+    init(tunnelUp: Bool, pfReference: Bool = false) throws {
         let commands = RecordingSystemCommands()
         let kernel = FakeKernel(KernelSnapshot(
             state: tunnelUp ? "running" : "stopped",
@@ -47,10 +57,10 @@ final class LayerRig {
             dnsAddress: tunnelUp ? Self.kernelDNS : nil
         ))
         let paths = AILayerPaths(
-            pfConfPath: "/etc/pf.conf",
             resolverDirectory: "/etc/resolver",
             guardAddress: "127.0.0.1",
-            guardPort: AILayerPaths.defaultGuardPort
+            guardPort: AILayerPaths.defaultGuardPort,
+            pfReferencePath: pfReference ? Self.pfReferencePath : nil
         )
         let list = AILockList(
             suffixes: Self.suffixes,
@@ -60,11 +70,13 @@ final class LayerRig {
         self.kernel = kernel
         self.paths = paths
         self.list = list
+        let clock = self.clock
         controller = AILayerController(
             commands: commands,
             kernel: kernel,
             list: list,
-            paths: paths
+            paths: paths,
+            now: { clock.date }
         )
     }
 
@@ -106,23 +118,113 @@ private func armEnvelope(generation: UInt64 = 4) throws -> HelperEnvelope {
 }
 
 final class AILayerControllerTests: XCTestCase {
-    /// A clean Mac: pf.conf never loaded with the hook and PF disabled. The
-    /// arm alone must make the anchor reachable and PF enforcing.
-    func testArmOnACleanMacHooksTheParentAndEnablesPF() throws {
+    /// A clean Mac: stock pf.conf and PF disabled. The arm alone must make
+    /// PF enforce the anchor, without editing or reloading pf.conf (a
+    /// reload would drop anchors other products loaded at runtime).
+    func testArmOnACleanMacEnablesPFWithoutTouchingPFConf() throws {
         let rig = try LayerRig(tunnelUp: false)
-        XCTAssertFalse(rig.commands.mainCallsAnchor)
         XCTAssertFalse(rig.commands.pfEnabled)
         try rig.controller.arm()
-        XCTAssertTrue(rig.commands.mainCallsAnchor)
         XCTAssertTrue(rig.commands.pfEnabled)
         XCTAssertEqual(rig.commands.pfTokens.count, 1)
-        // The parent reload replaced the child; the rules are back after it.
+        XCTAssertNil(rig.commands.files["/etc/pf.conf"])
+        XCTAssertFalse(rig.commands.invocations.contains { $0.contains("pf.conf") })
         XCTAssertTrue(try XCTUnwrap(rig.commands.anchorRules).contains("block drop out quick inet to 192.0.2.0/24"))
         XCTAssertEqual(rig.commands.killedStates, [["0.0.0.0/0", "192.0.2.0/24"]])
 
         try rig.controller.disarm()
         XCTAssertTrue(rig.commands.pfTokens.isEmpty)
         XCTAssertFalse(rig.commands.pfEnabled)
+    }
+
+    /// Another tool rewrote the anchor: it still has rules, but the AI
+    /// block is gone. That is drift, not a hold, and the next converge
+    /// after the cache window puts the block back.
+    func testAnchorWithRulesButWithoutTheBlockIsReloaded() throws {
+        let rig = try LayerRig(tunnelUp: false)
+        try rig.controller.arm()
+        rig.commands.seedAnchor("pass quick on lo0 all\n")
+        rig.clock.advance(AILayerController.anchorCacheTTL + 1)
+
+        XCTAssertFalse(try rig.controller.observe().anchorLoaded)
+        try rig.controller.kernelChanged()
+        XCTAssertTrue(try XCTUnwrap(rig.commands.anchorRules).contains("to 192.0.2.0/24"))
+        rig.clock.advance(AILayerController.anchorCacheTTL + 1)
+        XCTAssertTrue(try rig.controller.observe().anchorLoaded)
+    }
+
+    /// A failed `pfctl -k` leaves the CIDR unhandled, so the next converge
+    /// retries the kill instead of keeping an old AI connection alive.
+    func testFailedStateKillIsRetried() throws {
+        let rig = try LayerRig(tunnelUp: false)
+        rig.commands.failKills = true
+        try rig.controller.arm()
+        XCTAssertEqual(rig.commands.killedStates, [])
+
+        rig.commands.failKills = false
+        rig.clock.advance(AILayerController.anchorCacheTTL + 1)
+        try rig.controller.kernelChanged()
+        XCTAssertEqual(rig.commands.killedStates, [["0.0.0.0/0", "192.0.2.0/24"]])
+        rig.clock.advance(AILayerController.anchorCacheTTL + 1)
+        try rig.controller.kernelChanged()
+        XCTAssertEqual(rig.commands.killedStates.count, 1, "a CIDR is killed once")
+    }
+
+    func testBlockedCIDRsReadsPfctlListing() throws {
+        let listing = """
+            pass quick on lo0 all flags S/SA keep state
+            block drop out quick inet from any to 192.0.2.0/24 label "segue-ai-0"
+            block drop out quick inet from any to 198.51.100.7 label "segue-ai-1"
+            block drop out quick inet6 from any to 2001:db8::/32 label "segue-ai-2"
+            """
+        XCTAssertEqual(SystemText.blockedCIDRs(listing), [
+            try CIDR(parsing: "192.0.2.0/24"),
+            try CIDR(parsing: "198.51.100.7/32"),
+            try CIDR(parsing: "2001:db8::/32"),
+        ])
+    }
+
+    /// A References query that fails says nothing about the token: the
+    /// helper keeps the one it has instead of taking a second.
+    func testFailedReferencesQueryDoesNotTakeASecondToken() throws {
+        let rig = try LayerRig(tunnelUp: false, pfReference: true)
+        try rig.controller.arm()
+        XCTAssertEqual(rig.commands.pfTokens.count, 1)
+
+        rig.commands.failReferences = true
+        rig.clock.advance(AILayerController.anchorCacheTTL + 1)
+        try rig.controller.kernelChanged()
+        XCTAssertEqual(rig.commands.pfTokens.count, 1)
+    }
+
+    /// The reference record goes only once the token is released; a
+    /// failed `-X` keeps it so a later release or Restore can retry.
+    func testFailedTokenReleaseKeepsTheRecord() throws {
+        let rig = try LayerRig(tunnelUp: false, pfReference: true)
+        try rig.controller.arm()
+        let token = try XCTUnwrap(rig.commands.pfTokens.first)
+        XCTAssertEqual(rig.commands.files[LayerRig.pfReferencePath], token + "\n")
+
+        rig.commands.failReleases = true
+        try rig.controller.disarm()
+        XCTAssertEqual(rig.commands.files[LayerRig.pfReferencePath], token + "\n")
+
+        rig.commands.failReleases = false
+        try rig.controller.disarm()
+        XCTAssertTrue(rig.commands.pfTokens.isEmpty)
+        XCTAssertNil(rig.commands.files[LayerRig.pfReferencePath])
+    }
+
+    /// A replaced main ruleset without `anchor "com.apple/*"` would leave
+    /// the rules unreachable. Arm reports it; names are still held.
+    func testArmWithoutTheAppleWildcardFailsLoudly() throws {
+        let rig = try LayerRig(tunnelUp: false)
+        rig.commands.mainCallsAppleWildcard = false
+        XCTAssertThrowsError(try rig.controller.arm()) { error in
+            XCTAssertEqual(error as? AILayerError, .hookRejected)
+        }
+        XCTAssertNotNil(rig.commands.files["/etc/resolver/example.com"])
+        XCTAssertFalse(rig.commands.invocations.contains { $0.hasPrefix("/sbin/pfctl -f") })
     }
 
     func testArmRepairsAFlushedAnchorAndADeletedResolverFile() throws {
@@ -146,8 +248,37 @@ final class AILayerControllerTests: XCTestCase {
         XCTAssertThrowsError(try rig.controller.arm()) { error in
             XCTAssertEqual(error as? AILayerError, .guardPortTaken)
         }
-        XCTAssertNil(rig.commands.files["/etc/resolver/example.com"])
+        XCTAssertEqual(rig.commands.files["/etc/resolver/example.com"], LayerRig.sinkholeBody)
         XCTAssertNotEqual(try rig.controller.observe().aiLayer, AILayerState.guardMode)
+    }
+
+    /// After a helper restart, files from the earlier run still name the
+    /// guard port. If another process now owns that port, the files are
+    /// rewritten to the sinkhole so armed lookups fail closed instead of
+    /// being answered by that process.
+    func testGuardPortTakenAfterRestartRewritesOldFilesClosed() throws {
+        let rig = try LayerRig(tunnelUp: false)
+        let guardBody = LayerRig.resolverBody(port: AILayerPaths.defaultGuardPort)
+        for suffix in LayerRig.suffixes {
+            rig.commands.seedFile("/etc/resolver/\(suffix)", contents: guardBody)
+        }
+        rig.commands.guardPortTaken = true
+        XCTAssertThrowsError(try rig.controller.reconcileOnLaunch()) { error in
+            XCTAssertEqual(error as? AILayerError, .guardPortTaken)
+        }
+        for suffix in LayerRig.suffixes {
+            let body = try XCTUnwrap(rig.commands.files["/etc/resolver/\(suffix)"])
+            XCTAssertEqual(body, LayerRig.sinkholeBody)
+            XCTAssertFalse(body.contains("port "), "no loopback port another process could answer")
+        }
+        let observed = try rig.controller.observe()
+        XCTAssertEqual(observed.aiLayer, AILayerState.degraded)
+
+        // Once the port is free again, the next converge points names back
+        // at the guard.
+        rig.commands.guardPortTaken = false
+        try rig.controller.kernelChanged()
+        XCTAssertEqual(rig.commands.files["/etc/resolver/example.com"], guardBody)
     }
 
     func testForeignResolverFileIsNeitherOverwrittenNorRemoved() throws {
@@ -185,8 +316,8 @@ final class AILayerControllerTests: XCTestCase {
             SystemText.dnsServers("192.0.2.1\n192.0.2.2\n"),
             ["192.0.2.1", "192.0.2.2"]
         )
-        XCTAssertTrue(SystemText.listsAnchor("  segue.ailock\n", name: "segue.ailock"))
-        XCTAssertFalse(SystemText.listsAnchor("  segue.ailock.extra\n", name: "segue.ailock"))
+        XCTAssertTrue(SystemText.listsAnchor("  com.apple/segue.ailock\n", name: "com.apple/segue.ailock"))
+        XCTAssertFalse(SystemText.listsAnchor("  com.apple/segue.ailock.extra\n", name: "com.apple/segue.ailock"))
         XCTAssertFalse(SystemText.anchorHasRules(""))
         XCTAssertFalse(SystemText.anchorHasRules("No ALTQ support in kernel\nALTQ related functions disabled\n"))
         XCTAssertTrue(SystemText.anchorHasRules(
@@ -212,9 +343,7 @@ final class AILayerControllerTests: XCTestCase {
         rig.commands.seedFile("/etc/pf.conf", contents: "anchor \"com.apple/*\"\n")
         try rig.controller.arm()
 
-        let pf = try XCTUnwrap(rig.commands.files["/etc/pf.conf"])
-        XCTAssertEqual(pf, "anchor \"com.apple/*\"\nanchor \"segue.ailock\"\n")
-        XCTAssertFalse(pf.contains("load anchor"))
+        XCTAssertEqual(rig.commands.files["/etc/pf.conf"], "anchor \"com.apple/*\"\n")
         let rules = try XCTUnwrap(rig.commands.anchorRules)
         XCTAssertTrue(rules.contains("pass quick on lo0"))
         XCTAssertFalse(rules.contains("utun"))
@@ -232,7 +361,7 @@ final class AILayerControllerTests: XCTestCase {
         XCTAssertEqual(Set(rig.commands.guardSuffixes), Set(LayerRig.suffixes))
         XCTAssertEqual(rig.servers("Wi-Fi"), ["192.0.2.1"])
         XCTAssertEqual(rig.servers("Ethernet"), [])
-        XCTAssertTrue(rig.commands.invocations.contains("/sbin/pfctl -a segue.ailock -f -"))
+        XCTAssertTrue(rig.commands.invocations.contains("/sbin/pfctl -a com.apple/segue.ailock -f -"))
         XCTAssertFalse(rig.commands.invocations.contains { $0.contains(" -F all") })
 
         let observed = try rig.controller.observe()
@@ -270,8 +399,6 @@ final class AILayerControllerTests: XCTestCase {
 
         try rig.controller.arm()
         XCTAssertEqual(rig.commands.files["/etc/resolver/example.com"], kernelBody)
-        let pf = try XCTUnwrap(rig.commands.files["/etc/pf.conf"])
-        XCTAssertEqual(pf.components(separatedBy: "anchor \"segue.ailock\"").count - 1, 1)
     }
 
     func testUnknownKernelDNSStaysOnTheGuard() throws {

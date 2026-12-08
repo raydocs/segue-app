@@ -37,6 +37,24 @@ public enum ResolverFiles {
         return files
     }
 
+    /// TEST-NET-1 (RFC 5737): never a real resolver, and no local process
+    /// can listen on it without root adding the address. A suffix pointed
+    /// here fails closed (the lookup times out) when the guard port is
+    /// owned by someone else.
+    public static let sinkholeNameserver = "192.0.2.1"
+
+    /// The same files, pointed at the sinkhole instead of a loopback port.
+    public static func renderClosed(suffixes: [String]) throws -> [String: String] {
+        var files: [String: String] = [:]
+        for raw in suffixes {
+            guard let suffix = AILockSuffix.normalize(raw) else {
+                throw ResolverFileError.invalidSuffix(raw)
+            }
+            files[suffix] = marker + "\nnameserver \(sinkholeNameserver)\n"
+        }
+        return files
+    }
+
     /// true when this lock (or the helper) wrote the file. The marker must be
     /// the first line; a file that only mentions the marker elsewhere is not
     /// ours.

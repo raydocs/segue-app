@@ -69,11 +69,11 @@ final class KernelRig {
                 cidrs: [try CIDR(parsing: "192.0.2.0/24")]
             ),
             paths: AILayerPaths(
-                pfConfPath: directory.appendingPathComponent("pf.conf").path,
                 resolverDirectory: directory.appendingPathComponent("resolver").path,
                 guardAddress: "127.0.0.1",
                 guardPort: AILayerPaths.defaultGuardPort
-            )
+            ),
+            now: now
         )
         // No background loop: every convergence below is driven by hand.
         let session = HelperSession(
@@ -346,7 +346,6 @@ final class HelperSessionKernelTests: XCTestCase {
             kernel: supervisor,
             list: AILockList(suffixes: ["example.com"], cidrs: []),
             paths: AILayerPaths(
-                pfConfPath: rig.directory.appendingPathComponent("pf.conf").path,
                 resolverDirectory: rig.directory.appendingPathComponent("resolver").path,
                 guardAddress: "127.0.0.1",
                 guardPort: AILayerPaths.defaultGuardPort
@@ -448,7 +447,6 @@ final class HelperSessionKernelTests: XCTestCase {
             kernel: supervisor,
             list: AILockList(),
             paths: AILayerPaths(
-                pfConfPath: dir.appendingPathComponent("pf.conf").path,
                 resolverDirectory: dir.appendingPathComponent("resolver").path,
                 guardAddress: "127.0.0.1",
                 guardPort: AILayerPaths.defaultGuardPort

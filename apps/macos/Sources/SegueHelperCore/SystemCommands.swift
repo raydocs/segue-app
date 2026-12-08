@@ -53,8 +53,8 @@ public enum SystemText {
         }
     }
 
-    /// `pfctl -sr` on the main ruleset lists `anchor "<name>" all` once the
-    /// parent pf.conf with the hook has been loaded.
+    /// `pfctl -sr` on the main ruleset lists `anchor "<name>" all` for each
+    /// anchor it calls, such as stock `com.apple/*`.
     public static func mainRulesetCallsAnchor(_ text: String, name: String) -> Bool {
         text.split(whereSeparator: \.isNewline).contains { raw in
             raw.trimmingCharacters(in: .whitespaces).hasPrefix("anchor \"\(name)\"")
@@ -87,8 +87,8 @@ public enum SystemText {
         }
     }
 
-    /// `pfctl -a segue.ailock -sr`. The pf.conf hook keeps the name in
-    /// `pfctl -s Anchors` after `-F all`, so a listed name is not a hold.
+    /// `pfctl -a com.apple/segue.ailock -sr`. `pfctl -s Anchors` can keep
+    /// the name after `-F all`, so a listed name is not a hold.
     /// ALTQ banners that some pfctl builds mix into the rule listing are not rules.
     public static func anchorHasRules(_ text: String) -> Bool {
         text.split(whereSeparator: \.isNewline).contains { raw in
@@ -97,6 +97,27 @@ public enum SystemText {
             if line.hasPrefix("No ALTQ") || line.hasPrefix("ALTQ related") { return false }
             return true
         }
+    }
+
+    /// The destination prefixes of the `block` rules in a `pfctl -sr`
+    /// listing. pfctl prints a host route without its length, so a bare
+    /// address is read as /32 or /128.
+    public static func blockedCIDRs(_ text: String) -> Set<CIDR> {
+        var found = Set<CIDR>()
+        for raw in text.split(whereSeparator: \.isNewline) {
+            let tokens = raw.split(whereSeparator: { $0 == " " || $0 == "\t" }).map(String.init)
+            guard tokens.first == "block", let to = tokens.firstIndex(of: "to"),
+                  to + 1 < tokens.count
+            else { continue }
+            var target = tokens[to + 1]
+            if !target.contains("/") {
+                target += target.contains(":") ? "/128" : "/32"
+            }
+            if let cidr = try? CIDR(parsing: target) {
+                found.insert(cidr)
+            }
+        }
+        return found
     }
 
     /// `networksetup -listnetworkserviceorder`. Disabled services (a leading

@@ -17,6 +17,7 @@ enum ReleaseFailure {
     static let dnsRestore = "dns_restore_failed"
     static let snapshotRemove = "dns_snapshot_remove_failed"
     static let intentWrite = "intent_write_failed"
+    static let pfReference = "pf_reference_release_failed"
 
     static func label(_ name: String, _ detail: String) -> String {
         "\(name):\(detail)"
@@ -92,6 +93,7 @@ public final class ReleaseRestorer {
             failures.append(ReleaseFailure.kernelStop)
         }
         flushAnchorIfNeeded(&failures)
+        releasePFReference(&failures)
         let removed = removeMarkedResolverFiles(&failures)
         let dns = restoreSnapshot(&failures)
         let intentCleared = clearIntent(&failures)
@@ -126,7 +128,7 @@ public final class ReleaseRestorer {
 
     // MARK: - anchor
 
-    /// Flush `segue.ailock` if it is loaded. An unreadable anchor still
+    /// Flush `com.apple/segue.ailock` if it is loaded. An unreadable anchor still
     /// counts as a failure: "clean" must be proved, not assumed.
     private func flushAnchorIfNeeded(_ failures: inout [String]) {
         guard let loaded = anchorIsLoaded() else {
@@ -154,10 +156,8 @@ public final class ReleaseRestorer {
     }
 
     private func anchorIsLoaded() -> Bool? {
-        // Flushing rules does not drop the name from `pfctl -s Anchors`:
-        // the pf.conf line `anchor "segue.ailock"` keeps it listed. That
-        // made every real restore `partial` with an empty failure list.
-        // Loaded means the anchor still has rules.
+        // Flushing rules does not always drop the name from
+        // `pfctl -s Anchors`. Loaded means the anchor still has rules.
         guard let output = try? runChecked(
             program: SystemPrograms.pfctl,
             arguments: ["-a", PFAnchorRenderer.anchorName, "-sr"],
@@ -166,6 +166,38 @@ public final class ReleaseRestorer {
             return nil
         }
         return SystemText.anchorHasRules(output.stdout)
+    }
+
+    // MARK: - PF reference
+
+    /// Release the `pfctl -E` token the helper recorded in `pf.reference`
+    /// (beside the intent file). The record is removed only once the token
+    /// is proved gone: `-X` succeeded, or References no longer lists it.
+    private func releasePFReference(_ failures: inout [String]) {
+        let path = URL(fileURLWithPath: paths.intentPath)
+            .deletingLastPathComponent()
+            .appendingPathComponent("pf.reference")
+            .path
+        guard commands.fileExists(path) else { return }
+        let token = ((try? commands.readTextFile(path)) ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if !token.isEmpty, token.allSatisfy(\.isNumber) {
+            let released = (try? commands.run(
+                program: SystemPrograms.pfctl, arguments: ["-X", token], standardInput: nil
+            ))?.status == 0
+            let listed = (try? runChecked(
+                program: SystemPrograms.pfctl, arguments: ["-s", "References"], standardInput: nil
+            )).map { SystemText.listsPFToken($0.stdout, token: token) }
+            guard released || listed == false else {
+                failures.append(ReleaseFailure.pfReference)
+                return
+            }
+        }
+        do {
+            try commands.removeFile(path)
+        } catch {
+            failures.append(ReleaseFailure.pfReference)
+        }
     }
 
     // MARK: - resolver files
@@ -314,9 +346,17 @@ public final class ReleaseRestorer {
 
     /// Clear the persisted arm bit so a helper restart does not re-arm. The
     /// reply says what is on disk now, not what the write intended.
+    ///
+    /// A missing or unreadable file is written as disarmed too. A paused
+    /// helper still holding armed intent in memory only gives it up when it
+    /// reads a disarmed record; "no file" would let it re-arm on resume.
+    /// With no Segue directory at all there is no helper to read it.
     private func clearIntent(_ failures: inout [String]) -> Bool {
-        let store = IntentStore(fileURL: URL(fileURLWithPath: paths.intentPath))
-        if let stored = try? store.load(), stored.armed {
+        let url = URL(fileURLWithPath: paths.intentPath)
+        let store = IntentStore(fileURL: url)
+        let directory = url.deletingLastPathComponent().path
+        if (try? store.load())?.armed != false {
+            guard FileManager.default.fileExists(atPath: directory) else { return true }
             do {
                 try store.save(.disarmed)
             } catch {
@@ -324,8 +364,8 @@ public final class ReleaseRestorer {
             }
         }
         guard let stored = try? store.load() else {
-            // No file is a clear intent.
-            return true
+            failures.append(ReleaseFailure.intentWrite)
+            return false
         }
         return !stored.armed
     }

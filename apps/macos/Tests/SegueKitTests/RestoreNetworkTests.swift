@@ -51,6 +51,27 @@ final class RestoreNetworkTests: XCTestCase {
         XCTAssertEqual(parts.model.notice, ConnectionModel.networkRestoredNotice)
     }
 
+    /// The same poll must not hide a failed fallback either: the user
+    /// confirmed Restore and has to see that it did not happen.
+    func testPollDuringStalledDisarmStillShowsAFailedFallback() async throws {
+        final class Box: @unchecked Sendable { var model: ConnectionModel? }
+        let box = Box()
+        let parts = try await makeParts(
+            helperDisarm: { _ in
+                await box.model?.pollRefresh()
+                try await Task.sleep(nanoseconds: 5_000_000_000)
+                return Self.disarmedHelper
+            },
+            releaseHandler: { throw ReleaseClientError.transport }
+        )
+        box.model = parts.model
+        await parts.model.confirmRestoreAfterAsking()
+
+        XCTAssertEqual(parts.release.restoreCalls, 1)
+        XCTAssertNil(parts.model.notice)
+        XCTAssertEqual(parts.model.lastError, "Couldn't reach the release daemon on this Mac.")
+    }
+
     func testAnsweringHelperMeansNoReleaseDaemon() async throws {
         let parts = try await makeParts(helperDisarm: { _ in Self.disarmedHelper })
         await parts.model.confirmRestoreAfterAsking()

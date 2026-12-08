@@ -28,7 +28,10 @@ UNLISTED_PORT=443
 LEAK_HOST=203.0.113.10
 LEAK_PORT=443
 LOOPBACK_PORT=18099
-ANCHOR=segue.ailock
+ANCHOR=com.apple/segue.ailock
+# Stock pf.conf calls every com.apple child through this wildcard. The
+# helper never edits or reloads pf.conf.
+PARENT_ANCHOR='com.apple/*'
 HELPER_LABEL=com.segue.core-helper
 SUPPORT="/Library/Application Support/Segue"
 # The product layout, installed by apps/macos/scripts/install-helper.sh from
@@ -299,7 +302,17 @@ pf_enabled() {
 }
 
 main_has_anchor() {
-  /sbin/pfctl -sr 2>/dev/null | grep -F "$ANCHOR" >/dev/null 2>&1
+  /sbin/pfctl -sr 2>/dev/null | grep -F "anchor \"${PARENT_ANCHOR}\"" >/dev/null 2>&1
+}
+
+# The helper must leave /etc/pf.conf byte-for-byte as the snapshot had it.
+pf_conf_untouched() {
+  [[ -f "${WORK}/state/pf.conf.bak" ]] || return 1
+  if [[ -f /etc/pf.conf ]]; then
+    /usr/bin/cmp -s /etc/pf.conf "${WORK}/state/pf.conf.bak"
+  else
+    [[ ! -s "${WORK}/state/pf.conf.bak" ]]
+  fi
 }
 
 helper_pid() {
@@ -793,7 +806,7 @@ arm_helper() {
     start_kernel_process || { arm_failed start_kernel_process; return 1; }
   fi
   write_intent true user_connect 1 || { arm_failed write_intent; return 1; }
-  note "same-boot PF: the helper writes the anchor line into /etc/pf.conf but does not reload it. The harness runs pfctl -f /etc/pf.conf so the anchor is referenced. That reload flushes anchor contents, so the harness sends arm again on the socket to refill them. It does not kickstart the helper: a kickstart SIGTERMs the kernel, and the new process binds a new control port."
+  note "same-boot PF: the anchor is ${ANCHOR}, which stock pf.conf already calls through anchor \"${PARENT_ANCHOR}\". Neither the helper nor the harness edits or reloads /etc/pf.conf; the arm must leave it byte-for-byte unchanged."
   note "the helper polls the intent file, so the arm is noticed without a restart. The helper was started before this file existed."
   note "arm steps: socket_present, socket_arm, resolver_present, anchor_has_fixture, guard_answers, helper_kernel_up, kernel_posture_connected, resolver_kernel_port. The resolver file is nameserver 127.0.0.1 and port ${KERNEL_DNS_PORT} once GET /v1/status reports state=connected and a utun, otherwise port ${GUARD_PORT}. dig @127.0.0.1 -p ${GUARD_PORT} must be empty NOERROR. A resolver file is replaced in place, never unlinked, to change ports."
   if dry; then
@@ -801,8 +814,7 @@ arm_helper() {
     socket_arm
     plan test -f "$RESOLVER_FILE"
     priv /sbin/pfctl -sr
-    priv /sbin/pfctl -f /etc/pf.conf
-    socket_arm
+    plan /usr/bin/cmp -s /etc/pf.conf "${WORK}/state/pf.conf.bak"
     plan /sbin/pfctl -a "$ANCHOR" -s rules
     plan /usr/bin/dig +time=1 +tries=1 @127.0.0.1 -p "$GUARD_PORT" "www.${FIXTURE_SUFFIX}" A
     if kernel_by_script; then
@@ -828,8 +840,9 @@ arm_helper() {
   socket_arm >/dev/null || { arm_failed socket_arm; return 1; }
   arm_wait 20 resolver_present resolver_present || return 1
   # The harness neither enables PF nor reloads pf.conf: the helper's arm
-  # must hook the live ruleset and enable PF itself, as on a clean Mac.
+  # must enable PF itself, as on a clean Mac, and leave pf.conf alone.
   arm_wait 20 main_ruleset_calls_anchor main_has_anchor || return 1
+  arm_wait 1 pf_conf_untouched pf_conf_untouched || return 1
   arm_wait 20 pf_enabled pf_enabled || return 1
   arm_wait 15 anchor_has_fixture anchor_has_fixture || return 1
   arm_wait 15 guard_answers guard_answers || return 1
@@ -2208,7 +2221,7 @@ EOF
 
 run_pre() {
   prepare_tree || return 1
-  # Snapshot before the helper can edit pf.conf or DNS.
+  # Snapshot pf.conf (the arm must leave it unchanged) and DNS.
   backup_pf || return 1
   save_dns || return 1
   install_daemons || return 1
@@ -2249,7 +2262,7 @@ run_post() {
     priv /sbin/pfctl -sr
     plan /bin/cat "$RESOLVER_FILE"
     plan /bin/cat "$INTENT"
-    note "armed: resolver file and fixture block are back, main rules reference ${ANCHOR}, rules have no block drop all. System resolver is recorded (getaddrinfo/dscacheutil); a real address for the armed name is a leak but reboot pass/fail stays on the file and the anchor."
+    note "armed: resolver file and fixture block are back, main rules call anchor \"${PARENT_ANCHOR}\", rules have no block drop all. System resolver is recorded (getaddrinfo/dscacheutil); a real address for the armed name is a leak but reboot pass/fail stays on the file and the anchor."
     note "clear: resolver file absent, anchor has no fixture block, intent is not armed"
     return 0
   fi
@@ -2283,7 +2296,7 @@ ${main}"
 ${evidence}"
       return 0
     fi
-    if resolver_present && anchor_has_fixture && printf '%s\n' "$leak" | grep -q 'ok=yes' && printf '%s\n' "$main" | grep -F "$ANCHOR" >/dev/null && printf '%s\n' "$intent" | grep -q '"armed":true'; then
+    if resolver_present && anchor_has_fixture && printf '%s\n' "$leak" | grep -q 'ok=yes' && printf '%s\n' "$main" | grep -F "anchor \"${PARENT_ANCHOR}\"" >/dev/null && printf '%s\n' "$intent" | grep -q '"armed":true'; then
       record "$name" PASS "$evidence"
     else
       record "$name" FAIL "$evidence"
@@ -2400,8 +2413,8 @@ print_cleanup() {
   note "--uninstall boots out both daemons, removes the plists, allowed-uid and every bin/<build> with the current symlink, and flushes ${ANCHOR}. ${LOG_DIR} is kept."
   priv /bin/rm -rf "${WORK:?}/bin"
   priv /sbin/pfctl -a "$ANCHOR" -F all
-  priv /bin/cp "${WORK}/state/pf.conf.bak" /etc/pf.conf
-  priv /sbin/pfctl -f /etc/pf.conf
+  note "pf.conf is restored and reloaded only if it no longer matches the snapshot (the helper must not edit it)."
+  plan /usr/bin/cmp -s /etc/pf.conf "${WORK}/state/pf.conf.bak"
   priv /bin/rm -f "$RESOLVER_FILE" "$INTENT" "$FIXTURE_LIST" "${SUPPORT}/kernel.json" "${SUPPORT}/policy.bundle" "${SUPPORT}/dns-snapshot.json"
   priv /bin/rm -rf "${SUPPORT}/kernel"
   priv /sbin/ifconfig lo0 -alias "$FIXTURE_HOST"
@@ -2453,7 +2466,7 @@ cleanup() {
   fi
   /bin/rm -rf "${WORK:?}/bin"
   /sbin/pfctl -a "$ANCHOR" -F all >/dev/null 2>&1 || true
-  if [[ -f "${WORK}/state/pf.conf.bak" ]]; then
+  if [[ -s "${WORK}/state/pf.conf.bak" ]] && ! pf_conf_untouched; then
     /bin/cp "${WORK}/state/pf.conf.bak" /etc/pf.conf || true
     /sbin/pfctl -f /etc/pf.conf >/dev/null 2>&1 || true
   fi

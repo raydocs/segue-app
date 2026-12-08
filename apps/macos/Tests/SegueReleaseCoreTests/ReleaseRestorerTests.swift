@@ -38,11 +38,11 @@ final class ReleaseRestorerTests: XCTestCase {
         let stored = try IntentStore(fileURL: URL(fileURLWithPath: harness.intentPath)).load()
         XCTAssertEqual(stored?.armed, false)
         XCTAssertTrue(harness.commands.invocations.contains {
-            $0.contains("-a segue.ailock -F all")
+            $0.contains("-a com.apple/segue.ailock -F all")
         })
         // The hook stays in `pfctl -s Anchors`. Clean means `-sr` has no rules.
         XCTAssertTrue(harness.commands.invocations.contains {
-            $0.contains("-a segue.ailock -sr")
+            $0.contains("-a com.apple/segue.ailock -sr")
         })
     }
 
@@ -86,6 +86,58 @@ final class ReleaseRestorerTests: XCTestCase {
         XCTAssertTrue(report.snapshotCleared)
         XCTAssertFalse(harness.commands.invocations.contains { $0.hasPrefix("remove ") })
         XCTAssertFalse(harness.commands.invocations.contains { $0.contains("-setdnsservers") })
+        // No intent file becomes an explicit disarmed record, so a paused
+        // helper with armed intent in memory gives it up when it resumes.
+        let stored = try IntentStore(fileURL: URL(fileURLWithPath: harness.intentPath)).load()
+        XCTAssertEqual(stored?.armed, false)
+    }
+
+    /// Restore releases the helper's `pfctl -E` token and drops the record
+    /// only once the token is gone.
+    func testRestoreReleasesThePFReference() throws {
+        let harness = try ReleaseHarness()
+        defer { harness.stop() }
+        try ArmedState.install(harness.commands, paths: harness.paths)
+        let record = harness.directory.appendingPathComponent("pf.reference").path
+        harness.commands.seedFile(record, contents: "4242\n")
+        harness.commands.pfTokens = ["4242", "9001"]
+
+        let report = harness.restorer.restore()
+        XCTAssertEqual(report.outcome, ReleaseOutcome.restored)
+        XCTAssertEqual(harness.commands.pfTokens, ["9001"], "only Segue's token is released")
+        XCTAssertNil(harness.commands.files[record])
+    }
+
+    func testFailedPFReferenceReleaseKeepsTheRecordAndIsPartial() throws {
+        let harness = try ReleaseHarness()
+        defer { harness.stop() }
+        try ArmedState.install(harness.commands, paths: harness.paths)
+        let record = harness.directory.appendingPathComponent("pf.reference").path
+        harness.commands.seedFile(record, contents: "4242\n")
+        harness.commands.pfTokens = ["4242"]
+        harness.commands.failNext = "-X 4242"
+
+        let report = harness.restorer.restore()
+        XCTAssertEqual(report.outcome, ReleaseOutcome.partial)
+        XCTAssertTrue(report.failures.contains("pf_reference_release_failed"))
+        XCTAssertEqual(harness.commands.files[record], "4242\n")
+
+        // A token already gone (a reboot) is not a failure.
+        harness.commands.pfTokens = []
+        let again = harness.restorer.restore()
+        XCTAssertEqual(again.outcome, ReleaseOutcome.restored)
+        XCTAssertNil(harness.commands.files[record])
+    }
+
+    func testUnreadableIntentIsReplacedWithADisarmedRecord() throws {
+        let harness = try ReleaseHarness()
+        defer { harness.stop() }
+        try Data("not json".utf8).write(to: URL(fileURLWithPath: harness.intentPath))
+
+        let report = harness.restorer.restore()
+        XCTAssertTrue(report.intentCleared)
+        let stored = try IntentStore(fileURL: URL(fileURLWithPath: harness.intentPath)).load()
+        XCTAssertEqual(stored?.armed, false)
     }
 
     /// Rule 5: a step that did not prove itself is on disk as a stage and an

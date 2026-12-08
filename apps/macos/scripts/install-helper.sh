@@ -357,7 +357,7 @@ if [[ "$MODE" == "dry-run" ]]; then
     echo "launchctl bootout system/$HELPER_LABEL || true"
     echo "launchctl bootout system/$RELEASE_LABEL || true"
     echo "stop segue-kernel if $KERNEL_PID_DST verifies as segue-kernel (SIGTERM, then SIGKILL); else pkill -x segue-kernel"
-    echo "pfctl -a segue.ailock -F all 2>/dev/null || true"
+    echo "pfctl -a com.apple/segue.ailock -F all 2>/dev/null || true"
     echo "remove /etc/resolver/* whose first line is '# managed by segue.ailock' (foreign files kept)"
     echo "rm -f $PLIST_DST $RELEASE_PLIST_DST $UID_DST"
     echo "rm -rf $BIN_DIR (every build and the current symlink; $LOG_DIR is kept)"
@@ -413,7 +413,7 @@ if [[ "$MODE" == "uninstall" ]]; then
   # them behind would keep DNS and AI names pointed at a listener that no
   # longer exists. Remove only files Segue wrote.
   if [[ -z "$SANDBOX" ]]; then
-    pfctl -a segue.ailock -F all 2>/dev/null || true
+    pfctl -a com.apple/segue.ailock -F all 2>/dev/null || true
     # The helper's `pfctl -E` reference; PF goes back off if nothing else
     # holds one.
     if [[ -f "$PF_REFERENCE" ]]; then
@@ -432,7 +432,7 @@ if [[ "$MODE" == "uninstall" ]]; then
 
   rm -f "$PLIST_DST" "$RELEASE_PLIST_DST" "$UID_DST" "${LEGACY_FILES[@]}"
   rm -rf "$BIN_DIR"
-  echo "Uninstalled Segue launchd helpers and every installed build, stopped segue-kernel, flushed segue.ailock, removed Segue resolver files."
+  echo "Uninstalled Segue launchd helpers and every installed build, stopped segue-kernel, flushed com.apple/segue.ailock, removed Segue resolver files."
   exit 0
 fi
 
