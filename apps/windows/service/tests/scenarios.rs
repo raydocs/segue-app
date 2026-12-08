@@ -40,6 +40,8 @@ struct KernelSim {
     crash: Option<i64>,
     state: Option<KernelState>,
     fail_launch: bool,
+    /// `POST /v1/connect` requests the running child received.
+    connects: u32,
 }
 
 type Kernel = Arc<Mutex<KernelSim>>;
@@ -102,6 +104,12 @@ impl KernelControl for FakeControl {
     }
     fn select_exit(&self, _: &str) -> Option<String> {
         None
+    }
+    fn connect(&self) {
+        let mut sim = self.0.lock().unwrap();
+        if sim.pid.is_some() {
+            sim.connects += 1;
+        }
     }
 }
 
@@ -375,6 +383,11 @@ fn armed_holds_on_the_guard_then_moves_names_to_the_kernel_once_connected() {
             (Lifetime::BootTime, DURABLE / 2)
         ])
     );
+
+    // A started kernel waits for traffic until asked to connect.
+    rig.kernel.lock().unwrap().state = Some(KernelState::Reconnecting);
+    svc.tick(500);
+    assert_eq!(rig.kernel.lock().unwrap().connects, 1, "POST /v1/connect");
 
     rig.connect();
     let s = svc.tick(1_000);
