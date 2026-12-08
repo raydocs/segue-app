@@ -18,7 +18,7 @@ usage: SEGUE_VM_MATRIX=throwaway $SCRIPT_PATH [--dry-run]
        [--host-kind satellite|vm]
        [--core-rev REV] [--app-rev REV]
        [--core-repo URL] [--app-repo URL]
-       [--work-dir DIR] [--json PATH] [--skip-build]
+       [--work-dir DIR] [--json PATH] [--skip-build] [--app Segue.app]
        [--kernel-by-script] [--exit-via loopback|alias]
        [--simulate-arm-fail <step>]
 
@@ -40,6 +40,11 @@ settles config_rejected instead of fighting the script's kernel.
 loopback (the default) points the exit straight at the relay on lo0;
 alias keeps the 192.0.2.10 forwarder on an alias of the physical NIC for
 comparison with older cores that cannot dial loopback from the carrier.
+
+--app <Segue.app> installs that ad-hoc app's own daemons, kernel and
+ai-lock.txt through its bundled install-helper.sh at its CFBundleVersion,
+instead of the checkout's builds. The fixture tools still come from the
+build (add --skip-build to reuse one).
 
 --simulate-arm-fail <step> is dry-run only: the plan behaves as if the
 arm died at that step, showing that every row is still planned and
@@ -65,6 +70,7 @@ SKIP_BUILD=0
 KERNEL_BY_SCRIPT=0
 EXIT_VIA=loopback
 SIMULATE_ARM_FAIL=
+APP_BUNDLE=
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -79,6 +85,7 @@ while [[ $# -gt 0 ]]; do
     --work-dir) WORK="${2:?}"; shift 2 ;;
     --json) JSON="${2:?}"; shift 2 ;;
     --skip-build) SKIP_BUILD=1; shift ;;
+    --app) APP_BUNDLE="${2:?}"; shift 2 ;;
     --kernel-by-script) KERNEL_BY_SCRIPT=1; shift ;;
     --exit-via) EXIT_VIA="${2:?}"; shift 2 ;;
     --simulate-arm-fail) SIMULATE_ARM_FAIL="${2:?}"; shift 2 ;;

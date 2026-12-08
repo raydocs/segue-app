@@ -19,6 +19,22 @@ the product and live under `<work-dir>/bin`. The flags are test-only: `package-m
 `install-helper.sh --uninstall`. The release daemon now runs for the whole
 matrix, not only for the restore row.
 
+`--app <Segue.app>` runs the same rows on a packaged app instead: the
+installer, `segue-core-helper`, `segue-release`, `segue-kernel`,
+`ai-lock.txt` and the plists come from that bundle, at its
+`CFBundleVersion`. Use the app a tester gets from an ad-hoc DMG
+(`package-macos.sh --dmg`), copied to `/Applications`. A release bundle
+refuses the test-only flags, so it cannot run the matrix. The fixture tools
+still come from the build; `--skip-build` reuses an earlier run's:
+
+```bash
+export SEGUE_VM_MATRIX=throwaway
+bash apps/macos/scripts/vm-ailock-matrix.sh \
+  --host-kind satellite --skip-build \
+  --app /Applications/Segue.app \
+  --work-dir /var/tmp/segue-vm-matrix
+```
+
 The script never reboots and never calls `shutdown`. `--dry-run` prints every
 privileged command and does not run it. A real run refuses unless
 `SEGUE_VM_MATRIX=throwaway` and `sysctl kern.hv_vmm_present` is `1`, and it

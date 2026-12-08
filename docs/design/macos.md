@@ -356,8 +356,9 @@ build. A Developer ID `--sign-identity` implies `--release`, and `--release`
 can be passed on its own. The copy of `install-helper.sh` inside `Segue.app`
 is then written with `DEV_FLAGS=0`, which exits 2 on any of them, and the code
 signature seals that edit. Ad-hoc builds keep the flags. The matrix runs
-`install-helper.sh` from the source checkout, not from a bundle, so it is
-unaffected.
+`install-helper.sh` from the source checkout by default, so it is
+unaffected. `vm-ailock-matrix.sh --app <Segue.app>` runs it from an ad-hoc
+bundle instead, which is how the DMG install is tested.
 
 **Kernel embedding.** Not the FFI. `segue-kernel run` must grow a tun mode:
 open a utun, install the default route with the exit address on the physical

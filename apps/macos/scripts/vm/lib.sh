@@ -549,10 +549,20 @@ EOF
 # code requirement, the kernel log under the work dir, and root as the
 # allowed uid (the probes run as root). The build number is the clock, so a
 # rerun on the same VM is a newer build and a rerun inside one run is a no-op.
+#
+# With --app, the installer, daemons, kernel, ai-lock.txt and plists all come
+# from that Segue.app (what a tester installs from the DMG), at its own
+# CFBundleVersion. Only the daemon flags above are added, so it must be an
+# ad-hoc build: a release bundle's installer refuses them.
 install_daemons() {
   local installer="${APP_SRC}/apps/macos/scripts/install-helper.sh"
   local resources="${APP_SRC}/apps/macos/Resources"
   local ailock_src="${CORE_SRC}/crates/segue-kernel/data/ai-lock.txt"
+  if [[ -n "${APP_BUNDLE:-}" ]]; then
+    installer="${APP_BUNDLE}/Contents/Resources/install-helper.sh"
+    : "${INSTALL_BUILD:=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "${APP_BUNDLE}/Contents/Info.plist" 2>/dev/null || echo '<app-build>')}"
+    note "--app: install-helper.sh, segue-core-helper, segue-release, segue-kernel, ai-lock.txt and the plists come from ${APP_BUNDLE}, build ${INSTALL_BUILD}."
+  fi
   : "${INSTALL_BUILD:=$(/bin/date +%s)}"
   note "the fixture exit is segue-relay on 127.0.0.1:${RELAY_PORT}. The kernel's AI route is that relay (segue exit_class ai)."
   if exit_via_alias; then
@@ -581,7 +591,13 @@ install_daemons() {
   local arg
   for arg in "${helper_args[@]}"; do args+=(--helper-arg "$arg"); done
   for arg in "${release_args[@]}"; do args+=(--release-arg "$arg"); done
-  if dry; then
+  if [[ -n "${APP_BUNDLE:-}" ]]; then
+    if dry; then
+      quote_cmd PRIV /bin/bash "$installer" "${args[@]}"
+    else
+      /bin/bash "$installer" "${args[@]}" || return 1
+    fi
+  elif dry; then
     quote_cmd PRIV env "HELPER_SRC=${HELPER_BIN}" "RELEASE_SRC=${RELEASE_BIN}" "KERNEL_SRC=${KERNEL_BUILT}" \
       "AILOCK_SRC=${ailock_src}" \
       "PLIST_SRC=${resources}/com.segue.core-helper.plist" "RELEASE_PLIST_SRC=${resources}/com.segue.release.plist" \
