@@ -340,7 +340,10 @@ any more: binaries go to `bin/<build>` (§4) and the allowed-uid file is
 legacy `/Library/PrivilegedHelperTools/segue-*` files it finds. It verifies
 each staged binary with `codesign --verify --strict` before the swap,
 treats the same complete build as a no-op, and refuses a lower build
-(exit 3).
+(exit 3). It clears extended attributes from the staged binaries and the
+plists it writes, because files copied out of a downloaded DMG carry
+`com.apple.quarantine` and launchd refuses a quarantined plist
+(`Bootstrap failed: 5: Input/output error`).
 
 The installer has five test-only flags, used by the VM matrix and by
 non-root dry runs: `--helper-arg` and `--release-arg` (each appends one argv

@@ -258,6 +258,9 @@ render_plist() {
   local src="$1" dst="$2" arg
   shift 2
   cp "$src" "$dst"
+  # cp keeps the DMG's quarantine flag, and launchd refuses a quarantined
+  # plist (`Bootstrap failed: 5: Input/output error`).
+  xattr -c "$dst" 2>/dev/null || true
   if [[ -n "$DEV_REQUIREMENT" ]]; then
     set -- --requirement "$DEV_REQUIREMENT" "$@"
   fi
