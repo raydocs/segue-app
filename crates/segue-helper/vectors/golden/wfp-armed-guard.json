@@ -1,0 +1,272 @@
+[
+  {
+    "action": "permit",
+    "conditions": [
+      "loopback"
+    ],
+    "hard": true,
+    "key": "d1778e4f-9a9f-826e-9589-77a001e9cfd5",
+    "layer": "ale_auth_connect_v4",
+    "lifetime": "persistent",
+    "tag": "loopback-v4",
+    "weight": 8
+  },
+  {
+    "action": "permit",
+    "conditions": [
+      "loopback"
+    ],
+    "hard": true,
+    "key": "6e01f641-4b53-8731-8440-46f58a4b991e",
+    "layer": "ale_auth_connect_v4",
+    "lifetime": "boot_time",
+    "tag": "loopback-v4",
+    "weight": 8
+  },
+  {
+    "action": "permit",
+    "conditions": [
+      "loopback"
+    ],
+    "hard": true,
+    "key": "e7281581-a763-8854-98f1-44324b8c1b61",
+    "layer": "ale_auth_connect_v6",
+    "lifetime": "persistent",
+    "tag": "loopback-v6",
+    "weight": 8
+  },
+  {
+    "action": "permit",
+    "conditions": [
+      "loopback"
+    ],
+    "hard": true,
+    "key": "8497975b-2b8d-8e0c-ad4d-aeb0166e6b03",
+    "layer": "ale_auth_connect_v6",
+    "lifetime": "boot_time",
+    "tag": "loopback-v6",
+    "weight": 8
+  },
+  {
+    "action": "permit",
+    "conditions": [
+      {
+        "protocol": 17
+      },
+      {
+        "local_port": 68
+      },
+      {
+        "remote_port": 67
+      }
+    ],
+    "hard": false,
+    "key": "9792c96f-87bc-870b-a4ab-43edb210e05a",
+    "layer": "ale_auth_connect_v4",
+    "lifetime": "persistent",
+    "tag": "dhcp-v4",
+    "weight": 7
+  },
+  {
+    "action": "permit",
+    "conditions": [
+      {
+        "protocol": 17
+      },
+      {
+        "local_port": 68
+      },
+      {
+        "remote_port": 67
+      }
+    ],
+    "hard": false,
+    "key": "d91dfb55-4d7b-8ddd-9bc0-b6486a4468f4",
+    "layer": "ale_auth_connect_v4",
+    "lifetime": "boot_time",
+    "tag": "dhcp-v4",
+    "weight": 7
+  },
+  {
+    "action": "permit",
+    "conditions": [
+      {
+        "protocol": 17
+      },
+      {
+        "local_port": 546
+      },
+      {
+        "remote_port": 547
+      }
+    ],
+    "hard": false,
+    "key": "ae2eafea-18f6-8af2-b9d2-4a45e1127d11",
+    "layer": "ale_auth_connect_v6",
+    "lifetime": "persistent",
+    "tag": "dhcp-v6",
+    "weight": 7
+  },
+  {
+    "action": "permit",
+    "conditions": [
+      {
+        "protocol": 17
+      },
+      {
+        "local_port": 546
+      },
+      {
+        "remote_port": 547
+      }
+    ],
+    "hard": false,
+    "key": "c6a831f6-b125-8364-bc62-8f07c424604d",
+    "layer": "ale_auth_connect_v6",
+    "lifetime": "boot_time",
+    "tag": "dhcp-v6",
+    "weight": 7
+  },
+  {
+    "action": "permit",
+    "conditions": [
+      {
+        "protocol": 58
+      },
+      {
+        "icmp_type": 133
+      },
+      {
+        "icmp_type": 134
+      },
+      {
+        "icmp_type": 135
+      },
+      {
+        "icmp_type": 136
+      },
+      {
+        "icmp_type": 137
+      }
+    ],
+    "hard": false,
+    "key": "ed9c3a5c-0786-8bd4-ac51-df9be5e32dd5",
+    "layer": "ale_auth_connect_v6",
+    "lifetime": "persistent",
+    "tag": "ndp-v6",
+    "weight": 7
+  },
+  {
+    "action": "permit",
+    "conditions": [
+      {
+        "protocol": 58
+      },
+      {
+        "icmp_type": 133
+      },
+      {
+        "icmp_type": 134
+      },
+      {
+        "icmp_type": 135
+      },
+      {
+        "icmp_type": 136
+      },
+      {
+        "icmp_type": 137
+      }
+    ],
+    "hard": false,
+    "key": "bec9920b-1499-85cf-84ff-ab97f3a5dead",
+    "layer": "ale_auth_connect_v6",
+    "lifetime": "boot_time",
+    "tag": "ndp-v6",
+    "weight": 7
+  },
+  {
+    "action": "block",
+    "conditions": [
+      {
+        "remote_address": "160.79.104.0/23"
+      }
+    ],
+    "hard": false,
+    "key": "eaae94a4-d5d3-83e8-84ad-4e0969f8b37b",
+    "layer": "ale_auth_connect_v4",
+    "lifetime": "persistent",
+    "tag": "ai-block-0",
+    "weight": 1
+  },
+  {
+    "action": "block",
+    "conditions": [
+      {
+        "remote_address": "160.79.104.0/23"
+      }
+    ],
+    "hard": false,
+    "key": "1982a502-52f3-87a5-99ac-2eccc96a731d",
+    "layer": "ale_auth_connect_v4",
+    "lifetime": "boot_time",
+    "tag": "ai-block-0",
+    "weight": 1
+  },
+  {
+    "action": "block",
+    "conditions": [
+      {
+        "remote_address": "153.61.224.0/22"
+      }
+    ],
+    "hard": false,
+    "key": "602fbaf2-2bd8-8ddc-ae4d-195c5e7151f3",
+    "layer": "ale_auth_connect_v4",
+    "lifetime": "persistent",
+    "tag": "ai-block-1",
+    "weight": 1
+  },
+  {
+    "action": "block",
+    "conditions": [
+      {
+        "remote_address": "153.61.224.0/22"
+      }
+    ],
+    "hard": false,
+    "key": "5f8f9835-e4eb-8f1b-b751-f2eb41adf352",
+    "layer": "ale_auth_connect_v4",
+    "lifetime": "boot_time",
+    "tag": "ai-block-1",
+    "weight": 1
+  },
+  {
+    "action": "block",
+    "conditions": [
+      {
+        "remote_address": "2607:6bc0::/48"
+      }
+    ],
+    "hard": false,
+    "key": "e75b32be-6ffb-8ef0-b856-76537ef1e4b1",
+    "layer": "ale_auth_connect_v6",
+    "lifetime": "persistent",
+    "tag": "ai-block-2",
+    "weight": 1
+  },
+  {
+    "action": "block",
+    "conditions": [
+      {
+        "remote_address": "2607:6bc0::/48"
+      }
+    ],
+    "hard": false,
+    "key": "7e816ab3-ddc7-8728-be3a-12fb373b695b",
+    "layer": "ale_auth_connect_v6",
+    "lifetime": "boot_time",
+    "tag": "ai-block-2",
+    "weight": 1
+  }
+]

@@ -1,0 +1,175 @@
+{
+  "version": 1,
+  "description": "Rules 1, 2, 4, 5 and 8 of docs/design/macos.md as data. Each step drives the helper core the way the Windows service does; `expect` holds what must be true right after it. `machine` sets what the next status read observes, relative to the desired state at that moment.",
+  "list": {
+    "suffixes": ["anthropic.com", "openai.com"],
+    "cidrs": ["160.79.104.0/23", "2607:6bc0::/48"]
+  },
+  "scenarios": [
+    {
+      "id": "rule1-watchdog-and-restart-budget-never-clear-intent",
+      "rule": 1,
+      "steps": [
+        {"do": "write_intent", "intent": {"armed": true, "generation": 4, "name": "user_connect"}},
+        {"do": "start", "expect": {"intent_file": "unchanged", "kernel_want": "run"}},
+        {"do": "tunnel", "kernel_alive": true, "published_luid": 1688849860263936, "live_luid": 1688849860263936, "connected": true},
+        {"do": "machine", "wfp": "exact", "nrpt": "exact"},
+        {"do": "status_read", "expect": {"status": {"armed": true, "generation": 4, "held": true, "ai_layer": "tunnel", "dns_mode": "kernel", "last_error": null}}},
+        {"do": "kernel", "state": "reconnecting", "at_ms": 0, "expect": {"stop_kernel": false}},
+        {"do": "kernel", "state": "reconnecting", "at_ms": 11000, "expect": {"stop_kernel": false}},
+        {"do": "kernel", "state": "connected", "at_ms": 11500, "expect": {"stop_kernel": false}},
+        {"do": "kernel", "state": "reconnecting", "at_ms": 12000, "expect": {"stop_kernel": false}},
+        {"do": "kernel", "state": "reconnecting", "at_ms": 23000, "expect": {"stop_kernel": false}},
+        {"do": "kernel", "state": "reconnecting", "at_ms": 24000, "expect": {"stop_kernel": true, "intent_file": "unchanged", "kernel_want": "stop", "last_failure": {"stage": "watchdog", "reason": "kernel_reconnect_timeout"}}},
+        {"do": "tunnel", "kernel_alive": false, "published_luid": 1688849860263936, "live_luid": 1688849860263936, "connected": false},
+        {"do": "status_read", "expect": {"intent_file": "unchanged", "tunnel_permit": false, "dns_target": "guard", "status": {"armed": true, "generation": 4, "held": true, "ai_layer": "guard", "dns_mode": "guard", "last_error": "kernel_reconnect_timeout"}}},
+        {"do": "arm", "generation": 5, "expect": {"refusal": null, "fence": "apply", "kernel_want": "run", "intent_file": {"armed": true, "generation": 5, "name": "user_connect"}}},
+        {"do": "kernel_failed", "expect": {"intent_file": "unchanged", "kernel_want": "stop", "last_failure": {"stage": "kernel_run", "reason": "kernel_failed"}}},
+        {"do": "status_read", "expect": {"status": {"armed": true, "generation": 5, "held": true, "ai_layer": "guard", "dns_mode": "guard", "last_error": "kernel_failed"}}},
+        {"do": "start", "expect": {"intent_file": "unchanged", "kernel_want": "run"}},
+        {"do": "disarm", "generation": 6, "intent": "user_disconnect", "expect": {"refusal": null, "fence": "apply", "intent_file": {"armed": false, "generation": 6, "name": "user_disconnect"}, "kernel_want": "stop"}},
+        {"do": "status_read", "expect": {"status": {"armed": false, "generation": 6, "held": false, "ai_layer": "system", "dns_mode": "system", "last_error": null}}},
+        {"do": "machine", "wfp": "extra_one", "nrpt": "exact"},
+        {"do": "status_read", "expect": {"status": {"armed": false, "generation": 6, "held": false, "ai_layer": "degraded", "dns_mode": "system", "last_error": "wfp_set_mismatch"}}}
+      ]
+    },
+    {
+      "id": "rule1-quit-does-not-release",
+      "rule": 1,
+      "steps": [
+        {"do": "write_intent", "intent": {"armed": true, "generation": 4, "name": "user_connect"}},
+        {"do": "start"},
+        {"do": "disarm", "generation": 5, "intent": "quit", "expect": {"refusal": "disarm_reason_refused", "intent_file": "unchanged", "kernel_want": "run"}},
+        {"do": "disarm", "generation": 5, "intent": "sign_out", "expect": {"refusal": null, "fence": "apply", "intent_file": {"armed": false, "generation": 5, "name": "sign_out"}}}
+      ]
+    },
+    {
+      "id": "rule1-generation-fence-refuses-late-requests",
+      "rule": 1,
+      "steps": [
+        {"do": "write_intent", "intent": {"armed": true, "generation": 4, "name": "user_connect"}},
+        {"do": "start"},
+        {"do": "disarm", "generation": 3, "intent": "user_disconnect", "expect": {"refusal": "stale_generation", "intent_file": "unchanged"}},
+        {"do": "disarm", "generation": 4, "intent": "user_disconnect", "expect": {"refusal": "stale_generation", "intent_file": "unchanged"}},
+        {"do": "arm", "generation": 4, "expect": {"refusal": null, "fence": "replay", "intent_file": "unchanged"}},
+        {"do": "arm", "generation": 2, "expect": {"refusal": "stale_generation", "intent_file": "unchanged"}},
+        {"do": "disarm", "generation": 5, "intent": "user_disconnect", "expect": {"refusal": null, "fence": "apply", "intent_file": {"armed": false, "generation": 5, "name": "user_disconnect"}}},
+        {"do": "disarm", "generation": 5, "intent": "user_disconnect", "expect": {"refusal": null, "fence": "replay", "intent_file": "unchanged"}},
+        {"do": "arm", "generation": 5, "expect": {"refusal": "stale_generation", "intent_file": "unchanged"}},
+        {"do": "arm", "generation": 6, "expect": {"refusal": null, "fence": "apply", "intent_file": {"armed": true, "generation": 6, "name": "user_connect"}}}
+      ]
+    },
+    {
+      "id": "rule1-unreadable-intent-is-clear-in-memory-and-not-rewritten",
+      "rule": 1,
+      "steps": [
+        {"do": "write_intent", "raw": "not json"},
+        {"do": "start", "expect": {"intent_file": "not json", "kernel_want": "stop", "last_failure": {"stage": "intent_load", "reason": "intent_unreadable"}}},
+        {"do": "machine", "wfp": "exact", "nrpt": "exact"},
+        {"do": "status_read", "expect": {"intent_file": "not json", "status": {"armed": false, "generation": 0, "held": false, "ai_layer": "system", "dns_mode": "system", "last_error": null}}}
+      ]
+    },
+    {
+      "id": "rule1-failed-intent-write-releases-nothing",
+      "rule": 1,
+      "steps": [
+        {"do": "write_intent", "intent": {"armed": true, "generation": 4, "name": "user_connect"}},
+        {"do": "start"},
+        {"do": "block_intent_writes"},
+        {"do": "disarm", "generation": 5, "intent": "user_disconnect", "expect": {"refusal": "intent_write_failed", "intent_file": "unchanged", "kernel_want": "run", "last_failure": {"stage": "intent_write", "reason": "intent_write_failed"}}},
+        {"do": "machine", "wfp": "exact", "nrpt": "exact"},
+        {"do": "status_read", "expect": {"status": {"armed": true, "generation": 4, "held": true, "ai_layer": "guard", "dns_mode": "guard", "last_error": null}}},
+        {"do": "unblock_intent_writes"},
+        {"do": "disarm", "generation": 5, "intent": "user_disconnect", "expect": {"refusal": null, "fence": "apply", "intent_file": {"armed": false, "generation": 5, "name": "user_disconnect"}}}
+      ]
+    },
+    {
+      "id": "rule2-new-service-converges-from-the-intent-file",
+      "rule": 2,
+      "steps": [
+        {"do": "write_intent", "intent": {"armed": true, "generation": 1, "name": "user_connect"}},
+        {"do": "start", "expect": {"intent_file": "unchanged", "kernel_want": "run", "dns_target": "guard", "tunnel_permit": false, "wfp_filters": 14, "nrpt_rules": 2}},
+        {"do": "machine", "wfp": "none", "nrpt": "none"},
+        {"do": "status_read", "expect": {"status": {"armed": true, "generation": 1, "held": false, "ai_layer": "degraded", "dns_mode": "guard", "last_error": "wfp_set_mismatch"}}},
+        {"do": "machine", "wfp": "exact", "nrpt": "exact"},
+        {"do": "status_read", "expect": {"intent_file": "unchanged", "status": {"armed": true, "generation": 1, "held": true, "ai_layer": "guard", "dns_mode": "guard", "last_error": null}}},
+        {"do": "tunnel", "kernel_alive": true, "published_luid": 1688849860263936, "live_luid": 1688849860263936, "connected": true},
+        {"do": "status_read", "expect": {"dns_target": "kernel", "tunnel_permit": true, "wfp_filters": 16, "status": {"armed": true, "generation": 1, "held": true, "ai_layer": "tunnel", "dns_mode": "kernel", "last_error": null}}},
+        {"do": "tunnel", "kernel_alive": false, "published_luid": null, "live_luid": null, "connected": false},
+        {"do": "start", "expect": {"intent_file": "unchanged", "kernel_want": "run", "dns_target": "guard", "tunnel_permit": false, "wfp_filters": 14}}
+      ]
+    },
+    {
+      "id": "rule2-tunnel-permit-needs-a-live-matching-kernel",
+      "rule": 2,
+      "steps": [
+        {"do": "write_intent", "intent": {"armed": true, "generation": 1, "name": "user_connect"}},
+        {"do": "start"},
+        {"do": "tunnel", "kernel_alive": true, "published_luid": 1688849860263936, "live_luid": 1688849860263937, "connected": true, "expect": {"tunnel_permit": false, "dns_target": "guard"}},
+        {"do": "tunnel", "kernel_alive": false, "published_luid": 1688849860263936, "live_luid": 1688849860263936, "connected": true, "expect": {"tunnel_permit": false, "dns_target": "guard"}},
+        {"do": "tunnel", "kernel_alive": true, "published_luid": 1688849860263936, "live_luid": 1688849860263936, "connected": false, "expect": {"tunnel_permit": true, "dns_target": "guard"}}
+      ]
+    },
+    {
+      "id": "rule2-clear-intent-holds-nothing-and-writes-nothing",
+      "rule": 2,
+      "steps": [
+        {"do": "start", "expect": {"intent_file": "absent", "kernel_want": "stop", "wfp_filters": 0, "nrpt_rules": 0}},
+        {"do": "machine", "wfp": "none", "nrpt": "none"},
+        {"do": "status_read", "expect": {"intent_file": "absent", "status": {"armed": false, "generation": 0, "held": false, "ai_layer": "system", "dns_mode": "system", "last_error": null}}}
+      ]
+    },
+    {
+      "id": "rule4-status-is-read-from-the-machine-on-every-request",
+      "rule": 4,
+      "steps": [
+        {"do": "start"},
+        {"do": "arm", "generation": 1, "expect": {"intent_keys": ["armed", "generation", "name"]}},
+        {"do": "tunnel", "kernel_alive": true, "published_luid": 1688849860263936, "live_luid": 1688849860263936, "connected": true},
+        {"do": "machine", "wfp": "exact", "nrpt": "exact"},
+        {"do": "status_read", "expect": {"status": {"armed": true, "generation": 1, "held": true, "ai_layer": "tunnel", "dns_mode": "kernel", "last_error": null}}},
+        {"do": "machine", "wfp": "exact", "nrpt": "missing_one"},
+        {"do": "status_read", "expect": {"status": {"armed": true, "generation": 1, "held": false, "ai_layer": "degraded", "dns_mode": "kernel", "last_error": "nrpt_readback_mismatch"}}},
+        {"do": "machine", "wfp": "exact", "nrpt": "stale_target"},
+        {"do": "status_read", "expect": {"status": {"armed": true, "generation": 1, "held": false, "ai_layer": "degraded", "dns_mode": "kernel", "last_error": "nrpt_readback_mismatch"}}},
+        {"do": "machine", "wfp": "exact", "nrpt": "exact"},
+        {"do": "status_read", "expect": {"status": {"armed": true, "generation": 1, "held": true, "ai_layer": "tunnel", "dns_mode": "kernel", "last_error": null}}},
+        {"do": "machine", "wfp": "missing_one", "nrpt": "exact"},
+        {"do": "status_read", "expect": {"status": {"armed": true, "generation": 1, "held": false, "ai_layer": "degraded", "dns_mode": "kernel", "last_error": "wfp_set_mismatch"}}},
+        {"do": "machine", "wfp": "extra_one", "nrpt": "exact"},
+        {"do": "status_read", "expect": {"status": {"armed": true, "generation": 1, "held": false, "ai_layer": "degraded", "dns_mode": "kernel", "last_error": "wfp_set_mismatch"}}},
+        {"do": "machine", "wfp": "exact", "nrpt": "foreign"},
+        {"do": "status_read", "expect": {"status": {"armed": true, "generation": 1, "held": false, "ai_layer": "degraded", "dns_mode": "kernel", "last_error": "nrpt_rule_foreign"}}},
+        {"do": "machine", "wfp": "exact", "nrpt": "policy"},
+        {"do": "status_read", "expect": {"intent_keys": ["armed", "generation", "name"], "status": {"armed": true, "generation": 1, "held": false, "ai_layer": "degraded", "dns_mode": "kernel", "last_error": "nrpt_overridden_by_policy"}}}
+      ]
+    },
+    {
+      "id": "rule5-failure-is-a-stage-and-an-allowlisted-reason",
+      "rule": 5,
+      "steps": [
+        {"do": "start", "expect": {"last_failure": null}},
+        {"do": "layer_failure", "stage": "converge", "code": "io_failed os error 5: Access is denied. C:\\ProgramData\\Segue\\x", "at": 1700000000, "expect": {"last_failure": {"daemon": "service", "stage": "converge", "reason": "io_failed", "at": 1700000000}, "last_failure_excludes": ["Access", "ProgramData", "os error"]}},
+        {"do": "layer_failure", "stage": "converge", "code": "io_failed os error 2", "at": 1700000100, "expect": {"last_failure": {"daemon": "service", "stage": "converge", "reason": "io_failed", "at": 1700000000}}},
+        {"do": "layer_failure", "stage": "converge", "code": "token=secret", "at": 1700000200, "expect": {"last_failure": {"daemon": "service", "stage": "converge", "reason": "unexpected", "at": 1700000200}, "last_failure_excludes": ["secret", "token"]}},
+        {"do": "layer_failure", "stage": "restore", "release_step": "nrpt_remove_failed:anthropic.com", "at": 1700000300, "expect": {"last_failure": {"daemon": "service", "stage": "restore", "reason": "nrpt_remove_failed", "at": 1700000300}, "last_failure_excludes": ["anthropic"]}},
+        {"do": "arm", "generation": 1, "expect": {"last_failure": {"daemon": "service", "stage": "restore", "reason": "nrpt_remove_failed", "at": 1700000300}}}
+      ]
+    },
+    {
+      "id": "rule8-update-state-never-gates-helper-requests",
+      "rule": 8,
+      "steps": [
+        {"do": "write_update_state"},
+        {"do": "start", "expect": {"intent_file": "absent", "last_failure": null}},
+        {"do": "arm", "generation": 1, "expect": {"refusal": null, "fence": "apply", "kernel_want": "run"}},
+        {"do": "machine", "wfp": "exact", "nrpt": "exact"},
+        {"do": "status_read", "expect": {"status": {"armed": true, "generation": 1, "held": true, "ai_layer": "guard", "dns_mode": "guard", "last_error": null}}},
+        {"do": "write_update_state"},
+        {"do": "start", "expect": {"intent_file": "unchanged", "kernel_want": "run"}},
+        {"do": "disarm", "generation": 2, "intent": "user_disconnect", "expect": {"refusal": null, "fence": "apply"}},
+        {"do": "status_read", "expect": {"status": {"armed": false, "generation": 2, "held": false, "ai_layer": "system", "dns_mode": "system", "last_error": null}}}
+      ]
+    }
+  ]
+}

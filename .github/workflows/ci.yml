@@ -1,11 +1,12 @@
 name: CI
 
-# Full CI runs on pull requests into main and by hand (`gh workflow run CI
-# --ref <branch>`). Integration branches such as feat/segue-rebuild do not
-# run it on every push; run it once before merging into main.
+# Full CI runs on pull requests into main and into feat/** integration
+# branches (so lane PRs into feat/segue-windows or feat/segue-rebuild are
+# checked), and by hand (`gh workflow run CI --ref <branch>`). A push to an
+# integration branch does not run it; only pushes to main do.
 on:
   pull_request:
-    branches: [main]
+    branches: [main, "feat/**"]
     paths-ignore: ["docs/**"]
   push:
     branches: [main]
@@ -44,6 +45,13 @@ jobs:
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Test
         run: cargo test --workspace --locked
+      # Compiles the cfg(windows) halves of the Windows crates on Linux.
+      # `check` does not link, so no MSVC toolchain is needed.
+      - name: Type-check the Windows crates
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          rustup target add x86_64-pc-windows-msvc
+          cargo check -p segue-helper --all-targets --locked --target x86_64-pc-windows-msvc
 
   # The Windows tray app is its own Cargo workspace (Tauri pulls in WebView2),
   # so the `rust` job does not build it. On Windows its tests include a round
