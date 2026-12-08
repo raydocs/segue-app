@@ -20,7 +20,8 @@ Written fresh in Rust on `crates/segue-helper`; no Tono code.
   `64673d17-fba6-42f1-8e2a-306b38a97233` (`paths::WINTUN_ADAPTER_GUID`).
 - `GET /v1/status` adds `tun_luid`, the adapter's `NET_LUID` value while it is
   open. The tunnel permit exists only while that equals the live adapter's.
-- Kernel DNS listens on `127.83.0.2:53`.
+- Kernel DNS listens on `127.83.0.2:53`: `install_bundle` sets `dns.listen` to that
+  in the `kernel.json` it writes, replacing any value from the app.
 - Exit code 4 covers WinTun adapter, address and route failures.
 - The service ends the kernel with `TerminateProcess` (and the job's
   kill-on-close when the service dies). If W1 needs a graceful stop to remove
