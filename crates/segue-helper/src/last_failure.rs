@@ -71,6 +71,8 @@ codes!(FailureReason {
     GuardPortTaken => "guard_port_taken",
     WintunFailed => "wintun_failed",
     TonoActive => "tono_active",
+    /// Restore network could not stop `SegueService`, gracefully or by force.
+    ServiceStopFailed => "service_stop_failed",
 });
 
 impl FailureReason {

@@ -51,7 +51,7 @@ jobs:
         if: matrix.os == 'ubuntu-latest'
         run: |
           rustup target add x86_64-pc-windows-msvc
-          cargo check -p segue-helper --all-targets --locked --target x86_64-pc-windows-msvc
+          cargo check -p segue-helper -p segue-service --all-targets --locked --target x86_64-pc-windows-msvc
 
   # The Windows tray app is its own Cargo workspace (Tauri pulls in WebView2),
   # so the `rust` job does not build it. On Windows its tests include a round

@@ -1,0 +1,239 @@
+//! The guard DNS responder on `127.83.0.1:53`.
+//!
+//! While the AI lock is armed and the tunnel is down, Segue's NRPT rules send
+//! armed names here. Every query gets an empty answer: NOERROR with no
+//! records, the question echoed, recursion not available. It never asks
+//! another resolver, so it cannot leak a name or return a real address. With
+//! the service dead nothing listens on the address, and Windows fails the
+//! lookup fast instead of falling back to another server.
+//!
+//! It is UDP only. A TCP retry finds no listener and fails fast, which is
+//! the same answer.
+
+use std::io;
+use std::net::{SocketAddr, UdpSocket};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use segue_helper::nrpt::GUARD_DNS;
+
+pub const DNS_PORT: u16 = 53;
+
+pub fn guard_addr() -> SocketAddr {
+    SocketAddr::from((GUARD_DNS, DNS_PORT))
+}
+
+const RCODE_NOERROR: u16 = 0;
+const RCODE_FORMERR: u16 = 1;
+const RCODE_NOTIMP: u16 = 4;
+const MAX_NAME: usize = 255;
+
+/// The reply to one query datagram, or `None` to drop it (too short, or a
+/// response rather than a query).
+pub fn answer(query: &[u8]) -> Option<Vec<u8>> {
+    if query.len() < 12 {
+        return None;
+    }
+    let flags = u16::from_be_bytes([query[2], query[3]]);
+    if flags & 0x8000 != 0 {
+        return None;
+    }
+    let opcode = (flags >> 11) & 0xf;
+    let recursion_desired = flags & 0x0100;
+    let qdcount = u16::from_be_bytes([query[4], query[5]]);
+    let question = (qdcount == 1).then(|| question_end(query)).flatten();
+    let rcode = match (opcode, question) {
+        (0, Some(_)) => RCODE_NOERROR,
+        (0, None) => RCODE_FORMERR,
+        _ => RCODE_NOTIMP,
+    };
+    let mut reply = Vec::with_capacity(question.unwrap_or(12));
+    reply.extend_from_slice(&query[..2]);
+    let reply_flags = 0x8000 | (opcode << 11) | recursion_desired | rcode;
+    reply.extend_from_slice(&reply_flags.to_be_bytes());
+    reply.extend_from_slice(&u16::from(question.is_some()).to_be_bytes());
+    reply.extend_from_slice(&[0; 6]);
+    if let Some(end) = question {
+        reply.extend_from_slice(&query[12..end]);
+    }
+    Some(reply)
+}
+
+/// End of the single question (name, type, class). Compression pointers are
+/// not valid in a question.
+fn question_end(query: &[u8]) -> Option<usize> {
+    let mut at = 12;
+    loop {
+        let len = usize::from(*query.get(at)?);
+        if len == 0 {
+            at += 1;
+            break;
+        }
+        if len & 0xc0 != 0 {
+            return None;
+        }
+        at += 1 + len;
+        if at - 12 > MAX_NAME {
+            return None;
+        }
+    }
+    let end = at + 4;
+    (end <= query.len()).then_some(end)
+}
+
+/// Something else holds the address: `guard_port_taken`.
+pub fn is_port_taken(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::AddrInUse | io::ErrorKind::PermissionDenied
+    )
+}
+
+pub struct GuardDns {
+    socket: UdpSocket,
+}
+
+impl GuardDns {
+    pub fn bind(addr: SocketAddr) -> io::Result<Self> {
+        let socket = UdpSocket::bind(addr)?;
+        socket.set_read_timeout(Some(Duration::from_millis(500)))?;
+        Ok(Self { socket })
+    }
+
+    pub fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.socket.local_addr()
+    }
+
+    /// Answers until `stop` is set. Datagrams from anything but loopback are
+    /// dropped. Receive errors (a timeout, or Windows reporting an ICMP port
+    /// unreachable for an earlier reply) are skipped.
+    pub fn serve(&self, stop: &AtomicBool) {
+        let mut buf = [0u8; 1500];
+        while !stop.load(Ordering::Relaxed) {
+            let Ok((len, peer)) = self.socket.recv_from(&mut buf) else {
+                continue;
+            };
+            if !peer.ip().is_loopback() {
+                continue;
+            }
+            if let Some(reply) = answer(&buf[..len]) {
+                let _ = self.socket.send_to(&reply, peer);
+            }
+        }
+    }
+}
+
+/// A guard on its own thread, for `Machine::set_guard`.
+#[derive(Default)]
+pub struct GuardRunner {
+    running: Option<(std::sync::Arc<AtomicBool>, std::thread::JoinHandle<()>)>,
+}
+
+impl GuardRunner {
+    pub fn set(&mut self, addr: SocketAddr, listen: bool) -> io::Result<()> {
+        match (listen, self.running.is_some()) {
+            (true, false) => {
+                let guard = GuardDns::bind(addr)?;
+                let stop = std::sync::Arc::new(AtomicBool::new(false));
+                let flag = stop.clone();
+                let thread = std::thread::spawn(move || guard.serve(&flag));
+                self.running = Some((stop, thread));
+            }
+            (false, true) => {
+                if let Some((stop, thread)) = self.running.take() {
+                    stop.store(true, Ordering::Relaxed);
+                    let _ = thread.join();
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    /// A recursive A query for `api.anthropic.com` with an EDNS OPT record.
+    fn query(id: u16) -> Vec<u8> {
+        let mut q = Vec::new();
+        q.extend_from_slice(&id.to_be_bytes());
+        q.extend_from_slice(&0x0100u16.to_be_bytes());
+        q.extend_from_slice(&[0, 1, 0, 0, 0, 0, 0, 1]);
+        for label in ["api", "anthropic", "com"] {
+            q.push(label.len() as u8);
+            q.extend_from_slice(label.as_bytes());
+        }
+        q.extend_from_slice(&[0, 0, 1, 0, 1]);
+        q.extend_from_slice(&[0, 0, 41, 4, 208, 0, 0, 0, 0, 0, 0]);
+        q
+    }
+
+    #[test]
+    fn answers_empty_noerror_with_the_question_and_no_recursion() {
+        let q = query(0xbeef);
+        let reply = answer(&q).unwrap();
+        assert_eq!(&reply[..2], &[0xbe, 0xef]);
+        let flags = u16::from_be_bytes([reply[2], reply[3]]);
+        assert_eq!(flags & 0x8000, 0x8000, "a response");
+        assert_eq!(flags & 0x0100, 0x0100, "RD echoed");
+        assert_eq!(flags & 0x0080, 0, "recursion not available");
+        assert_eq!(flags & 0x000f, 0, "NOERROR, not NXDOMAIN");
+        assert_eq!(
+            &reply[4..12],
+            &[0, 1, 0, 0, 0, 0, 0, 0],
+            "no answers, no OPT"
+        );
+        let question_len = q.len() - 12 - 11;
+        assert_eq!(&reply[12..], &q[12..12 + question_len]);
+    }
+
+    #[test]
+    fn drops_responses_and_rejects_bad_questions() {
+        let mut response = query(1);
+        response[2] |= 0x80;
+        assert_eq!(answer(&response), None, "never answers a response");
+        assert_eq!(answer(&[0; 11]), None);
+
+        let mut pointer = query(2);
+        pointer[12] = 0xc0;
+        let reply = answer(&pointer).unwrap();
+        assert_eq!(reply[3] & 0x0f, 1, "FORMERR");
+        assert_eq!(&reply[4..6], &[0, 0]);
+
+        let truncated = &query(3)[..20];
+        assert_eq!(answer(truncated).unwrap()[3] & 0x0f, 1);
+
+        let mut notify = query(4);
+        notify[2] = (notify[2] & 0x87) | (4 << 3);
+        assert_eq!(answer(&notify).unwrap()[3] & 0x0f, 4, "NOTIMP");
+    }
+
+    #[test]
+    fn serves_over_udp_and_a_second_bind_is_port_taken() {
+        let guard = GuardDns::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let addr = guard.local_addr().unwrap();
+        let second = UdpSocket::bind(addr).unwrap_err();
+        assert!(is_port_taken(&second), "{second:?}");
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread = {
+            let stop = stop.clone();
+            std::thread::spawn(move || guard.serve(&stop))
+        };
+        let client = UdpSocket::bind("127.0.0.1:0").unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        client.send_to(&query(7), addr).unwrap();
+        let mut buf = [0u8; 512];
+        let (len, _) = client.recv_from(&mut buf).unwrap();
+        assert_eq!(&buf[..2], &[0, 7]);
+        assert_eq!(&buf[6..8], &[0, 0], "ANCOUNT 0");
+        assert!(len > 12);
+        stop.store(true, Ordering::Relaxed);
+        thread.join().unwrap();
+    }
+}

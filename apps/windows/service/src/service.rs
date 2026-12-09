@@ -1,0 +1,430 @@
+//! `SegueService`'s state: the intent (through `segue-helper`'s
+//! [`HelperCore`]), the kernel supervisor, and the machine it converges.
+//!
+//! Every request and every watchdog tick ends in [`Service::converge`], which
+//! reads the machine, applies what the intent asks for, reads the machine
+//! again, and answers with that read-back (rule 4). Order:
+//!
+//! - Armed: WFP, then NRPT, then the guard, then the kernel. The tunnel
+//!   permit and the kernel DNS target appear only after the kernel has
+//!   published a LUID that matches the live adapter and reports connected.
+//! - Clear: delete Segue's NRPT rules and read them back; only when none is
+//!   left, delete Segue's WFP objects; flush the resolver cache; stop the
+//!   guard and the kernel. Names are released before CIDRs.
+//!
+//! Only [`HelperCore::arm`] and [`HelperCore::disarm`], called from a pipe
+//! request, change intent (rule 1). The watchdog, a kernel crash, a bundle
+//! install and a service start do not. Nothing here reads update state
+//! (rule 8).
+
+use std::fs;
+
+use sha2::{Digest, Sha256};
+
+use segue_helper::last_failure::{FailureReason, FailureStage};
+use segue_helper::nrpt::is_segue_key;
+use segue_helper::wfp;
+use segue_helper::{
+    AiLayer, AiLockList, ArmRequest, Desired, DisarmRequest, HelperCore, KernelState, KernelWant,
+    LastFailureStore, Observation, RefusalCode, TunnelIdentity,
+};
+
+use crate::bundle;
+use crate::kernel::{KernelControl, KernelLauncher, KernelStatus, LaunchRequest};
+use crate::machine::Machine;
+use crate::paths::Paths;
+use crate::protocol::{
+    error_reply, status_reply, ProcessReport, Request, StatusBody, StatusEvidence,
+};
+use crate::supervisor::{Supervisor, TickEvent};
+
+/// How often the service host calls [`Service::tick`].
+pub const TICK_MS: u64 = 1_000;
+
+pub struct Service<M: Machine> {
+    paths: Paths,
+    core: HelperCore,
+    machine: M,
+    supervisor: Supervisor,
+    control: Box<dyn KernelControl>,
+    allow_dev_verbs: bool,
+}
+
+/// What one converge saw before it wrote anything.
+struct Inputs {
+    list: Result<AiLockList, ()>,
+    kernel: Option<KernelStatus>,
+    tunnel: TunnelIdentity,
+}
+
+impl<M: Machine> Service<M> {
+    /// A starting service: intent from the file, nothing from a previous
+    /// process (rule 2). The host calls [`Service::converge`] once its pipe
+    /// is listening.
+    pub fn start(
+        paths: Paths,
+        machine: M,
+        launcher: Box<dyn KernelLauncher>,
+        control: Box<dyn KernelControl>,
+        allow_dev_verbs: bool,
+    ) -> Self {
+        let core = HelperCore::start(
+            paths.intent_store(),
+            paths.failures(LastFailureStore::SERVICE_DAEMON),
+        );
+        let supervisor = Supervisor::new(launcher, kernel_launch(&paths));
+        Self {
+            paths,
+            core,
+            machine,
+            supervisor,
+            control,
+            allow_dev_verbs,
+        }
+    }
+
+    pub fn paths(&self) -> &Paths {
+        &self.paths
+    }
+
+    /// One request line from an authorized caller; the reply line.
+    pub fn handle(&mut self, request: Request) -> Vec<u8> {
+        let mut kernel_json = None;
+        match request {
+            Request::Arm(body) => {
+                let arm = ArmRequest {
+                    generation: body.generation,
+                    intent: body.intent,
+                };
+                if let Err(code) = self.core.arm(arm) {
+                    return error_reply(code, "arm refused");
+                }
+                // A user's connect may start a kernel that settled, failed
+                // or was paused.
+                self.supervisor.release_settled();
+            }
+            Request::Disarm(body) => {
+                let disarm = DisarmRequest {
+                    generation: body.generation,
+                    intent: body.intent,
+                };
+                if let Err(code) = self.core.disarm(disarm) {
+                    return error_reply(code, "disarm refused");
+                }
+            }
+            Request::StatusRead => {}
+            Request::KernelPause => {
+                if !self.allow_dev_verbs {
+                    return error_reply(RefusalCode::DevVerbRefused, "kernel_pause is dev only");
+                }
+                self.supervisor.pause();
+            }
+            Request::InstallBundle(body) => {
+                if let Err(code) = bundle::install(&self.paths, &body) {
+                    if code == RefusalCode::BundleWriteFailed {
+                        self.core
+                            .failures()
+                            .record(FailureStage::BundleInstall, FailureReason::IoFailed);
+                    }
+                    return error_reply(code, "bundle refused");
+                }
+                // Never a disarm: the layer stays and converges to the new
+                // list; the kernel restarts on the new files.
+                if self.core.intent().armed {
+                    self.supervisor.stop();
+                }
+            }
+            Request::SelectExit(body) => {
+                if !valid_exit_name(&body.exit) {
+                    return error_reply(RefusalCode::ExitInvalid, "invalid exit name");
+                }
+                match self.control.select_exit(&body.exit) {
+                    Some(json) => kernel_json = Some(json),
+                    None => {
+                        return error_reply(RefusalCode::ExitSelectFailed, "could not switch exit")
+                    }
+                }
+            }
+        }
+        let mut status = self.converge();
+        if kernel_json.is_some() {
+            status.kernel_status_json = kernel_json;
+        }
+        status_reply(&status)
+    }
+
+    /// The supervisor and the 12 s reconnect watchdog, then a converge.
+    pub fn tick(&mut self, now_ms: u64) -> StatusBody {
+        if self.supervisor.tick(now_ms) == TickEvent::BudgetSpent {
+            self.core.kernel_failed();
+        }
+        if self.supervisor.is_alive() {
+            let state = self
+                .control
+                .status()
+                .map_or(KernelState::Other, |status| status.state);
+            // A timeout makes the desired kernel `Stop`; the converge below
+            // stops it. Intent is untouched.
+            self.core.kernel_tick(state, now_ms);
+        }
+        self.converge()
+    }
+
+    /// Service stop: the kernel ends with the service; WFP and NRPT stay
+    /// where BFE and the registry keep them.
+    pub fn shutdown(&mut self) {
+        self.supervisor.stop();
+        let _ = self.machine.set_guard(false);
+    }
+
+    pub fn converge(&mut self) -> StatusBody {
+        let inputs = self.inputs();
+        let armed = self.core.intent().armed;
+        let desired = self.desired(&inputs);
+        if inputs.list.is_ok() {
+            self.apply_layer(&desired, armed);
+        }
+        let guard_ok = self.machine.set_guard(armed).is_ok() || !armed;
+        match desired.kernel {
+            KernelWant::Run if !self.supervisor.wanted() => {
+                if self.supervisor.start().is_err() {
+                    self.core.kernel_failed();
+                    self.core
+                        .failures()
+                        .record(FailureStage::KernelStart, FailureReason::KernelStartFailed);
+                }
+            }
+            KernelWant::Stop if self.supervisor.wanted() || self.supervisor.is_alive() => {
+                self.supervisor.stop();
+            }
+            _ => {}
+        }
+        self.status(&inputs, guard_ok)
+    }
+
+    fn inputs(&mut self) -> Inputs {
+        let alive = self.supervisor.is_alive();
+        let kernel = alive.then(|| self.control.status()).flatten();
+        let tunnel = TunnelIdentity {
+            kernel_alive: alive,
+            published_luid: kernel.as_ref().and_then(|k| k.luid),
+            live_luid: self.machine.tunnel_luid(),
+        };
+        Inputs {
+            list: self.ai_list(),
+            kernel,
+            tunnel,
+        }
+    }
+
+    /// With an unreadable list the desired set is rendered from an empty
+    /// list for the status only; it is never applied, so a broken list never
+    /// replaces the held one with a narrower set.
+    fn desired(&self, inputs: &Inputs) -> Desired {
+        let empty = AiLockList::default();
+        let list = inputs.list.as_ref().unwrap_or(&empty);
+        let connected = inputs
+            .kernel
+            .as_ref()
+            .is_some_and(|k| k.state == KernelState::Connected);
+        self.core.desired(list, &inputs.tunnel, connected)
+    }
+
+    /// The built-in list next to the binary plus the bundle's extra list.
+    fn ai_list(&self) -> Result<AiLockList, ()> {
+        let builtin = fs::read_to_string(self.paths.builtin_ai_list()).map_err(|_| ())?;
+        let builtin = AiLockList::parse(&builtin).map_err(|_| ())?;
+        let extra = match fs::read_to_string(self.paths.ai_lock_extra()) {
+            Ok(text) => AiLockList::parse(&text).map_err(|_| ())?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => AiLockList::default(),
+            Err(_) => return Err(()),
+        };
+        Ok(AiLockList::new(
+            [builtin.suffixes(), extra.suffixes()].concat(),
+            [builtin.cidrs(), extra.cidrs()].concat(),
+        ))
+    }
+
+    fn apply_layer(&mut self, desired: &Desired, armed: bool) {
+        if armed {
+            self.apply_wfp(desired);
+            if self.apply_nrpt(desired).0 {
+                self.flush();
+            }
+            return;
+        }
+        let (names_changed, names_released) = self.apply_nrpt(desired);
+        // CIDRs go only after the names read back released.
+        let cidrs_changed = names_released && self.apply_wfp(desired);
+        if names_changed || cidrs_changed {
+            self.flush();
+        }
+    }
+
+    /// true when it wrote something.
+    fn apply_wfp(&mut self, desired: &Desired) -> bool {
+        let state = match self.machine.wfp_read() {
+            Ok(state) => state,
+            Err(_) => {
+                self.record(FailureReason::WfpInstallFailed);
+                return false;
+            }
+        };
+        let mut plan = wfp::plan(&desired.filters, &state.filters);
+        plan.remove_provider &= state.provider;
+        if plan.is_empty() {
+            return false;
+        }
+        if self.machine.wfp_apply(&plan).is_err() {
+            self.record(if desired.filters.is_empty() {
+                FailureReason::WfpRemoveFailed
+            } else {
+                FailureReason::WfpInstallFailed
+            });
+        }
+        true
+    }
+
+    /// (wrote something, no Segue rule is left that `desired` does not name).
+    fn apply_nrpt(&mut self, desired: &Desired) -> (bool, bool) {
+        let Ok(state) = self.machine.nrpt_read() else {
+            self.record(FailureReason::IoFailed);
+            return (false, false);
+        };
+        let observed = Observation {
+            filter_keys: Default::default(),
+            nrpt_local: state.local,
+            nrpt_policy_rules: state.policy_rules,
+        };
+        let plan = self.core.nrpt_check(desired, &observed).plan;
+        for rule in &plan.write {
+            if self.machine.nrpt_write(rule).is_err() {
+                self.record(FailureReason::NrptWriteFailed);
+            }
+        }
+        for key in &plan.delete {
+            if self.machine.nrpt_delete(key).is_err() {
+                self.record(FailureReason::NrptRemoveFailed);
+            }
+        }
+        let changed = !plan.write.is_empty() || !plan.delete.is_empty();
+        let released = self.machine.nrpt_read().is_ok_and(|after| {
+            !after.local.iter().any(|rule| {
+                is_segue_key(&rule.key)
+                    && !desired
+                        .nrpt
+                        .iter()
+                        .any(|r| r.key.eq_ignore_ascii_case(&rule.key))
+            })
+        });
+        (changed, released)
+    }
+
+    fn flush(&mut self) {
+        let _ = self.machine.flush_resolver_cache();
+    }
+
+    fn record(&self, reason: FailureReason) {
+        self.core.failures().record(FailureStage::Converge, reason);
+    }
+
+    /// The read-back after the writes.
+    fn status(&mut self, inputs: &Inputs, guard_ok: bool) -> StatusBody {
+        let desired = self.desired(inputs);
+        let filters = self
+            .machine
+            .wfp_read()
+            .map(|s| s.filters)
+            .unwrap_or_default();
+        let nrpt = self.machine.nrpt_read().unwrap_or_default();
+        let observed = Observation {
+            filter_keys: filters,
+            nrpt_local: nrpt.local,
+            nrpt_policy_rules: nrpt.policy_rules,
+        };
+        let layer = self.core.status(&desired, &observed);
+        let list_ok = inputs.list.is_ok();
+        let mut held = layer.held;
+        let mut ai_layer = layer.ai_layer;
+        if layer.armed && !(list_ok && guard_ok) {
+            held = false;
+            ai_layer = AiLayer::Degraded;
+        }
+        let last_error = if layer.armed && !list_ok {
+            Some(FailureReason::AiListInvalid.as_str().to_owned())
+        } else if layer.last_error.is_some() {
+            layer.last_error
+        } else if !guard_ok {
+            Some(RefusalCode::GuardPortTaken.as_str().to_owned())
+        } else {
+            None
+        };
+        if !guard_ok {
+            self.record(FailureReason::GuardPortTaken);
+        }
+        StatusBody {
+            armed: layer.armed,
+            generation: layer.generation,
+            held,
+            rules_digest: rules_digest(&desired),
+            evidence: StatusEvidence {
+                tcp_proof_ms: None,
+                dns_readback: layer.names_held,
+            },
+            last_error,
+            ai_layer,
+            helper: ProcessReport {
+                state: "running".into(),
+            },
+            kernel: self.supervisor.report(),
+            guard_listening: layer.armed && guard_ok,
+            dns_mode: layer.dns_mode,
+            ai_list_error: (!list_ok).then(|| "ai_list_invalid".to_owned()),
+            kernel_status_json: inputs.kernel.as_ref().map(|k| k.raw.clone()),
+            filters_exact: layer.filters_exact,
+            names_held: layer.names_held,
+            tun_luid: inputs.tunnel.permitted_luid(),
+        }
+    }
+}
+
+/// `segue-kernel.exe run --state-dir <dir> --log <file> <kernel.json>`, with
+/// stdout and stderr appended under `logs\` (rule 5).
+pub fn kernel_launch(paths: &Paths) -> LaunchRequest {
+    let logs = paths.logs_dir();
+    LaunchRequest {
+        program: paths.kernel_exe(),
+        args: vec![
+            "run".into(),
+            "--state-dir".into(),
+            paths.kernel_state_dir().into(),
+            "--log".into(),
+            logs.join("kernel.log").into(),
+            paths.kernel_config().into(),
+        ],
+        stdout: logs.join("kernel.stdout.log"),
+        stderr: logs.join("kernel.stderr.log"),
+    }
+}
+
+/// `auto`, or 1 to 32 of `a-z0-9-`.
+pub fn valid_exit_name(name: &str) -> bool {
+    name == "auto"
+        || ((1..=32).contains(&name.len())
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'))
+}
+
+/// SHA-256 over the filter keys and the NRPT rules the intent asks for.
+fn rules_digest(desired: &Desired) -> String {
+    let mut hash = Sha256::new();
+    for filter in &desired.filters {
+        hash.update(filter.key.to_string());
+        hash.update(b"\n");
+    }
+    for rule in &desired.nrpt {
+        hash.update(format!("{} {}\n", rule.key, rule.server));
+    }
+    hash.finalize().iter().map(|b| format!("{b:02x}")).collect()
+}

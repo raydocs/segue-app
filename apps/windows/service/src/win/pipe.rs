@@ -1,0 +1,214 @@
+//! The named pipes and the facts the caller check reads.
+//!
+//! Each pipe instance is created with a protected DACL (SYSTEM and
+//! Administrators full, the installing user read/write) and
+//! `PIPE_REJECT_REMOTE_CLIENTS`. The first instance uses
+//! `FILE_FLAG_FIRST_PIPE_INSTANCE`, so if another process created the name
+//! first the service fails to start instead of sharing it.
+
+use std::fs::File;
+use std::io;
+use std::os::windows::io::FromRawHandle;
+use std::ptr::null_mut;
+
+use windows_sys::Win32::Foundation::{GetLastError, LocalFree, ERROR_PIPE_CONNECTED, HANDLE};
+use windows_sys::Win32::Security::Authorization::{
+    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+};
+use windows_sys::Win32::Security::{
+    GetTokenInformation, TokenUser, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_QUERY,
+    TOKEN_USER,
+};
+use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_DUPLEX};
+use windows_sys::Win32::System::Pipes::{
+    ConnectNamedPipe, CreateNamedPipeW, GetNamedPipeClientProcessId, PIPE_READMODE_BYTE,
+    PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
+};
+use windows_sys::Win32::System::Threading::{
+    OpenProcess, OpenProcessToken, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+    PROCESS_QUERY_LIMITED_INFORMATION,
+};
+
+use super::{from_wide, trust, wide, Handle};
+use crate::caller::{parse_allowed_sids, CallerFacts};
+
+/// SDDL for the pipe: SYSTEM and Administrators full, each allowed SID
+/// read and write.
+pub fn pipe_sddl(allowed_sids: &[String]) -> String {
+    let mut sddl = String::from("D:P(A;;GA;;;SY)(A;;GA;;;BA)");
+    for sid in allowed_sids {
+        sddl.push_str(&format!("(A;;GRGW;;;{sid})"));
+    }
+    sddl
+}
+
+pub struct SecurityDescriptor(PSECURITY_DESCRIPTOR);
+
+impl SecurityDescriptor {
+    pub fn from_sddl(sddl: &str) -> io::Result<Self> {
+        let mut sd: PSECURITY_DESCRIPTOR = null_mut();
+        let ok = unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                wide(sddl).as_ptr(),
+                SDDL_REVISION_1,
+                &mut sd,
+                null_mut(),
+            )
+        };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self(sd))
+    }
+
+    pub fn raw(&self) -> PSECURITY_DESCRIPTOR {
+        self.0
+    }
+}
+
+impl Drop for SecurityDescriptor {
+    fn drop(&mut self) {
+        unsafe { LocalFree(self.0) };
+    }
+}
+
+/// Listens on one pipe name.
+pub struct PipeServer {
+    name: Vec<u16>,
+    allowed_sid_file: std::path::PathBuf,
+    first: bool,
+}
+
+impl PipeServer {
+    pub fn new(name: &str, allowed_sid_file: std::path::PathBuf) -> Self {
+        Self {
+            name: wide(name),
+            allowed_sid_file,
+            first: true,
+        }
+    }
+
+    /// Blocks until a client connects; returns the connected instance.
+    pub fn accept(&mut self) -> io::Result<Connection> {
+        let sids = std::fs::read_to_string(&self.allowed_sid_file)
+            .map(|text| parse_allowed_sids(&text))
+            .unwrap_or_default();
+        let sd = SecurityDescriptor::from_sddl(&pipe_sddl(&sids))?;
+        let attributes = SECURITY_ATTRIBUTES {
+            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: sd.raw(),
+            bInheritHandle: 0,
+        };
+        let mut open_mode = PIPE_ACCESS_DUPLEX;
+        if self.first {
+            open_mode |= FILE_FLAG_FIRST_PIPE_INSTANCE;
+        }
+        let raw = unsafe {
+            CreateNamedPipeW(
+                self.name.as_ptr(),
+                open_mode,
+                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+                PIPE_UNLIMITED_INSTANCES,
+                64 * 1024,
+                64 * 1024,
+                0,
+                &attributes,
+            )
+        };
+        let Some(pipe) = Handle::new(raw) else {
+            return Err(io::Error::last_os_error());
+        };
+        self.first = false;
+        let connected = unsafe { ConnectNamedPipe(pipe.0, null_mut()) } != 0
+            || unsafe { GetLastError() } == ERROR_PIPE_CONNECTED;
+        if !connected {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Connection { pipe })
+    }
+}
+
+pub struct Connection {
+    pipe: Handle,
+}
+
+impl Connection {
+    /// What the caller check needs, read while holding a handle to the
+    /// client process so its PID cannot be reused under the check.
+    pub fn caller(&self) -> io::Result<CallerFacts> {
+        let mut pid = 0u32;
+        if unsafe { GetNamedPipeClientProcessId(self.pipe.0, &mut pid) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let process =
+            Handle::new(unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) })
+                .ok_or_else(io::Error::last_os_error)?;
+        let sid = token_sid(process.0)?;
+        let image = image_path(process.0)?;
+        let publisher = trust::publisher(std::path::Path::new(&image));
+        Ok(CallerFacts {
+            sid,
+            image,
+            publisher,
+        })
+    }
+
+    /// The pipe as a file for line I/O; closing it ends the instance.
+    pub fn into_file(self) -> File {
+        let raw = self.pipe.0;
+        std::mem::forget(self.pipe);
+        unsafe { File::from_raw_handle(raw) }
+    }
+}
+
+fn token_sid(process: HANDLE) -> io::Result<String> {
+    let mut token: HANDLE = null_mut();
+    if unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut token) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let token = Handle(token);
+    // TOKEN_USER plus the SID it points into; u64 keeps the buffer aligned.
+    let mut buf = [0u64; 64];
+    let mut len = 0u32;
+    if unsafe {
+        GetTokenInformation(
+            token.0,
+            TokenUser,
+            buf.as_mut_ptr().cast(),
+            size_of_val(&buf) as u32,
+            &mut len,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    let user = unsafe { &*(buf.as_ptr() as *const TOKEN_USER) };
+    let mut text = null_mut();
+    if unsafe { ConvertSidToStringSidW(user.User.Sid, &mut text) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let mut len = 0;
+    while unsafe { *text.add(len) } != 0 {
+        len += 1;
+    }
+    let sid = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(text, len) });
+    unsafe { LocalFree(text.cast()) };
+    Ok(sid)
+}
+
+/// The SID of this process's user, for `install` to write `allowed-sid`.
+pub fn current_user_sid() -> io::Result<String> {
+    token_sid(unsafe { windows_sys::Win32::System::Threading::GetCurrentProcess() })
+}
+
+fn image_path(process: HANDLE) -> io::Result<String> {
+    let mut buf = [0u16; 1024];
+    let mut len = buf.len() as u32;
+    if unsafe {
+        QueryFullProcessImageNameW(process, PROCESS_NAME_WIN32, buf.as_mut_ptr(), &mut len)
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(from_wide(&buf[..len as usize]))
+}

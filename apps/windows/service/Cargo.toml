@@ -1,0 +1,47 @@
+[package]
+name = "segue-service"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+# Segue's own code, all rights reserved (no open-source licence yet).
+license = "LicenseRef-Segue-Proprietary"
+repository.workspace = true
+publish = false
+description = "SegueService and SegueRelease: the Windows LocalSystem services that hold the AI lock"
+
+[[bin]]
+name = "SegueService"
+path = "src/bin/segue_service.rs"
+
+[[bin]]
+name = "SegueRelease"
+path = "src/bin/segue_release.rs"
+
+[dependencies]
+segue-helper = { path = "../../../crates/segue-helper" }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+sha2.workspace = true
+
+[target.'cfg(windows)'.dependencies.windows-sys]
+version = "0.101"
+features = [
+    "Win32_Foundation",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_NetworkManagement_WindowsFilteringPlatform",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Security_Cryptography",
+    "Win32_Security_Cryptography_Catalog",
+    "Win32_Security_Cryptography_Sip",
+    "Win32_Security_WinTrust",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_JobObjects",
+    "Win32_System_Pipes",
+    "Win32_System_Registry",
+    "Win32_System_Rpc",
+    "Win32_System_Services",
+    "Win32_System_Threading",
+]
