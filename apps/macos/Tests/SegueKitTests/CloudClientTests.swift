@@ -1,3 +1,5 @@
+import CFNetwork
+import Darwin
 import Foundation
 import SegueAILayer
 import XCTest
@@ -748,6 +750,249 @@ final class CloudClientTests: XCTestCase {
             "ref-lo-401"
         )
     }
+
+    func testDefaultSessionTimeoutsKeepFailoverShortAndResourceBudgetLong() {
+        XCTAssertGreaterThanOrEqual(LiveCloudClient.requestTimeout, 5)
+        XCTAssertLessThanOrEqual(LiveCloudClient.requestTimeout, 8)
+        XCTAssertEqual(LiveCloudClient.resourceTimeout, 60)
+
+        let config = CloudConfiguration(
+            apiURLs: ["https://edge1.segue.test"],
+            catalogPublicKeys: [],
+            policyPublicKeys: [],
+            ticketPublicKeys: []
+        )
+        let client = LiveCloudClient(configuration: config)
+        defer { client.session.invalidateAndCancel() }
+
+        let directConfig = client.session.configuration
+        XCTAssertEqual(directConfig.timeoutIntervalForRequest, LiveCloudClient.requestTimeout)
+        XCTAssertEqual(directConfig.timeoutIntervalForResource, LiveCloudClient.resourceTimeout)
+        XCTAssertFalse(directConfig.waitsForConnectivity)
+
+        let proxied = LiveCloudClient.makeProxiedSession(
+            proxy: CloudProxyEndpoint(host: "127.0.0.1", port: 1080)
+        )
+        defer { proxied.invalidateAndCancel() }
+
+        let proxiedConfig = proxied.configuration
+        XCTAssertEqual(proxiedConfig.timeoutIntervalForRequest, LiveCloudClient.requestTimeout)
+        XCTAssertEqual(proxiedConfig.timeoutIntervalForResource, LiveCloudClient.resourceTimeout)
+        XCTAssertFalse(proxiedConfig.waitsForConnectivity)
+        XCTAssertEqual(
+            proxiedConfig.connectionProxyDictionary?[kCFNetworkProxiesSOCKSEnable as String] as? Int,
+            1
+        )
+        XCTAssertEqual(
+            proxiedConfig.connectionProxyDictionary?[kCFNetworkProxiesSOCKSProxy as String] as? String,
+            "127.0.0.1"
+        )
+        XCTAssertEqual(
+            proxiedConfig.connectionProxyDictionary?[kCFNetworkProxiesSOCKSPort as String] as? Int,
+            1080
+        )
+    }
+
+    func testDroppedEndpointFailsOverWithinRequestTimeoutAndPreservesSession() async throws {
+        let dir = vectorsDir()
+        let bootData = try Data(contentsOf: dir.appendingPathComponent("bootstrap.json"))
+        let keysData = try Data(contentsOf: dir.appendingPathComponent("keys.json"))
+        let keys = try JSONDecoder().decode(KeysFixture.self, from: keysData)
+
+        let dropped = try BlackholeTCPServer()
+        dropped.start()
+        let silentProxy = try BlackholeTCPServer()
+        silentProxy.start()
+        let working = try LoopbackCloudHTTPServer { path in
+            if path == "/api/v1/auth/refresh" {
+                let json = """
+                {"accessToken":"jwt-after-failover","refreshToken":"refresh-after-failover","expiresAt":\(keys.now + 3600)}
+                """
+                return LoopbackHTTPReply(status: 200, body: Data(json.utf8))
+            }
+            if path == "/api/v1/bootstrap" {
+                return LoopbackHTTPReply(status: 200, body: bootData)
+            }
+            if path == "/api/v1/me" {
+                let json = """
+                {"user":{"id":1,"email":"alice@example.com","plan":"beta","expires_at":null,"device_limit":2},"devices":[]}
+                """
+                return LoopbackHTTPReply(status: 200, body: Data(json.utf8))
+            }
+            return LoopbackHTTPReply(
+                status: 404,
+                body: Data(#"{"error":{"code":"NOT_FOUND","message":"missing"}}"#.utf8)
+            )
+        }
+        working.start()
+
+        let tempFolder = FileManager.default.temporaryDirectory
+            .appendingPathComponent("segue-drop-failover-\(UUID().uuidString)", isDirectory: true)
+        let config = CloudConfiguration(
+            apiURLs: [
+                "http://127.0.0.1:\(dropped.port)",
+                "http://127.0.0.1:\(working.port)",
+            ],
+            catalogPublicKeys: keys.catalog_public_keys,
+            policyPublicKeys: keys.policy_public_keys,
+            ticketPublicKeys: keys.ticket_public_keys,
+            allowInsecureLoopback: true
+        )
+        let requestTimeout: TimeInterval = 0.5
+        let resourceTimeout: TimeInterval = 6.0
+        let client = LiveCloudClient(
+            configuration: config,
+            requestTimeout: requestTimeout,
+            resourceTimeout: resourceTimeout
+        )
+        addTeardownBlock {
+            StubURLProtocol.setHandler(nil)
+            client.session.invalidateAndCancel()
+            dropped.stop()
+            silentProxy.stop()
+            working.stop()
+            try? FileManager.default.removeItem(at: tempFolder)
+        }
+
+        let credStore = InMemoryCredentialStore()
+        try credStore.saveRefreshToken("refresh-before-failover", accountKey: config.accountKey)
+
+        let model = AccountSessionModel(
+            configuration: config,
+            cloudClient: client,
+            credentialStore: credStore,
+            helper: nil,
+            configFolder: tempFolder,
+            nowProvider: { keys.now }
+        )
+
+        let start = ProcessInfo.processInfo.systemUptime
+        let synced = await model.syncBootstrap()
+        let elapsed = ProcessInfo.processInfo.systemUptime - start
+
+        XCTAssertTrue(synced)
+        XCTAssertTrue(model.isSignedIn)
+        XCTAssertEqual(
+            try credStore.loadRefreshToken(accountKey: config.accountKey),
+            "refresh-after-failover"
+        )
+        // Entry 1 timed out at requestTimeout (~0.5 s, well under the 6 s resourceTimeout),
+        // then preferredBaseIndex skipped Entry 1 on the follow-up /api/v1/bootstrap fetch.
+        XCTAssertGreaterThanOrEqual(elapsed, 0.35)
+        XCTAssertLessThan(elapsed, 3.0)
+        XCTAssertEqual(dropped.acceptedCount(), 1)
+        XCTAssertEqual(working.recordedPaths(), ["/api/v1/auth/refresh", "/api/v1/bootstrap"])
+
+        // A blackholed tunnel SOCKS proxy must also time out at requestTimeout and fall back to direct.
+        // Use a non-loopback target URL so CFNetwork routes through the SOCKS listener rather than bypassing localhost.
+        StubURLProtocol.setHandler { req in
+            XCTAssertEqual(req.url?.host, "edge1.segue.test")
+            let json = """
+            {"user":{"id":1,"email":"alice@example.com","plan":"beta","expires_at":null,"device_limit":2},"devices":[]}
+            """
+            return (200, Data(json.utf8))
+        }
+        let proxyClient = LiveCloudClient(
+            configuration: CloudConfiguration(
+                apiURLs: ["https://edge1.segue.test"],
+                catalogPublicKeys: [],
+                policyPublicKeys: [],
+                ticketPublicKeys: []
+            ),
+            session: stubSession(),
+            requestTimeout: requestTimeout,
+            resourceTimeout: resourceTimeout
+        )
+        defer { proxyClient.setTunnelProxy(nil) }
+        proxyClient.setTunnelProxy(CloudProxyEndpoint(host: "127.0.0.1", port: Int(silentProxy.port)))
+
+        let proxyStart = ProcessInfo.processInfo.systemUptime
+        let me = try await proxyClient.fetchMe(accessToken: "jwt-after-failover")
+        let proxyElapsed = ProcessInfo.processInfo.systemUptime - proxyStart
+
+        XCTAssertEqual(me.user.email, "alice@example.com")
+        XCTAssertGreaterThanOrEqual(proxyElapsed, 0.35)
+        XCTAssertLessThan(proxyElapsed, 3.0)
+        XCTAssertEqual(silentProxy.acceptedCount(), 1)
+    }
+
+    func testSlowButAliveEndpointSucceedsPastRequestTimeoutWithinResourceBudget() async throws {
+        let dir = vectorsDir()
+        let bootData = try Data(contentsOf: dir.appendingPathComponent("bootstrap.json"))
+
+        // 24 chunks * 45 ms = 1.08 s total transfer (> 2x the 0.5 s requestTimeout),
+        // while each chunk arrives well inside the 0.5 s idle window.
+        let slowAlive = try LoopbackCloudHTTPServer { _ in
+            LoopbackHTTPReply(
+                status: 200,
+                body: bootData,
+                chunkCount: 24,
+                interChunkDelay: 0.045
+            )
+        }
+        slowAlive.start()
+
+        let config = CloudConfiguration(
+            apiURLs: ["http://127.0.0.1:\(slowAlive.port)"],
+            catalogPublicKeys: [],
+            policyPublicKeys: [],
+            ticketPublicKeys: [],
+            allowInsecureLoopback: true
+        )
+        let client = LiveCloudClient(
+            configuration: config,
+            requestTimeout: 0.5,
+            resourceTimeout: 6.0
+        )
+
+        // Also verify the upper ceiling: an active trickle that exceeds resourceTimeout
+        // is still bounded by resourceTimeout.
+        let runaway = try LoopbackCloudHTTPServer { _ in
+            LoopbackHTTPReply(
+                status: 200,
+                body: bootData,
+                chunkCount: 40,
+                interChunkDelay: 0.045
+            )
+        }
+        runaway.start()
+        let cappedConfig = CloudConfiguration(
+            apiURLs: ["http://127.0.0.1:\(runaway.port)"],
+            catalogPublicKeys: [],
+            policyPublicKeys: [],
+            ticketPublicKeys: [],
+            allowInsecureLoopback: true
+        )
+        let cappedClient = LiveCloudClient(
+            configuration: cappedConfig,
+            requestTimeout: 0.5,
+            resourceTimeout: 0.8
+        )
+        addTeardownBlock {
+            client.session.invalidateAndCancel()
+            cappedClient.session.invalidateAndCancel()
+            slowAlive.stop()
+            runaway.stop()
+        }
+
+        let start = ProcessInfo.processInfo.systemUptime
+        let (bootstrap, _) = try await client.fetchBootstrap(accessToken: "jwt-slow-ok")
+        let elapsed = ProcessInfo.processInfo.systemUptime - start
+
+        XCTAssertEqual(bootstrap.revision, 12)
+        XCTAssertGreaterThan(elapsed, 0.9, "response outlived the 0.5 s requestTimeout")
+        XCTAssertLessThan(elapsed, 5.0)
+
+        let capStart = ProcessInfo.processInfo.systemUptime
+        do {
+            _ = try await cappedClient.fetchBootstrap(accessToken: "jwt-too-slow")
+            XCTFail("Expected transfer exceeding resourceTimeout to fail")
+        } catch let err as CloudAPIError {
+            XCTAssertEqual(err, .transport)
+        }
+        let capElapsed = ProcessInfo.processInfo.systemUptime - capStart
+        XCTAssertLessThan(capElapsed, 2.5)
+    }
 }
 
 private final class ProxiedStubURLProtocol: URLProtocol {
@@ -854,5 +1099,242 @@ final class PendingSaveFailingStore: CloudCredentialStore, @unchecked Sendable {
     }
     func deletePendingServerLogout(accountKey: String) throws {
         try inner.deletePendingServerLogout(accountKey: accountKey)
+    }
+}
+
+private func bindLoopbackListener() throws -> (fd: Int32, port: UInt16) {
+    let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+    guard fd >= 0 else {
+        throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+    }
+    var reuse: Int32 = 1
+    _ = setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, socklen_t(MemoryLayout<Int32>.size))
+    var address = sockaddr_in()
+    address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+    address.sin_family = sa_family_t(AF_INET)
+    address.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+    address.sin_port = 0
+    let bound = withUnsafePointer(to: &address) { pointer -> Int32 in
+        pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+            Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+        }
+    }
+    guard bound == 0, Darwin.listen(fd, 8) == 0 else {
+        let code = errno
+        _ = Darwin.close(fd)
+        throw POSIXError(POSIXErrorCode(rawValue: code) ?? .EIO)
+    }
+    var name = sockaddr_in()
+    var length = socklen_t(MemoryLayout<sockaddr_in>.size)
+    _ = withUnsafeMutablePointer(to: &name) { pointer in
+        pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+            getsockname(fd, $0, &length)
+        }
+    }
+    return (fd, UInt16(bigEndian: name.sin_port))
+}
+
+/// Accepts TCP connections on 127.0.0.1 and never sends a byte, simulating
+/// a firewall blackhole after connect / before first response byte.
+private final class BlackholeTCPServer: @unchecked Sendable {
+    private let fd: Int32
+    let port: UInt16
+    private let lock = NSLock()
+    private let done = DispatchSemaphore(value: 0)
+    private var heldClients: [Int32] = []
+    private var stopped = false
+
+    init() throws {
+        let bound = try bindLoopbackListener()
+        self.fd = bound.fd
+        self.port = bound.port
+    }
+
+    func start() {
+        let thread = Thread { [weak self] in
+            self?.acceptLoop()
+        }
+        thread.name = "cloud-blackhole-stub"
+        thread.start()
+    }
+
+    func acceptedCount() -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return heldClients.count
+    }
+
+    func stop() {
+        let clientsToClose: [Int32]
+        lock.lock()
+        if stopped {
+            lock.unlock()
+            return
+        }
+        stopped = true
+        clientsToClose = heldClients
+        heldClients.removeAll()
+        lock.unlock()
+
+        _ = Darwin.close(fd)
+        for client in clientsToClose {
+            _ = Darwin.close(client)
+        }
+        _ = done.wait(timeout: .now() + 2)
+    }
+
+    private func acceptLoop() {
+        defer { done.signal() }
+        while true {
+            let client = Darwin.accept(fd, nil, nil)
+            guard client >= 0 else { break }
+            var one: Int32 = 1
+            _ = setsockopt(client, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
+            lock.lock()
+            if stopped {
+                lock.unlock()
+                _ = Darwin.close(client)
+                break
+            }
+            heldClients.append(client)
+            lock.unlock()
+        }
+    }
+}
+
+private struct LoopbackHTTPReply: Sendable {
+    var status: Int
+    var body: Data
+    var chunkCount: Int
+    var interChunkDelay: TimeInterval
+
+    init(
+        status: Int,
+        body: Data,
+        chunkCount: Int = 1,
+        interChunkDelay: TimeInterval = 0
+    ) {
+        self.status = status
+        self.body = body
+        self.chunkCount = max(1, chunkCount)
+        self.interChunkDelay = interChunkDelay
+    }
+}
+
+/// Minimal loopback HTTP/1.1 server that can stream responses in timed chunks.
+private final class LoopbackCloudHTTPServer: @unchecked Sendable {
+    private let fd: Int32
+    let port: UInt16
+    private let handler: @Sendable (String) -> LoopbackHTTPReply
+    private let lock = NSLock()
+    private let done = DispatchSemaphore(value: 0)
+    private var paths: [String] = []
+    private var stopped = false
+
+    init(handler: @escaping @Sendable (String) -> LoopbackHTTPReply) throws {
+        let bound = try bindLoopbackListener()
+        self.fd = bound.fd
+        self.port = bound.port
+        self.handler = handler
+    }
+
+    func start() {
+        let thread = Thread { [weak self] in
+            self?.serveLoop()
+        }
+        thread.name = "cloud-http-stub"
+        thread.start()
+    }
+
+    func recordedPaths() -> [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        return paths
+    }
+
+    func stop() {
+        lock.lock()
+        if stopped {
+            lock.unlock()
+            return
+        }
+        stopped = true
+        lock.unlock()
+
+        _ = Darwin.close(fd)
+        _ = done.wait(timeout: .now() + 2)
+    }
+
+    private func serveLoop() {
+        defer { done.signal() }
+        while true {
+            let client = Darwin.accept(fd, nil, nil)
+            guard client >= 0 else { break }
+            answer(client)
+        }
+    }
+
+    private func answer(_ client: Int32) {
+        defer { _ = Darwin.close(client) }
+        var one: Int32 = 1
+        _ = setsockopt(client, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
+        _ = setsockopt(client, IPPROTO_TCP, TCP_NODELAY, &one, socklen_t(MemoryLayout<Int32>.size))
+        var timeout = timeval(tv_sec: 2, tv_usec: 0)
+        _ = setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
+
+        var head = ""
+        var buffer = [UInt8](repeating: 0, count: 1024)
+        while !head.contains("\r\n\r\n") {
+            let got = recv(client, &buffer, buffer.count, 0)
+            guard got > 0 else { return }
+            head += String(bytes: buffer[0..<got], encoding: .utf8) ?? ""
+        }
+        let firstLine = head.split(separator: "\r\n", maxSplits: 1).first.map(String.init) ?? ""
+        let parts = firstLine.split(separator: " ")
+        let path = parts.count >= 2 ? String(parts[1]) : ""
+
+        lock.lock()
+        paths.append(path)
+        lock.unlock()
+
+        let reply = handler(path)
+        let reason = reply.status == 200 ? "OK" : "Error"
+        let header = "HTTP/1.1 \(reply.status) \(reason)\r\n" +
+            "Content-Type: application/json\r\n" +
+            "Content-Length: \(reply.body.count)\r\n" +
+            "Connection: close\r\n\r\n"
+        guard writeAll(client, Array(header.utf8)) else { return }
+
+        let bodyBytes = Array(reply.body)
+        guard !bodyBytes.isEmpty else { return }
+        let slices = min(reply.chunkCount, bodyBytes.count)
+        for idx in 0..<slices {
+            if reply.interChunkDelay > 0 {
+                Thread.sleep(forTimeInterval: reply.interChunkDelay)
+            }
+            let startOffset = (bodyBytes.count * idx) / slices
+            let endOffset = (bodyBytes.count * (idx + 1)) / slices
+            if startOffset < endOffset {
+                if !writeAll(client, Array(bodyBytes[startOffset..<endOffset])) {
+                    return
+                }
+            }
+        }
+        _ = Darwin.shutdown(client, SHUT_WR)
+    }
+
+    private func writeAll(_ client: Int32, _ bytes: [UInt8]) -> Bool {
+        bytes.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return true }
+            var sent = 0
+            while sent < raw.count {
+                let wrote = Darwin.send(client, base.advanced(by: sent), raw.count - sent, 0)
+                if wrote <= 0 {
+                    return false
+                }
+                sent += wrote
+            }
+            return true
+        }
     }
 }
