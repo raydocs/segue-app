@@ -163,6 +163,11 @@ impl<M: Machine> Service<M> {
                 .control
                 .status()
                 .map_or(KernelState::Other, |status| status.state);
+            if state != KernelState::Connected {
+                // As the macOS helper: ask on every tick until connected,
+                // or the kernel waits for traffic the watchdog never sees.
+                self.control.connect();
+            }
             // A timeout makes the desired kernel `Stop`; the converge below
             // stops it. Intent is untouched.
             self.core.kernel_tick(state, now_ms);

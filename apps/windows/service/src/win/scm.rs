@@ -39,7 +39,8 @@ fn manager(access: u32) -> io::Result<Sc> {
 }
 
 fn open(scm: &Sc, name: &str, access: u32) -> io::Result<Option<Sc>> {
-    let raw = unsafe { OpenServiceW(scm.0, wide(name).as_ptr(), access) };
+    let wide_name = wide(name);
+    let raw = unsafe { OpenServiceW(scm.0, wide_name.as_ptr(), access) };
     if !raw.is_null() {
         return Ok(Some(Sc(raw)));
     }
@@ -140,7 +141,7 @@ pub fn uninstall(spec: &ServiceSpec) -> io::Result<()> {
     let Some(service) = open(&scm, spec.name, SERVICE_ALL_ACCESS)? else {
         return Ok(());
     };
-    stop(&service, Duration::from_secs(10));
+    stop(&service, spec.name, Duration::from_secs(10));
     if unsafe { DeleteService(service.0) } == 0 {
         return Err(io::Error::last_os_error());
     }
@@ -195,9 +196,20 @@ fn query(service: &Sc) -> Option<SERVICE_STATUS_PROCESS> {
 
 /// SCM stop, then wait; a service still running after `grace` (wedged) has
 /// its process terminated. true when it is not running afterwards.
-fn stop(service: &Sc, grace: Duration) -> bool {
-    let mut status = SERVICE_STATUS::default();
-    unsafe { ControlService(service.0, SERVICE_CONTROL_STOP, &mut status) };
+///
+/// The stop request goes from its own thread and handles: `ControlService`
+/// on a wedged service blocks until the SCM gives up on it (60 s on the
+/// test machine), long past `grace`.
+fn stop(service: &Sc, name: &'static str, grace: Duration) -> bool {
+    std::thread::spawn(move || {
+        let Ok(scm) = manager(SC_MANAGER_CONNECT) else {
+            return;
+        };
+        if let Ok(Some(service)) = open(&scm, name, SERVICE_STOP) {
+            let mut status = SERVICE_STATUS::default();
+            unsafe { ControlService(service.0, SERVICE_CONTROL_STOP, &mut status) };
+        }
+    });
     let deadline = Instant::now() + grace;
     loop {
         match query(service) {
@@ -237,7 +249,7 @@ impl ServiceControl for WinServiceControl {
             SEGUE_SERVICE.name,
             SERVICE_STOP | SERVICE_QUERY_STATUS,
         ) {
-            Ok(Some(service)) => stop(&service, Duration::from_secs(10)),
+            Ok(Some(service)) => stop(&service, SEGUE_SERVICE.name, Duration::from_secs(10)),
             Ok(None) => true,
             Err(_) => false,
         }

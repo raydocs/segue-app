@@ -38,7 +38,10 @@ pub struct JobLauncher {
 impl JobLauncher {
     /// `publisher` is the service's own; `None` refuses every spawn.
     pub fn create(publisher: Option<String>) -> io::Result<Self> {
-        let raw = unsafe { CreateJobObjectW(std::ptr::null(), wide(KERNEL_JOB_NAME).as_ptr()) };
+        // The name outlives the call: freeing it in between can overwrite
+        // the last error read next.
+        let name = wide(KERNEL_JOB_NAME);
+        let raw = unsafe { CreateJobObjectW(std::ptr::null(), name.as_ptr()) };
         let existed = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
         let job = Handle::new(raw).ok_or_else(io::Error::last_os_error)?;
         if existed {
@@ -116,9 +119,11 @@ impl KernelChild for JobChild {
 /// For `SegueRelease`: end every process in the kernel's job. true when no
 /// job exists or it was ended.
 pub fn terminate_kernel_job() -> bool {
-    let raw = unsafe { OpenJobObjectW(JOB_OBJECT_TERMINATE, 0, wide(KERNEL_JOB_NAME).as_ptr()) };
+    let name = wide(KERNEL_JOB_NAME);
+    let raw = unsafe { OpenJobObjectW(JOB_OBJECT_TERMINATE, 0, name.as_ptr()) };
+    let error = unsafe { GetLastError() };
     match Handle::new(raw) {
         Some(job) => (unsafe { TerminateJobObject(job.0, 1) }) != 0,
-        None => (unsafe { GetLastError() }) == ERROR_FILE_NOT_FOUND,
+        None => error == ERROR_FILE_NOT_FOUND,
     }
 }

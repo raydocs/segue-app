@@ -168,7 +168,7 @@ which avoids most port-53 conflicts.
 | State | NRPT server for armed suffixes | Answer |
 | --- | --- | --- |
 | Tunnel up, kernel reports connected | Kernel address `127.83.0.2` | Fake-IP |
-| Armed, tunnel down | Guard address `127.83.0.1`, served by the service | Empty NOERROR, no recursion |
+| Armed, tunnel down | Guard address `127.83.0.1`, served by the service | Empty NOERROR with RA set (Windows reads RA clear as a server failure); never forwards |
 | Service dead, or boot before the service | Same guard address, nothing listening | Fails fast (port unreachable), never leaks |
 | Intent clear | No Segue rules | Normal |
 

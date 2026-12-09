@@ -2,8 +2,10 @@
 //!
 //! While the AI lock is armed and the tunnel is down, Segue's NRPT rules send
 //! armed names here. Every query gets an empty answer: NOERROR with no
-//! records, the question echoed, recursion not available. It never asks
-//! another resolver, so it cannot leak a name or return a real address. With
+//! records and the question echoed. It never asks another resolver, so it
+//! cannot leak a name or return a real address. The reply still sets RA
+//! (recursion available): Windows treats a recursive query answered with RA
+//! clear as a server failure (`WSATRY_AGAIN`), not as "no records". With
 //! the service dead nothing listens on the address, and Windows fails the
 //! lookup fast instead of falling back to another server.
 //!
@@ -23,6 +25,9 @@ pub fn guard_addr() -> SocketAddr {
     SocketAddr::from((GUARD_DNS, DNS_PORT))
 }
 
+const FLAG_QR: u16 = 0x8000;
+const FLAG_RD: u16 = 0x0100;
+const FLAG_RA: u16 = 0x0080;
 const RCODE_NOERROR: u16 = 0;
 const RCODE_FORMERR: u16 = 1;
 const RCODE_NOTIMP: u16 = 4;
@@ -35,11 +40,11 @@ pub fn answer(query: &[u8]) -> Option<Vec<u8>> {
         return None;
     }
     let flags = u16::from_be_bytes([query[2], query[3]]);
-    if flags & 0x8000 != 0 {
+    if flags & FLAG_QR != 0 {
         return None;
     }
     let opcode = (flags >> 11) & 0xf;
-    let recursion_desired = flags & 0x0100;
+    let recursion_desired = flags & FLAG_RD;
     let qdcount = u16::from_be_bytes([query[4], query[5]]);
     let question = (qdcount == 1).then(|| question_end(query)).flatten();
     let rcode = match (opcode, question) {
@@ -49,7 +54,7 @@ pub fn answer(query: &[u8]) -> Option<Vec<u8>> {
     };
     let mut reply = Vec::with_capacity(question.unwrap_or(12));
     reply.extend_from_slice(&query[..2]);
-    let reply_flags = 0x8000 | (opcode << 11) | recursion_desired | rcode;
+    let reply_flags = FLAG_QR | (opcode << 11) | recursion_desired | FLAG_RA | rcode;
     reply.extend_from_slice(&reply_flags.to_be_bytes());
     reply.extend_from_slice(&u16::from(question.is_some()).to_be_bytes());
     reply.extend_from_slice(&[0; 6]);
@@ -172,15 +177,13 @@ mod tests {
     }
 
     #[test]
-    fn answers_empty_noerror_with_the_question_and_no_recursion() {
+    fn answers_empty_noerror_with_the_question_and_recursion_available() {
         let q = query(0xbeef);
         let reply = answer(&q).unwrap();
         assert_eq!(&reply[..2], &[0xbe, 0xef]);
-        let flags = u16::from_be_bytes([reply[2], reply[3]]);
-        assert_eq!(flags & 0x8000, 0x8000, "a response");
-        assert_eq!(flags & 0x0100, 0x0100, "RD echoed");
-        assert_eq!(flags & 0x0080, 0, "recursion not available");
-        assert_eq!(flags & 0x000f, 0, "NOERROR, not NXDOMAIN");
+        // QR, RD echoed, RA set, NOERROR. With RA clear (0x8100) Windows
+        // reports a DNS server failure instead of an empty answer.
+        assert_eq!(&reply[2..4], &[0x81, 0x80]);
         assert_eq!(
             &reply[4..12],
             &[0, 1, 0, 0, 0, 0, 0, 0],

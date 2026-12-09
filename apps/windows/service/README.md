@@ -8,7 +8,7 @@ Written fresh in Rust on `crates/segue-helper`; no Tono code.
 | --- | --- | --- |
 | Pipe envelopes (macOS helper and release contract) | `src/protocol.rs` | `tests/macos_protocol.rs` reads the Swift fixtures in place |
 | Caller check: SID in `allowed-sid`, image is the installed `Segue.exe`, publisher equals the service's | `src/caller.rs`, `src/win/pipe.rs`, `src/win/trust.rs` | unit tests |
-| Guard DNS on `127.83.0.1:53`, empty NOERROR, no recursion | `src/guard_dns.rs` | unit tests over real UDP |
+| Guard DNS on `127.83.0.1:53`, empty NOERROR with RA set, never forwards | `src/guard_dns.rs` | unit tests over real UDP |
 | Kernel supervisor (restart budget 10 in 10 min) and 12 s reconnect watchdog | `src/supervisor.rs`, `src/service.rs` | `tests/scenarios.rs` with a fake kernel |
 | Converge: WFP → NRPT → guard → kernel; disarm names before CIDRs | `src/service.rs` | `tests/scenarios.rs` with a fake machine |
 | Restore network without the main service | `src/release.rs`, `src/win/scm.rs` | `tests/scenarios.rs` |

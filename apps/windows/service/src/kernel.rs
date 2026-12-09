@@ -100,6 +100,10 @@ pub trait KernelControl: Send {
     fn status(&self) -> Option<KernelStatus>;
     /// `POST /v1/exit`; the status body on success.
     fn select_exit(&self, exit: &str) -> Option<String>;
+    /// `POST /v1/connect`, reply ignored. A kernel starts `reconnecting`
+    /// and waits for its first proxied flow; this makes it establish a
+    /// carrier now. It finishes the probe after the caller has timed out.
+    fn connect(&self);
 }
 
 pub fn parse_status(body: &str) -> Option<KernelStatus> {
@@ -206,6 +210,10 @@ impl KernelControl for HttpControl {
     fn select_exit(&self, exit: &str) -> Option<String> {
         let body = serde_json::to_vec(&serde_json::json!({ "exit": exit })).ok()?;
         self.call("POST", "/v1/exit", Some(&body), Duration::from_secs(6))
+    }
+
+    fn connect(&self) {
+        let _ = self.call("POST", "/v1/connect", None, self.timeout);
     }
 }
 
