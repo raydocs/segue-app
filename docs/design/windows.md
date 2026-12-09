@@ -169,7 +169,7 @@ which avoids most port-53 conflicts.
 | --- | --- | --- |
 | Tunnel up, kernel reports connected | Kernel address `127.83.0.2` | Fake-IP |
 | Armed, tunnel down | Guard address `127.83.0.1`, served by the service | Empty NOERROR with RA set (Windows reads RA clear as a server failure); never forwards |
-| Service dead, or boot before the service | Same guard address, nothing listening | Fails fast (port unreachable), never leaks |
+| Service dead, or boot before the service | Whichever Segue loopback address was last written, usually the kernel's `127.83.0.2` after shutdown or power loss; both are closed at boot | Fails fast (port unreachable), never leaks |
 | Intent clear | No Segue rules | Normal |
 
 Switching between kernel and guard rewrites each rule's server value in
@@ -195,8 +195,9 @@ confirmed on the VM in stage W3 before the beta.
 ### 2.3 Boot: Windows holds from the first packet
 
 Persistent and boot-time WFP filters drop AI CIDRs before BFE and the
-service start, and the NRPT rules survive reboot pointing at a closed guard
-port. Where the Mac holds "after launchd starts the helper", Windows holds
+service start. The NRPT rules survive reboot pointing at whichever Segue
+loopback address was last written; both are closed at boot, so armed names
+fail fast until the service starts and re-arms. Where the Mac holds "after launchd starts the helper", Windows holds
 from the first packet. Re-arm comes from `ai-lock.intent` exactly as on the
 Mac. A block-all is never persisted.
 
@@ -317,15 +318,21 @@ The `rust` job adds `cargo check --target x86_64-pc-windows-msvc` for the
 Windows crates so `cfg(windows)` code compiles on every PR.
 
 **On the owner's Windows machine on Instabox** (§8). The reboot and
-uninstall rows need a snapshot-restored machine with Administrator rights,
-which GitHub-hosted runners cannot give; snapshot and restore on Instabox is
-still to confirm. The matrix is the Mac's table with Windows commands:
+uninstall rows need a real machine with Administrator rights, which
+GitHub-hosted runners cannot give. The reboot rows ran with a plain restart;
+whether the uninstall rows need snapshot and restore is still to confirm.
+The matrix is the Mac's table with Windows commands:
 
 - connected: ordinary traffic and AI traffic use the fixture exit;
 - kill the kernel: ordinary traffic goes direct, an armed name fails fast,
   an AI CIDR is dropped;
 - kill the service, and wedge it then press Restore network;
-- reboot armed (held from the first packet) and reboot clear (nothing held);
+- reboot armed (held from the first packet) and reboot clear (nothing held),
+  both passed on Instabox on 2026-12-09 (segue-core `ccf7749`, segue-app
+  `30e7e60`): armed, AI CIDRs were dropped and `api.anthropic.com` failed
+  fast from the first probe, 11 s after boot, until the service re-armed from
+  intent; clear, no Segue filters or NRPT rules and every name resolved
+  normally;
 - install, reinstall the same build, and kill an update at each step;
 - Tono migration: clean, armed, pending update, Tono binary gone;
 - the stated leaks of §2.5 as expected leaks.
@@ -371,8 +378,9 @@ Settled by the owner, 2026-12-08:
    from GitHub Actions (§5).
 
 6. **Test machine.** The VM matrix (§6) runs on the owner's own Windows
-   machine on Instabox, not an Azure VM. Whether it can snapshot and restore
-   for the reboot and uninstall rows is still to confirm there.
+   machine on Instabox, not an Azure VM. The reboot rows passed there with a
+   plain restart; whether the uninstall rows need snapshot and restore is
+   still to confirm.
 
 Assumed without asking: x64 only, Windows 10 22H2 and Windows 11, no
 Microsoft Store, no per-app filtering.
