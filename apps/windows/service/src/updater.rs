@@ -22,6 +22,8 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -60,6 +62,9 @@ pub const SEGUE_BIN_EXES: [&str; 4] = [
 pub const APP_EXE: &str = "Segue.exe";
 pub const WINTUN_DLL: &str = "wintun.dll";
 pub const AI_LOCK_TXT: &str = "ai-lock.txt";
+pub const CLOUD_JSON: &str = "cloud.json";
+
+const MAX_CLOUD_CONFIG_BYTES: u64 = 256 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1018,6 +1023,16 @@ impl<'a, H: UpdateHost> Updater<'a, H> {
                 "staged ai-lock.txt must not be empty".into(),
             ));
         }
+        let bin_cloud = bin_dir.join(CLOUD_JSON);
+        let app_cloud = app_dir.join(CLOUD_JSON);
+        validate_cloud_json(&bin_cloud)?;
+        validate_cloud_json(&app_cloud)?;
+        if !same_file_digest(&bin_cloud, &app_cloud) {
+            return Err((
+                FailureReason::CommandFailed,
+                "bin\\cloud.json and app\\cloud.json must match".into(),
+            ));
+        }
         Ok(())
     }
 
@@ -1034,7 +1049,10 @@ impl<'a, H: UpdateHost> Updater<'a, H> {
             return false;
         }
         // Every file in bin\<build> and app\<build> must match byte for byte.
-        for name in SEGUE_BIN_EXES.into_iter().chain([WINTUN_DLL, AI_LOCK_TXT]) {
+        for name in SEGUE_BIN_EXES
+            .into_iter()
+            .chain([WINTUN_DLL, AI_LOCK_TXT, CLOUD_JSON])
+        {
             if !same_file_digest(
                 &req.source_dir.join("bin").join(name),
                 &self.layout.bin_dir(build).join(name),
@@ -1042,11 +1060,13 @@ impl<'a, H: UpdateHost> Updater<'a, H> {
                 return false;
             }
         }
-        if !same_file_digest(
-            &req.source_dir.join("app").join(APP_EXE),
-            &self.layout.app_exe(build),
-        ) {
-            return false;
+        for name in [APP_EXE, CLOUD_JSON] {
+            if !same_file_digest(
+                &req.source_dir.join("app").join(name),
+                &self.layout.app_dir(build).join(name),
+            ) {
+                return false;
+            }
         }
         if !same_file_digest(
             &self.layout.bin_dir(build).join("segue-update.exe"),
@@ -1106,13 +1126,15 @@ impl<'a, H: UpdateHost> Updater<'a, H> {
             app: stage_app,
         };
         let copy_res = (|| -> io::Result<()> {
-            for name in SEGUE_BIN_EXES.into_iter().chain([WINTUN_DLL, AI_LOCK_TXT]) {
+            for name in SEGUE_BIN_EXES
+                .into_iter()
+                .chain([WINTUN_DLL, AI_LOCK_TXT, CLOUD_JSON])
+            {
                 fs::copy(source_dir.join("bin").join(name), staged.bin.join(name))?;
             }
-            fs::copy(
-                source_dir.join("app").join(APP_EXE),
-                staged.app.join(APP_EXE),
-            )?;
+            for name in [APP_EXE, CLOUD_JSON] {
+                fs::copy(source_dir.join("app").join(name), staged.app.join(name))?;
+            }
             Ok(())
         })();
         if let Err(e) = copy_res {
@@ -1624,6 +1646,137 @@ fn canonical_or_raw(path: &Path) -> String {
         .unwrap_or_else(|_| path.to_path_buf())
         .display()
         .to_string()
+}
+
+#[derive(Deserialize)]
+struct CloudKeyEntry {
+    #[allow(dead_code)]
+    key_id: u32,
+    public_key: String,
+}
+
+#[derive(Deserialize)]
+struct CloudJsonCheck {
+    #[serde(default)]
+    base_url: Option<String>,
+    #[serde(default)]
+    api_urls: Option<Vec<String>>,
+    catalog_public_keys: Vec<CloudKeyEntry>,
+    policy_public_keys: Vec<CloudKeyEntry>,
+    ticket_public_keys: Vec<CloudKeyEntry>,
+    #[serde(default)]
+    allow_insecure_loopback: Option<bool>,
+}
+
+/// Validates `cloud.json` for both `SegueService.exe` and `Segue.exe`:
+/// bounded size, at least one valid cloud endpoint, and non-empty 32-byte
+/// Ed25519 public keys for catalog, policy, and ticket verification.
+pub fn validate_cloud_json(path: &Path) -> Result<(), (FailureReason, String)> {
+    let meta = fs::metadata(path).map_err(|_| {
+        (
+            FailureReason::IoFailed,
+            format!("missing {}", path.display()),
+        )
+    })?;
+    if !meta.is_file() || meta.len() > MAX_CLOUD_CONFIG_BYTES {
+        return Err((
+            FailureReason::CommandFailed,
+            format!("{} exceeds 256 KiB or is not a file", path.display()),
+        ));
+    }
+    let text = fs::read_to_string(path).map_err(|e| {
+        (
+            FailureReason::IoFailed,
+            format!("read {}: {e}", path.display()),
+        )
+    })?;
+    let cfg: CloudJsonCheck = serde_json::from_str(&text).map_err(|e| {
+        (
+            FailureReason::CommandFailed,
+            format!("parse {}: {e}", path.display()),
+        )
+    })?;
+    let allow_http_loopback = cfg.allow_insecure_loopback == Some(true);
+    let mut url_count = 0usize;
+    for raw in cfg.api_urls.iter().flatten().chain(cfg.base_url.iter()) {
+        let u = raw.trim();
+        if !valid_cloud_endpoint(u, allow_http_loopback) {
+            return Err((
+                FailureReason::CommandFailed,
+                format!("invalid cloud endpoint {u:?} in {}", path.display()),
+            ));
+        }
+        url_count += 1;
+    }
+    if url_count == 0 {
+        return Err((
+            FailureReason::CommandFailed,
+            format!("{} has no api_urls or base_url", path.display()),
+        ));
+    }
+    for (label, keys) in [
+        ("catalog_public_keys", &cfg.catalog_public_keys),
+        ("policy_public_keys", &cfg.policy_public_keys),
+        ("ticket_public_keys", &cfg.ticket_public_keys),
+    ] {
+        if keys.is_empty()
+            || !keys.iter().all(|k| {
+                STANDARD
+                    .decode(k.public_key.trim())
+                    .is_ok_and(|bytes| bytes.len() == 32)
+            })
+        {
+            return Err((
+                FailureReason::CommandFailed,
+                format!("{} has empty or invalid {label}", path.display()),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn valid_cloud_endpoint(url: &str, allow_http_loopback: bool) -> bool {
+    if url.is_empty()
+        || url.len() > 2048
+        || url.contains('@')
+        || url.contains('#')
+        || url.contains('?')
+        || url.bytes().any(|b| b <= 0x20 || b == 0x7f)
+    {
+        return false;
+    }
+    let (is_http, rest) = if let Some(r) = url.strip_prefix("https://") {
+        (false, r)
+    } else if let Some(r) = url.strip_prefix("http://") {
+        if !allow_http_loopback {
+            return false;
+        }
+        (true, r)
+    } else {
+        return false;
+    };
+    let authority = rest.split('/').next().unwrap_or("");
+    if authority.is_empty() {
+        return false;
+    }
+    let host = if let Some(v6) = authority.strip_prefix('[') {
+        v6.split_once(']').map(|(h, _)| format!("[{h}]"))
+    } else {
+        Some(
+            authority
+                .split_once(':')
+                .map_or(authority, |(h, _)| h)
+                .to_ascii_lowercase(),
+        )
+    };
+    let Some(host) = host.filter(|h| !h.is_empty()) else {
+        return false;
+    };
+    if is_http {
+        matches!(host.as_str(), "127.0.0.1" | "localhost" | "[::1]")
+    } else {
+        true
+    }
 }
 
 fn now_secs() -> u64 {

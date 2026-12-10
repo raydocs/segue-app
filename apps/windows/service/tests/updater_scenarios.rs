@@ -16,14 +16,20 @@ use segue_service::protocol::{KernelReport, ProcessReport, StatusBody, StatusEvi
 use segue_service::spec::{ServiceSpec, SEGUE_RELEASE, SEGUE_SERVICE};
 use segue_service::updater::{
     expected_armed, ApplyOutcome, ApplyRequest, KillPoint, RepairOutcome, StepEdge, UpdateError,
-    UpdateHost, UpdateStage, Updater, UpdaterLayout, AI_LOCK_TXT, APP_EXE, SEGUE_BIN_EXES,
-    UPDATE_DAEMON, WINTUN_DLL,
+    UpdateHost, UpdateStage, Updater, UpdaterLayout, AI_LOCK_TXT, APP_EXE, CLOUD_JSON,
+    SEGUE_BIN_EXES, UPDATE_DAEMON, WINTUN_DLL,
 };
 
 const PUBLISHER: &str = "CN=Segue Example Inc, O=Segue Example Inc, C=US";
 const USER_SID: &str = "S-1-5-21-1004336348-1177238915-682003330-1001";
 const AI_LIST: &str =
     "suffix anthropic.com\nsuffix openai.com\ncidr 160.79.104.0/23\ncidr 2607:6bc0::/48\n";
+const VALID_CLOUD_JSON: &str = r#"{
+  "api_urls": ["https://cloud1.example.test", "https://cloud2.example.test"],
+  "catalog_public_keys": [{"key_id": 1, "public_key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="}],
+  "policy_public_keys": [{"key_id": 1, "public_key": "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBA="}],
+  "ticket_public_keys": [{"key_id": 1, "public_key": "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCA="}]
+}"#;
 
 #[derive(Clone)]
 enum BuildHealth {
@@ -308,7 +314,9 @@ impl Rig {
         }
         fs::write(bin.join(WINTUN_DLL), b"WINTUN-0.14.1-SIGNED").unwrap();
         fs::write(bin.join(AI_LOCK_TXT), AI_LIST).unwrap();
+        fs::write(bin.join(CLOUD_JSON), VALID_CLOUD_JSON).unwrap();
         fs::write(app.join(APP_EXE), format!("SIGNED-Segue-app-{build}")).unwrap();
+        fs::write(app.join(CLOUD_JSON), VALID_CLOUD_JSON).unwrap();
         dir
     }
 
@@ -342,7 +350,14 @@ impl Rig {
             .join("SegueService.exe")
             .is_file());
         assert!(self.layout.bin_dir(expected).join(WINTUN_DLL).is_file());
+        assert!(self.layout.bin_dir(expected).join(CLOUD_JSON).is_file());
         assert!(self.layout.app_exe(expected).is_file());
+        assert!(self.layout.app_dir(expected).join(CLOUD_JSON).is_file());
+        assert_eq!(
+            fs::read(self.layout.bin_dir(expected).join(CLOUD_JSON)).unwrap(),
+            fs::read(self.layout.app_dir(expected).join(CLOUD_JSON)).unwrap(),
+            "service and app carry identical cloud.json"
+        );
         let extra: &[&str] = if dev { &["--dev"] } else { &[] };
         assert_eq!(
             self.host.service_images.get(SEGUE_SERVICE.name),
@@ -532,6 +547,39 @@ fn bad_signatures_wintun_or_ai_list_fail_before_stopping_services() {
         UpdateError::Failed {
             stage: UpdateStage::VerifySource,
             reason: FailureReason::AiListInvalid,
+            ..
+        }
+    ));
+
+    // Missing, malformed, or mismatched bin/cloud.json vs app/cloud.json is refused.
+    let bad_cloud = rig.request("42");
+    fs::write(
+        bad_cloud.source_dir.join("bin").join(CLOUD_JSON),
+        r#"{"api_urls":["http://cloud.example.test"],"catalog_public_keys":[],"policy_public_keys":[],"ticket_public_keys":[]}"#,
+    )
+    .unwrap();
+    let err = rig.apply(&bad_cloud).unwrap_err();
+    assert!(matches!(
+        err,
+        UpdateError::Failed {
+            stage: UpdateStage::VerifySource,
+            reason: FailureReason::CommandFailed,
+            ..
+        }
+    ));
+
+    let mismatched_cloud = rig.request("42");
+    fs::write(
+        mismatched_cloud.source_dir.join("app").join(CLOUD_JSON),
+        VALID_CLOUD_JSON.replace("cloud2.example.test", "cloud3.example.test"),
+    )
+    .unwrap();
+    let err = rig.apply(&mismatched_cloud).unwrap_err();
+    assert!(matches!(
+        err,
+        UpdateError::Failed {
+            stage: UpdateStage::VerifySource,
+            reason: FailureReason::CommandFailed,
             ..
         }
     ));

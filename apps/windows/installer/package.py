@@ -24,7 +24,9 @@ Azure Artifact Signing builds in GitHub Actions):
 from __future__ import annotations
 
 import argparse
+import base64
 import hashlib
+import ipaddress
 import json
 import os
 import pathlib
@@ -33,6 +35,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import urllib.parse
 import urllib.request
 import zipfile
 
@@ -102,6 +105,83 @@ def validate_ai_lock(path: pathlib.Path) -> tuple[int, int]:
     return suffixes, cidrs
 
 
+def validate_cloud_json(path: pathlib.Path, *, release: bool = False) -> dict[str, object]:
+    if not path.is_file():
+        raise FileNotFoundError(f"cloud.json not found: {path}")
+    raw = path.read_text(encoding="utf-8")
+    if len(raw.encode("utf-8")) > 256 * 1024:
+        raise ValueError(f"cloud.json exceeds 256 KiB: {path}")
+    lowered = raw.lower()
+    for secret_marker in ("pkcs8", "private_key", "-----begin"):
+        if secret_marker in lowered:
+            raise ValueError(f"cloud.json must not contain private key material ({secret_marker}): {path}")
+    doc = json.loads(raw)
+    if not isinstance(doc, dict):
+        raise ValueError(f"cloud.json must be a JSON object: {path}")
+
+    allow_loopback = doc.get("allow_insecure_loopback") is True
+    if release and allow_loopback:
+        raise ValueError("release cloud.json must not enable allow_insecure_loopback")
+
+    urls: list[str] = []
+    api_urls = doc.get("api_urls")
+    if api_urls is not None:
+        if not isinstance(api_urls, list) or not all(isinstance(u, str) for u in api_urls):
+            raise ValueError("cloud.json api_urls must be a list of strings")
+        urls.extend(u.strip() for u in api_urls)
+    base_url = doc.get("base_url")
+    if base_url is not None:
+        if not isinstance(base_url, str):
+            raise ValueError("cloud.json base_url must be a string")
+        urls.append(base_url.strip())
+    if not urls:
+        raise ValueError("cloud.json must provide at least one URL in api_urls or base_url")
+
+    for u in urls:
+        parsed = urllib.parse.urlsplit(u)
+        host = (parsed.hostname or "").lower()
+        if not host or "@" in u or "#" in u or parsed.query:
+            raise ValueError(f"invalid cloud endpoint URL in cloud.json: {u!r}")
+        is_loopback = host in ("127.0.0.1", "::1", "localhost")
+        if parsed.scheme == "https":
+            pass
+        elif parsed.scheme == "http" and is_loopback and allow_loopback and not release:
+            pass
+        else:
+            raise ValueError(f"cloud endpoint must use https://: {u!r}")
+        if release:
+            if any(host == s or host.endswith(f".{s}") for s in ("example", "example.com", "example.net", "example.org", "test", "invalid", "localhost")):
+                raise ValueError(f"release cloud.json refuses placeholder host {host!r}")
+            try:
+                ipaddress.ip_address(host)
+                raise ValueError(f"release cloud.json refuses raw IP host {host!r}")
+            except ValueError as exc:
+                if "raw IP host" in str(exc):
+                    raise
+
+    for field in ("catalog_public_keys", "policy_public_keys", "ticket_public_keys"):
+        entries = doc.get(field)
+        if not isinstance(entries, list) or not entries:
+            raise ValueError(f"cloud.json {field} must be a non-empty list")
+        for item in entries:
+            if not isinstance(item, dict):
+                raise ValueError(f"cloud.json {field} entry must be an object")
+            key_id = item.get("key_id")
+            pub_b64 = item.get("public_key")
+            if isinstance(key_id, bool) or not isinstance(key_id, int) or key_id < 0 or key_id > 0xFFFFFFFF:
+                raise ValueError(f"cloud.json {field} has invalid key_id: {key_id!r}")
+            if not isinstance(pub_b64, str):
+                raise ValueError(f"cloud.json {field} has non-string public_key")
+            try:
+                decoded = base64.b64decode(pub_b64.strip(), validate=True)
+            except Exception as exc:
+                raise ValueError(f"cloud.json {field} has invalid base64 public_key") from exc
+            if len(decoded) != 32:
+                raise ValueError(f"cloud.json {field} public_key must decode to 32 bytes, got {len(decoded)}")
+
+    return doc
+
+
 def ensure_wintun_dll(explicit_dll: pathlib.Path | None, cache_dir: pathlib.Path) -> pathlib.Path:
     if explicit_dll is not None:
         if not explicit_dll.is_file():
@@ -162,14 +242,17 @@ def stage_payload(
     service_bin_dir: pathlib.Path,
     app_exe: pathlib.Path,
     kernel_exe: pathlib.Path,
+    cloud_json: pathlib.Path,
     wintun_dll: pathlib.Path | None,
     ai_lock: pathlib.Path,
     publisher: str,
+    release: bool = False,
     makensis: str | None,
     compile_uninstaller: bool = True,
 ) -> list[pathlib.Path]:
     _, vi = validate_build_and_version(build_str, version)
     validate_ai_lock(ai_lock)
+    validate_cloud_json(cloud_json, release=release)
 
     cache_dir = stage_dir / ".cache"
     verified_wintun = ensure_wintun_dll(wintun_dll, cache_dir)
@@ -214,6 +297,8 @@ def stage_payload(
         raise ValueError("copied wintun.dll digest mismatch")
 
     shutil.copy2(ai_lock, bin_out / "ai-lock.txt")
+    shutil.copy2(cloud_json, bin_out / "cloud.json")
+    shutil.copy2(cloud_json, app_out / "cloud.json")
 
     uninstall_out = (stage_dir / "uninstall.exe").resolve()
     if compile_uninstaller:
@@ -251,6 +336,12 @@ def pack_installer(
     if not wintun_staged.is_file() or sha256_file(wintun_staged) != WINTUN_DLL_SHA256:
         raise ValueError("staged wintun.dll is missing or was modified during inner signing")
     validate_ai_lock(stage_dir / "payload" / "bin" / "ai-lock.txt")
+    bin_cloud = stage_dir / "payload" / "bin" / "cloud.json"
+    app_cloud = stage_dir / "payload" / "app" / "cloud.json"
+    validate_cloud_json(bin_cloud, release=not allow_dev)
+    validate_cloud_json(app_cloud, release=not allow_dev)
+    if sha256_file(bin_cloud) != sha256_file(app_cloud):
+        raise ValueError("staged bin/cloud.json and app/cloud.json differ")
 
     for required in (
         stage_dir / "payload" / "bin" / "SegueService.exe",
@@ -350,6 +441,34 @@ def run_self_test() -> None:
         assert list(sorted(doc.keys())) == ["build", "minimumBuild", "sha256", "url", "version"]
         assert doc["build"] == 42 and doc["minimumBuild"] == 40
 
+        cloud_file = root / "cloud.json"
+        key_b64 = base64.b64encode(b"\x11" * 32).decode("ascii")
+        good_cloud = {
+            "api_urls": ["https://a.segue-cloud.org", "https://b.segue-cloud.net"],
+            "catalog_public_keys": [{"key_id": 1, "public_key": key_b64}],
+            "policy_public_keys": [{"key_id": 1, "public_key": key_b64}],
+            "ticket_public_keys": [{"key_id": 1, "public_key": key_b64}],
+        }
+        cloud_file.write_text(json.dumps(good_cloud), encoding="utf-8")
+        validate_cloud_json(cloud_file, release=True)
+
+        placeholder_cloud = dict(good_cloud, api_urls=["https://cloud.example.test"])
+        cloud_file.write_text(json.dumps(placeholder_cloud), encoding="utf-8")
+        validate_cloud_json(cloud_file, release=False)
+        try:
+            validate_cloud_json(cloud_file, release=True)
+            raise AssertionError("expected release cloud.json to reject placeholder .test host")
+        except ValueError as exc:
+            assert "placeholder" in str(exc)
+
+        leaked_priv = dict(good_cloud, pkcs8="secret")
+        cloud_file.write_text(json.dumps(leaked_priv), encoding="utf-8")
+        try:
+            validate_cloud_json(cloud_file, release=False)
+            raise AssertionError("expected private key rejection")
+        except ValueError as exc:
+            assert "private key" in str(exc)
+
     print("package.py self-test: OK")
 
 
@@ -361,13 +480,20 @@ def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description="Package Segue for Windows (NSIS + wintun.dll 0.14.1)")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
-    p_stage = sub.add_parser("stage", help="Stage binaries, verify wintun.dll 0.14.1, and build uninstall.exe")
+    p_stage = sub.add_parser("stage", help="Stage binaries, cloud.json, verify wintun.dll 0.14.1, and build uninstall.exe")
     p_stage.add_argument("--stage-dir", type=pathlib.Path, required=True)
     p_stage.add_argument("--build", required=True)
     p_stage.add_argument("--version", required=True)
     p_stage.add_argument("--service-bin-dir", type=pathlib.Path, required=True)
     p_stage.add_argument("--app-exe", type=pathlib.Path, required=True)
     p_stage.add_argument("--kernel-exe", type=pathlib.Path, required=True)
+    p_stage.add_argument(
+        "--cloud-json",
+        type=pathlib.Path,
+        default=pathlib.Path(os.environ["SEGUE_CLOUD_JSON"]) if os.environ.get("SEGUE_CLOUD_JSON") else None,
+        help="Path to cloud.json (or set SEGUE_CLOUD_JSON); copied next to SegueService.exe and Segue.exe",
+    )
+    p_stage.add_argument("--release", action="store_true", help="Enforce production cloud.json checks (no placeholders or loopback)")
     p_stage.add_argument("--wintun-dll", type=pathlib.Path, default=None)
     p_stage.add_argument("--ai-lock", type=pathlib.Path, default=DEFAULT_AI_LOCK)
     p_stage.add_argument("--publisher", default="Segue")
@@ -392,6 +518,8 @@ def main(argv: list[str]) -> int:
 
     args = parser.parse_args(argv)
     if args.cmd == "stage":
+        if args.cloud_json is None:
+            parser.error("stage requires --cloud-json <path> (or SEGUE_CLOUD_JSON)")
         paths = stage_payload(
             stage_dir=args.stage_dir,
             build_str=args.build,
@@ -399,9 +527,11 @@ def main(argv: list[str]) -> int:
             service_bin_dir=args.service_bin_dir,
             app_exe=args.app_exe,
             kernel_exe=args.kernel_exe,
+            cloud_json=args.cloud_json,
             wintun_dll=args.wintun_dll,
             ai_lock=args.ai_lock,
             publisher=args.publisher,
+            release=args.release,
             makensis=args.makensis,
         )
         print(json.dumps({"stage_dir": str(args.stage_dir.resolve()), "sign_inner": [str(p) for p in paths]}))

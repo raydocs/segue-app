@@ -119,9 +119,11 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo build --release --locked --manifest-path apps/windows/ui/src-tauri/Cargo.toml
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Prepare kernel binary for packaging check
+      - name: Prepare kernel binary and cloud.json for packaging check
         id: kernel
         shell: pwsh
+        env:
+          WINDOWS_CLOUD_JSON_VAR: ${{ vars.WINDOWS_CLOUD_JSON }}
         run: |
           $work = Join-Path $env:RUNNER_TEMP "segue-win-pkg"
           New-Item -ItemType Directory -Path $work -Force | Out-Null
@@ -136,8 +138,28 @@ jobs:
             rustc $stubSrc --edition 2021 -C opt-level=s -o $kernelPath
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
+
+          $cloudPath = Join-Path $work "cloud.json"
+          if ($env:SEGUE_CLOUD_JSON -and (Test-Path -LiteralPath $env:SEGUE_CLOUD_JSON)) {
+            $cloudPath = (Resolve-Path -LiteralPath $env:SEGUE_CLOUD_JSON).Path
+          } elseif (-not [string]::IsNullOrWhiteSpace($env:WINDOWS_CLOUD_JSON_VAR)) {
+            [IO.File]::WriteAllText($cloudPath, $env:WINDOWS_CLOUD_JSON_VAR)
+          } elseif ($env:USE_AZURE_SIGNING -eq "true") {
+            throw "Production Azure Artifact Signing requires vars.WINDOWS_CLOUD_JSON (or SEGUE_CLOUD_JSON) from deploy.sh cloud-json."
+          } else {
+            $keys = Get-Content -LiteralPath "crates/segue-client/vectors/cloud/keys.json" -Raw | ConvertFrom-Json
+            $devCloud = [ordered]@{
+              api_urls = @("https://cloud.example.test")
+              catalog_public_keys = $keys.catalog_public_keys
+              policy_public_keys = $keys.policy_public_keys
+              ticket_public_keys = $keys.ticket_public_keys
+            } | ConvertTo-Json -Depth 5
+            [IO.File]::WriteAllText($cloudPath, $devCloud)
+          }
+
           "work=$work" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
           "kernel=$kernelPath" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "cloud=$cloudPath" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
           "stage=$(Join-Path $work 'stage')" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
           "setup=$(Join-Path $work 'SegueSetup-0.1.0-1.exe')" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
           "pfx=$(Join-Path $work 'dev-test.pfx')" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
@@ -145,13 +167,16 @@ jobs:
         id: stage
         shell: pwsh
         run: |
+          $relFlag = if ($env:USE_AZURE_SIGNING -eq "true") { @("--release") } else { @() }
           python apps/windows/installer/package.py stage `
             --stage-dir "${{ steps.kernel.outputs.stage }}" `
             --build "${{ github.run_number }}" `
             --version 0.1.0 `
             --service-bin-dir target/release `
             --app-exe apps/windows/ui/src-tauri/target/release/Segue.exe `
-            --kernel-exe "${{ steps.kernel.outputs.kernel }}"
+            --kernel-exe "${{ steps.kernel.outputs.kernel }}" `
+            --cloud-json "${{ steps.kernel.outputs.cloud }}" `
+            @relFlag
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $files = (Get-Content -LiteralPath "${{ steps.kernel.outputs.stage }}\sign-inner.txt") -join ","
           "inner_files=$files" | Out-File -FilePath $env:GITHUB_OUTPUT -Append

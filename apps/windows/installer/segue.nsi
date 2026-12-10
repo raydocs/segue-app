@@ -88,9 +88,11 @@ Section "Install" SecInstall
   File "${SEGUE_STAGE_DIR}\payload\bin\segue-kernel.exe"
   File "${SEGUE_STAGE_DIR}\payload\bin\wintun.dll"
   File "${SEGUE_STAGE_DIR}\payload\bin\ai-lock.txt"
+  File "${SEGUE_STAGE_DIR}\payload\bin\cloud.json"
 
   SetOutPath "$PLUGINSDIR\payload\app"
   File "${SEGUE_STAGE_DIR}\payload\app\Segue.exe"
+  File "${SEGUE_STAGE_DIR}\payload\app\cloud.json"
 
   DetailPrint "Applying Segue build ${SEGUE_BUILD}..."
   nsExec::ExecToLog '"$PLUGINSDIR\payload\bin\segue-update.exe" apply --source "$PLUGINSDIR\payload" --build "${SEGUE_BUILD}"$ExtraArgs'

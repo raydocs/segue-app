@@ -9,8 +9,8 @@ Design: `docs/design/windows.md` §4 and §5.
 
 | Path | Owner | Contents |
 | --- | --- | --- |
-| `%ProgramFiles%\Segue\bin\<build>\` | `segue-update` | `SegueService.exe`, `SegueRelease.exe`, `segue-update.exe`, `segue-kernel.exe`, `wintun.dll` (0.14.1), `ai-lock.txt` |
-| `%ProgramFiles%\Segue\app\<build>\` | `segue-update` | `Segue.exe` |
+| `%ProgramFiles%\Segue\bin\<build>\` | `segue-update` | `SegueService.exe`, `SegueRelease.exe`, `segue-update.exe`, `segue-kernel.exe`, `wintun.dll` (0.14.1), `ai-lock.txt`, `cloud.json` |
+| `%ProgramFiles%\Segue\app\<build>\` | `segue-update` | `Segue.exe`, `cloud.json` |
 | `%ProgramFiles%\Segue\uninstall.exe` | `SegueSetup` | Pre-signed NSIS uninstaller invoking `segue-update.exe uninstall` |
 | `%ProgramData%\Segue\current` | `segue-update` | Active `<build>`, swapped via write-temp + `MoveFileExW(MOVEFILE_REPLACE_EXISTING \| MOVEFILE_WRITE_THROUGH)` |
 | `%ProgramData%\Segue\boot\segue-update.exe` | `segue-update` | Known-good committed updater invoked at boot by `\Segue\BootRepair` |
@@ -40,7 +40,8 @@ python apps/windows/installer/package.py stage `
   --version 0.1.0 `
   --service-bin-dir target/release `
   --app-exe apps/windows/ui/src-tauri/target/release/Segue.exe `
-  --kernel-exe C:\path\to\segue-kernel.exe
+  --kernel-exe C:\path\to\segue-kernel.exe `
+  --cloud-json C:\path\to\cloud.json
 
 pwsh apps/windows/installer/sign-dev.ps1 `
   -Files (Get-Content target/win-stage/sign-inner.txt) `
@@ -71,6 +72,7 @@ enable production signing, configure these repository variables and OIDC
 federation on GitHub:
 
 - `WINDOWS_ARTIFACT_SIGNING_ENABLED`: `true`
+- `WINDOWS_CLOUD_JSON`: contents of `cloud.json` produced by `services/cloud/deploy/production/deploy.sh cloud-json` (the same `api_urls` and public keys passed to `package-macos.sh --cloud-json`)
 - `AZURE_CLIENT_ID`, `AZURE_TENANT_ID`, `AZURE_SUBSCRIPTION_ID`
 - `AZURE_SIGNING_ENDPOINT` (for example `https://eus.codesigning.azure.net/`)
 - `AZURE_SIGNING_ACCOUNT`
