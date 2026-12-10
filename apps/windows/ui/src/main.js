@@ -4,8 +4,6 @@
 
 const invoke = window.__TAURI__.core.invoke;
 const $ = (id) => document.getElementById(id);
-const POLL_VISIBLE_MS = 2000;
-const POLL_HIDDEN_MS = 10000;
 
 let current = null;
 let quitArmed = false;
@@ -332,13 +330,8 @@ $("quit-cancel").addEventListener("click", () => {
   renderQuit();
 });
 
-async function poll() {
-  try {
-    render(await invoke("refresh"));
-  } finally {
-    setTimeout(poll, document.hidden ? POLL_HIDDEN_MS : POLL_VISIBLE_MS);
-  }
-}
+// The Rust side pushes a new screen whenever the service's status changes.
+window.__TAURI__.event.listen("screen", (event) => render(event.payload));
 
 document.addEventListener("visibilitychange", () => {
   if (!document.hidden) run("refresh");
@@ -354,4 +347,4 @@ invoke("telemetry_enabled").then((on) => {
 });
 
 invoke("view").then(render);
-poll();
+run("refresh");

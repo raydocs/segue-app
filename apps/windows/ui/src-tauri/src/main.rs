@@ -22,7 +22,7 @@ use std::sync::Arc;
 use tauri::image::Image;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Manager, State, WindowEvent};
+use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
 
 use account::Account;
 use app::{App, Screen};
@@ -252,6 +252,25 @@ fn main() {
         ])
         .setup(|app| {
             let shared = Arc::clone(app.state::<Arc<App>>().inner());
+            // Status is pushed, not polled: one `status_wait` stays open and
+            // the page re-renders only when the service's status changes.
+            let status = Arc::clone(&shared);
+            let handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                let mut since = String::new();
+                loop {
+                    let (view, digest) = status.wait_status(&since).await;
+                    if let Ok(screen) = serde_json::to_value(status.screen(view)) {
+                        let _ = handle.emit("screen", screen);
+                    }
+                    match digest {
+                        Some(digest) if digest != since => since = digest,
+                        // Unchanged after a full wait, or the service is
+                        // down or too old for `status_wait`: try again soon.
+                        _ => tokio::time::sleep(std::time::Duration::from_secs(2)).await,
+                    }
+                }
+            });
             let updates = Arc::clone(&shared);
             tauri::async_runtime::spawn(async move {
                 loop {

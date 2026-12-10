@@ -83,11 +83,40 @@ pub struct SelectExit {
     pub exit: String,
 }
 
+/// Wait until the status differs from the one the app already has.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct StatusWait {
+    #[serde(rename = "schemaVersion")]
+    pub schema_version: i64,
+    /// [`status_digest`] of the last status line the app applied; empty for none.
+    pub since: String,
+    /// How long to hold the call when nothing changes; capped at
+    /// [`STATUS_WAIT_MAX_MS`].
+    #[serde(rename = "timeoutMs")]
+    pub timeout_ms: u64,
+}
+
+pub const STATUS_WAIT_MAX_MS: u64 = 120_000;
+
+/// Hex SHA-256 of one reply line without its newline. The app sends it back
+/// as `status_wait.since`.
+pub fn status_digest(line: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let line = line.strip_suffix(b"\n").unwrap_or(line);
+    Sha256::digest(line)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Request {
     Arm(ArmBody),
     Disarm(DisarmBody),
     StatusRead,
+    /// `status_read` that answers only once the status changed or the wait
+    /// ran out; the service host serves it from its status feed.
+    StatusWait(StatusWait),
     DiagnosticsRead,
     /// Dev only: stop the kernel without releasing the layer.
     KernelPause,
@@ -95,11 +124,12 @@ pub enum Request {
     SelectExit(SelectExit),
 }
 
-const BODY_KEYS: [&str; 7] = [
+const BODY_KEYS: [&str; 8] = [
     "arm",
     "disarm",
     "install_bundle",
     "select_exit",
+    "status_wait",
     "status",
     "diagnostics",
     "error",
@@ -162,6 +192,9 @@ pub fn decode_request(line: &[u8]) -> Result<Request, RefusalCode> {
             body(&object, "select_exit", |b: &SelectExit| b.schema_version).map(Request::SelectExit)
         }
         "status_read" => only_body(&object, None).map(|()| Request::StatusRead),
+        "status_wait" => {
+            body(&object, "status_wait", |b: &StatusWait| b.schema_version).map(Request::StatusWait)
+        }
         "diagnostics_read" => only_body(&object, None).map(|()| Request::DiagnosticsRead),
         "kernel_pause" => only_body(&object, None).map(|()| Request::KernelPause),
         _ => Err(RefusalCode::Malformed),

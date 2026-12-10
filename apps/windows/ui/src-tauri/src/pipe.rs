@@ -55,6 +55,16 @@ impl Transport {
     }
 
     pub async fn transact(&self, pipe: &str, request: &[u8]) -> Result<Vec<u8>, PipeError> {
+        self.transact_within(pipe, request, TRANSACT_TIMEOUT).await
+    }
+
+    /// [`Transport::transact`] with its own deadline, for `status_wait`.
+    pub async fn transact_within(
+        &self,
+        pipe: &str,
+        request: &[u8],
+        timeout: Duration,
+    ) -> Result<Vec<u8>, PipeError> {
         let round_trip = async {
             match self {
                 #[cfg(windows)]
@@ -64,7 +74,7 @@ impl Transport {
                 Transport::Duplex(open) => exchange(open(pipe)?, request).await,
             }
         };
-        tokio::time::timeout(TRANSACT_TIMEOUT, round_trip)
+        tokio::time::timeout(timeout, round_trip)
             .await
             .unwrap_or(Err(PipeError::TimedOut))
     }
