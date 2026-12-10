@@ -12,7 +12,8 @@
     "export-contract-fixtures": "node scripts/export-contract-fixtures.mjs",
     "ops": "node scripts/ops-cli.mjs",
     "dev": "wrangler dev",
-    "deploy": "wrangler deploy"
+    "deploy": "wrangler deploy",
+    "telemetry-e2e-cloud": "node scripts/telemetry-e2e-cloud.mjs"
   },
   "devDependencies": {
     "@cloudflare/workers-types": "^4.20260405.0",

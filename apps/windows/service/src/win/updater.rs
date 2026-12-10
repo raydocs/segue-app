@@ -8,7 +8,7 @@ use std::io;
 use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::ptr::{null, null_mut};
 use std::time::{Duration, Instant};
 
@@ -24,8 +24,7 @@ use windows_sys::Win32::System::Com::{
 };
 use windows_sys::Win32::System::Registry::{RegDeleteTreeW, HKEY_LOCAL_MACHINE};
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcess, TerminateProcess, CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW,
-    DETACHED_PROCESS,
+    GetCurrentProcess, TerminateProcess, CREATE_NO_WINDOW,
 };
 use windows_sys::Win32::System::IO::OVERLAPPED;
 
@@ -35,7 +34,7 @@ use segue_helper::wfp;
 use super::machine::WinMachine;
 use super::{check, from_wide, job, pipe, scm, trust, wide};
 use crate::machine::Machine;
-use crate::paths::{valid_build_name, Paths, PIPE_SERVICE};
+use crate::paths::PIPE_SERVICE;
 use crate::protocol::StatusBody;
 use crate::spec::{ServiceSpec, SEGUE_RELEASE, SEGUE_SERVICE};
 use crate::updater::{
@@ -560,52 +559,6 @@ fn decode_xml_bytes(bytes: &[u8]) -> String {
     }
 }
 
-// ---- Detached spawn from SegueService ------------------------------------
-
-/// Spawns the installed `%ProgramFiles%\Segue\bin\<current>\segue-update.exe`
-/// outside `Global\SegueKernel`, appending output to `logs\update.log`.
-pub fn spawn_installed_updater(
-    paths: &Paths,
-    program_files: &Path,
-    source_dir: &Path,
-    build: &str,
-) -> io::Result<()> {
-    let current = fs::read_to_string(paths.current_pointer())?;
-    let current = current.trim();
-    if !valid_build_name(current) || !valid_build_name(build) {
-        return Err(io::Error::other("invalid current or target build name"));
-    }
-    let updater_exe = program_files
-        .join("bin")
-        .join(current)
-        .join("segue-update.exe");
-    let ours = std::env::current_exe()
-        .ok()
-        .and_then(|e| trust::publisher(&e));
-    let theirs = trust::publisher(&updater_exe);
-    match (&ours, &theirs) {
-        (Some(a), Some(b)) if !a.trim().is_empty() && a == b => {}
-        _ => {
-            return Err(io::Error::other(
-                "installed segue-update.exe publisher mismatch",
-            ))
-        }
-    }
-    // Rotated at 1 MiB like the service and kernel logs (rule 5).
-    let stdout = crate::diagnostics::open_log_append(&paths.logs_dir().join("update.log"))?;
-    let stderr = stdout.try_clone()?;
-    Command::new(&updater_exe)
-        .args(["apply", "--source"])
-        .arg(source_dir)
-        .args(["--build", build])
-        .stdin(Stdio::null())
-        .stdout(stdout)
-        .stderr(stderr)
-        .creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW)
-        .spawn()?;
-    Ok(())
-}
-
 // ---- Clean uninstall ------------------------------------------------------
 
 pub fn uninstall(layout: &UpdaterLayout) -> io::Result<()> {
@@ -863,6 +816,7 @@ fn run_apply_cli(layout: &UpdaterLayout, args: &[String]) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::paths::Paths;
     use windows_sys::Win32::Foundation::LocalFree;
     use windows_sys::Win32::Security::Authorization::{
         ConvertSecurityDescriptorToStringSecurityDescriptorW, GetNamedSecurityInfoW,

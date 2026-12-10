@@ -1,0 +1,30 @@
+# Entry C forwarder VPS. Started by `deploy.sh forwarder`.
+name: segue-forwarder
+
+services:
+  caddy:
+    image: caddy:2.11
+    restart: unless-stopped
+    ports:
+      - "${HTTP_PORT:-80}:80"
+      - "${HTTPS_PORT:-443}:443"
+    environment:
+      DOMAIN_C: ${DOMAIN_C:?}
+      ORIGIN_HOST: ${ORIGIN_HOST:?}
+      ORIGIN_UPSTREAM: ${ORIGIN_UPSTREAM:?}
+      ACME_EMAIL: ${ACME_EMAIL:?}
+      CADDY_TEST_GLOBAL: ${CADDY_TEST_GLOBAL:-}
+      TEST_ONLY_UPSTREAM_TLS: ${TEST_ONLY_UPSTREAM_TLS:-}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+
+volumes:
+  caddy_data:
+  caddy_config:

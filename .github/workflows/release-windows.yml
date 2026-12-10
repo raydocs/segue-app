@@ -245,6 +245,13 @@ jobs:
       GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@v4
+      # Production runs the cloud from main, so the dry run's throwaway origin
+      # and the ops CLI come from main too, not from this branch's copy.
+      - name: Use main's services/cloud
+        run: |
+          git fetch --quiet --depth=1 origin main
+          git rm -rq services/cloud
+          git checkout FETCH_HEAD -- services/cloud
       - uses: pnpm/action-setup@v4
         with:
           version: "10"

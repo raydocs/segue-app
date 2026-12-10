@@ -1,0 +1,74 @@
+# Origin VPS: segue-cloud (Node + SQLite), Caddy (TLS for entries A and B) and
+# a backup sidecar. Started by `deploy.sh origin`, which writes the env file
+# this compose file reads (${SEGUE_ETC}/compose.env).
+name: segue-origin
+
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "5"
+
+services:
+  cloud:
+    build:
+      context: ../../..
+      dockerfile: deploy/production/origin/Dockerfile
+      args:
+        BUILD_SHA: ${BUILD_SHA:-dev}
+    image: segue-cloud-origin:${BUILD_SHA:-dev}
+    restart: unless-stopped
+    env_file: ${SEGUE_ETC:?}/cloud.env
+    volumes:
+      - ${SEGUE_ETC:?}/secrets:/run/segue/secrets:ro
+      - ${SEGUE_DATA:?}:/data
+      - ${SEGUE_DOWNLOADS:?}:/downloads
+    logging: *logging
+
+  backup:
+    image: segue-cloud-origin:${BUILD_SHA:-dev}
+    restart: unless-stopped
+    entrypoint: ["/usr/local/bin/backup-loop.sh"]
+    healthcheck:
+      disable: true
+    environment:
+      BACKUP_INTERVAL_SECS: ${BACKUP_INTERVAL_SECS:-21600}
+      BACKUP_KEEP_DAYS: ${BACKUP_KEEP_DAYS:-14}
+    volumes:
+      - ${SEGUE_DATA:?}:/data
+      - ${SEGUE_BACKUPS:?}:/backups
+    depends_on:
+      cloud:
+        condition: service_healthy
+    logging: *logging
+
+  caddy:
+    image: caddy:2.11
+    restart: unless-stopped
+    ports:
+      - "${HTTP_PORT:-80}:80"
+      - "${HTTPS_PORT:-443}:443"
+    environment:
+      DOMAIN_A: ${DOMAIN_A:?}
+      DOMAIN_B: ${DOMAIN_B:?}
+      ACME_EMAIL: ${ACME_EMAIL:?}
+      TRUSTED_PROXIES: ${TRUSTED_PROXIES:?}
+      CADDY_TEST_GLOBAL: ${CADDY_TEST_GLOBAL:-}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      cloud:
+        condition: service_healthy
+    logging: *logging
+
+networks:
+  default:
+    ipam:
+      config:
+        - subnet: ${ORIGIN_NET_SUBNET:-172.28.73.0/24}
+
+volumes:
+  caddy_data:
+  caddy_config:

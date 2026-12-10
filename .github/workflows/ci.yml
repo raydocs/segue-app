@@ -5,7 +5,15 @@ name: CI
 # main, and by hand (`gh workflow run CI --ref <branch>`). The self-hosted
 # macos-xcode27 job is opt-in (`-f run_xcode27=true`) so PRs never wait on an
 # offline Mac mini runner.
+#
+# Nightly, only `windows-installer` runs, so the Windows test matrix
+# (apps/windows/scripts/vm) turns red on a real leak even on days without a PR
+# (docs/design/windows.md section 7, W7). GitHub reads `schedule` only from the
+# default branch's copy of this file and runs it on that branch, so the nightly
+# starts once this file is on main.
 on:
+  schedule:
+    - cron: "17 9 * * *"
   pull_request:
     branches: [main, "feat/**"]
     paths-ignore: ["docs/**"]
@@ -26,7 +34,8 @@ concurrency:
   # Head branch, not github.ref. A push ref and the pull_request ref differ,
   # so both used to queue macos-xcode27. Cancel the older run, including one
   # still waiting on the self-hosted runner.
-  group: ci-${{ github.workflow }}-${{ github.head_ref || github.ref_name }}
+  # The nightly gets its own group so it never cancels a push run on main.
+  group: ci-${{ github.workflow }}-${{ github.event_name == 'schedule' && 'nightly' || github.head_ref || github.ref_name }}
   cancel-in-progress: true
 
 env:
@@ -34,6 +43,7 @@ env:
 
 jobs:
   rust:
+    if: github.event_name != 'schedule'
     strategy:
       fail-fast: false
       matrix:
@@ -63,6 +73,7 @@ jobs:
   # so the `rust` job does not build it. On Windows its tests include a round
   # trip over a real named pipe.
   windows-ui:
+    if: github.event_name != 'schedule'
     runs-on: windows-latest
     timeout-minutes: 25
     defaults:
@@ -126,13 +137,15 @@ jobs:
   # Uses Azure Artifact Signing when vars.WINDOWS_ARTIFACT_SIGNING_ENABLED is
   # 'true' on non-fork runs, and the dev test certificate otherwise.
   windows-installer:
+    # Also the nightly matrix run (see `on.schedule`).
     runs-on: windows-latest
     timeout-minutes: 60
     permissions:
       contents: read
       id-token: write
     env:
-      USE_AZURE_SIGNING: ${{ vars.WINDOWS_ARTIFACT_SIGNING_ENABLED == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
+      # Never on the nightly: the matrix runs only on the dev-signed setup.
+      USE_AZURE_SIGNING: ${{ vars.WINDOWS_ARTIFACT_SIGNING_ENABLED == 'true' && github.event_name != 'schedule' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
     steps:
       - uses: actions/checkout@v4
       - name: Packaging script self-test
@@ -311,7 +324,28 @@ jobs:
             -WorkDir "${{ steps.kernel.outputs.work }}\matrix"
           exit $LASTEXITCODE
 
+  # Production deploys the cloud from main, so services/cloud lands on main
+  # first and this branch carries a byte-identical copy (AGENTS.md). Red here
+  # means main moved on: copy it with
+  #   git rm -rq services/cloud && git checkout origin/main -- services/cloud
+  # in its own PR into feat/segue-windows.
+  cloud-matches-main:
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: services/cloud is byte-identical to origin/main
+        run: |
+          git fetch --quiet --depth=1 origin main
+          if ! git diff --quiet FETCH_HEAD HEAD -- services/cloud; then
+            git diff --stat FETCH_HEAD HEAD -- services/cloud
+            echo "::error::services/cloud differs from origin/main. Land cloud changes on main first, then copy them here (see AGENTS.md)."
+            exit 1
+          fi
+
   cloud:
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     defaults:
@@ -344,6 +378,7 @@ jobs:
           diff -r "$out" ../../crates/segue-client/vectors/cloud
 
   macos:
+    if: github.event_name != 'schedule'
     runs-on: macos-26
     timeout-minutes: 20
     steps:
