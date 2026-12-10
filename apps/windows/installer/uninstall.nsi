@@ -41,7 +41,7 @@ Var CurrentBuild
 Var UpdaterPath
 Var CurrentFile
 
-Section "Uninstall" SecUninstall
+Section "Remove Segue" SecRemove
   SetRegView 64
 
   ReadEnvStr $ProgramDataDir "ProgramData"
