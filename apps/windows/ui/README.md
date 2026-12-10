@@ -30,8 +30,10 @@ owns the kernel plan.
 
 ## Running without the service
 
-The service does not exist yet. Debug builds on Windows, and every build on
-other platforms, use the fake service when `SEGUE_FAKE_PIPE` names a scenario:
+`SegueService` and `SegueRelease` live in `apps/windows/service/`. To run the
+tray app without installing the services (or on non-Windows hosts), set
+`SEGUE_FAKE_PIPE` to a scenario in debug builds on Windows or any build on
+other platforms:
 `off`, `connected`, `guard`, `kernel_failed`, `degraded`, `not_installed`,
 `unauthorized`, `version`, `wedged` (the service never answers, so Restore goes
 to SegueRelease), or `refuse:<code>` (the service refuses `arm` with that code,
