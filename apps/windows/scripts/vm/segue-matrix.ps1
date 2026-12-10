@@ -635,11 +635,13 @@ function Assert-TonoGone($s) {
   Assert (@($s.nrpt_keys).Count -eq 0) "Tono NRPT keys left: $($s.nrpt_keys -join ',')"
 }
 
-function Tono-Row([string]$Name, [scriptblock]$Body) {
+# PowerShell scopes dynamically: inside Row, $Body is Row's own parameter, so
+# the Tono body travels under another name.
+function Tono-Row([string]$Name, [scriptblock]$TonoBody) {
   Row $Name {
     if ($TonoPresent) { Skip "a real Tono is installed; synthetic Tono rows need a machine without it" }
     Ensure-Disarmed
-    try { & $Body } finally { Tono-Clear }
+    try { & $TonoBody } finally { Tono-Clear }
   }
 }
 
