@@ -47,9 +47,9 @@ Only run the script that ships **inside Segue in your Applications folder**, nev
 Common cases:
 
 - **No code arrives**: usually your email is not enabled for the beta yet. Segue only sends codes to enabled addresses. Ask the team to enable it, then try again.
-- **This account is pending activation.**: same as above.
-- **Too many sign-in attempts.**: wait a few minutes and try again.
-- **Couldn't reach the Segue cloud service.**: Segue cannot reach its cloud. **[PENDING: production cloud address]** Test builds may not be able to sign in until the production cloud is live.
+- **此账号尚待激活。** (This account is pending activation): same as above.
+- **登录尝试次数过多，请稍后再试。** (Too many sign-in attempts. Try again later): wait a few minutes and try again.
+- **无法连接 Segue 云服务。** (Can't reach the Segue cloud service): Segue cannot reach its cloud. **[PENDING: production cloud address]** Test builds may not be able to sign in until the production cloud is live.
 - Each account allows **2 devices** by default, counting Macs and Windows PCs together. Before moving to another computer, click **退出登录** (Sign out) on the old one to free its slot. If you no longer have the old computer (you reinstalled it or replaced it), see "Manage your devices" below.
 
 ### Manage your devices
@@ -116,7 +116,7 @@ If an update fails, the notice says why, and the version you have keeps working:
 
 1. Open the Segue panel and expand **保护自检与故障工具** (Self-check and troubleshooting) at the bottom.
 2. Click **导出诊断包** (Export diagnostics), choose a folder such as Desktop, and click **Export**.
-3. The panel says "Diagnostics exported." and the folder now holds `segue-diagnostics-<date-time>.zip`.
+3. The panel says "诊断包已导出。" (Diagnostics exported) and the folder now holds `segue-diagnostics-<date-time>.zip`.
 
 The zip holds Segue's status, recent checks, its background services' logs and their last-failure records. Your home folder path, sign-in credentials and tunnel addresses are removed, and nothing is uploaded automatically.
 
