@@ -87,13 +87,31 @@ You don't need to uninstall Tono first. Segue takes over using Tono's own recove
 - **After the takeover**: the panel says Segue has taken over Tono's network settings and offers **移到废纸篓** (Move to Trash) for Tono.app, or **暂不处理** (Not now). Tono's data and update records in `/Library/Application Support/Tono` are kept.
 - **Your account**: Tono accounts are not imported. When the panel notes that this Mac used Tono and asks you to sign up for a new Segue account, sign in with your email as in step 2. Click **知道了** (Got it) to dismiss it.
 
-## 5. Export diagnostics and report a bug
+## 5. Update Segue
+
+Segue checks for a new version each time it starts and every 6 hours after that. It never updates on its own: you always click the button.
+
+1. When a new version is out, the panel shows "Segue <version> 可以更新了。" (Segue <version> is ready to update).
+2. Click **更新并重启** (Update and restart). The button changes to **正在更新…** (Updating…) while Segue downloads the new version, checks its signature, replaces Segue.app in Applications and reopens itself.
+3. After it reopens, Segue moves the background protection service to the new version too. Your connection and the main switch stay as they were, and you stay signed in.
+
+If the notice changes to the warning-colored "当前版本已停止支持，请更新到 Segue <version>。" (This version is no longer supported), your version is too old. Click **更新并重启** soon.
+
+If an update fails, the notice says why, and the version you have keeps working:
+
+- **Tono 正在完成更新，完成后再更新 Segue。** (Tono is finishing an update): wait for Tono to finish, then click again.
+- **没有权限替换 Segue.app，请从 DMG 手动安装新版本。** (No permission to replace Segue.app; install the new version from the DMG): your account can't change the Applications folder. Download the latest `Segue.dmg` and drag Segue into Applications over the old one, as in section 1.
+- **下载的更新未通过校验，已丢弃，当前版本未改动。** (The download failed verification and was discarded) or **下载更新失败，请稍后重试。** (Download failed, try again later): try again later. If it keeps failing, export diagnostics and report it.
+
+**[PENDING: Developer ID signing and notarization, production cloud address]** In-app updates come from the Segue cloud and only accept builds signed by Segue. Until both are in place, test builds may never show an update notice; install new versions by hand as in section 1.
+
+## 6. Export diagnostics and report a bug
 
 1. Open the Segue panel and expand **保护自检与故障工具** (Self-check and troubleshooting) at the bottom.
 2. Click **导出诊断包** (Export diagnostics), choose a folder such as Desktop, and click **Export**.
 3. The panel says "Diagnostics exported." and the folder now holds `segue-diagnostics-<date-time>.zip`.
 
-The zip holds Segue's status, recent checks and its background services' logs. Your home folder path, sign-in credentials and tunnel addresses are removed, and nothing is uploaded automatically.
+The zip holds Segue's status, recent checks, its background services' logs and their last-failure records. Your home folder path, sign-in credentials and tunnel addresses are removed, and nothing is uploaded automatically.
 
 Send the zip to **[PENDING: feedback channel]** with:
 
@@ -102,7 +120,7 @@ Send the zip to **[PENDING: feedback channel]** with:
 - the panel's title and any red message (a screenshot is best);
 - whether this Mac used Tono before.
 
-## 6. If your network breaks
+## 7. If your network breaks
 
 Try these in order and stop when one works:
 
@@ -118,7 +136,7 @@ Try these in order and stop when one works:
 
 Remember: while Segue is on but the tunnel is down, **AI sites don't open and other sites do.** That is the protection working, not a fault. You only need these steps when ordinary sites fail too.
 
-## 7. Uninstall
+## 8. Uninstall
 
 1. Click **退出登录** (Sign out) in the panel. This removes the Mac from your account and frees a device slot.
 2. Turn off the main switch.
