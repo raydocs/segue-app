@@ -1098,7 +1098,7 @@ mod tests {
                 release.url.clone(),
             ]
         );
-        assert_eq!(failover.install(false), Installed::Relaunched);
+        assert_eq!(failover.install(), Installed::Relaunched);
         assert_eq!(*machine.ran.lock().unwrap(), [SETUP.to_vec()]);
 
         // No entry serves the signed bytes: setup never runs.
@@ -1117,7 +1117,7 @@ mod tests {
             release.url = format!("https://a.example.test{path}");
             release.sha256 = digest(SETUP);
         }
-        assert_eq!(blocked.install(false), Installed::Stayed);
+        assert_eq!(blocked.install(), Installed::Stayed);
         assert_eq!(blocked.view().unwrap().error.as_deref(), Some(REJECTED));
         assert!(machine.ran.lock().unwrap().is_empty());
 

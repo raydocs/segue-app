@@ -676,7 +676,7 @@ impl Model {
                 offer_restore,
             });
 
-        let mut health = vec![
+        let health = vec![
             HealthRow {
                 label: "系统保护服务 (SegueService)",
                 value: match self.availability {
