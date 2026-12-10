@@ -154,6 +154,32 @@ final class RebuildRulesTests: XCTestCase {
         XCTAssertTrue(rig.resolverFilePresent())
     }
 
+    /// A steady armed layer proves the hold once per drift pass: the main
+    /// ruleset, the anchor, and PF enabled. A status read right after it
+    /// reuses that proof instead of forking pfctl again.
+    func testSteadyDriftPassForksOnlyTheProofReads() throws {
+        let clock = ManualClock(Date(timeIntervalSince1970: 1_000))
+        let rig = try KernelRig(now: clock.now)
+        connected(rig)
+        _ = try rig.session.handle(rig.armEnvelope())
+        for _ in 0..<2 {
+            clock.advance(HelperSession.driftRepairInterval + 1)
+            rig.session.repairDriftTick()
+        }
+
+        rig.commands.discardLog()
+        clock.advance(HelperSession.driftRepairInterval + 1)
+        rig.session.repairDriftTick()
+        let status = try statusRead(rig)
+
+        XCTAssertEqual(status.held, true)
+        XCTAssertEqual(rig.commands.invocations.filter { $0.hasPrefix(SystemPrograms.pfctl) }, [
+            "/sbin/pfctl -sr",
+            "/sbin/pfctl -a com.apple/segue.ailock -sr",
+            "/sbin/pfctl -s info",
+        ])
+    }
+
     /// A Restore by the release daemon cleared the intent file. The helper
     /// adopts it even when its own release fails, never re-arms from
     /// memory, and finishes the release on a later drift pass.

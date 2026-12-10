@@ -272,8 +272,15 @@ public final class AILayerController {
         var anchorError: Error?
         do {
             try verifyParentCallsAnchor()
-            try loadAnchor(utun: utun)
+            let liveAnchorProved = try loadAnchor(utun: utun)
             try ensurePFEnabled()
+            // These reads are the same proof `layerProved` makes, so the
+            // status read after a drift pass reuses them instead of forking
+            // pfctl again. A fresh anchor write is proved on the next read.
+            if liveAnchorProved {
+                anchorLoadedCache = armedCIDRs.isSuperset(of: list.cidrs.map(\.text))
+                anchorCheckedAt = now()
+            }
         } catch {
             anchorError = error
         }
@@ -373,6 +380,14 @@ public final class AILayerController {
         var held = try readPFReferences()
         if let pfToken, !held.contains(pfToken) { held.append(pfToken) }
         if let current = held.last {
+            // PF is on and this helper took or proved `current` itself, so
+            // the drift pass skips re-reading References. A token someone
+            // else released is caught once PF goes off, within one pass,
+            // the same window as a `pfctl -d`.
+            if enabled, current == pfToken {
+                try writePFReferences(held)
+                return
+            }
             // A References query that fails says nothing about the token.
             // Treat it as still held: taking a second token would leak the
             // first one for good.
@@ -450,7 +465,9 @@ public final class AILayerController {
         if !remaining.isEmpty { throw AILayerError.io("pf.reference") }
     }
 
-    private func loadAnchor(utun: String?) throws {
+    /// True when it read the live anchor back and left it as it was.
+    @discardableResult
+    private func loadAnchor(utun: String?) throws -> Bool {
         let rules: String
         do {
             rules = try PFAnchorRenderer.render(intent: .armed, utun: utun, list: list)
@@ -467,7 +484,7 @@ public final class AILayerController {
         if loadedAnchorRules == rules {
             // A kill that failed last time is retried until it succeeds.
             killStates(forNewCIDRsIn: list)
-            return
+            return true
         }
         _ = try runChecked(
             program: pfctlPath,
@@ -478,6 +495,7 @@ public final class AILayerController {
         killStates(forNewCIDRsIn: list)
         // The next observation proves the whole hold again.
         anchorLoadedCache = nil
+        return false
     }
 
     /// `pfctl -k 0.0.0.0/0 -k <cidr>` for each CIDR the anchor did not
