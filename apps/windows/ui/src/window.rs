@@ -668,6 +668,7 @@ fn field(value: Signal<String>, placeholder: &'static str) -> nsh_core::element:
                 });
             }
         })
+        .on_focus(crate::ime::field_focused)
         .on_blur(move || {
             if composing.replace(false) {
                 value.set(before.with(|b| b.clone()));

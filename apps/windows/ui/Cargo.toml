@@ -35,6 +35,17 @@ tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }
 nsh-core = { git = "https://github.com/longbridge/nsh", tag = "v0.9.0", default-features = false }
 nsh-base = { git = "https://github.com/longbridge/nsh", tag = "v0.9.0", default-features = false }
 
+[target.'cfg(windows)'.dependencies.windows-sys]
+version = "0.101"
+features = [
+    "Win32_Foundation",
+    "Win32_Globalization",
+    "Win32_System_Registry",
+    "Win32_UI_Input_Ime",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+]
+
 [target.'cfg(windows)'.dependencies]
 nsh-platform-windows = { git = "https://github.com/longbridge/nsh", tag = "v0.9.0", default-features = false }
 

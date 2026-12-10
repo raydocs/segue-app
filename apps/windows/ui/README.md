@@ -50,12 +50,16 @@ calls never block NSH's engine thread.
 | `src/lib.rs` | The window (hidden on ✕, `QuitMode::Explicit`) and the tray: icon, state tooltip, 打开 Segue, 退出托盘图标 |
 | `src/window.rs` | The sections, top to bottom, as the Mac popover |
 | `src/ui.rs` | The Lumina Manta palette per phase, buttons and cards |
+| `src/ime.rs` | Pinyin's default mode on the first field focus |
 | `src/backend.rs` | The core's runtime, the status push, update and telemetry loops, `--survey` |
 | `tests/app.rs` | The window driven headless over the fixture service |
 | `build.rs` | Writes `icons/icon.ico` (gitignored) for the installer and embeds it in `Segue.exe` |
 
 Text fields keep Notepad's behaviour when the focus moves mid-composition:
 the uncommitted pinyin is dropped, not committed raw (`ce'shi`).
+The first field focused after the window shows starts Microsoft Pinyin in
+its default mode (`ime.rs`; 中 unless the user set 英), as a new Notepad
+window does.
 
 ## Running without the service
 

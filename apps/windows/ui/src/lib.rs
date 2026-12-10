@@ -3,6 +3,7 @@
 //! only draws its `Screen` and calls its `App`.
 
 pub mod backend;
+mod ime;
 pub mod ui;
 mod window;
 
@@ -74,6 +75,7 @@ fn content() -> impl IntoElement {
                     if w.state().is_some_and(|s| s.visible) {
                         w.hide();
                     } else {
+                        ime::window_shown();
                         w.show();
                         w.focus();
                         refresh();
@@ -81,6 +83,7 @@ fn content() -> impl IntoElement {
                 })
                 .menu([
                     MenuItem::new("打开 Segue").on_select(move || {
+                        ime::window_shown();
                         w2.show();
                         w2.focus();
                         refresh();
