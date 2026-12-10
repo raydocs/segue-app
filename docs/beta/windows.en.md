@@ -6,7 +6,7 @@ Segue sends AI services (Claude, ChatGPT, Cursor, Copilot, Gemini and others) on
 
 The app's screens are in Chinese. This guide quotes each button in Chinese with an English gloss, for example **网络急救** (Network rescue).
 
-> **[PENDING]** marks anything that depends on work not finished yet: Azure Artifact Signing, the production cloud address, the download link, the feedback channel, and the diagnostics export that has not merged yet. These get filled in before the beta goes out.
+> **[PENDING]** marks anything that depends on work not finished yet: Azure Artifact Signing, the production cloud address, the download link, and the feedback channel. These get filled in before the beta goes out.
 
 ## What you need
 
@@ -74,33 +74,42 @@ You can install Segue on a PC that still has Tono. Setup does not touch Tono.
 - **Removing the Tono app**: while Tono is still installed, the window offers **卸载 Tono** (Uninstall Tono). It starts Tono's own uninstaller; approve the administrator prompt and follow its steps. Tono's records in `%ProgramData%\Tono` are kept.
 - **Your account**: Tono accounts are not imported. When the window notes that this PC had Tono and asks you to sign up for a new Segue account, sign in with your email as in step 2.
 
-## 5. Export diagnostics and report a bug
+## 5. Update Segue
 
-**[PENDING: diagnostics export]** The export button is still in review (PR #35) and is not in current test builds. Once it ships:
+The Windows version has no in-app updates yet. When a new version is out, the team sends you a new installer:
 
-1. Expand **保护自检与故障工具** (Self-check and troubleshooting) and click **导出诊断包** (Export diagnostics). When something is wrong, the red banner offers the same button.
-2. The window says the diagnostics were exported and gives the path. The file `segue-diagnostics-<date-time>.zip` is in your **Downloads** folder.
+1. Download the new `SegueSetup-<version>-<build>.exe`: **[PENDING: download link]**
+2. Double-click it, click **Yes** in User Account Control, and close the setup window when it finishes. You don't need to uninstall the old version or turn off the main switch first: the AI lock stays on during the update, and your sign-in and settings are kept.
+3. Right-click the tray icon, click **退出托盘图标** (Quit tray icon) → **确认退出** (Confirm quit), then open **Segue** from the **Start menu** again to run the new version.
 
-The zip holds Segue's status, recent checks and its background services' logs. Sign-in credentials, keys, your user folder path and tunnel addresses are removed, and nothing is uploaded automatically.
+If the new version doesn't come up properly within 60 seconds, the installer switches back to the old version on its own. If that happens, export diagnostics and report it.
 
-Send the zip (or, until export ships, a screenshot of the window) to **[PENDING: feedback channel]** with:
+## 6. Export diagnostics and report a bug
+
+1. Expand **保护自检与故障工具** (Self-check and troubleshooting) and click **导出诊断包** (Export diagnostics). When something is wrong, or Network rescue could not fully restore the network, the red banner offers the same button.
+2. The window says "已导出诊断包：…" (Diagnostics exported) followed by the file's location. The file is `segue-diagnostics-<date-time>.zip` in your **Downloads** folder (or on the Desktop if there is no Downloads folder).
+3. If it says "无法写入诊断压缩包，请检查下载目录权限。" (Couldn't write the zip; check the Downloads folder's permissions), make sure you can save to Downloads and try again.
+
+The zip holds Segue's status, recent checks, its background services' logs and their last-failure records. Even when the background protection service doesn't respond, you still get a zip with the status and failure records. Sign-in credentials, keys, your user folder path and tunnel addresses are removed, and nothing is uploaded automatically.
+
+Send the zip to **[PENDING: feedback channel]** with:
 
 - what happened and what you were doing;
 - roughly when;
 - the window's title and any red message (a screenshot is best);
 - whether this PC used Tono before.
 
-## 6. If your network breaks
+## 7. If your network breaks
 
 Try these in order and stop when one works:
 
 1. **Turn off the main switch.** Everything goes direct and the AI lock is released.
 2. **Network rescue.** Expand **保护自检与故障工具** and click **网络急救** (Network rescue). When something is wrong, the red banner also offers **急救恢复网络** (Restore network). Then click **确认恢复网络** (Confirm). This disconnects the tunnel, releases the AI lock, and removes the rules Segue wrote into the system. It works even when the protection service is not responding, because a separate SegueRelease service carries it out. When it succeeds, the window says SegueRelease has restored the network.
-3. **Uninstall Segue.** If Segue won't open, or Network rescue fails, uninstall it as in section 7. Uninstalling removes every network rule Segue wrote, and only those, so other apps' settings are untouched. To keep testing, run SegueSetup again.
+3. **Uninstall Segue.** If Segue won't open, or Network rescue fails, uninstall it as in section 8. Uninstalling removes every network rule Segue wrote, and only those, so other apps' settings are untouched. To keep testing, run SegueSetup again.
 
 Remember: while Segue is on but the tunnel is down, **AI sites don't open and other sites do.** That is the protection working, not a fault. You only need these steps when ordinary sites fail too.
 
-## 7. Uninstall
+## 8. Uninstall
 
 1. Click **退出登录** (Sign out) in the Segue window. This removes the PC from your account and frees a device slot.
 2. Turn off the main switch, then click **退出托盘图标** (Quit tray icon) → **确认退出** (Confirm quit).
