@@ -208,6 +208,8 @@ cat >"$APP_PATH/Contents/Info.plist" <<EOF
 <dict>
 	<key>CFBundleExecutable</key>
 	<string>Segue</string>
+	<key>CFBundleIconFile</key>
+	<string>Segue</string>
 	<key>CFBundleIdentifier</key>
 	<string>${BUNDLE_ID}</string>
 	<key>CFBundleName</key>
@@ -227,6 +229,14 @@ cat >"$APP_PATH/Contents/Info.plist" <<EOF
 EOF
 chmod 644 "$APP_PATH/Contents/Info.plist"
 plutil -lint "$APP_PATH/Contents/Info.plist"
+
+# The app icon is rendered from the placeholder SVG at package time, so the
+# repository carries no image files (assets/icon/segue.svg).
+ICON_TMP="$(mktemp -d "${TMPDIR:-/tmp}/segue-icon.XXXXXX")"
+swift "$MACOS_DIR/scripts/render-icon.swift" "$ROOT/assets/icon/segue.svg" "$ICON_TMP/Segue.iconset"
+iconutil -c icns "$ICON_TMP/Segue.iconset" -o "$APP_PATH/Contents/Resources/Segue.icns"
+chmod 644 "$APP_PATH/Contents/Resources/Segue.icns"
+rm -rf "$ICON_TMP"
 
 install -m 755 "$RELEASE_DIR/Segue" "$APP_PATH/Contents/MacOS/Segue"
 install -m 755 "$RELEASE_DIR/segue-core-helper" "$APP_PATH/Contents/Helpers/segue-core-helper"

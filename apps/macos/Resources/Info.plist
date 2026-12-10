@@ -8,6 +8,8 @@
 	<string>Segue</string>
 	<key>CFBundleExecutable</key>
 	<string>Segue</string>
+	<key>CFBundleIconFile</key>
+	<string>Segue</string>
 	<key>CFBundleIdentifier</key>
 	<string>com.raydocs.segue</string>
 	<key>CFBundleInfoDictionaryVersion</key>
