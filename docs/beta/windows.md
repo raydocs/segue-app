@@ -73,6 +73,8 @@ Segue 让 AI 服务（Claude、ChatGPT、Cursor、Copilot、Gemini 等）只从 
 
 如果另一个 VPN 或代理软件（例如 Clash Verge 的 TUN 或系统代理模式）正在接管网络，窗口会用红字写出是哪个程序、占了什么，例如“Clash Verge 正在接管网络”，并告诉你该关掉什么：退出或暂停它，或关闭它的 TUN／系统代理模式，然后再连接 Segue。
 
+如果 Clash Verge 开着 TUN 模式的“严格路由”（Strict Route），它会拦下 Segue 自己的 DNS。Segue 仍能连上，但 AI 域名无法解析：窗口会写“已连接，但 AI 域名无法解析”，并提示关闭 Clash Verge 的“严格路由”或退出它。
+
 ## 5. 更新 Segue
 
 Segue 在启动时和之后每 6 小时检查一次有没有新版本，有的话窗口上方会出现提示，但**不会自己安装**，要你点了才更新：

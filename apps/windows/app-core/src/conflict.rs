@@ -6,7 +6,7 @@
 //! off. Segue never changes the other program's settings.
 
 pub use segue_helper::conflict::{
-    Conflict, DNS_OVERRIDE, NRPT_RULE, PAC_PROXY, SYSTEM_PROXY, TUN_ROUTE, WFP_BLOCK,
+    Conflict, DNS_BLOCK, DNS_OVERRIDE, NRPT_RULE, PAC_PROXY, SYSTEM_PROXY, TUN_ROUTE, WFP_BLOCK,
 };
 
 const SOMEONE: &str = "另一个 VPN 或代理程序";
@@ -20,6 +20,9 @@ pub fn line(conflict: &Conflict) -> String {
         ),
         WFP_BLOCK => format!(
             "{who} 正在接管网络（防火墙中有 {what}，会拦下 Segue 的隧道）。请退出或暂停它，或关闭它的“断网保护／Kill Switch”，然后再连接 Segue。"
+        ),
+        DNS_BLOCK => format!(
+            "{who} 拦截了 DNS（防火墙中有 {what}），Segue 连上后 AI 域名也无法解析。请关闭 {who} 的“严格路由”（Strict Route），或退出它，然后重新连接 Segue。"
         ),
         SYSTEM_PROXY => format!(
             "{who} 正在接管网络（系统代理 {what}）。请关闭它的“系统代理”模式或退出它。"
@@ -47,6 +50,11 @@ pub fn description(conflicts: &[Conflict]) -> Option<String> {
         }
     }
     (!lines.is_empty()).then(|| lines.into_iter().take(4).collect::<Vec<_>>().join("\n"))
+}
+
+/// Another program stops AI names from resolving even while connected.
+pub fn blocks_dns(conflicts: &[Conflict]) -> bool {
+    conflicts.iter().any(|c| c.kind == DNS_BLOCK)
 }
 
 /// The reason for a service code another program causes, or `None` for

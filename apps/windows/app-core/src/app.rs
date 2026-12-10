@@ -828,6 +828,24 @@ mod tests {
         );
     }
 
+    /// Clash Verge's strict route blocks Segue's DNS: connected, but the
+    /// window says AI names do not resolve and to turn off strict route.
+    #[tokio::test]
+    async fn a_dns_block_is_never_shown_as_plain_connected() {
+        let view = app("connected,clash_strict").refresh().await;
+        assert_eq!(view.phase, Phase::Connected);
+        assert_eq!(view.chip, "需要处理");
+        assert_eq!(view.title, "已连接，但 AI 域名无法解析");
+        let conflict = view.conflict.unwrap_or_default();
+        assert!(
+            conflict.starts_with("Clash Verge 拦截了 DNS")
+                && conflict.contains("关闭 Clash Verge 的“严格路由”"),
+            "{conflict}"
+        );
+        let plain = app("connected,clash_tun").refresh().await;
+        assert_eq!(plain.title, "已保护连接");
+    }
+
     /// End to end against `services/cloud/scripts/telemetry-e2e-cloud.ts`:
     /// signs in through its `cloud.json` (first entry dead), injects an
     /// `intent_write_failed` refusal and sends it. Runs only when
