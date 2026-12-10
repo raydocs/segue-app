@@ -131,7 +131,7 @@ jobs:
 
   macos:
     runs-on: macos-26
-    timeout-minutes: 20
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - name: Select the newest Xcode on the image
@@ -151,6 +151,8 @@ jobs:
           python3 scripts/check-repo-hygiene.py
       - name: Build and test
         run: cd apps/macos && swift build && swift test
+      - name: Launch the release app and check it stays up
+        run: apps/macos/scripts/launch-smoke.sh
 
   # Same tests with Xcode 27 / Swift 6.4 on the owner's Mac mini. Hosted macOS
   # images cover Xcode 26.x / Swift 6.3 in the `macos` job above (the merge
