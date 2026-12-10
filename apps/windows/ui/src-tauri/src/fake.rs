@@ -213,7 +213,7 @@ impl FakeService {
             })
         };
         match request.kind {
-            Kind::StatusRead => {}
+            Kind::StatusRead | Kind::StatusWait => {}
             Kind::DiagnosticsRead => {
                 return Envelope::diagnostics(state.diagnostics()).encode();
             }

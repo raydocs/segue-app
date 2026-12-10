@@ -30,6 +30,10 @@ use crate::update::{Installed, UpdateView, Updater};
 /// the same 3 s as the macOS menu.
 pub const RESTORE_SERVICE_TIMEOUT: Duration = Duration::from_secs(3);
 
+/// How long one `status_wait` may hold when nothing changes. The local
+/// survey (proxy settings, Tono) is read at least this often.
+pub const STATUS_WAIT: Duration = Duration::from_secs(30);
+
 pub struct App {
     model: Mutex<Model>,
     transport: Transport,
@@ -223,6 +227,33 @@ impl App {
         m.set_local(local);
         m.settle_poll(serial, result);
         m.view()
+    }
+
+    /// Holds one `status_wait` until the service's status differs from
+    /// `since` or [`STATUS_WAIT`] passes, then applies it as a poll would.
+    /// Returns the view and the digest of the line received (`None` when the
+    /// call failed). While a user action is in flight its reply wins, as in
+    /// [`App::refresh`].
+    pub async fn wait_status(&self, since: &str) -> (View, Option<String>) {
+        let request = Envelope::status_wait(since, STATUS_WAIT.as_millis() as u64);
+        let reply = self
+            .transport
+            .transact_within(
+                SERVICE_PIPE,
+                &request.encode(),
+                STATUS_WAIT + crate::pipe::TRANSACT_TIMEOUT,
+            )
+            .await;
+        let digest = reply.as_deref().ok().map(status_digest);
+        let result = reply.map_err(pipe_error).and_then(|line| status_of(&line));
+        let local = self.env.survey();
+        let mut m = self.model();
+        if !m.busy {
+            let serial = m.begin_read();
+            m.set_local(local);
+            m.settle_poll(serial, result);
+        }
+        (m.view(), digest)
     }
 
     /// Connect. With a cloud account configured, as on the Mac: signed out
@@ -602,15 +633,7 @@ impl App {
             .transact(SERVICE_PIPE, &request.encode())
             .await
             .map_err(pipe_error)?;
-        let reply = Envelope::decode(&reply).map_err(protocol_error)?;
-        match reply.kind {
-            Kind::Status => reply.status.ok_or(ClientError::Malformed),
-            Kind::Error => Err(refusal(reply.error.unwrap_or(ErrorBody {
-                code: String::new(),
-                message: String::new(),
-            }))),
-            _ => Err(ClientError::Malformed),
-        }
+        status_of(&reply)
     }
 
     async fn service_diagnostics(&self) -> Result<DiagnosticsPayload, ClientError> {
@@ -646,6 +669,28 @@ impl App {
             release::Kind::Restore => Err(ClientError::Malformed),
         }
     }
+}
+
+fn status_of(reply: &[u8]) -> Result<HelperStatus, ClientError> {
+    let reply = Envelope::decode(reply).map_err(protocol_error)?;
+    match reply.kind {
+        Kind::Status => reply.status.ok_or(ClientError::Malformed),
+        Kind::Error => Err(refusal(reply.error.unwrap_or(ErrorBody {
+            code: String::new(),
+            message: String::new(),
+        }))),
+        _ => Err(ClientError::Malformed),
+    }
+}
+
+/// Hex SHA-256 of a reply line without its newline, as the service's
+/// `status_digest` computes it.
+fn status_digest(line: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(line)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
 fn pipe_error(error: PipeError) -> ClientError {
@@ -688,6 +733,20 @@ mod tests {
 
     fn app(scenario: &str) -> App {
         App::new(Transport::Fake(Arc::new(FakeService::new(scenario))))
+    }
+
+    #[test]
+    fn status_wait_matches_what_the_service_decodes_and_digests() {
+        use segue_service::protocol as service;
+        let line = Envelope::status_wait("abc", 30_000).encode();
+        match service::decode_request(&line) {
+            Ok(service::Request::StatusWait(wait)) => {
+                assert_eq!((wait.since.as_str(), wait.timeout_ms), ("abc", 30_000));
+            }
+            other => panic!("service decoded {other:?}"),
+        }
+        let reply = br#"{"version":1,"kind":"status"}"#;
+        assert_eq!(status_digest(reply), service::status_digest(reply));
     }
 
     /// A refused Connect is queued with its connect failure, and a health

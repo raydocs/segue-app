@@ -34,6 +34,7 @@ pub enum Kind {
     Arm,
     Disarm,
     StatusRead,
+    StatusWait,
     DiagnosticsRead,
     KernelPause,
     InstallBundle,
@@ -304,6 +305,8 @@ pub struct Envelope {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub select_exit: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_wait: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<HelperStatus>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub diagnostics: Option<DiagnosticsPayload>,
@@ -320,6 +323,7 @@ impl Envelope {
             disarm: None,
             install_bundle: None,
             select_exit: None,
+            status_wait: None,
             status: None,
             diagnostics: None,
             error: None,
@@ -328,6 +332,19 @@ impl Envelope {
 
     pub fn status_read() -> Self {
         Self::bare(Kind::StatusRead)
+    }
+
+    /// A `status_read` the service answers once its status line's digest
+    /// differs from `since` (empty for none), or after `timeout_ms`.
+    pub fn status_wait(since: &str, timeout_ms: u64) -> Self {
+        Self {
+            status_wait: Some(serde_json::json!({
+                "schemaVersion": PROTOCOL_VERSION,
+                "since": since,
+                "timeoutMs": timeout_ms,
+            })),
+            ..Self::bare(Kind::StatusWait)
+        }
     }
 
     pub fn diagnostics_read() -> Self {
@@ -429,6 +446,7 @@ impl Envelope {
             self.disarm.is_some(),
             self.install_bundle.is_some(),
             self.select_exit.is_some(),
+            self.status_wait.is_some(),
             self.status.is_some(),
             self.diagnostics.is_some(),
             self.error.is_some(),
@@ -438,9 +456,10 @@ impl Envelope {
             Kind::Disarm => Some(1),
             Kind::InstallBundle => Some(2),
             Kind::SelectExit => Some(3),
-            Kind::Status => Some(4),
-            Kind::Diagnostics => Some(5),
-            Kind::Error => Some(6),
+            Kind::StatusWait => Some(4),
+            Kind::Status => Some(5),
+            Kind::Diagnostics => Some(6),
+            Kind::Error => Some(7),
             Kind::StatusRead | Kind::DiagnosticsRead | Kind::KernelPause => None,
         };
         present

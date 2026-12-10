@@ -154,7 +154,7 @@ impl<M: Machine> Service<M> {
                 }
                 diagnostics::event(&format!("disarm generation {}", body.generation));
             }
-            Request::StatusRead => {}
+            Request::StatusRead | Request::StatusWait(_) => {}
             Request::DiagnosticsRead => {
                 return diagnostics_reply(&diagnostics::collect(&self.paths));
             }

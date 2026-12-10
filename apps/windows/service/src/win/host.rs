@@ -42,11 +42,13 @@ use crate::caller::{
 use crate::kernel::HttpControl;
 use crate::paths::{Paths, PIPE_RELEASE, PIPE_SERVICE};
 use crate::protocol::{
-    decode_release_request, decode_request, error_reply, report_reply, Request, MAX_LINE_BYTES,
+    decode_release_request, decode_request, error_reply, report_reply, status_reply, Request,
+    MAX_LINE_BYTES,
 };
 use crate::release::Restorer;
 use crate::service::{Service, TICK_MS};
 use crate::spec::{SEGUE_RELEASE, SEGUE_SERVICE};
+use crate::status_feed::StatusFeed;
 
 static STOP: AtomicBool = AtomicBool::new(false);
 /// Set when a physical default route appears or changes; the service loop
@@ -292,8 +294,10 @@ fn service_body() -> std::io::Result<()> {
         Box::new(control),
         dev,
     )));
+    let feed = Arc::new(StatusFeed::default());
     let handler = {
         let service = service.clone();
+        let feed = feed.clone();
         Arc::new(
             move |role: CallerRole, line: &[u8]| match decode_request(line) {
                 Ok(request)
@@ -301,6 +305,15 @@ fn service_body() -> std::io::Result<()> {
                         && !matches!(request, Request::StatusRead) =>
                 {
                     error_reply(RefusalCode::Unauthorized, "status_read only")
+                }
+                // Held without the service lock; the loop below publishes.
+                Ok(Request::StatusWait(wait)) => {
+                    feed.wait(&wait.since, wait.timeout_ms).unwrap_or_else(|| {
+                        service
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .handle(Request::StatusRead)
+                    })
                 }
                 Ok(request) => service
                     .lock()
@@ -319,7 +332,9 @@ fn service_body() -> std::io::Result<()> {
     ));
     // Converge from intent once the pipe listens (rule 2), then every tick.
     let started = Instant::now();
-    service.lock().unwrap_or_else(|p| p.into_inner()).converge();
+    feed.publish(status_reply(
+        &service.lock().unwrap_or_else(|p| p.into_inner()).converge(),
+    ));
     let _ = MAIN.set(std::thread::current());
     watch_default_route();
     // Wall clock, which runs through sleep: a tick this late means the
@@ -341,7 +356,9 @@ fn service_body() -> std::io::Result<()> {
         if slept || route_changed {
             service.network_may_have_recovered();
         }
-        service.tick(now);
+        let status = service.tick(now);
+        drop(service);
+        feed.publish(status_reply(&status));
     }
     service.lock().unwrap_or_else(|p| p.into_inner()).shutdown();
     crate::diagnostics::event("SegueService stopping");
