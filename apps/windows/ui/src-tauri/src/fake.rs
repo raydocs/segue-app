@@ -6,7 +6,9 @@
 //! Scenarios (`SEGUE_FAKE_PIPE=<name>`): `off`, `connected`, `guard`,
 //! `kernel_failed`, `degraded`, `not_installed`, `unauthorized`, `version`,
 //! `wedged` (the service never answers, so Restore goes to the release pipe),
-//! and `refuse:<code>` (the service refuses `arm` with that code).
+//! and `refuse:<code>` (the service refuses the verb that code belongs to:
+//! `bundle_*` refuses `install_bundle`, `exit_*` refuses `select_exit`, any
+//! other code refuses `arm`).
 
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
@@ -25,6 +27,8 @@ use crate::protocol::{
 pub const CONNECT_DELAY: Duration = Duration::from_millis(1500);
 /// The adapter name the Windows kernel will create, in place of `utun4`.
 const WINTUN: &str = "Segue";
+/// `exits` in `status-connected.json`.
+const FIXTURE_EXITS: [&str; 2] = ["la", "ny"];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Scenario {
@@ -62,6 +66,9 @@ struct State {
     scenario: Scenario,
     generation: u64,
     connecting_until: Option<Instant>,
+    /// Set by `select_exit`; `None` keeps the fixture's choice.
+    exit_choice: Option<String>,
+    bundles: u32,
 }
 
 pub struct FakeService {
@@ -75,8 +82,16 @@ impl FakeService {
                 scenario: Scenario::parse(scenario),
                 generation: 4,
                 connecting_until: None,
+                exit_choice: None,
+                bundles: 0,
             }),
         }
+    }
+
+    /// How many `install_bundle` requests were accepted.
+    #[cfg(test)]
+    pub fn bundles(&self) -> u32 {
+        self.state().bundles
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
@@ -137,22 +152,56 @@ impl FakeService {
                 return Envelope::failure("malformed", "malformed").encode()
             }
         };
-        match (request.kind, request.arm, request.disarm) {
-            (Kind::StatusRead, _, _) => {}
-            (Kind::Arm, Some(arm), _) => {
-                if let Scenario::Refuse(code) = &state.scenario {
+        let refusal = match &state.scenario {
+            Scenario::Refuse(code) => Some(code.clone()),
+            _ => None,
+        };
+        let refuses = |prefix: Option<&str>| {
+            refusal.as_deref().filter(|code| match prefix {
+                Some(prefix) => code.starts_with(prefix),
+                None => !code.starts_with("bundle_") && !code.starts_with("exit_"),
+            })
+        };
+        match request.kind {
+            Kind::StatusRead => {}
+            Kind::Arm if request.arm.is_some() => {
+                if let Some(code) = refuses(None) {
                     return Envelope::failure(code, "refused by the fake service").encode();
                 }
-                state.generation = arm.generation;
+                state.generation = request.arm.map_or(0, |a| a.generation);
                 state.scenario = Scenario::Connected;
                 state.connecting_until = Some(Instant::now() + CONNECT_DELAY);
             }
-            (Kind::Disarm, _, Some(disarm)) => {
-                state.generation = disarm.generation;
-                if !matches!(state.scenario, Scenario::Refuse(_)) {
+            Kind::Disarm if request.disarm.is_some() => {
+                state.generation = request.disarm.map_or(0, |d| d.generation);
+                if refusal.is_none() {
                     state.scenario = Scenario::Off;
                 }
                 state.connecting_until = None;
+            }
+            Kind::InstallBundle => {
+                if let Some(code) = refuses(Some("bundle_")) {
+                    return Envelope::failure(code, "refused by the fake service").encode();
+                }
+                state.bundles += 1;
+            }
+            Kind::SelectExit => {
+                let exit = request
+                    .select_exit
+                    .as_ref()
+                    .and_then(|body| body["exit"].as_str())
+                    .unwrap_or_default()
+                    .to_owned();
+                if let Some(code) = refuses(Some("exit_")) {
+                    return Envelope::failure(code, "refused by the fake service").encode();
+                }
+                if exit != "auto" && !FIXTURE_EXITS.contains(&exit.as_str()) {
+                    return Envelope::failure("exit_invalid", "invalid exit name").encode();
+                }
+                if state.scenario != Scenario::Connected {
+                    return Envelope::failure("exit_select_failed", "no kernel").encode();
+                }
+                state.exit_choice = Some(exit);
             }
             _ => return Envelope::failure("malformed", "unexpected verb").encode(),
         }
@@ -199,7 +248,8 @@ impl State {
             Scenario::Connected => {
                 status.ai_layer = Some(ai_layer::TUNNEL.into());
                 status.dns_mode = Some(ai_layer::KERNEL.into());
-                status.kernel_status_json = Some(connected_kernel_json());
+                status.kernel_status_json =
+                    Some(connected_kernel_json(self.exit_choice.as_deref()));
             }
             Scenario::Guard => {
                 held_on_guard(&mut status);
@@ -253,11 +303,18 @@ fn kernel(
 }
 
 /// `status-connected.json` on the WinTun adapter. Its `control_refused`
-/// entry is cleared so the default connected state has no relay warning.
-fn connected_kernel_json() -> String {
+/// entry is cleared so the default connected state has no relay warning. A
+/// chosen exit becomes the current one; `auto` keeps the fixture's `ny`.
+fn connected_kernel_json(choice: Option<&str>) -> String {
     let mut kernel: Value =
         serde_json::from_str(fixtures::KERNEL_CONNECTED).expect("status-connected.json");
     kernel["control_refused"] = Value::Array(Vec::new());
     kernel["tun"]["interface"] = Value::String(WINTUN.into());
+    if let Some(choice) = choice {
+        kernel["exit_choice"] = Value::String(choice.into());
+        if choice != "auto" {
+            kernel["current_exit"] = Value::String(choice.into());
+        }
+    }
     kernel.to_string()
 }

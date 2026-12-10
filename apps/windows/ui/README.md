@@ -1,7 +1,8 @@
 # Segue for Windows: tray app
 
-A Tauri 2 tray app for the logged-in user. It never touches the network
-itself. SegueService (LocalSystem) does, and this app talks to it over
+A Tauri 2 tray app for the logged-in user. It talks to the Segue cloud only
+for the account (sign-in and `/bootstrap`); SegueService (LocalSystem) holds
+the AI lock and runs the kernel, and this app talks to it over
 `\\.\pipe\segue-service` with the same one-line JSON envelopes the macOS app
 sends the helper (`apps/macos/Tests/SegueKitTests/Fixtures/helper-*.json`).
 Restore network falls back to `\\.\pipe\segue-release` when the service gives
@@ -9,13 +10,32 @@ no answer within 3 seconds, as the Mac menu falls back to `segue-release`.
 
 The window mirrors the Mac Lumina Manta popover: status, the master switch
 (Connect sends `arm` with `user_connect`, the switch off sends `disarm` with
-`user_disconnect`), the AI lock and ordinary-traffic cards, the exit route,
-refusal messages (one action per code), the diagnostics rows, and Restore
+`user_disconnect`), the AI lock and ordinary-traffic cards, the exit picker
+(`select_exit` with `auto` or a kernel exit, while connected), the account
+card, refusal messages (one action per code), the diagnostics rows, and Restore
 network with its confirm step. Closing the window or quitting the tray icon
 never disarms.
 
-The app links `segue-client` only for `Phase`. The service, not this app,
-owns the kernel plan.
+## Account
+
+With a `cloud.json` beside `Segue.exe` (the Mac's format; debug builds may
+name one in `SEGUE_CLOUD_JSON`), the window signs in by email code with
+`client_platform: "windows"`, keeps the refresh token in Credential Manager
+and the sync floors in `%LOCALAPPDATA%\Segue\account.json`. A sync fetches
+`/bootstrap`, admits it through `segue-client` (catalog, policy and ticket
+signatures, expiry, rollback floors, rule 9), prepares the tun-mode kernel
+plan, and sends it as `install_bundle`; the floors move only after the
+service accepts it, and the service checks the policy and ticket again with
+its own keys. Connect is refused while signed out and syncs first when this
+PC never synced or the ticket expired. A 401 drops the session, a plan or
+quota hold keeps it, and neither disarms; sign-out disarms with `sign_out`
+only after the cloud revoked the session.
+
+The cloud client tries `api_urls` then `base_url` in order, starting from the
+endpoint that last answered, with the Mac's timeouts: 6 s to connect and per
+read (first byte included), 60 s per response. Transport failures and 502,
+503 or 504 move to the next endpoint with the same session token. Without a
+`cloud.json` there is no account card and Connect is not gated.
 
 ## Layout
 
@@ -24,7 +44,9 @@ owns the kernel plan.
 | `src/` | The window: plain HTML, CSS, and JS, no bundler |
 | `src-tauri/src/protocol.rs` | Envelopes and the release contract; tests read the Mac fixtures in place |
 | `src-tauri/src/pipe.rs` | Line-framed named-pipe client, 5 s per request, 1 MiB reply cap |
-| `src-tauri/src/app.rs` | Poll, Connect, Disconnect, Restore (service first, then SegueRelease) |
+| `src-tauri/src/app.rs` | Poll, Connect, Disconnect, Restore (service first, then SegueRelease), exit picker, sign-in and sync |
+| `src-tauri/src/account.rs` | Sign-in, `/bootstrap` admission and plan through `segue-client`, Credential Manager |
+| `src-tauri/src/cloud.rs` | `cloud.json` and the HTTPS transport with endpoint failover |
 | `src-tauri/src/model.rs` | The window's view, derived from the read-back like the Mac `ConnectionModel` |
 | `src-tauri/src/fake.rs` | A fixture-backed stand-in for SegueService and SegueRelease |
 
@@ -34,8 +56,9 @@ The service does not exist yet. Debug builds on Windows, and every build on
 other platforms, use the fake service when `SEGUE_FAKE_PIPE` names a scenario:
 `off`, `connected`, `guard`, `kernel_failed`, `degraded`, `not_installed`,
 `unauthorized`, `version`, `wedged` (the service never answers, so Restore goes
-to SegueRelease), or `refuse:<code>` (the service refuses `arm` with that code,
-for example `refuse:tono_active`). Windows release builds always use the real
+to SegueRelease), or `refuse:<code>` (the service refuses with that code: `bundle_*` codes
+refuse `install_bundle`, `exit_*` codes refuse `select_exit`, any other code
+refuses `arm`, for example `refuse:tono_active`). Windows release builds always use the real
 pipes.
 
 ```sh
@@ -54,8 +77,6 @@ needs `llvm-rc`. The app and tray icon are drawn in `src-tauri/src/icon.rs`;
 
 - The pipe DACL, caller check, and `PIPE_REJECT_REMOTE_CLIENTS` live in the
   service. The app opens the pipe with identification-level impersonation only.
-- `install_bundle` (account sign-in and bootstrap sync) and `select_exit` are not
-  wired: the Windows account flow and exit picker come with the service.
 - The release report on Windows will name WFP filters and NRPT rules, not the
   Mac's PF anchor and resolver files, so the app reads only `outcome` and
   `failures` until that report is defined.
