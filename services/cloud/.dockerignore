@@ -1,0 +1,5 @@
+node_modules
+dist-node
+data
+.wrangler
+deploy/production/test

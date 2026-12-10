@@ -1,0 +1,6 @@
+# Filled-in values, generated keys and builds never enter the repository.
+values.env
+cloud.json
+*.pkcs8
+public-keys.json
+resend_api_key

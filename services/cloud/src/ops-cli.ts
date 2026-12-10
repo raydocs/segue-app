@@ -434,3 +434,69 @@ export async function opsRevokeDevice(
   }
   return opsRequestJson(opts, 'DELETE', `/api/v1/ops/devices/${opts.deviceId}`);
 }
+
+/** Telemetry query filters; see `src/telemetry.ts` for each route. */
+export interface TelemetryQuery {
+  since?: number;
+  until?: number;
+  platform?: string;
+  kind?: string;
+  code?: string;
+  build?: string;
+  outcome?: string;
+  groupBy?: string;
+  bucket?: number;
+  limit?: number;
+  all?: boolean;
+}
+
+function telemetryQueryString(q: TelemetryQuery): string {
+  const params = new URLSearchParams();
+  const set = (key: string, value: string | number | undefined) => {
+    if (value !== undefined && value !== '') params.set(key, String(value));
+  };
+  set('since', q.since);
+  set('until', q.until);
+  set('platform', q.platform);
+  set('kind', q.kind);
+  set('code', q.code);
+  set('build', q.build);
+  set('outcome', q.outcome);
+  set('group_by', q.groupBy);
+  set('bucket', q.bucket);
+  set('limit', q.limit);
+  if (q.all) params.set('all', '1');
+  const text = params.toString();
+  return text === '' ? '' : `?${text}`;
+}
+
+export async function opsTelemetry(
+  opts: OpsClientOptions & { view: 'summary' | 'builds' | 'trend'; query: TelemetryQuery },
+): Promise<unknown> {
+  return opsRequestJson(opts, 'GET', `/api/v1/ops/telemetry/${opts.view}${telemetryQueryString(opts.query)}`);
+}
+
+export async function opsTelemetryDevice(
+  opts: OpsClientOptions & { deviceId: number; query: TelemetryQuery },
+): Promise<unknown> {
+  if (!Number.isInteger(opts.deviceId) || opts.deviceId <= 0) {
+    throw new Error('deviceId must be a positive integer');
+  }
+  return opsRequestJson(
+    opts,
+    'GET',
+    `/api/v1/ops/telemetry/devices/${opts.deviceId}${telemetryQueryString(opts.query)}`,
+  );
+}
+
+/** `24h`, `7d`, `90m` ago from `nowSecs`, or unix seconds as given. */
+export function parseSinceFlag(raw: string | undefined, nowSecs: number): number | undefined {
+  if (raw === undefined || raw === '') return undefined;
+  const rel = /^([0-9]+)([mhd])$/.exec(raw.trim());
+  if (rel) {
+    const unit = rel[2] === 'm' ? 60 : rel[2] === 'h' ? 3600 : 86400;
+    return nowSecs - Number(rel[1]) * unit;
+  }
+  if (/^[0-9]+$/.test(raw.trim())) return Number(raw.trim());
+  throw new Error(`time must be unix seconds or like 24h, 7d, 90m: ${raw}`);
+}

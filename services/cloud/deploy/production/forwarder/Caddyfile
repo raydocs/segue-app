@@ -1,0 +1,30 @@
+# Entry C: a second VPS that only forwards to the origin. It holds no data
+# and no secrets. deploy.sh fills the {$...} values.
+{
+	email {$ACME_EMAIL}
+	# Local testing only (test/smoke.sh); empty in production.
+	{$CADDY_TEST_GLOBAL}
+}
+
+{$DOMAIN_C} {
+	request_body {
+		max_size 10MB
+	}
+	reverse_proxy https://{$ORIGIN_UPSTREAM} {
+		header_up Host {$ORIGIN_HOST}
+		# The origin trusts this VPS's address to state the client IP, so
+		# state it ourselves and drop any client-supplied claim.
+		header_up -Cf-Connecting-IP
+		header_up X-Forwarded-For {remote_host}
+		transport http {
+			tls_server_name {$ORIGIN_HOST}
+			dial_timeout 5s
+			# Local testing only; empty in production.
+			{$TEST_ONLY_UPSTREAM_TLS}
+		}
+	}
+	log {
+		output stdout
+		format json
+	}
+}
