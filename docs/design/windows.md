@@ -16,7 +16,8 @@ the Tono decisions), `docs/design/segue-client.md` (the portable client) and
 `docs/research/kill-switch-survey.md` (the Windows WFP comparison).
 
 Tono for Windows (Tauri + React app, `TonoService` and `TonoRelease`, WFP +
-NRPT, NSIS installer) is shipping, and Segue replaces it (§9). Its service is
+NRPT, NSIS installer) is shipping. Segue does not detect, migrate or take
+over a Tono install (§9). Its service is
 GPL-licensed and itself a fork of Clash Verge Rev's service, so it cannot be
 relicensed into Segue's crates even by its owner. Segue takes Tono's lessons
 (its decision log, its WFP weight-ladder bug) and never its code, exactly as
@@ -44,7 +45,7 @@ Rules 1–9 are `macos.md`'s, unchanged. Each has a Windows test.
 | 3 Never write proxy or per-adapter DNS | Segue writes only its own WFP provider and its own NRPT keys: no adapter DNS, no WinINet proxy, no DoH flags. |
 | 4 No stored "verified" flag | Status reads WFP enumeration, NRPT keys, the adapter LUID and kernel control on each request. |
 | 5 Last-failure files, logs never discarded | `%ProgramData%\Segue\<service>.last-failure.json`; stdout and stderr to `%ProgramData%\Segue\logs\`; both in the diagnostics zip. |
-| 6 One refusal code, one action | Same `HelperErrorCode` table, plus `nrpt_rule_foreign`, `nrpt_overridden_by_policy`, `guard_port_taken`, `wintun_failed`, `tono_active`. |
+| 6 One refusal code, one action | Same `HelperErrorCode` table, plus `nrpt_rule_foreign`, `nrpt_overridden_by_policy`, `guard_port_taken`, `wintun_failed`. |
 | 7 An update consumes nothing | Same `admit_release` with no floor; the same build reinstalls. |
 | 8 An update never gates IPC | The pipe handler never reads update files. |
 | 9 No direct rule covers AI | Already in `segue-client` and the cloud compiler. The service calls the same admission; nothing is Windows-specific. |
@@ -300,8 +301,7 @@ swapped atomically the way `rename(2)` swaps a symlink. The Mac's property
    serves the signed sha256), reopens it shared for reading only and keeps
    that handle, checks the sha256 and that its Authenticode publisher equals
    the running `Segue.exe`'s, and removes other build folders. Nothing runs
-   until the click. On click, unless a Tono update is in flight, the app
-   sends `update_run` on the service pipe with the signed release envelope
+   until the click. On click the app sends `update_run` on the service pipe with the signed release envelope
    and the open file handle; a service too old for `update_run` makes it fall
    back to running the setup elevated. Setup does the swap, health check and
    rollback above. The app
@@ -376,7 +376,6 @@ The matrix is the Mac's table with Windows commands:
   intent; clear, no Segue filters or NRPT rules and every name resolved
   normally;
 - install, reinstall the same build, and kill an update at each step;
-- Tono migration: clean, armed, pending update, Tono binary gone;
 - the stated leaks of §2.5 as expected leaks.
 
 ## 7. Stages
@@ -393,7 +392,6 @@ Lanes branch from `feat/segue-windows` (whose macOS rebuild base is now on
 | W3 Windows service | `apps/windows/service` | after W2's types (about 1 week in) | VM rows: armed, kill kernel, kill service, reboot armed and clear, Restore with the service wedged | 3 weeks |
 | W4 Install, update, signing | `apps/windows/installer`, `segue-update`, CI signing job; `services/cloud/src/release.ts` route and `ops-cli.ts` | signing account now; code after the W3 skeleton; cloud change after the Mac release-feed work merges | A clean VM installs with one UAC prompt; the same build twice is a no-op; an update killed at each step ends on one whole build | 2 weeks |
 | W5 UI | `apps/windows/ui` (Tauri, fresh) | now, against the protocol fixtures | The owner connects, kills the UI, ordinary traffic works, an armed name does not resolve | 1.5 weeks |
-| W6 Tono migration | `apps/windows/service/src/migration` | after W3 | VM migration rows pass | 1.5 weeks |
 | W7 VM matrix | `apps/windows/scripts/vm` | after W3 | Nightly red on a real leak, green on the expected leaks | 1 week |
 
 W1, W2 and W5 touch disjoint files. With three or four people the critical
@@ -411,11 +409,8 @@ Settled by the owner, 2026-12-08:
 2. **Start now.** W0, W1, W2 and W5 start now. W4's cloud change waits for
    the Mac release feed to merge.
 3. **Tauri UI**, written fresh.
-4. **Mac Tono decisions apply to Windows users, without account import**
-   (`macos.md` §7, revised 2026-12-10): separate app, Tono uninstalled on the
-   user's click, Tono accounts are not imported (Tono users sign up for a new
-   Segue account, and the app's Tono prompts say so), users told by email.
-   Tono's Windows update feed stays up until the last Windows user has moved.
+4. **No Tono handling** (owner, 2026-12-10). Segue for Windows is a
+   separate app and does not detect, migrate, take over or uninstall Tono.
 5. **Signing.** The publisher is in the US, so Segue for Windows signs with
    Azure Artifact Signing ($9.99/month plus a paid Azure subscription),
    from GitHub Actions (§5).
@@ -428,40 +423,18 @@ Settled by the owner, 2026-12-08:
 Assumed without asking: x64 only, Windows 10 22H2 and Windows 11, no
 Microsoft Store, no per-app filtering.
 
-## 9. Moving Tono users
+## 9. Dead loopback proxy, and a PC that still has Tono
 
-A Windows PC may still have `TonoService` and `TonoRelease`, Tono's WFP
-filters under its provider key `2f7c9d41-8b3e-4a6c-9d52-1e7f0a4b6c8d`, Tono
-NRPT rules (its catch-all and its selective fail-open rules), captured DNS
-and DoH settings, a loopback WinINet proxy, and an update `state.json` in
-`%ProgramData%\Tono`. Tono's block-all sublayer would veto Segue's tunnel
-permit, so the two can never be armed together. Segue settles this once,
-inside its install prompt, using Tono's own recovery commands, and never
-writes into Tono's folder.
+An app that sets a loopback WinINet proxy and quits without undoing it leaves
+web pages unable to load. The tray app, running as the user, reads the
+proxy; when every entry is loopback and nothing listens on any listed port,
+it offers a button that turns `ProxyEnable` off after checking again
+(`apps/windows/ui/src-tauri/src/loopback_proxy.rs`). A proxy with a
+listener, such as Clash Verge, is left alone. `SegueService` never writes
+WinINet settings (rule 3).
 
-1. **Survey**, read-only: Tono service state, whether an update executor
-   runs, the update phase, filters under Tono's provider key, Tono NRPT
-   keys, the WinINet proxy.
-2. **Wait** if a Tono update is in flight. Segue's service installs but
-   refuses to arm with `tono_active`, and the UI says Tono is finishing an
-   update.
-3. **Hand off to Tono.** No pending update: run Tono's own service
-   uninstaller, which emergency-disarms (restores DNS, removes Tono's WFP and
-   NRPT) and deletes its services; it already exits 3 when the network would
-   stay blocked. Pending update: Tono's `--emergency-disarm`, then set both
-   Tono services to disabled, and keep its state.
-4. **Check by observation.** Arm only when no filter carries Tono's provider
-   key, no Tono NRPT key remains and no Tono service runs. If Tono refuses,
-   leave it as it was, do not arm, and show Tono's reason.
-5. **Clean up by key** only if Tono's binary is gone: delete WFP objects
-   under Tono's provider key and NRPT keys with Tono's GUIDs. Never restore
-   Tono's DNS or DoH captures from its folder; report them in diagnostics.
-6. **Leave other apps' settings to the user.** A loopback proxy with nothing
-   listening gets a button the user presses to turn it off; one with a
-   listener, such as Clash Verge, is left alone.
-7. **Offer to uninstall Tono** through its registered uninstaller, on the
-   user's click, and tell Tono users to sign up for a new Segue account (Tono
-   accounts are not imported). `%ProgramData%\Tono` stays.
-
-The user is online at every step: Tono releases before Segue arms, and if
-Tono cannot release, Segue does not arm.
+Segue has no Tono-specific code. Tono's WFP filters and NRPT rules are
+foreign objects to Segue's normal checks: an NRPT rule Segue does not own for
+an armed AI name is `nrpt_rule_foreign`, and Tono's block-all sublayer, while
+Tono is armed, can veto Segue's tunnel permit. The user uninstalls Tono
+themselves.

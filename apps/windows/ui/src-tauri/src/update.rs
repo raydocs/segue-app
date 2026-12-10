@@ -15,8 +15,7 @@
 //!   sha256 and Authenticode publisher (the running `Segue.exe`'s) are
 //!   checked once, and the click runs those same bytes. Other build folders
 //!   are removed. A failed download shows nothing; the click tries again.
-//! - Nothing installs until the user clicks. A Tono update in flight blocks
-//!   the click, as on the Mac. The click hands the open file and the signed
+//! - Nothing installs until the user clicks. The click hands the open file and the signed
 //!   release to `SegueService` (`update_run`), which checks both again on its
 //!   own copy and runs the setup as SYSTEM, so there is no UAC prompt. Only
 //!   a service too old for `update_run` falls back to running it elevated.
@@ -43,7 +42,6 @@ pub const FEED_PATH: &str = "/api/v1/release/windows";
 pub const MAX_DOWNLOAD_BYTES: u64 = 512 << 20;
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 
-pub const TONO_UPDATING: &str = "Tono 正在完成更新，完成后再更新 Segue。";
 pub const REJECTED: &str = "下载的更新未通过校验，已丢弃，当前版本未改动。";
 pub const DOWNLOAD_FAILED: &str = "下载更新失败，请稍后重试。";
 pub const CANCELLED: &str = "已取消更新，当前版本未改动。";
@@ -52,7 +50,6 @@ pub const SETUP_FAILED: &str = "安装程序没有完成更新，当前版本未
 /// The closed-set telemetry code for a message this module shows.
 pub fn error_code(message: &str) -> &'static str {
     match message {
-        TONO_UPDATING => "tono_update_running",
         REJECTED => "rejected",
         DOWNLOAD_FAILED => "download_failed",
         CANCELLED => "cancelled",
@@ -341,7 +338,7 @@ impl Updater {
     /// The user's click. Swaps in the build [`Updater::prepare`] verified;
     /// downloads it first only when the background download did not finish.
     /// Blocks for the whole setup run; run it on the blocking pool.
-    pub fn install(&self, tono_update_running: bool) -> Installed {
+    pub fn install(&self) -> Installed {
         let (release, envelope) = {
             let mut state = self.state();
             let (Some(release), Some(envelope)) = (state.available.clone(), state.envelope.clone())
@@ -349,10 +346,6 @@ impl Updater {
                 return Installed::Stayed;
             };
             if state.installing {
-                return Installed::Stayed;
-            }
-            if tono_update_running {
-                state.error = Some(TONO_UPDATING.into());
                 return Installed::Stayed;
             }
             state.installing = true;
@@ -929,15 +922,7 @@ mod tests {
         let updater = updater(41, Feed(200, feed_bytes()), &machine, "ok");
         offer(&updater, SETUP, digest(SETUP));
 
-        // A Tono update in flight blocks the click.
-        assert_eq!(updater.install(true), Installed::Stayed);
-        assert_eq!(
-            updater.view().unwrap().error.as_deref(),
-            Some(TONO_UPDATING)
-        );
-        assert!(machine.ran.lock().unwrap().is_empty());
-
-        assert_eq!(updater.install(false), Installed::Relaunched);
+        assert_eq!(updater.install(), Installed::Relaunched);
         assert_eq!(*machine.ran.lock().unwrap(), [SETUP.to_vec()]);
         assert_eq!(
             *machine.launched.lock().unwrap(),
@@ -965,7 +950,7 @@ mod tests {
             });
             let updater = updater(41, Feed(200, feed_bytes()), &machine, tag);
             offer(&updater, SETUP, sha);
-            assert_eq!(updater.install(false), Installed::Stayed, "{tag}");
+            assert_eq!(updater.install(), Installed::Stayed, "{tag}");
             let view = updater.view().unwrap();
             assert_eq!(view.error.as_deref(), Some(REJECTED), "{tag}");
             assert!(!view.installing);
@@ -990,7 +975,7 @@ mod tests {
             });
             let updater = updater(41, Feed(200, feed_bytes()), &machine, tag);
             offer(&updater, SETUP, digest(SETUP));
-            assert_eq!(updater.install(false), Installed::Stayed, "{tag}");
+            assert_eq!(updater.install(), Installed::Stayed, "{tag}");
             assert_eq!(updater.view().unwrap().error.as_deref(), Some(message));
             assert!(machine.launched.lock().unwrap().is_empty(), "{tag}");
         }
@@ -1037,7 +1022,7 @@ mod tests {
             "nothing runs before the click"
         );
 
-        assert_eq!(updater.install(false), Installed::Relaunched);
+        assert_eq!(updater.install(), Installed::Relaunched);
         assert_eq!(
             hits.load(Ordering::SeqCst),
             1,
@@ -1073,7 +1058,7 @@ mod tests {
 
         // The click downloads again; this time the entry serves the build.
         updater.state().available.as_mut().unwrap().url = serve(SETUP);
-        assert_eq!(updater.install(false), Installed::Relaunched);
+        assert_eq!(updater.install(), Installed::Relaunched);
         assert_eq!(*machine.ran.lock().unwrap(), [SETUP.to_vec()]);
     }
 
@@ -1113,7 +1098,7 @@ mod tests {
                 release.url.clone(),
             ]
         );
-        assert_eq!(failover.install(false), Installed::Relaunched);
+        assert_eq!(failover.install(), Installed::Relaunched);
         assert_eq!(*machine.ran.lock().unwrap(), [SETUP.to_vec()]);
 
         // No entry serves the signed bytes: setup never runs.
@@ -1132,7 +1117,7 @@ mod tests {
             release.url = format!("https://a.example.test{path}");
             release.sha256 = digest(SETUP);
         }
-        assert_eq!(blocked.install(false), Installed::Stayed);
+        assert_eq!(blocked.install(), Installed::Stayed);
         assert_eq!(blocked.view().unwrap().error.as_deref(), Some(REJECTED));
         assert!(machine.ran.lock().unwrap().is_empty());
 

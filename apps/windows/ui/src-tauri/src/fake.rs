@@ -20,8 +20,7 @@ use tokio::time::Instant;
 use crate::pipe::{PipeError, RELEASE_PIPE};
 use crate::protocol::{
     ai_layer, fixtures, release, DiagnosticsFile, DiagnosticsPayload, DisarmReason, Envelope,
-    HelperStatus, KernelReport, Kind, ProcessReport, ProtocolError, StatusEvidence,
-    TonoProxyStatus, TonoStatus, TonoUpdateStatus, KERNEL_FAILED,
+    HelperStatus, KernelReport, Kind, ProcessReport, ProtocolError, StatusEvidence, KERNEL_FAILED,
 };
 
 /// How long an arm stays in the reconnecting fixture before it connects.
@@ -43,8 +42,6 @@ enum Scenario {
     Unauthorized,
     VersionMismatch,
     Wedged,
-    TonoUpdating,
-    TonoRefused(String),
     Refuse(String),
 }
 
@@ -60,23 +57,15 @@ impl Scenario {
             "unauthorized" => Self::Unauthorized,
             "version" => Self::VersionMismatch,
             "wedged" => Self::Wedged,
-            "tono_updating" => Self::TonoUpdating,
-            other => {
-                if let Some(reason) = other.strip_prefix("tono_refused:") {
-                    Self::TonoRefused(reason.to_owned())
-                } else {
-                    other
-                        .strip_prefix("refuse:")
-                        .map_or(Self::Off, |code| Self::Refuse(code.to_owned()))
-                }
-            }
+            other => other
+                .strip_prefix("refuse:")
+                .map_or(Self::Off, |code| Self::Refuse(code.to_owned())),
         }
     }
 }
 
 struct State {
     scenario: Scenario,
-    tono: Option<TonoStatus>,
     generation: u64,
     connecting_until: Option<Instant>,
     /// Set by `select_exit`; `None` keeps the fixture's choice.
@@ -90,46 +79,9 @@ pub struct FakeService {
 
 impl FakeService {
     pub fn new(scenario: &str) -> Self {
-        let parsed = Scenario::parse(scenario);
-        let mut tono = TonoStatus::default();
-        let mut has_tono = false;
-        if parsed == Scenario::TonoUpdating {
-            has_tono = true;
-            tono.tono_service = "running".into();
-            tono.update = TonoUpdateStatus {
-                state: "in_flight".into(),
-                phase: Some("installationAuthorized".into()),
-                execution: Some("Consumed".into()),
-            };
-            tono.app_uninstallable = true;
-            tono.state_dir_present = true;
-        }
-        for token in scenario.split(',') {
-            match token.trim() {
-                "tono_installed" => {
-                    has_tono = true;
-                    tono.app_uninstallable = true;
-                    tono.state_dir_present = true;
-                }
-                "tono_dns_leftover" => {
-                    has_tono = true;
-                    tono.state_dir_present = true;
-                    tono.captured_dns_files = vec!["protected-dns.json".into()];
-                }
-                "dead_proxy" => {
-                    has_tono = true;
-                    tono.proxy = TonoProxyStatus {
-                        state: "dead".into(),
-                        server: Some("127.0.0.1:7890".into()),
-                    };
-                }
-                _ => {}
-            }
-        }
         Self {
             state: Mutex::new(State {
-                scenario: parsed,
-                tono: has_tono.then_some(tono),
+                scenario: Scenario::parse(scenario),
                 generation: 4,
                 connecting_until: None,
                 exit_choice: None,
@@ -218,23 +170,6 @@ impl FakeService {
                 return Envelope::diagnostics(state.diagnostics()).encode();
             }
             Kind::Arm if request.arm.is_some() => {
-                match &state.scenario {
-                    Scenario::TonoUpdating => {
-                        return Envelope::failure(
-                            "tono_active",
-                            "tono_update_in_flight: Tono update in flight (Consumed)",
-                        )
-                        .encode();
-                    }
-                    Scenario::TonoRefused(reason) => {
-                        return Envelope::failure(
-                            "tono_active",
-                            &format!("tono_refused: {reason}"),
-                        )
-                        .encode();
-                    }
-                    _ => {}
-                }
                 if let Some(code) = refuses(None) {
                     return Envelope::failure(code, "refused by the fake service").encode();
                 }
@@ -265,12 +200,7 @@ impl FakeService {
                     return Envelope::failure("stale_generation", "stale generation").encode();
                 }
                 state.generation = disarm.generation;
-                if refusal.is_none()
-                    && !matches!(
-                        state.scenario,
-                        Scenario::TonoUpdating | Scenario::TonoRefused(_)
-                    )
-                {
+                if refusal.is_none() {
                     state.scenario = Scenario::Off;
                 }
                 state.connecting_until = None;
@@ -394,7 +324,6 @@ impl State {
                 status.kernel = Some(kernel("stopped", None, None, None));
             }
         }
-        status.tono = self.tono.clone();
         status
     }
 

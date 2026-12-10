@@ -18,8 +18,7 @@ no free-text field anywhere in the wire format.
 | `last_failure`, `watchdog` | A new `<daemon>.last-failure` record (watchdog stage gets its own kind) | reason / stage |
 | `crash` | The app did not quit cleanly, or the OS wrote a crash report for a Segue process | exception type; `process`, `signal` |
 | `update` | Update gate, download, verify, swap, relaunch; Windows also rollback | step and `success` / `failure` / `rollback` |
-| `install`, `repair`, `uninstall` | Protection service install or repair, uninstall | outcome and failing step |
-| `migration` | Tono handoff success or failure, Tono.app trashed, dead loopback cleared | step and outcome |
+| `install`, `repair`, `uninstall` | Protection service install or repair, uninstall; `repair` step `clear_dead_loopback` (Mac) or `clear_dead_proxy` (Windows) when the user clears a dead loopback proxy or DNS | outcome and failing step |
 | `reconnect` | The kernel leaves and regains `connected` | outcome and `duration_ms` |
 | `connect` | Click to the first fully connected read-back, or the failure or 120 s timeout | outcome and `duration_ms` |
 | `health` | At launch and every 30 minutes | `protected`, `armed`, `ai_lock_held`, kernel state, policy version, helper availability |

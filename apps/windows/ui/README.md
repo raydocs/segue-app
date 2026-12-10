@@ -48,7 +48,7 @@ read (first byte included), 60 s per response. Transport failures and 502,
 | `src-tauri/src/account.rs` | Sign-in, `/bootstrap` admission and plan through `segue-client`, Credential Manager |
 | `src-tauri/src/cloud.rs` | `cloud.json` and the HTTPS transport with endpoint failover |
 | `src-tauri/src/model.rs` | The window's view, derived from the read-back like the Mac `ConnectionModel` |
-| `src-tauri/src/tono.rs` | User-session Tono migration actions: turn off a dead loopback WinINet proxy and launch Tono's registered uninstaller on click |
+| `src-tauri/src/loopback_proxy.rs` | Turns off a dead loopback WinINet proxy, whichever app left it, on the user's click |
 | `src-tauri/src/fake.rs` | A fixture-backed stand-in for SegueService and SegueRelease |
 
 ## Running without the service
@@ -61,7 +61,7 @@ other platforms:
 `unauthorized`, `version`, `wedged` (the service never answers, so Restore goes
 to SegueRelease), or `refuse:<code>` (the service refuses with that code: `bundle_*` codes
 refuse `install_bundle`, `exit_*` codes refuse `select_exit`, any other code
-refuses `arm`, for example `refuse:tono_active`). Windows release builds always use the real
+refuses `arm`, for example `refuse:nrpt_rule_foreign`). Windows release builds always use the real
 pipes.
 
 ```sh

@@ -13,7 +13,6 @@ pub mod nrpt;
 pub mod pipe;
 pub mod scm;
 pub mod setup;
-pub mod tono;
 pub mod trust;
 pub mod updater;
 pub mod wfp;
@@ -88,8 +87,8 @@ mod tests {
     #[test]
     fn a_failed_open_keeps_its_last_error() {
         // No process has PID 0xFFFF_FFFC, so OpenProcess fails with
-        // ERROR_INVALID_PARAMETER, which callers such as the Tono executor
-        // check read after `Handle::new` returns `None`.
+        // ERROR_INVALID_PARAMETER, which a caller must still be able to
+        // read after `Handle::new` returns `None`.
         let raw = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, 0xFFFF_FFFC) };
         assert!(Handle::new(raw).is_none());
         assert_eq!(unsafe { GetLastError() }, ERROR_INVALID_PARAMETER);

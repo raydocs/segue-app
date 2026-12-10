@@ -14,6 +14,9 @@ use crate::diagnostics::{
     current_home, default_export_dir, default_state_dir, fallback_collect_from_state_dir, redact,
     unix_now_secs, write_diagnostics_zip,
 };
+#[cfg(test)]
+use crate::loopback_proxy::FakeUserEnv;
+use crate::loopback_proxy::UserEnv;
 use crate::model::{refusal_copy, ClientError, Model, View};
 use crate::pipe::{PipeError, Transport, RELEASE_PIPE, SERVICE_PIPE};
 use crate::protocol::{
@@ -21,9 +24,6 @@ use crate::protocol::{
     HelperStatus, Kind, ProtocolError,
 };
 use crate::telemetry::{Event, Metadata, Telemetry};
-#[cfg(test)]
-use crate::tono::FakeUserEnv;
-use crate::tono::UserEnv;
 use crate::update::{Installed, Prepare, UpdateView, Updater};
 
 /// How long Restore waits for the service before going to SegueRelease,
@@ -31,7 +31,7 @@ use crate::update::{Installed, Prepare, UpdateView, Updater};
 pub const RESTORE_SERVICE_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// How long one `status_wait` may hold when nothing changes. The local
-/// survey (proxy settings, Tono) is read at least this often.
+/// survey (proxy settings) is read at least this often.
 pub const STATUS_WAIT: Duration = Duration::from_secs(30);
 
 pub struct App {
@@ -196,16 +196,12 @@ impl App {
         let Some(updater) = self.updater.clone() else {
             return false;
         };
-        let tono_updating = {
-            let mut m = self.model();
-            if !m.begin() {
-                return false;
-            }
-            m.tono_update_in_flight()
-        };
+        if !self.model().begin() {
+            return false;
+        }
         let started = std::time::Instant::now();
         let feed = Arc::clone(&updater);
-        let outcome = tokio::task::spawn_blocking(move || updater.install(tono_updating))
+        let outcome = tokio::task::spawn_blocking(move || updater.install())
             .await
             .unwrap_or(Installed::Stayed);
         // Setup's own steps (swap, health, rollback) arrive from its
@@ -357,21 +353,6 @@ impl App {
         m.busy = false;
         m.set_local(local);
         m.apply_clear_proxy(outcome);
-        m.view()
-    }
-
-    /// Launches Tono's registered uninstaller on the user's click.
-    /// `%ProgramData%\Tono` stays untouched.
-    pub async fn uninstall_tono(&self) -> View {
-        if !self.model().begin() {
-            return self.view();
-        }
-        let outcome = self.env.launch_tono_uninstaller();
-        let local = self.env.survey();
-        let mut m = self.model();
-        m.busy = false;
-        m.set_local(local);
-        m.apply_tono_uninstall(outcome);
         m.view()
     }
 
@@ -880,7 +861,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_refusal_names_its_action_and_outlives_the_next_poll() {
-        let app = app("refuse:tono_active");
+        let app = app("refuse:nrpt_rule_foreign");
         app.refresh().await;
         let refused = app.connect().await;
         assert_eq!(refused.phase, Phase::Failed);
@@ -890,7 +871,7 @@ mod tests {
             .and_then(|a| a.error.clone())
             .unwrap();
         assert!(
-            error.contains("Tono") && error.ends_with("（tono_active）"),
+            error.contains("NRPT") && error.ends_with("（nrpt_rule_foreign）"),
             "{error}"
         );
         let polled = app.refresh().await;
@@ -1532,31 +1513,16 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn dead_proxy_and_tono_uninstall_run_on_click_and_tell_users_to_sign_up() {
+    async fn a_dead_loopback_proxy_is_cleared_on_click_and_a_live_one_is_left_alone() {
         let env = Arc::new(FakeUserEnv::from_scenario("off"));
         env.set_proxy(true, "127.0.0.1:7890", &[]);
-        env.set_tono_uninstallable(true, None);
         let ui = App::with_env(
-            Transport::Fake(Arc::new(FakeService::new("off,tono_dns_leftover"))),
+            Transport::Fake(Arc::new(FakeService::new("off"))),
             env.clone(),
             Account::unconfigured(),
         );
         let view = ui.refresh().await;
-        let mig = view.migration.expect("migration banner");
-        assert!(mig.offer_clear_proxy);
-        assert!(mig.dead_proxy.unwrap().contains("127.0.0.1:7890"));
-        assert!(mig.offer_uninstall_tono);
-        let prompt = mig.tono_prompt.unwrap();
-        assert!(
-            prompt.contains("不会导入") && prompt.contains("注册新的 Segue 账户"),
-            "{prompt}"
-        );
-        assert!(
-            view.health
-                .iter()
-                .any(|h| h.label == "Tono 遗留 DNS 快照" && h.value.contains("protected-dns.json")),
-            "diagnostics report un-restored Tono DNS captures"
-        );
+        assert!(view.dead_proxy.unwrap().contains("127.0.0.1:7890"));
 
         let after_proxy = ui.clear_dead_proxy().await;
         assert!(!env.proxy_enabled());
@@ -1565,53 +1531,12 @@ mod tests {
             .and_then(|a| a.notice)
             .unwrap()
             .contains("127.0.0.1:7890"));
-        assert!(
-            !after_proxy.migration.as_ref().unwrap().offer_clear_proxy,
-            "dead proxy prompt gone, Tono uninstall prompt still standing"
-        );
-        assert!(after_proxy.migration.unwrap().offer_uninstall_tono);
+        assert!(after_proxy.dead_proxy.is_none());
 
         // A live loopback listener (Clash Verge) shows no dead-proxy button and stays enabled.
         env.set_proxy(true, "127.0.0.1:7897", &[7897]);
-        let live_view = ui.refresh().await;
-        assert!(!live_view.migration.unwrap().offer_clear_proxy);
+        assert!(ui.refresh().await.dead_proxy.is_none());
         ui.clear_dead_proxy().await;
         assert!(env.proxy_enabled());
-
-        let after_uninstall = ui.uninstall_tono().await;
-        assert_eq!(env.uninstaller_launches(), 1);
-        let notice = after_uninstall.alert.and_then(|a| a.notice).unwrap();
-        assert!(notice.contains("注册新的 Segue 账户"), "{notice}");
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn tono_update_in_flight_and_handoff_refusal_show_exact_reasons() {
-        let updating = app("tono_updating");
-        let polled = updating.refresh().await;
-        let mig = polled.migration.expect("in-flight migration banner");
-        assert!(mig.update_in_flight.unwrap().contains("正在完成更新"));
-        assert!(
-            !mig.offer_uninstall_tono,
-            "do not offer uninstall mid-update"
-        );
-
-        let refused = updating.connect().await;
-        let err = refused.alert.unwrap().error.unwrap();
-        assert!(
-            err.contains("正在完成更新")
-                && err.contains("注册新的 Segue 账户")
-                && err.ends_with("（tono_active）"),
-            "{err}"
-        );
-
-        let handoff_refused = app("tono_refused:TONO_WFP_ENGINE_WEDGED");
-        handoff_refused.refresh().await;
-        let view = handoff_refused.connect().await;
-        let alert = view.alert.unwrap();
-        assert!(alert.error.unwrap().ends_with("（tono_active）"));
-        assert_eq!(
-            alert.detail.as_deref(),
-            Some("Tono 返回原因：TONO_WFP_ENGINE_WEDGED")
-        );
     }
 }
