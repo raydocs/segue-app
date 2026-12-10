@@ -31,9 +31,11 @@ const MAX_LAST_FAILURE_BYTES: usize = 16 * 1024;
 /// each process at a few dumps (`LocalDumps\<exe>\DumpCount`).
 pub const MAX_DUMPS_LISTED: usize = 10;
 /// Raw dump bytes sent when `include_dumps` asks for them, newest first; a
-/// dump that does not fit is listed without its bytes. Base64 of this stays
-/// inside the app's 8 MiB pipe reply ceiling.
-pub const MAX_DUMP_DATA_BYTES: u64 = 4 * 1024 * 1024;
+/// dump that does not fit is listed without its bytes. A minidump of a
+/// process with many modules runs to several MiB (a .NET one to 9), so the
+/// budget fits a few. Base64 of this stays inside the app's 32 MiB pipe
+/// reply ceiling.
+pub const MAX_DUMP_DATA_BYTES: u64 = 16 * 1024 * 1024;
 
 /// WER names a dump `<image>.<pid>.dmp`; only these images are Segue's.
 const DUMP_PROCESSES: [(&str, &str); 3] = [
