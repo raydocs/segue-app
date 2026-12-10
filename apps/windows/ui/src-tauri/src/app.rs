@@ -24,7 +24,7 @@ use crate::telemetry::{Event, Metadata, Telemetry};
 #[cfg(test)]
 use crate::tono::FakeUserEnv;
 use crate::tono::UserEnv;
-use crate::update::{Installed, UpdateView, Updater};
+use crate::update::{Installed, Prepare, UpdateView, Updater};
 
 /// How long Restore waits for the service before going to SegueRelease,
 /// the same 3 s as the macOS menu.
@@ -169,17 +169,22 @@ impl App {
         .await
         .ok()
         .flatten();
-        if let Some(ready) = ready {
-            let event = Event::new("update")
-                .step("download")
-                .tag("to_build", &ready.build.to_string());
-            let event = match ready.result {
-                Ok(()) => event.outcome("ready"),
-                Err(error) => event
+        // Only failures: a ready download is not something to fix, and the
+        // click reports the update itself.
+        if let Some(Prepare {
+            build,
+            result: Err(error),
+            elapsed,
+        }) = ready
+        {
+            self.telemetry.record(
+                Event::new("update")
                     .code(crate::update::error_code(error))
-                    .outcome("failure"),
-            };
-            self.telemetry.record(event.duration(ready.elapsed));
+                    .step("prefetch")
+                    .outcome("failure")
+                    .tag("to_build", &build.to_string())
+                    .duration(elapsed),
+            );
         }
     }
 
