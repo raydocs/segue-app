@@ -1,15 +1,14 @@
 <#
 .SYNOPSIS
   Segue Windows test matrix (lane W7): install, arm, AI lock, kill recovery,
-  update/rollback, diagnostics export, Tono migration, uninstall.
+  update/rollback, diagnostics export, uninstall.
 .DESCRIPTION
   The Windows counterpart of apps/macos/scripts/vm-ailock-matrix.sh and
   vm-app-e2e.sh. Takes a clean Windows machine through the rows of
   docs/design/windows.md section 6 and prints one PASS/FAIL/SKIP line per row,
   then a SUMMARY line. Exits 1 when any row fails.
 
-  It installs services, WFP filters, NRPT rules, and synthetic Tono objects,
-  so it refuses to run unless SEGUE_WIN_MATRIX=throwaway and the shell is
+  It installs services, WFP filters, and NRPT rules, so it refuses to run unless SEGUE_WIN_MATRIX=throwaway and the shell is
   elevated. Run it in Windows PowerShell 5.1 (powershell.exe) or pwsh.
 
   See README.md next to this script for the inputs and the real-machine command.
@@ -30,8 +29,6 @@ param(
   # Optional: a directory with install-bundle.json (one install_bundle request
   # line) for a reachable relay; enables the tunnel and kill-kernel rows.
   [string]$BundleDir = "",
-  # Optional: a real Tono setup .exe for the real-Tono handoff row.
-  [string]$TonoSetup = "",
   # Optional: run only rows whose names match one of these wildcards.
   [string[]]$Only = @(),
   # Optional: a second signed SegueSetup packed from the same stage with build
@@ -43,7 +40,7 @@ param(
 $ErrorActionPreference = "Stop"
 
 if ($env:SEGUE_WIN_MATRIX -ne "throwaway") {
-  throw "Refusing to run: set SEGUE_WIN_MATRIX=throwaway on a machine you can wipe (installs services, WFP, NRPT, and synthetic Tono state)."
+  throw "Refusing to run: set SEGUE_WIN_MATRIX=throwaway on a machine you can wipe (installs services, WFP, and NRPT state)."
 }
 $principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
 if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
@@ -63,8 +60,6 @@ $WorkDir = (Resolve-Path -LiteralPath $WorkDir).Path
 
 $SegueRoot = Join-Path $env:ProgramFiles "Segue"
 $StateDir = Join-Path $env:ProgramData "Segue"
-$TonoData = Join-Path $env:ProgramData "Tono"
-$TonoInstall = Join-Path $env:ProgramFiles "Tono"
 $Shortcut = Join-Path $env:ProgramData "Microsoft\Windows\Start Menu\Programs\Segue.lnk"
 $UninstallKey = "HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Segue"
 $AiName = "api.anthropic.com"
@@ -263,13 +258,6 @@ function Intent-Hash { return (Get-FileHash -LiteralPath (Join-Path $StateDir "a
 # old bin\<build> never removes the running updater.
 function Updater { return (Join-Path $StageDir "payload\bin\segue-update.exe") }
 
-function Tono-Survey {
-  $exe = Join-Path $SegueRoot ("bin\" + (Current-Build) + "\SegueService.exe")
-  $r = Invoke-Native $exe @("tono-survey") 60000
-  if ($r.Code -ne 0) { throw "tono-survey exit $($r.Code): $($r.Err)" }
-  return ($r.Out | ConvertFrom-Json)
-}
-
 # ---- results -------------------------------------------------------------
 
 $Results = New-Object Collections.ArrayList
@@ -311,10 +299,7 @@ $r = Invoke-Native $csc @("/nologo", "/target:exe", "/platform:x64", "/r:System.
 if ($r.Code -ne 0) { throw "csc failed: $($r.Out)$($r.Err)" }
 $script:PipeClient = Join-Path $fixtureDir "Segue.exe"
 $StubService = Join-Path $fixtureDir "SegueService.exe"
-$TonoService = Join-Path $fixtureDir "tono-service.exe"
-$TonoRelease = Join-Path $fixtureDir "tono-release.exe"
-$TonoUninstall = Join-Path $fixtureDir "tono-service-uninstall.exe"
-foreach ($copy in @($script:PipeClient, $StubService, $TonoService, $TonoRelease, $TonoUninstall)) {
+foreach ($copy in @($script:PipeClient, $StubService)) {
   Copy-Item -LiteralPath $fixture -Destination $copy -Force
 }
 $signArgs = @{ Files = @($script:PipeClient, $StubService); PfxPath = $PfxPath; TrustMachine = $true }
@@ -589,8 +574,8 @@ Row "update-run-refuses" {
   Assert-TestKeyTrusted
   $old = Current-Build
   $next = [int]$old + 1
-  # An unsigned exe: the fixture copy that sign-dev.ps1 never signed.
-  $unsigned = $TonoService
+  # An unsigned exe: the fixture itself, which sign-dev.ps1 never signs.
+  $unsigned = $fixture
   $cases = @(
     @("same build", (Test-Release ([int]$old) $SetupExe), $SetupExe),
     @("older build", (Test-Release ([Math]::Max(1, [int]$old - 1)) $SetupExe), $SetupExe),
@@ -689,145 +674,6 @@ Row "rollback-unhealthy" {
   Assert ((Intent-Hash) -eq $intent) "ai-lock.intent changed"
   Wait-Held 60
   "build $script:NextBuild never answered; rolled back to $old"
-}
-
-# ---- Tono migration ------------------------------------------------------
-
-$TonoPresent = $null -ne (Get-Service TonoService -ErrorAction SilentlyContinue)
-
-function Tono-Clear {
-  foreach ($svc in @("TonoRelease", "TonoService")) {
-    if (Get-Service $svc -ErrorAction SilentlyContinue) {
-      $null = Invoke-Native "sc.exe" @("stop", $svc); Start-Sleep 1
-      $null = Invoke-Native "sc.exe" @("delete", $svc)
-    }
-  }
-  $null = Invoke-Native $fixture @("wfp-del")
-  $null = Invoke-Native $fixture @("nrpt-del")
-  foreach ($p in @($TonoData, $TonoInstall)) { if (Test-Path -LiteralPath $p) { Remove-Item -Recurse -Force -LiteralPath $p } }
-}
-
-# Synthetic Tono: services from the fixture, Tono-keyed WFP and NRPT objects.
-function Tono-Plant([switch]$Uninstaller, [switch]$Binaries) {
-  New-Item -ItemType Directory -Force -Path (Join-Path $TonoData "bin") | Out-Null
-  $svcExe = Join-Path $TonoData "bin\tono-service.exe"
-  $relExe = Join-Path $TonoData "bin\tono-release.exe"
-  Copy-Item -LiteralPath $TonoService -Destination $svcExe -Force
-  Copy-Item -LiteralPath $TonoRelease -Destination $relExe -Force
-  foreach ($pair in @(@("TonoService", $svcExe), @("TonoRelease", $relExe))) {
-    $r = Invoke-Native "sc.exe" @("create", $pair[0], "binPath=", $pair[1], "start=", "auto")
-    Assert ($r.Code -eq 0) "sc create $($pair[0]): $($r.Out)"
-    $r = Invoke-Native "sc.exe" @("start", $pair[0])
-    Assert ($r.Code -eq 0) "sc start $($pair[0]): $($r.Out)"
-  }
-  if ($Uninstaller) {
-    New-Item -ItemType Directory -Force -Path (Join-Path $TonoInstall "resources") | Out-Null
-    Copy-Item -LiteralPath $TonoUninstall -Destination (Join-Path $TonoInstall "resources\tono-service-uninstall.exe") -Force
-  }
-  $r = Invoke-Native $fixture @("wfp-add"); Assert ($r.Code -eq 0) "wfp-add: $($r.Err)"
-  $r = Invoke-Native $fixture @("nrpt-add"); Assert ($r.Code -eq 0) "nrpt-add: $($r.Err)"
-  if (-not $Binaries) {
-    $null = Invoke-Native "sc.exe" @("stop", "TonoService"); $null = Invoke-Native "sc.exe" @("stop", "TonoRelease")
-    Start-Sleep 2
-    Remove-Item -Force -LiteralPath $svcExe, $relExe
-  }
-  $s = Tono-Survey
-  Assert ($s.wfp_provider -and $s.wfp_filters -ge 1) "synthetic Tono WFP not seen by tono-survey"
-  Assert (@($s.nrpt_keys).Count -ge 1) "synthetic Tono NRPT keys not seen by tono-survey"
-  return $s
-}
-
-function Assert-TonoGone($s) {
-  Assert (-not $s.wfp_provider -and $s.wfp_filters -eq 0) "Tono WFP left: provider=$($s.wfp_provider) filters=$($s.wfp_filters)"
-  Assert (@($s.nrpt_keys).Count -eq 0) "Tono NRPT keys left: $($s.nrpt_keys -join ',')"
-}
-
-# PowerShell scopes dynamically: inside Row, $Body is Row's own parameter, so
-# the Tono body travels under another name.
-function Tono-Row([string]$Name, [scriptblock]$TonoBody) {
-  Row $Name {
-    if ($TonoPresent) { Skip "a real Tono is installed; synthetic Tono rows need a machine without it" }
-    Ensure-Disarmed
-    try { & $TonoBody } finally { Tono-Clear }
-  }
-}
-
-Tono-Row "tono-clean" {
-  $s = Tono-Survey
-  Assert ($s.tono_service -eq "absent" -and $s.update.state -eq "none" -and $s.wfp_filters -eq 0) "machine is not Tono-clean"
-  Arm-And-Hold
-  Assert ($null -eq (Get-Status).tono) "status carries a tono block on a clean machine"
-  "no Tono; arm held, no tono status"
-}
-
-Tono-Row "tono-update-in-flight" {
-  New-Item -ItemType Directory -Force -Path $TonoData | Out-Null
-  $p = Start-Process -FilePath (Join-Path $env:WINDIR "System32\PING.EXE") -ArgumentList "-n", "600", "127.0.0.1" -WindowStyle Hidden -PassThru
-  try {
-    $started = (Get-Process -Id $p.Id).StartTime.ToFileTimeUtc()
-    Write-Utf8 (Join-Path $TonoData "state.json") ('{"consumed_sequence":1,"generation":1,"attempt":{"attemptId":"segue-matrix","receipt":{"phase":"installationAuthorized"},"execution":"Consumed","executor":{"pid":' + $p.Id + ',"started_at":' + $started + '}},"manual_installer":null}')
-    Assert ((Tono-Survey).update.state -eq "in_flight") "survey does not see the update in flight"
-    $intent = Intent-Hash
-    $r = Send-Arm
-    Assert ($r.kind -eq "error" -and $r.error.code -eq "tono_active") "arm was not refused with tono_active: $($r | ConvertTo-Json -Compress -Depth 4)"
-    Assert ((Intent-Hash) -eq $intent) "ai-lock.intent changed on refusal"
-    "arm refused: $($r.error.message)"
-  } finally { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue }
-}
-
-Tono-Row "tono-handoff" {
-  $null = Tono-Plant -Uninstaller -Binaries
-  Arm-And-Hold
-  $s = Tono-Survey
-  Assert-TonoGone $s
-  Assert ($s.tono_service -eq "absent" -and $s.tono_release -eq "absent") "Tono services left: $($s.tono_service)/$($s.tono_release)"
-  Assert-AiHeld "after handoff"
-  "tono-service-uninstall.exe ran; Tono gone; held"
-}
-
-Tono-Row "tono-pending-update" {
-  $null = Tono-Plant -Uninstaller -Binaries
-  $state = Join-Path $TonoData "state.json"
-  Write-Utf8 $state '{"consumed_sequence":3,"generation":5,"attempt":{"attemptId":"segue-matrix","receipt":{"phase":"installationAuthorized"},"execution":"Uncertain","executor":{"pid":99996,"started_at":133000000000000000}},"manual_installer":null}'
-  $hash = (Get-FileHash -LiteralPath $state).Hash
-  Assert ((Tono-Survey).update.state -eq "pending") "survey does not see a pending update"
-  Arm-And-Hold
-  $s = Tono-Survey
-  Assert-TonoGone $s
-  foreach ($svc in @("TonoService", "TonoRelease")) {
-    Assert ((Invoke-Native "sc.exe" @("qc", $svc)).Out -match "DISABLED") "$svc is not disabled"
-  }
-  Assert ((Get-FileHash -LiteralPath $state).Hash -eq $hash) "Tono state.json changed"
-  "emergency disarm, services disabled, state.json kept"
-}
-
-Tono-Row "tono-binary-gone" {
-  $null = Tono-Plant
-  $dns = Join-Path $TonoData "protected-dns.json"
-  Write-Utf8 $dns '{"version":1,"interfaces":[{"luid":"0x6008000000000","servers":["192.0.2.53"]}]}'
-  $hash = (Get-FileHash -LiteralPath $dns).Hash
-  $before = Tono-Survey
-  Assert (-not $before.has_service_uninstaller -and -not $before.has_service_binary) "Tono binaries still found"
-  Arm-And-Hold
-  $s = Tono-Survey
-  Assert-TonoGone $s
-  Assert ((Get-FileHash -LiteralPath $dns).Hash -eq $hash) "protected-dns.json changed"
-  Assert (@($s.captured_dns_files) -contains "protected-dns.json") "protected-dns.json not reported"
-  "cleaned up by key; protected-dns.json reported and kept"
-}
-
-Row "tono-real-handoff" {
-  if ($TonoSetup -eq "") { Skip "needs -TonoSetup <Tono setup .exe>" }
-  Ensure-Disarmed
-  $r = Invoke-Native (Resolve-Path -LiteralPath $TonoSetup).Path @("/S")
-  Assert ($r.Code -eq 0) "Tono setup /S exit $($r.Code)"
-  Assert (Wait-Until { (Get-Service TonoService -ErrorAction SilentlyContinue).Status -eq "Running" } 120) "TonoService did not start"
-  Arm-And-Hold
-  $s = Tono-Survey
-  Assert-TonoGone $s
-  Assert ($s.tono_service -eq "absent") "TonoService still $($s.tono_service)"
-  Assert-AiHeld "after real Tono handoff"
-  "real Tono handed off; held"
 }
 
 # ---- reboot (by hand) ----------------------------------------------------

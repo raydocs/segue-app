@@ -194,54 +194,6 @@ pub struct DiagnosticsPayload {
     pub logs: Vec<DiagnosticsFile>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TonoUpdateStatus {
-    #[serde(default)]
-    pub state: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub phase: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub execution: Option<String>,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TonoProxyStatus {
-    #[serde(default)]
-    pub state: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub server: Option<String>,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TonoStatus {
-    #[serde(default)]
-    pub tono_service: String,
-    #[serde(default)]
-    pub tono_release: String,
-    #[serde(default)]
-    pub update: TonoUpdateStatus,
-    #[serde(default)]
-    pub wfp_filters: usize,
-    #[serde(default)]
-    pub wfp_provider: bool,
-    #[serde(default)]
-    pub nrpt_keys: Vec<String>,
-    #[serde(default)]
-    pub has_service_uninstaller: bool,
-    #[serde(default)]
-    pub has_service_binary: bool,
-    #[serde(default)]
-    pub app_uninstallable: bool,
-    #[serde(default)]
-    pub state_dir_present: bool,
-    #[serde(default)]
-    pub captured_dns_files: Vec<String>,
-    #[serde(default)]
-    pub proxy: TonoProxyStatus,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_refusal: Option<String>,
-}
-
 /// The service read-back. Everything after `last_error` is omitted by older
 /// peers, as on the Mac.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -285,9 +237,6 @@ pub struct HelperStatus {
     /// (`SegueService` sends this in place of macOS `tun_interface`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tun_luid: Option<u64>,
-    /// Tono migration and loopback proxy survey when notable.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tono: Option<TonoStatus>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -730,7 +679,6 @@ mod tests {
             filters_exact: true,
             names_held: true,
             tun_luid: Some(0x0006_0000_0100_0000),
-            tono: None,
             build: Some("42".into()),
         });
         let status = Envelope::decode(line.strip_suffix(b"\n").unwrap())

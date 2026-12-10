@@ -13,7 +13,6 @@ Written fresh in Rust on `crates/segue-helper`; no Tono code.
 | Kernel supervisor (restart budget 10 in 10 min) and 12 s reconnect watchdog | `src/supervisor.rs`, `src/service.rs` | `tests/scenarios.rs` with a fake kernel |
 | Converge: WFP → NRPT → guard → kernel; disarm names before CIDRs | `src/service.rs` | `tests/scenarios.rs` with a fake machine |
 | Restore network without the main service | `src/release.rs`, `src/win/scm.rs` | `tests/scenarios.rs` |
-| Tono survey, handoff (`tono-service-uninstall.exe` / `--emergency-disarm`), observation gate, binary-gone key cleanup | `src/migration/`, `src/win/tono.rs` | `tests/migration.rs` and unit tests |
 | Versioned `bin\<build>` & `app\<build>`, atomic `current`, SCM `ImagePath` & `Segue.lnk` read-back, 60 s `status_read` health rollback, boot repair | `src/updater.rs`, `src/win/updater.rs` | `tests/updater_scenarios.rs` + Windows CI DACL/pointer/shortcut tests |
 | `Fwpm*` engine, NRPT registry, job object, SCM, `Users`-readable `*.last-failure.json` DACLs | `src/win/` | `cargo clippy --target x86_64-pc-windows-msvc` + `windows-latest` CI |
 
@@ -127,5 +126,5 @@ with `SegueService` suspended, NRPT updates taking effect without restarting
 `Dnscache`, and no DoH upgrade for loopback NRPT servers.
 
 Still to confirm on Windows: Group Policy NRPT overriding local rules
-(`nrpt_overridden_by_policy`), installer/update rows (W4), Tono migration rows
-(W6), and the automated VM matrix (W7).
+(`nrpt_overridden_by_policy`), installer/update rows (W4), and the automated
+VM matrix (W7).

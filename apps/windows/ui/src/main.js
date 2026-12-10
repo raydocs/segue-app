@@ -54,18 +54,10 @@ function render(view) {
     }
   }
 
-  const mig = view.migration;
-  $("migration").hidden = !mig;
-  if (mig) {
-    setText("mig-update", mig.update_in_flight);
-    $("mig-proxy-row").hidden = !mig.dead_proxy;
-    $("mig-proxy").textContent = mig.dead_proxy ?? "";
-    $("clear-proxy").hidden = !mig.offer_clear_proxy;
-    $("mig-tono-row").hidden = !mig.tono_prompt;
-    $("mig-tono").textContent = mig.tono_prompt ?? "";
-    $("uninstall-tono").hidden = !mig.offer_uninstall_tono;
-    for (const id of ["clear-proxy", "uninstall-tono"]) $(id).disabled = view.busy;
-  }
+  // A loopback system proxy with nothing listening, whichever app left it.
+  $("dead-proxy").hidden = !view.dead_proxy;
+  $("dead-proxy-text").textContent = view.dead_proxy ?? "";
+  $("clear-proxy").disabled = view.busy;
 
   // A newer build from the release feed; it installs only on this click.
   const update = view.update;
@@ -315,7 +307,6 @@ $("restore").addEventListener("click", () => run("request_restore"));
 $("confirm-restore").addEventListener("click", () => run("confirm_restore"));
 $("cancel-restore").addEventListener("click", () => run("cancel_restore"));
 $("clear-proxy").addEventListener("click", () => run("clear_dead_proxy"));
-$("uninstall-tono").addEventListener("click", () => run("uninstall_tono"));
 $("update-install").addEventListener("click", () => run("install_update"));
 $("quit").addEventListener("click", () => {
   if (quitArmed) {

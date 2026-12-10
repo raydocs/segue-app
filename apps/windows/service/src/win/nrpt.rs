@@ -14,7 +14,6 @@ use segue_helper::{NrptRule, ObservedNrptRule, RegValue};
 
 use super::{check, from_wide, wide};
 use crate::machine::NrptState;
-use crate::migration::is_tono_nrpt_key;
 
 struct Key(HKEY);
 
@@ -188,18 +187,6 @@ pub fn write(rule: &NrptRule) -> io::Result<()> {
 
 pub fn delete(key: &str) -> io::Result<()> {
     let path = wide(segue_path(key)?);
-    match unsafe { RegDeleteTreeW(HKEY_LOCAL_MACHINE, path.as_ptr()) } {
-        ERROR_FILE_NOT_FOUND => Ok(()),
-        code => check(code),
-    }
-}
-
-/// Deletes one Tono NRPT key (step 5, used only when Tono's binaries are gone).
-pub fn delete_tono(key: &str) -> io::Result<()> {
-    if !is_tono_nrpt_key(key) || key.contains('\\') {
-        return Err(io::Error::other("not a Tono NRPT key"));
-    }
-    let path = wide(format!(r"{LOCAL_TABLE}\{key}"));
     match unsafe { RegDeleteTreeW(HKEY_LOCAL_MACHINE, path.as_ptr()) } {
         ERROR_FILE_NOT_FOUND => Ok(()),
         code => check(code),

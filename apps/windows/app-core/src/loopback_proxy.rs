@@ -1,18 +1,14 @@
-//! Unprivileged user-session side of Tono migration (`docs/design/windows.md` §9, steps 6–7).
+//! Dead loopback WinINet proxy, whichever app left it (`docs/design/windows.md` §9).
 //!
-//! `SegueService` (LocalSystem) never writes WinINet proxy settings (rule 3) and
-//! runs in Session 0 where interactive dialogs cannot appear. `Segue.exe` runs
-//! as the logged-in user, so on the user's explicit click it:
-//!
-//! - turns off `ProxyEnable` in `HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings`
-//!   only after re-checking that `ProxyServer` points exclusively at loopback
-//!   with no listener on any configured port (a live loopback proxy such as
-//!   Clash Verge is left untouched);
-//! - launches Tono's registered NSIS uninstaller (`HKLM\...\Uninstall\Tono`)
-//!   interactively on the user's desktop, leaving `%ProgramData%\Tono` intact.
+//! An app that sets a loopback system proxy and quits without undoing it leaves
+//! every app offline. `SegueService` (LocalSystem) never writes WinINet proxy
+//! settings (rule 3), so `Segue.exe`, running as the logged-in user, turns off
+//! `ProxyEnable` in `HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings`
+//! on the user's click, only after re-checking that `ProxyServer` points
+//! exclusively at loopback with no listener on any configured port. A live
+//! loopback proxy such as Clash Verge is left untouched.
 
 use std::net::{Ipv4Addr, Ipv6Addr};
-use std::path::{Component, PathBuf};
 use std::sync::{Arc, Mutex};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -33,8 +29,6 @@ pub struct LocalSurvey {
     /// `ProxyServer` string when `ProxyEnable != 0`, every endpoint is loopback,
     /// and no listener answers on any listed port.
     pub dead_proxy: Option<String>,
-    /// True when Tono's registered `UninstallString` points to an `.exe` on disk.
-    pub tono_uninstallable: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -47,7 +41,6 @@ pub enum ClearProxyOutcome {
 pub trait UserEnv: Send + Sync {
     fn survey(&self) -> LocalSurvey;
     fn clear_dead_proxy(&self) -> Result<ClearProxyOutcome, String>;
-    fn launch_tono_uninstaller(&self) -> Result<(), String>;
 }
 
 /// Parses `ProxyServer` when every entry targets a loopback host and non-zero port.
@@ -121,47 +114,6 @@ fn parse_endpoint(raw: &str) -> Option<LoopbackEndpoint> {
     Some(LoopbackEndpoint { host, port })
 }
 
-/// Splits a Windows `UninstallString` into `(executable, arguments)` without shell expansion.
-pub fn split_uninstall_command(raw: &str) -> Option<(PathBuf, String)> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let (exe_raw, args_raw) = if let Some(rest) = trimmed.strip_prefix('"') {
-        let (inside, after) = rest.split_once('"')?;
-        (inside.trim(), after.trim())
-    } else if let Some(idx) = find_exe_boundary(trimmed) {
-        (&trimmed[..idx], trimmed[idx..].trim())
-    } else {
-        return None;
-    };
-    let is_exe = exe_raw.len() > 4 && exe_raw[exe_raw.len() - 4..].eq_ignore_ascii_case(".exe");
-    if exe_raw.is_empty() || !is_exe || exe_raw.split(['/', '\\']).any(|seg| seg == "..") {
-        return None;
-    }
-    let path = PathBuf::from(exe_raw);
-    if path.components().any(|c| matches!(c, Component::ParentDir)) {
-        return None;
-    }
-    Some((path, args_raw.to_owned()))
-}
-
-fn find_exe_boundary(raw: &str) -> Option<usize> {
-    if raw.len() > 4 && raw[raw.len() - 4..].eq_ignore_ascii_case(".exe") {
-        return Some(raw.len());
-    }
-    let lower = raw.to_ascii_lowercase();
-    let mut start = 0;
-    while let Some(pos) = lower[start..].find(".exe") {
-        let end = start + pos + 4;
-        if raw.as_bytes().get(end).is_none_or(u8::is_ascii_whitespace) {
-            return Some(end);
-        }
-        start = end;
-    }
-    None
-}
-
 pub fn from_env() -> Arc<dyn UserEnv> {
     let scenario = std::env::var("SEGUE_FAKE_PIPE").ok();
     #[cfg(windows)]
@@ -180,9 +132,6 @@ struct FakeState {
     proxy_enable: bool,
     proxy_server: String,
     listening_ports: Vec<u16>,
-    tono_uninstallable: bool,
-    uninstaller_launches: usize,
-    fail_uninstall: Option<String>,
 }
 
 pub struct FakeUserEnv {
@@ -203,9 +152,6 @@ impl FakeUserEnv {
                     state.proxy_server = "127.0.0.1:7897".into();
                     state.listening_ports = vec![7897];
                 }
-                "tono_installed" => {
-                    state.tono_uninstallable = true;
-                }
                 _ => {}
             }
         }
@@ -223,20 +169,8 @@ impl FakeUserEnv {
     }
 
     #[cfg(test)]
-    pub fn set_tono_uninstallable(&self, installed: bool, fail: Option<&str>) {
-        let mut s = self.state.lock().unwrap();
-        s.tono_uninstallable = installed;
-        s.fail_uninstall = fail.map(Into::into);
-    }
-
-    #[cfg(test)]
     pub fn proxy_enabled(&self) -> bool {
         self.state.lock().unwrap().proxy_enable
-    }
-
-    #[cfg(test)]
-    pub fn uninstaller_launches(&self) -> usize {
-        self.state.lock().unwrap().uninstaller_launches
     }
 }
 
@@ -251,10 +185,7 @@ impl UserEnv for FakeUserEnv {
         } else {
             None
         };
-        LocalSurvey {
-            dead_proxy,
-            tono_uninstallable: s.tono_uninstallable,
-        }
+        LocalSurvey { dead_proxy }
     }
 
     fn clear_dead_proxy(&self) -> Result<ClearProxyOutcome, String> {
@@ -271,18 +202,6 @@ impl UserEnv for FakeUserEnv {
         s.proxy_enable = false;
         Ok(ClearProxyOutcome::Cleared(s.proxy_server.trim().to_owned()))
     }
-
-    fn launch_tono_uninstaller(&self) -> Result<(), String> {
-        let mut s = self.state.lock().unwrap();
-        if let Some(err) = &s.fail_uninstall {
-            return Err(err.clone());
-        }
-        if !s.tono_uninstallable {
-            return Err("未找到已注册的 Tono 卸载程序。".into());
-        }
-        s.uninstaller_launches += 1;
-        Ok(())
-    }
 }
 
 // ---- Windows implementation -----------------------------------------------
@@ -290,34 +209,25 @@ impl UserEnv for FakeUserEnv {
 #[cfg(windows)]
 mod win {
     use std::ffi::OsStr;
-    use std::fs;
     use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
     use std::os::windows::ffi::OsStrExt;
-    use std::os::windows::fs::MetadataExt;
-    use std::path::Path;
     use std::ptr::{null, null_mut};
     use std::time::Duration;
 
-    use windows_sys::Win32::Foundation::{GetLastError, ERROR_CANCELLED};
     use windows_sys::Win32::Networking::WinInet::{
         InternetSetOptionW, INTERNET_OPTION_REFRESH, INTERNET_OPTION_SETTINGS_CHANGED,
     };
-    use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
     use windows_sys::Win32::System::Registry::{
         RegCloseKey, RegGetValueW, RegOpenKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
-        HKEY_LOCAL_MACHINE, KEY_READ, KEY_SET_VALUE, KEY_WOW64_64KEY, REG_DWORD, RRF_RT_REG_DWORD,
-        RRF_RT_REG_SZ,
+        KEY_READ, KEY_SET_VALUE, REG_DWORD, RRF_RT_REG_DWORD, RRF_RT_REG_SZ,
     };
-    use windows_sys::Win32::UI::Shell::{ShellExecuteExW, SHELLEXECUTEINFOW};
-    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
     use super::{
-        parse_loopback_proxy, split_uninstall_command, ClearProxyOutcome, LocalSurvey,
-        LoopbackEndpoint, LoopbackHost, UserEnv,
+        parse_loopback_proxy, ClearProxyOutcome, LocalSurvey, LoopbackEndpoint, LoopbackHost,
+        UserEnv,
     };
 
     const WININET_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Internet Settings";
-    const TONO_UNINSTALL_KEY: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Tono";
     const PROBE_TIMEOUT: Duration = Duration::from_millis(100);
 
     pub struct WinUserEnv;
@@ -398,13 +308,6 @@ mod win {
         (code == 0).then_some(value)
     }
 
-    fn regular_file(path: &Path) -> bool {
-        fs::symlink_metadata(path).is_ok_and(|meta| {
-            meta.file_type().is_file()
-                && (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0)
-        })
-    }
-
     fn endpoint_listening(endpoint: &LoopbackEndpoint) -> bool {
         let probe = |addr: SocketAddr| TcpStream::connect_timeout(&addr, PROBE_TIMEOUT).is_ok();
         match endpoint.host {
@@ -430,29 +333,10 @@ mod win {
         Some(server.trim().to_owned())
     }
 
-    fn find_tono_uninstaller() -> Option<(std::path::PathBuf, String)> {
-        for (root, extra) in [
-            (HKEY_LOCAL_MACHINE, KEY_WOW64_64KEY),
-            (HKEY_CURRENT_USER, 0),
-        ] {
-            if let Some(key) = open_reg(root, TONO_UNINSTALL_KEY, KEY_READ | extra) {
-                if let Some(raw) = reg_sz(&key, "UninstallString") {
-                    if let Some((exe, args)) = split_uninstall_command(&raw) {
-                        if exe.is_absolute() && regular_file(&exe) {
-                            return Some((exe, args));
-                        }
-                    }
-                }
-            }
-        }
-        None
-    }
-
     impl UserEnv for WinUserEnv {
         fn survey(&self) -> LocalSurvey {
             LocalSurvey {
                 dead_proxy: read_dead_proxy(),
-                tono_uninstallable: find_tono_uninstaller().is_some(),
             }
         }
 
@@ -491,33 +375,6 @@ mod win {
                 return Err("系统代理写回校验未通过。".into());
             }
             Ok(ClearProxyOutcome::Cleared(server.trim().to_owned()))
-        }
-
-        fn launch_tono_uninstaller(&self) -> Result<(), String> {
-            let Some((exe, args)) = find_tono_uninstaller() else {
-                return Err("未找到已注册的 Tono 卸载程序。".into());
-            };
-            let verb = wide("open");
-            let file = wide(&exe);
-            let params = (!args.is_empty()).then(|| wide(&args));
-            let dir = exe.parent().map(wide);
-            let mut info = SHELLEXECUTEINFOW {
-                cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
-                lpVerb: verb.as_ptr(),
-                lpFile: file.as_ptr(),
-                lpParameters: params.as_ref().map_or(null(), |p| p.as_ptr()),
-                lpDirectory: dir.as_ref().map_or(null(), |d| d.as_ptr()),
-                nShow: SW_SHOWNORMAL,
-                ..Default::default()
-            };
-            if unsafe { ShellExecuteExW(&mut info) } == 0 {
-                let err = unsafe { GetLastError() };
-                if err == ERROR_CANCELLED {
-                    return Err("已取消管理员授权，Tono 未卸载。".into());
-                }
-                return Err(format!("无法启动 Tono 卸载程序（错误码 {err}）。"));
-            }
-            Ok(())
         }
     }
 }

@@ -12,7 +12,6 @@ The app's screens are in Chinese. This guide quotes each button in Chinese with 
 
 - A 64-bit PC on Windows 10 (22H2) or Windows 11, where you can approve an administrator prompt.
 - An email address enabled for the beta. The beta is invite-only, so send your email to the Segue team first.
-- If you used Tono: **Tono accounts are not imported.** Sign up for a new Segue account with your email (see "Sign in").
 
 ## 1. Install
 
@@ -70,16 +69,9 @@ Common cases:
 
 **退出托盘图标** (Quit tray icon), at the bottom of the window and in the tray menu, closes the window and the tray icon. **It does not release the AI lock**: AI sites stay blocked and everything else works. To switch Segue off completely, turn off the main switch first, then quit.
 
-## 4. Moving off Tono
+## 4. A broken local proxy
 
-You can install Segue on a PC that still has Tono. Setup does not touch Tono.
-
-- **The first time you turn on the switch**: Segue asks Tono to release its network protection and remove its background services with Tono's own tools. Segue checks that Tono's rules are gone before it turns its own protection on. You stay online the whole time: Tono lets go before Segue takes over, and if Tono can't let go, Segue does not turn on.
-- **Tono is updating**: the window says Tono is finishing an update and asks you to wait. Turn on the switch after Tono's update finishes.
-- **Tono couldn't release**: the window says Tono could not release its network protection and Segue did not turn on, followed by Tono's reason. Your PC stays as it was. Report it.
-- **A dead local proxy**: if the system proxy points at a local port nothing listens on, which stops web pages loading, the window names the address and offers **关闭失效代理** (Turn off broken proxy). You decide whether to press it. Segue never touches a proxy app that is running, such as Clash Verge.
-- **Removing the Tono app**: while Tono is still installed, the window offers **卸载 Tono** (Uninstall Tono). It starts Tono's own uninstaller; approve the administrator prompt and follow its steps. Tono's records in `%ProgramData%\Tono` are kept.
-- **Your account**: Tono accounts are not imported. When the window notes that this PC had Tono and asks you to sign up for a new Segue account, sign in with your email as in step 2.
+If the system proxy points at a local port nothing listens on, web pages stop loading. This happens when a proxy app quits without undoing its settings. The window names the address and offers **关闭失效代理** (Turn off broken proxy). You decide whether to press it. Segue never touches the settings of a proxy app that is running, such as Clash Verge.
 
 ## 5. Update Segue
 
@@ -91,7 +83,6 @@ Segue checks for a new version when it starts and every 6 hours after that. When
 
 What the other messages mean:
 
-- **Tono 正在完成更新，完成后再更新 Segue。** (Tono is finishing an update): wait until Tono's update is done, then click again.
 - **下载更新失败，请稍后重试。** (Download failed, try again later): a network problem; click again later.
 - **下载的更新未通过校验，已丢弃，当前版本未改动。** (The download failed verification and was discarded): the file didn't match the published one, and Segue didn't run it. Try again; if it keeps happening, report it.
 - **已取消更新，当前版本未改动。** (Update cancelled): only on an install older than this update method, where User Account Control still appears and you clicked **No**. Click again when you want to update.
@@ -112,7 +103,6 @@ Send the zip to **[PENDING: feedback channel]** with:
 - what happened and what you were doing;
 - roughly when;
 - the window's title and any red message (a screenshot is best);
-- whether this PC used Tono before.
 
 ### Automatic error reports
 
@@ -121,7 +111,7 @@ Segue sends error reports to us automatically, so we can find and fix problems w
 What it sends:
 
 - error and refusal codes (such as `intent_write_failed`), the codes of kernel and background-service failures, and whether Segue exited unexpectedly last time;
-- the result of updates, installs, repairs and the Tono migration, and the step that failed or rolled back;
+- the result of updates, installs and repairs, and the step that failed or rolled back;
 - reconnects, watchdog events and how long connecting took;
 - every 30 minutes: whether you are protected, whether the AI lock holds, the app, protection service and kernel builds, and the Windows version.
 

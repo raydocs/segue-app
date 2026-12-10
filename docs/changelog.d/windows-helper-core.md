@@ -6,8 +6,7 @@
   renderer (one rule per suffix, guard or kernel loopback server, rewrite in
   place, foreign and Group Policy detection), last-failure files, and the
   refusal codes (the macOS table plus `stale_generation`, `nrpt_rule_foreign`,
-  `nrpt_overridden_by_policy`, `guard_port_taken`, `wintun_failed`,
-  `tono_active`). Rules 1, 2, 4, 5 and 8 are data in
+  `nrpt_overridden_by_policy`, `guard_port_taken`, `wintun_failed`). Rules 1, 2, 4, 5 and 8 are data in
   `crates/segue-helper/vectors/rules.json`; WFP and NRPT golden sets are in
   `vectors/golden/`. Tests read the macOS refusal, status and failure tables
   and fixtures in place and fail on drift. The `rust` CI job type-checks the

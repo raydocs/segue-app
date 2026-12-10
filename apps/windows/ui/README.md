@@ -56,7 +56,7 @@ can draw the same `app::Screen` and call the same `app::App`.
 | `../app-core/src/update.rs` | Release feed, background download and verification, install through SegueService |
 | `../app-core/src/diagnostics.rs` | The diagnostics zip |
 | `../app-core/src/telemetry.rs` | Error reports behind the 自动发送错误报告 switch |
-| `../app-core/src/tono.rs` | User-session Tono migration actions: turn off a dead loopback WinINet proxy and launch Tono's registered uninstaller on click |
+| `../app-core/src/loopback_proxy.rs` | Turns off a dead loopback WinINet proxy, whichever app left it, on the user's click |
 | `../app-core/src/fake.rs` | A fixture-backed stand-in for SegueService and SegueRelease |
 | `../app-core/src/icon.rs` | The app and tray icon, drawn in code |
 
@@ -70,7 +70,7 @@ other platforms:
 `unauthorized`, `version`, `wedged` (the service never answers, so Restore goes
 to SegueRelease), or `refuse:<code>` (the service refuses with that code: `bundle_*` codes
 refuse `install_bundle`, `exit_*` codes refuse `select_exit`, any other code
-refuses `arm`, for example `refuse:tono_active`). Windows release builds always use the real
+refuses `arm`, for example `refuse:nrpt_rule_foreign`). Windows release builds always use the real
 pipes.
 
 ```sh
