@@ -254,6 +254,15 @@ impl<M: Machine> Service<M> {
         status
     }
 
+    /// After a wake or a physical default-route change: a kernel the
+    /// watchdog stopped starts again, so nobody has to press Connect.
+    /// Call it before the next [`Service::tick`].
+    pub fn network_may_have_recovered(&mut self) {
+        if self.core.network_may_have_recovered() {
+            self.converge();
+        }
+    }
+
     /// Service stop: the kernel ends with the service; WFP and NRPT stay
     /// where BFE and the registry keep them.
     pub fn shutdown(&mut self) {
