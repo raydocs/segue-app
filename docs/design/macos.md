@@ -578,6 +578,7 @@ next status read-back says it can succeed.
 | `bundle_write_failed` | a bundle file could not be written | retry, then export diagnostics |
 | `exit_invalid` | exit name is not `auto` or 1–32 of `a-z0-9-` | choose another exit |
 | `exit_select_failed` | kernel did not switch exit | reconnect |
+| `tono_active` | a Tono update is running, or Tono refused to hand off | wait for Tono or resolve Tono's refusal |
 
 Status `last_error` is a separate set that describes the machine, not a
 refused request, and every value keeps the AI lock held: the AI layer's
@@ -662,15 +663,15 @@ reinstalling the current build always works (rule 7); the app compares
 `Release::update_available` and `Release::forced`. Updates install when the
 user clicks; automatic install waits until the updater has run for a month.
 
-## 5. Tests on the Mac mini
+## 5. Tests on macOS CI and throwaway VMs
 
-The runner is non-root, macOS 27, Xcode 27.2. It does not install a
-LaunchDaemon, does not load a system extension, and does not call `pfctl`.
-Rust tests stay on the existing Linux CI. The `apple:` job already runs on
-this mini (`segue-macos` in `.github/workflows/ci.yml`, the XCFramework and
-Swift package tests). App tests are another step on that job, not a new
-runner. The job is not ephemeral and its work dir is on the external disk;
-a test that touches `/etc`, `pfctl` or launchd does not belong there.
+Automated PR checks run on GitHub-hosted `macos-26` (the `macos` job in
+`.github/workflows/ci.yml`), with `macos-xcode27` on the owner's Mac mini
+available on demand (`workflow_dispatch` with `run_xcode27=true`). Neither CI
+runner installs a LaunchDaemon, loads a system extension, or calls `pfctl`.
+Rust and cloud tests run on Linux/hosted CI. The self-hosted Mac mini is not
+ephemeral and its work dir is on the external disk; a test that touches `/etc`,
+`pfctl` or launchd does not belong there.
 
 **On the mini, every PR:**
 
@@ -723,9 +724,8 @@ before a beta is handed out. They are not CI.
 
 ## 6. Stages
 
-Each stage is one PR into `feat/segue-rebuild`. Stages 1 to 3 run in
-parallel lanes and do not touch each other's files. Stages 4 to 6 wait for
-them. Sizes are one person, estimated.
+Stages 1 to 3 landed via `feat/segue-rebuild` into `main`; follow-up stages
+land as PRs into `main`. Sizes are one person, estimated.
 
 | | What | Done when | Size |
 | --- | --- | --- | --- |
@@ -749,8 +749,8 @@ Settled by the owner, 2026-12-08:
 2. **Separate app.** Segue ships as its own DMG, not through Tono's updater.
 3. **Tono.app** is offered for the Trash during migration, on the user's
    click. Tono's data folder and ledger stay.
-4. **Accounts.** Tono accounts (email, expiry, device limit; no sessions or
-   devices) are imported into `segue-cloud`.
+4. **Accounts.** Tono accounts are not imported into `segue-cloud`; Tono
+   users create new Segue accounts, and the app's migration prompts say so.
 5. **Exits.** The catalog points at Tono's existing VLESS REALITY nodes
    during the move if `segue-kernel` dials them unchanged; otherwise
    `segue-relay` runs on those hosts first.
@@ -806,7 +806,9 @@ into Tono's directory.
    Segue shows the port and offers a button the user presses to turn it
    off. One with a listener, such as Clash Verge on 7897, belongs to a
    working app and is left alone.
-7. **Offer to move `Tono.app` to the Trash.** `/Library/Application
+7. **Offer to move `Tono.app` to the Trash, and prompt for a new Segue
+   account.** Tono accounts are not imported; the app's Tono prompts tell
+   users to sign up for a new Segue account. `/Library/Application
    Support/Tono`, ledger included, stays; Segue only reports it in
    diagnostics.
 

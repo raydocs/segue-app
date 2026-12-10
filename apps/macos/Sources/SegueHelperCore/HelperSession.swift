@@ -77,6 +77,7 @@ public final class HelperSession {
     private let allowDevVerbs: Bool
     private let bundlePaths: HelperBundlePaths?
     private let failures: LastFailureStore?
+    private let tonoMigrator: TonoMigrator?
     private let reconnectDeadline: TimeInterval
     private let now: () -> Date
     private let lock = NSLock()
@@ -103,7 +104,7 @@ public final class HelperSession {
     /// its deadline, so a restart that lands a new control port is not
     /// forgotten when the loop later exits.
     private var convergeGeneration: UInt64 = 0
-    private var intentWatch: DispatchSourceTimer?
+    private var intentWatch: FileChangeWatch?
 
     /// `reconcileOnInit` is false for the real daemon: it binds the socket
     /// first, then calls `reconcileArmedIntent`. Otherwise a slow (or
@@ -121,6 +122,7 @@ public final class HelperSession {
         allowDevVerbs: Bool = false,
         bundlePaths: HelperBundlePaths? = nil,
         failures: LastFailureStore? = nil,
+        tonoMigrator: TonoMigrator? = nil,
         reconnectDeadline: TimeInterval = HelperSession.defaultReconnectDeadline,
         now: @escaping () -> Date = Date.init
     ) {
@@ -133,6 +135,7 @@ public final class HelperSession {
         self.allowDevVerbs = allowDevVerbs
         self.bundlePaths = bundlePaths
         self.failures = failures
+        self.tonoMigrator = tonoMigrator
         self.reconnectDeadline = reconnectDeadline
         self.now = now
         // An unreadable file is a clear bit in memory only. Nothing here
@@ -145,40 +148,46 @@ public final class HelperSession {
         }
         kernel.onStateChange = { [weak self] in self?.kernelStateChanged() }
         if reconcileOnInit, intent.armed {
-            converge { try layer.reconcileOnLaunch() }
-            startKernel()
+            reconcileArmedIntent()
         }
     }
 
     /// Armed intent re-installs the narrow layer and starts the kernel
-    /// again. A clear intent does nothing.
+    /// again. A clear intent does nothing. If Tono is mid-update or could not
+    /// release, leave Tono untouched and record `tono_active`.
     public func reconcileArmedIntent() {
+        transitionLock.lock()
+        defer { transitionLock.unlock() }
         guard isArmed() else { return }
+        if tonoMigrator?.prepareForArm() != nil {
+            setLayerError(HelperErrorCode.tonoActive)
+            failures?.record(.tonoMigration, .tonoActive)
+            return
+        }
         converge { try layer.reconcileOnLaunch() }
         startKernel()
     }
 
-    /// Poll the intent file. The daemon is often started before the file
-    /// exists (the matrix writes it after `launchctl bootstrap`); without
-    /// this, the only way to notice the arm was to kill and restart the
+    /// Watch the intent file. The daemon is often started before the file
+    /// exists (the matrix writes it after `launchctl bootstrap`), and the
+    /// release daemon clears it during Restore without asking; without
+    /// this, the only way to notice either was to kill and restart the
     /// helper, which SIGTERMs the kernel. A clear intent is not applied
-    /// here — a release still goes through the disarm envelope. `interval
-    /// <= 0` does not start the poll.
-    public func startIntentWatch(interval: TimeInterval = 0.5) {
-        guard interval > 0 else { return }
+    /// here beyond adopting Restore's clear — a release still goes through
+    /// the disarm envelope. The watch is kqueue-driven: it costs nothing
+    /// while the file does not change.
+    public func startIntentWatch() {
         lock.lock()
         if intentWatch != nil {
             lock.unlock()
             return
         }
-        let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
-        intentWatch = timer
-        lock.unlock()
-        timer.schedule(deadline: .now() + interval, repeating: interval)
-        timer.setEventHandler { [weak self] in
+        let watch = FileChangeWatch(path: store.fileURL.path) { [weak self] in
             self?.reloadIntentFromDisk()
         }
-        timer.resume()
+        intentWatch = watch
+        lock.unlock()
+        watch.start()
     }
 
     /// The kernel's own reconnect deadline (`docs/design/macos.md` §3,
@@ -201,7 +210,9 @@ public final class HelperSession {
         let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
         watchdog = timer
         lock.unlock()
-        timer.schedule(deadline: .now() + interval, repeating: interval)
+        // Leeway lets the system batch this wakeup with others; the 12 s
+        // deadline does not need sub-second precision.
+        timer.schedule(deadline: .now() + interval, repeating: interval, leeway: .milliseconds(250))
         timer.setEventHandler { [weak self] in
             self?.watchdogTick()
             self?.repairDriftTick()
@@ -271,6 +282,10 @@ public final class HelperSession {
             guard let arm = envelope.arm else { throw HelperProtocolError.malformed }
             transitionLock.lock()
             defer { transitionLock.unlock() }
+            if let refusal = tonoMigrator?.prepareForArm() {
+                failures?.record(.tonoMigration, .tonoActive)
+                return refusal
+            }
             // An arm always moves the generation forward, so a disarm that
             // was computed before it carries a lower generation and is stale.
             lock.lock()
@@ -392,6 +407,8 @@ public final class HelperSession {
                 convergeTowardTunnel()
             }
             return HelperEnvelope.status(currentStatus(overrideKernelStatusJSON: updatedJSON))
+        case .clearBrokenLoopback:
+            _ = tonoMigrator?.clearBrokenLoopbackSettings()
         case .status, .error:
             throw HelperProtocolError.malformed
         }
@@ -659,6 +676,11 @@ public final class HelperSession {
         } catch {
             return
         }
+        if tonoMigrator?.prepareForArm() != nil {
+            setLayerError(HelperErrorCode.tonoActive)
+            failures?.record(.tonoMigration, .tonoActive)
+            return
+        }
         converge { try layer.arm() }
         startKernel()
     }
@@ -832,7 +854,8 @@ public final class HelperSession {
             guardListening: observed.guardListening,
             dnsMode: dnsMode,
             aiListError: intent.armed ? layer.listError() : nil,
-            kernelStatusJSON: kernelJSON
+            kernelStatusJSON: kernelJSON,
+            tono: tonoMigrator?.currentStatus()
         )
     }
 }

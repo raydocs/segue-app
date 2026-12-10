@@ -50,6 +50,7 @@ public final class InstallerSocketServer: @unchecked Sendable {
     private var started = false
     private var stopped = false
     private var done: DispatchSemaphore?
+    private var waiter: AcceptWaiter?
 
     public init(
         path: String,
@@ -109,14 +110,21 @@ public final class InstallerSocketServer: @unchecked Sendable {
         }
         _ = path.withCString { chmod($0, 0o666) }
 
+        let acceptWaiter: AcceptWaiter
+        do {
+            acceptWaiter = try AcceptWaiter()
+        } catch {
+            throw InstallerSocketError.failed(String(describing: error))
+        }
         let semaphore = DispatchSemaphore(value: 0)
         lock.lock()
         listenFD = fd
         done = semaphore
+        waiter = acceptWaiter
         handedOff = true
         lock.unlock()
         let thread = Thread { [weak self] in
-            self?.acceptLoop(listenFD: fd, idleExitSeconds: nil)
+            self?.acceptLoop(listenFD: fd, waiter: acceptWaiter, idleExitSeconds: nil)
             semaphore.signal()
         }
         thread.name = "segue-installer.accept"
@@ -131,6 +139,12 @@ public final class InstallerSocketServer: @unchecked Sendable {
         idleExitSeconds: TimeInterval,
         onIdleExit: @escaping @Sendable () -> Void
     ) throws {
+        let acceptWaiter: AcceptWaiter
+        do {
+            acceptWaiter = try AcceptWaiter()
+        } catch {
+            throw InstallerSocketError.failed(String(describing: error))
+        }
         lock.lock()
         if started {
             lock.unlock()
@@ -141,13 +155,18 @@ public final class InstallerSocketServer: @unchecked Sendable {
         listenFD = fd
         let semaphore = DispatchSemaphore(value: 0)
         done = semaphore
+        waiter = acceptWaiter
         lock.unlock()
 
         _ = fcntl(fd, F_SETFD, FD_CLOEXEC)
         setNonBlocking(fd, true)
 
         let thread = Thread { [weak self] in
-            self?.acceptLoop(listenFD: fd, idleExitSeconds: idleExitSeconds)
+            self?.acceptLoop(
+                listenFD: fd,
+                waiter: acceptWaiter,
+                idleExitSeconds: idleExitSeconds
+            )
             semaphore.signal()
             if self?.isStopped() == false {
                 onIdleExit()
@@ -165,8 +184,10 @@ public final class InstallerSocketServer: @unchecked Sendable {
         }
         stopped = true
         let semaphore = done
+        let acceptWaiter = waiter
         let shouldUnlink = ownsSocketPath
         lock.unlock()
+        acceptWaiter?.wake()
         _ = semaphore?.wait(timeout: .now() + 5)
         lock.lock()
         let fd = listenFD
@@ -186,22 +207,30 @@ public final class InstallerSocketServer: @unchecked Sendable {
         return stopped
     }
 
-    private func acceptLoop(listenFD: Int32, idleExitSeconds: TimeInterval?) {
+    private func acceptLoop(
+        listenFD: Int32,
+        waiter: AcceptWaiter,
+        idleExitSeconds: TimeInterval?
+    ) {
         var lastActivity = ProcessInfo.processInfo.systemUptime
         while !isStopped() {
-            var pollSet = pollfd(fd: listenFD, events: Int16(POLLIN), revents: 0)
-            let ready = poll(&pollSet, 1, 50)
-            if isStopped() { break }
-            if ready < 0 {
-                if errno == EINTR { continue }
-                break
-            }
-            if ready == 0 {
-                if let idleExitSeconds,
-                   ProcessInfo.processInfo.systemUptime - lastActivity >= idleExitSeconds {
+            let timeoutMS: Int32
+            if let idleExitSeconds {
+                let elapsed = ProcessInfo.processInfo.systemUptime - lastActivity
+                let remaining = idleExitSeconds - elapsed
+                if remaining <= 0 {
                     break
                 }
-                continue
+                let millis = (remaining * 1000).rounded(.up)
+                timeoutMS = Int32(clamping: max(1, Int(millis)))
+            } else {
+                timeoutMS = -1
+            }
+            switch waiter.wait(listenFD, timeoutMilliseconds: timeoutMS) {
+            case .readable:
+                guard !isStopped() else { return }
+            case .timedOut, .stopped:
+                return
             }
             let client = Darwin.accept(listenFD, nil, nil)
             if client < 0 {

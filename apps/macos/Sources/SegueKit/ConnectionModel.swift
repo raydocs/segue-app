@@ -51,6 +51,14 @@ public final class ConnectionModel: ObservableObject {
         "The release daemon restored this Mac's network."
     public static let networkPartiallyRestoredNotice =
         "The release daemon restored this Mac's network, but not everything read back clean. Export diagnostics."
+    public static let tonoActiveRefusalMessage =
+        "Tono 正在完成更新，请稍候再连接。Tono 账号不会导入，请注册新的 Segue 账号。"
+    public static let tonoAccountSignupNotice =
+        "检测到此 Mac 曾使用 Tono：Tono 账号不会导入，请注册新的 Segue 账号。"
+    public static let tonoAppTrashedNotice =
+        "已将 Tono.app 移到废纸篓。Tono 账号不会导入，请注册新的 Segue 账号。"
+    public static let brokenLoopbackClearedNotice =
+        "已关闭无进程监听的本地代理与 DNS 设置。"
 
     /// While the menu is open. A closed menu backs off from 4s to 32s.
     public static let openPollInterval: TimeInterval = 2
@@ -94,6 +102,18 @@ public final class ConnectionModel: ObservableObject {
     @Published public private(set) var helperKernelLastStderr: String?
     @Published public private(set) var helperLastError: String?
     @Published public private(set) var aiListError: String?
+    @Published public private(set) var tonoStatus: TonoMigrationStatus?
+    @Published public private(set) var tonoAppURL: URL?
+    @Published public private(set) var tonoTrashDismissed: Bool
+
+    nonisolated public static let defaultSystemLogsFolder = URL(
+        fileURLWithPath: "/Library/Logs/Segue",
+        isDirectory: true
+    )
+    nonisolated public static let defaultSystemSupportFolder = URL(
+        fileURLWithPath: "/Library/Application Support/Segue",
+        isDirectory: true
+    )
 
     public let configFolder: URL
 
@@ -104,6 +124,11 @@ public final class ConnectionModel: ObservableObject {
     private let clock: (any PollClock)?
     private let fileManager: FileManager
     private let homePath: String
+    private let systemLogsFolder: URL
+    private let systemSupportFolder: URL
+    private let appBundle: Bundle
+    private let tonoAppCandidates: [String]
+    private let trashItemHandler: (@MainActor (URL) throws -> Void)?
     private var latestKernel: KernelStatus?
     private var latestHelper: HelperStatus?
     private var mismatchedVersion: Int?
@@ -132,7 +157,12 @@ public final class ConnectionModel: ObservableObject {
         release: (any ReleaseControlling)? = nil,
         restoreHelperTimeout: TimeInterval = RestoreNetworkTiming.helperTimeout,
         clock: (any PollClock)? = nil,
-        startsPolling: Bool = false
+        startsPolling: Bool = false,
+        systemLogsFolder: URL = ConnectionModel.defaultSystemLogsFolder,
+        systemSupportFolder: URL = ConnectionModel.defaultSystemSupportFolder,
+        appBundle: Bundle = .main,
+        tonoAppCandidates: [String]? = nil,
+        trashItemHandler: (@MainActor (URL) throws -> Void)? = nil
     ) {
         self.client = client
         self.helper = helper
@@ -141,7 +171,16 @@ public final class ConnectionModel: ObservableObject {
         self.clock = clock
         self.configFolder = configFolder
         self.fileManager = fileManager
-        self.homePath = homePath ?? fileManager.homeDirectoryForCurrentUser.path
+        let resolvedHome = homePath ?? fileManager.homeDirectoryForCurrentUser.path
+        self.homePath = resolvedHome
+        self.systemLogsFolder = systemLogsFolder
+        self.systemSupportFolder = systemSupportFolder
+        self.appBundle = appBundle
+        self.tonoAppCandidates = tonoAppCandidates ?? [
+            "/Applications/Tono.app",
+            resolvedHome + "/Applications/Tono.app",
+        ]
+        self.trashItemHandler = trashItemHandler
         statusLine = Self.noStatusYet
         reasonText = ""
         showsConnected = false
@@ -174,6 +213,9 @@ public final class ConnectionModel: ObservableObject {
         helperKernelLastStderr = nil
         helperLastError = nil
         aiListError = nil
+        tonoStatus = nil
+        tonoAppURL = Self.locateTonoApp(candidates: self.tonoAppCandidates, fileManager: fileManager)
+        tonoTrashDismissed = false
         if startsPolling {
             restartPolling(refreshNow: true)
         }
@@ -209,6 +251,18 @@ public final class ConnectionModel: ObservableObject {
             apply(kernel: kernel)
             lastError = nil
         } catch {
+            if let helper,
+               case HelperClientError.rejected(code: HelperErrorCode.tonoActive) = error,
+               let refreshed = try? await helper.readStatus() {
+                guard serial == readSerial else {
+                    return
+                }
+                helperAvailability = .ready
+                mismatchedVersion = nil
+                apply(helper: refreshed)
+                lastError = tonoHandoffErrorText ?? Self.tonoActiveRefusalMessage
+                return
+            }
             guard serial == readSerial else {
                 return
             }
@@ -348,14 +402,15 @@ public final class ConnectionModel: ObservableObject {
             to: directory,
             now: now,
             home: homePath,
-            secrets: secrets,
+            secrets: secrets + localControlSecrets(),
             peerAddresses: peerAddresses,
             fileManager: fileManager
         )
     }
 
-    /// Zip of the current read-back, the recent read-backs, and logs.
-    /// Home paths, bearer tokens, and utun peer addresses are redacted.
+    /// Zip of the current read-back (with versions), recent read-backs,
+    /// daemon last-failure records, and daemon/kernel/user logs.
+    /// Home paths, tokens, keys, tickets, and utun peer addresses are redacted.
     @discardableResult
     public func exportDiagnosticsZip(
         to directory: URL,
@@ -372,13 +427,16 @@ public final class ConnectionModel: ObservableObject {
             ("status.json", status),
             ("readbacks.json", history),
         ]
-        var seen: Set<String> = []
-        for log in configLogs() + logs {
-            let name = "logs/" + ZipStore.safeLogName(log.name)
-            if seen.contains(name) {
-                continue
-            }
-            seen.insert(name)
+        for failure in systemLastFailures() {
+            let name = "last-failures/" + ZipStore.safeLogName(failure.name)
+            files.append((name, Data(failure.body.utf8)))
+        }
+        var seenLogCounts: [String: Int] = [:]
+        for log in collectedLogs() + logs {
+            let safe = ZipStore.safeLogName(log.name)
+            let count = seenLogCounts[safe, default: 0]
+            seenLogCounts[safe] = count + 1
+            let name = count == 0 ? "logs/\(safe)" : "logs/\(count + 1)-\(safe)"
             files.append((name, Data(log.body.utf8)))
         }
         return try DiagnosticsArchive.write(
@@ -386,7 +444,7 @@ public final class ConnectionModel: ObservableObject {
             to: directory,
             now: now,
             home: homePath,
-            secrets: secrets,
+            secrets: secrets + localControlSecrets(),
             peerAddresses: peerAddresses,
             fileManager: fileManager
         )
@@ -400,6 +458,128 @@ public final class ConnectionModel: ObservableObject {
     public func present(notice message: String) {
         notice = message
         lastError = nil
+    }
+
+    // MARK: - Tono migration prompts & actions (design §8)
+
+    /// True when this Mac shows evidence of a prior Tono installation.
+    public var tonoDetectedOnMac: Bool {
+        tonoAppURL != nil
+            || tonoStatus?.supportDirectoryPresent == true
+            || tonoStatus?.ledgerPresent == true
+            || tonoStatus?.helperBinaryPresent == true
+            || tonoStatus?.hasActiveState == true
+    }
+
+    public var tonoUpdatingNotice: String? {
+        guard tonoStatus?.updateRunning == true else { return nil }
+        return "Tono 正在完成更新，完成后再开启连接。Tono 账号不会导入，请注册新的 Segue 账号。"
+    }
+
+    public var tonoHandoffErrorText: String? {
+        guard let failure = tonoStatus?.handoffFailure else { return nil }
+        let scrubbed = DiagnosticsRedactor.redact(failure.reason, home: homePath)
+        switch failure.kind {
+        case .refused:
+            return "Tono 未能释放网络保护（\(scrubbed)），已保留原状态。"
+        case .dnsRestoreFailed:
+            return "Tono 未能恢复 DNS 设置（\(scrubbed)），已保留原状态。"
+        case .residualState:
+            return "Tono 残留状态尚未清除（\(scrubbed)）。"
+        }
+    }
+
+    /// §8.6: names broken loopback proxy or per-service DNS ports where nothing listens.
+    public var deadLoopbackDescription: String? {
+        guard let tono = tonoStatus, tono.hasDeadLoopbackSettings else { return nil }
+        var items: [String] = []
+        var seenProxies: Set<String> = []
+        for proxy in tono.deadLoopbackProxies {
+            let key = "\(proxy.service):\(proxy.port)"
+            if seenProxies.insert(key).inserted {
+                items.append("\(proxy.service) 代理端口 \(proxy.port)")
+            }
+        }
+        for dns in tono.servicesWithDeadLoopbackDNS {
+            for server in dns.deadLoopbackServers {
+                let formatted = server.contains(":") ? "[\(server)]:53" : "\(server):53"
+                items.append("\(dns.service) DNS \(formatted)")
+            }
+        }
+        guard !items.isEmpty else { return nil }
+        return "检测到无进程监听的本地设置（\(items.joined(separator: "、"))），会导致所有应用无法正常联网。"
+    }
+
+    /// §8.7: offer to move `Tono.app` to the Trash once Tono's privileged state is gone.
+    public var canOfferMoveTonoAppToTrash: Bool {
+        guard tonoAppURL != nil, !tonoTrashDismissed else { return false }
+        if helper != nil {
+            guard helperAvailability == .ready else { return false }
+        }
+        if let tono = tonoStatus {
+            guard !tono.updateRunning, !tono.hasActiveState, tono.handoffFailure == nil else {
+                return false
+            }
+        }
+        return true
+    }
+
+    public func dismissTonoTrashOffer() {
+        tonoTrashDismissed = true
+    }
+
+    @discardableResult
+    public func moveTonoAppToTrash() -> Bool {
+        tonoAppURL = Self.locateTonoApp(candidates: tonoAppCandidates, fileManager: fileManager)
+        guard let url = tonoAppURL else {
+            return false
+        }
+        do {
+            if let trashItemHandler {
+                try trashItemHandler(url)
+            } else {
+                try fileManager.trashItem(at: url, resultingItemURL: nil)
+            }
+            tonoAppURL = Self.locateTonoApp(candidates: tonoAppCandidates, fileManager: fileManager)
+            present(notice: Self.tonoAppTrashedNotice)
+            return true
+        } catch {
+            present(error: "无法将 Tono.app 移到废纸篓，请稍后在访达中手动移除。")
+            return false
+        }
+    }
+
+    @discardableResult
+    public func clearBrokenLoopbackSettings() async -> Bool {
+        guard let helper, begin() else {
+            return false
+        }
+        defer { isBusy = false }
+        let serial = beginRead()
+        do {
+            let status = try await helper.clearBrokenLoopback()
+            guard serial == readSerial else {
+                return false
+            }
+            helperAvailability = .ready
+            mismatchedVersion = nil
+            apply(helper: status)
+            present(notice: Self.brokenLoopbackClearedNotice)
+            return true
+        } catch {
+            guard serial == readSerial else {
+                return false
+            }
+            note(error)
+            return false
+        }
+    }
+
+    private static func locateTonoApp(candidates: [String], fileManager: FileManager) -> URL? {
+        for path in candidates where fileManager.fileExists(atPath: path) {
+            return URL(fileURLWithPath: path)
+        }
+        return nil
     }
 
     public static func versionMismatchReason(version: Int?) -> String {
@@ -718,6 +898,8 @@ public final class ConnectionModel: ObservableObject {
         helperKernelLastStderr = latestHelper?.kernel?.lastStderr
         helperLastError = latestHelper?.lastError
         aiListError = latestHelper?.aiListError
+        tonoStatus = latestHelper?.tono
+        tonoAppURL = Self.locateTonoApp(candidates: tonoAppCandidates, fileManager: fileManager)
         // A read-back that makes Restore impossible closes an open
         // confirmation; confirming would only send a refused request.
         if restoreNeedsConfirmation && !canRestoreNetwork {
@@ -852,6 +1034,8 @@ public final class ConnectionModel: ObservableObject {
         }
     }
 
+    private static let maxLastFailureBytes = 64 * 1024
+
     private func makeDocument(now: Date) -> DiagnosticsDocument {
         DiagnosticsDocument(
             schemaVersion: DiagnosticsDocument.currentSchema,
@@ -861,35 +1045,111 @@ public final class ConnectionModel: ObservableObject {
             configFolder: configFolder.path,
             kernel: latestKernel,
             helper: latestHelper,
-            lastError: lastError
+            lastError: lastError,
+            versions: makeVersions(),
+            tonoAppPresent: tonoAppURL != nil
         )
     }
 
-    private func configLogs() -> [DiagnosticsLog] {
-        var isDirectory: ObjCBool = false
-        guard fileManager.fileExists(atPath: configFolder.path, isDirectory: &isDirectory),
-              isDirectory.boolValue,
-              let names = try? fileManager.contentsOfDirectory(atPath: configFolder.path)
+    private func makeVersions() -> DiagnosticsVersions {
+        let appVersion = appBundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
+        let appBuild = appBundle.object(forInfoDictionaryKey: "CFBundleVersion") as? String
+        let currentLink = systemSupportFolder
+            .appendingPathComponent("bin", isDirectory: true)
+            .appendingPathComponent("current")
+            .path
+        let installedHelperBuild = (try? fileManager.destinationOfSymbolicLink(atPath: currentLink))
+            .map { ($0 as NSString).lastPathComponent }
+            .flatMap { $0.isEmpty ? nil : $0 }
+        return DiagnosticsVersions(
+            appVersion: appVersion,
+            appBuild: appBuild,
+            installedHelperBuild: installedHelperBuild,
+            helperProtocolVersion: HelperProtocolVersion.current,
+            osVersion: ProcessInfo.processInfo.operatingSystemVersionString
+        )
+    }
+
+    private func localControlSecrets() -> [String] {
+        let tokenURL = configFolder.appendingPathComponent(SeguePaths.tokenFileName)
+        guard let data = try? Data(contentsOf: tokenURL),
+              let parsed = try? JSONDecoder().decode(ControlTokenFile.self, from: data),
+              parsed.token.count >= 8
         else {
             return []
         }
-        var logs: [DiagnosticsLog] = []
-        for name in names where name.hasSuffix(".log") {
-            let url = configFolder.appendingPathComponent(name)
+        return [parsed.token]
+    }
+
+    private func collectedLogs() -> [DiagnosticsLog] {
+        var directories: [URL] = []
+        var seenDirs: Set<String> = []
+        for folder in [systemLogsFolder, systemSupportFolder, configFolder] {
+            let key = folder.standardizedFileURL.path
+            if seenDirs.insert(key).inserted {
+                directories.append(folder)
+            }
+        }
+        return directories.flatMap { directoryFiles(in: $0, maxBytes: DiagnosticsArchive.maxLogBytes) { name in
+            name.hasSuffix(".log")
+        } }
+    }
+
+    private func systemLastFailures() -> [DiagnosticsLog] {
+        directoryFiles(in: systemSupportFolder, maxBytes: Self.maxLastFailureBytes) { name in
+            name.hasSuffix(".last-failure.json")
+        }
+    }
+
+    private func directoryFiles(
+        in folder: URL,
+        maxBytes: Int,
+        matching predicate: (String) -> Bool
+    ) -> [DiagnosticsLog] {
+        var isDirectory: ObjCBool = false
+        guard fileManager.fileExists(atPath: folder.path, isDirectory: &isDirectory),
+              isDirectory.boolValue,
+              let names = try? fileManager.contentsOfDirectory(atPath: folder.path)
+        else {
+            return []
+        }
+        var items: [DiagnosticsLog] = []
+        for name in names.sorted() where predicate(name) {
+            let url = folder.appendingPathComponent(name)
             guard let values = try? url.resourceValues(forKeys: [
-                .isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey,
+                .isRegularFileKey, .isSymbolicLinkKey,
             ]),
                   values.isSymbolicLink != true,
                   values.isRegularFile == true,
-                  let size = values.fileSize,
-                  size <= DiagnosticsArchive.maxLogBytes,
-                  let data = try? Data(contentsOf: url)
+                  let body = Self.readBoundedText(at: url, maxBytes: maxBytes)
             else {
                 continue
             }
-            logs.append(DiagnosticsLog(name: name, body: String(decoding: data, as: UTF8.self)))
+            items.append(DiagnosticsLog(name: name, body: body))
         }
-        return logs
+        return items
+    }
+
+    private static func readBoundedText(at url: URL, maxBytes: Int) -> String? {
+        guard let handle = try? FileHandle(forReadingFrom: url) else {
+            return nil
+        }
+        defer { try? handle.close() }
+        let end = (try? handle.seekToEnd()) ?? 0
+        let limit = UInt64(maxBytes)
+        let offset = end > limit ? end - limit : 0
+        guard (try? handle.seek(toOffset: offset)) != nil else {
+            return nil
+        }
+        let data = (try? handle.read(upToCount: maxBytes)) ?? Data()
+        if offset > 0 {
+            var start = data.startIndex
+            while start < data.endIndex && (data[start] & 0b1100_0000) == 0b1000_0000 {
+                start = data.index(after: start)
+            }
+            return String(decoding: data[start...], as: UTF8.self)
+        }
+        return String(decoding: data, as: UTF8.self)
     }
 
     private func restartPolling(refreshNow: Bool) {
@@ -950,6 +1210,8 @@ public final class ConnectionModel: ObservableObject {
                 return unauthorizedLine
             case .malformed:
                 return "The helper reply was not understood."
+            case .rejected(code: HelperErrorCode.tonoActive):
+                return tonoActiveRefusalMessage
             case .rejected:
                 return "The helper rejected the request."
             case .transport:

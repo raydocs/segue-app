@@ -275,9 +275,46 @@ final class RebuildRulesTests: XCTestCase {
 
         // Free text collapses to `unexpected`; step labels keep only their code.
         XCTAssertEqual(FailureReason(layerCode: "io_failed errno 13: Permission denied /x"), .ioFailed)
+        XCTAssertEqual(FailureReason(layerCode: "resolver_file_foreign"), .resolverFileForeign)
+        XCTAssertEqual(FailureReason(layerCode: "guard_port_taken"), .guardPortTaken)
         XCTAssertEqual(FailureReason(layerCode: "token=secret"), .unexpected)
         XCTAssertEqual(FailureReason(releaseFailure: "resolver_remove_failed:example.com"), .resolverRemoveFailed)
         XCTAssertEqual(FailureReason(startupError: HelperSocketError.failed("path")), .socketBindFailed)
+    }
+
+    func testRule5ForeignResolverAndGuardPortTakenPersistDistinctReasons() throws {
+        let dir = try temporaryDirectory("rule5-layer-reasons")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let file = dir.appendingPathComponent("helper.last-failure.json")
+        let failures = LastFailureStore(
+            fileURL: file,
+            daemon: LastFailureStore.helperDaemon,
+            now: { Date(timeIntervalSince1970: 1_700_000_123) }
+        )
+        let rig = try KernelRig(failures: failures)
+        rig.commands.seedFile(
+            rig.directory.appendingPathComponent("resolver/example.com").path,
+            contents: "nameserver 192.0.2.53\n"
+        )
+
+        let foreignReply = try rig.session.handle(rig.armEnvelope(generation: 1))
+        XCTAssertEqual(foreignReply.status?.lastError, "resolver_file_foreign")
+        XCTAssertEqual(
+            failures.read(),
+            LastFailure(daemon: "helper", stage: .converge, reason: .resolverFileForeign, at: 1_700_000_123)
+        )
+        let rawForeign = try String(contentsOf: file, encoding: .utf8)
+        XCTAssertFalse(rawForeign.contains("example.com"), rawForeign)
+        XCTAssertFalse(rawForeign.contains("192.0.2.53"), rawForeign)
+
+        let guardRig = try KernelRig(failures: failures)
+        guardRig.commands.guardPortTaken = true
+        let guardReply = try guardRig.session.handle(guardRig.armEnvelope(generation: 2))
+        XCTAssertEqual(guardReply.status?.lastError, "guard_port_taken")
+        XCTAssertEqual(
+            failures.read(),
+            LastFailure(daemon: "helper", stage: .converge, reason: .guardPortTaken, at: 1_700_000_123)
+        )
     }
 
     // MARK: rule 8
@@ -316,14 +353,18 @@ final class RebuildRulesTests: XCTestCase {
             "bundle_kernel_config_invalid", "bundle_policy_invalid",
             "bundle_ticket_invalid", "bundle_ai_list_invalid", "bundle_write_failed",
             "exit_invalid", "exit_select_failed", "disarm_reason_refused",
-            "stale_generation", "release_failed",
+            "stale_generation", "release_failed", "tono_active",
         ])
         XCTAssertEqual(Set(HelperErrorCode.all).count, HelperErrorCode.all.count)
     }
 
     /// Every code the helper can send is in the inventory a client maps.
     func testInventoryListsEveryRefusalTheHelperSends() {
-        for code in [HelperErrorCode.staleGeneration, HelperErrorCode.releaseFailed] {
+        for code in [
+            HelperErrorCode.staleGeneration,
+            HelperErrorCode.releaseFailed,
+            HelperErrorCode.tonoActive,
+        ] {
             XCTAssertTrue(HelperErrorCode.all.contains(code), code)
         }
     }

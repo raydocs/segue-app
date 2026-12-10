@@ -1,0 +1,32 @@
+# Origin TLS front for entries A (direct) and B (Cloudflare, orange cloud).
+# deploy.sh fills the {$...} values; do not edit domains here.
+{
+	email {$ACME_EMAIL}
+	# Local testing only (test/smoke.sh sets `local_certs`); empty in production.
+	{$CADDY_TEST_GLOBAL}
+	servers {
+		# Cloudflare's edge ranges plus the entry C forwarder. Only these peers
+		# may state the client address; everyone else is their own TCP peer.
+		trusted_proxies static {$TRUSTED_PROXIES}
+		client_ip_headers Cf-Connecting-IP X-Forwarded-For
+		# Read X-Forwarded-For right to left, so a client cannot prepend a
+		# fake address that a trusted hop then passes along.
+		trusted_proxies_strict
+	}
+}
+
+{$DOMAIN_A}, {$DOMAIN_B} {
+	request_body {
+		max_size 10MB
+	}
+	reverse_proxy cloud:8787 {
+		# The origin trusts exactly one client address from this hop:
+		# Caddy's own resolution above. Drop anything a client sent.
+		header_up -Cf-Connecting-IP
+		header_up X-Forwarded-For {client_ip}
+	}
+	log {
+		output stdout
+		format json
+	}
+}

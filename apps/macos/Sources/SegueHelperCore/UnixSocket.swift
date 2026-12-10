@@ -146,3 +146,68 @@ public func unlinkSocketFile(_ path: String) throws {
     }
     _ = path.withCString { unlink($0) }
 }
+
+/// Blocks an accept thread until its listen socket is readable or another
+/// thread calls `wake()`. A sleeping listener costs no wakeups, and `stop()`
+/// still ends the wait at once without closing the socket under the thread.
+public final class AcceptWaiter {
+    private let readFD: Int32
+    private let writeFD: Int32
+
+    public init() throws {
+        var fds: [Int32] = [-1, -1]
+        guard Darwin.pipe(&fds) == 0 else {
+            throw UnixSocketError.failed("pipe", errno)
+        }
+        readFD = fds[0]
+        writeFD = fds[1]
+        for fd in fds {
+            _ = fcntl(fd, F_SETFD, FD_CLOEXEC)
+            setNonBlocking(fd, true)
+        }
+    }
+
+    deinit {
+        _ = Darwin.close(readFD)
+        _ = Darwin.close(writeFD)
+    }
+
+    public enum Outcome: Equatable {
+        case readable
+        case timedOut
+        case stopped
+    }
+
+    /// True when `listenFD` is readable, false once woken or on a poll
+    /// error other than EINTR.
+    public func waitReadable(_ listenFD: Int32) -> Bool {
+        wait(listenFD, timeoutMilliseconds: -1) == .readable
+    }
+
+    /// Sleeps until `listenFD` is readable, `wake()` is called, or
+    /// `timeoutMilliseconds` elapses (`-1` waits indefinitely with zero idle
+    /// wakeups).
+    public func wait(_ listenFD: Int32, timeoutMilliseconds: Int32) -> Outcome {
+        var fds = [
+            pollfd(fd: listenFD, events: Int16(POLLIN), revents: 0),
+            pollfd(fd: readFD, events: Int16(POLLIN), revents: 0),
+        ]
+        while true {
+            let ready = poll(&fds, 2, timeoutMilliseconds)
+            if ready < 0 {
+                if errno == EINTR { continue }
+                return .stopped
+            }
+            if ready == 0 {
+                return .timedOut
+            }
+            if fds[1].revents != 0 { return .stopped }
+            if fds[0].revents != 0 { return .readable }
+        }
+    }
+
+    public func wake() {
+        var byte: UInt8 = 1
+        _ = Darwin.write(writeFD, &byte, 1)
+    }
+}
