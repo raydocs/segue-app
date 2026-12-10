@@ -1,7 +1,8 @@
 #!/bin/bash
 # Cut a Segue macOS beta: build, Developer ID sign (team YY57758GS7), notarize
 # and staple the app and DMG, attach the DMG and update zip to a GitHub
-# prerelease, then publish the zip to the signed release feed.
+# prerelease, upload both to the cloud's download page (served by every
+# entry in cloud.json), then publish the zip to the signed release feed.
 #
 #   apps/macos/scripts/release-macos.sh --version 0.1.0 --build 7
 #   apps/macos/scripts/release-macos.sh --version 0.1.0 --build 7 --dry-run
@@ -9,6 +10,7 @@
 # --dry-run runs the same build and packaging ad-hoc signed with a dev
 # cloud.json, then rehearses the publish against a throwaway local origin. It
 # signs, notarizes, uploads and publishes nothing, and needs no credentials.
+# The rehearsal uploads the DMG and zip to that throwaway origin too.
 #
 # Credentials (never in the repo; see services/cloud/deploy/production/RELEASE.md):
 #   keychain             "Developer ID Application: … (YY57758GS7)" identity
@@ -16,7 +18,8 @@
 #   SEGUE_CLOUD_JSON     production cloud.json (default ~/segue-release/cloud.json)
 #   SEGUE_CLOUD_URL      ops base URL (default https://$DOMAIN_A from values.env)
 #   SEGUE_RELEASE_KEY_FILE  policy-1.pkcs8 (default $KEYS_DIR/policy-1.pkcs8), or SEGUE_OPS_KEY_PKCS8
-#   SEGUE_OPS_TOKEN_FILE    ops token file (default $KEYS_DIR/ops_auth_token), or SEGUE_OPS_TOKEN
+#   SEGUE_OPS_TOKEN_FILE    ops token file (default $KEYS_DIR/ops_auth_token), or SEGUE_OPS_TOKEN;
+#                           also authorizes the download upload
 #   gh                   signed in with write access to the repository
 set -euo pipefail
 
@@ -38,7 +41,7 @@ NOTARY_PROFILE="${SEGUE_NOTARY_PROFILE:-segue-notary}"
 OUT=""
 
 usage() {
-  sed -n '2,21p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '2,23p' "$0" | sed 's/^# \{0,1\}//'
   cat <<'EOF'
 
 Options:
@@ -47,6 +50,7 @@ Options:
   --minimum-build <n>     Builds below this get the stronger update notice (default 1)
   --dry-run               Build and rehearse only; no signing, notarizing, upload or publish
   --no-publish            Sign, notarize and upload, then print the publish command
+                          (uploads to the download page only when the ops token is there)
   --core-repo <dir>       segue-core checkout (default: clone raydocs/segue-core at $SEGUE_CORE_REF or main)
   --values <file>         values.env with DOMAIN_A and KEYS_DIR (default services/cloud/deploy/production/values.env)
   --out <dir>             Output folder (default apps/macos/.build/release/<version>-<build>)
@@ -81,7 +85,6 @@ OUT="${OUT:-$MACOS_DIR/.build/release/$VERSION-$BUILD}"
 ZIP="$OUT/Segue-$VERSION-$BUILD.zip"
 DMG="$OUT/Segue-$VERSION-$BUILD.dmg"
 RELEASE_JSON="$OUT/release.json"
-URL="https://github.com/$REPO/releases/download/$TAG/$(basename "$ZIP")"
 export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-4}"
 
 for tool in xcrun swift cargo node ditto hdiutil shasum git; do
@@ -154,7 +157,17 @@ else
   LIVE="$(node "$FEED" current --platform macos --cloud-url "$SEGUE_CLOUD_URL")"
   [[ "$BUILD" -gt "$LIVE" ]] || die "the macOS feed already serves build $LIVE; pass --build above it"
   echo "Feed $SEGUE_CLOUD_URL serves build $LIVE; releasing $BUILD."
+  # Upload to the download page whenever the ops token is there, even with --no-publish.
+  if [[ -z "${SEGUE_OPS_TOKEN:-}" && -z "${SEGUE_OPS_TOKEN_FILE:-}" &&
+        -f "${KEYS_DIR:-$HOME/segue-keys}/ops_auth_token" ]]; then
+    export SEGUE_OPS_TOKEN_FILE="${KEYS_DIR:-$HOME/segue-keys}/ops_auth_token"
+  fi
 fi
+# The feed points at the cloud's own download path; the app fetches the same
+# path from each cloud.json entry in turn. Dry runs use the placeholder host.
+DOWNLOAD_BASE="${SEGUE_CLOUD_URL:-https://cloud.example.test}"
+URL="${DOWNLOAD_BASE%/}/downloads/macos/$VERSION-$BUILD/$(basename "$ZIP")"
+ENTRIES="$(node "$FEED" entries --file "$CLOUD_JSON")"
 
 step "Building segue-kernel"
 if [[ -z "$CORE_REPO" ]]; then
@@ -218,7 +231,7 @@ cat "$RELEASE_JSON"
 
 if [[ "$DRY_RUN" -eq 1 ]]; then
   step "Rehearsing the publish against a throwaway local origin"
-  node "$FEED" rehearse --platform macos --release-json "$RELEASE_JSON" --artifact "$ZIP"
+  node "$FEED" rehearse --platform macos --release-json "$RELEASE_JSON" --artifact "$ZIP" --files "$DMG"
   echo
   echo "Dry run OK: $DMG, $ZIP (ad-hoc signed, dev cloud.json). Nothing was signed, uploaded or published."
   exit 0
@@ -230,6 +243,17 @@ gh release create "$TAG" --repo "$REPO" --target "$COMMIT" --prerelease \
   --notes "Segue for Mac beta $VERSION, build $BUILD. Testers: open the DMG and drag Segue to Applications; installed copies update from the app menu." \
   "$DMG" "$ZIP" "$RELEASE_JSON" "$OUT/SHA256SUMS"
 
+UPLOAD_CMD=(node "$FEED" upload --platform macos --cloud-url "$SEGUE_CLOUD_URL" --release-json "$RELEASE_JSON"
+  --files "$DMG,$ZIP" --check-urls "$ENTRIES")
+if [[ -n "${SEGUE_OPS_TOKEN:-}" || -n "${SEGUE_OPS_TOKEN_FILE:-}" ]]; then
+  step "Uploading to the download page on $SEGUE_CLOUD_URL (checked through $ENTRIES)"
+  "${UPLOAD_CMD[@]}"
+else
+  echo
+  echo "No ops token: not uploaded to the download page. With SEGUE_OPS_TOKEN_FILE set, run:"
+  printf '  %q' "${UPLOAD_CMD[@]}"; echo
+fi
+
 PUBLISH_CMD=(node "$FEED" publish --platform macos --cloud-url "$SEGUE_CLOUD_URL" --release-json "$RELEASE_JSON" --artifact "$ZIP")
 if [[ "$PUBLISH" -eq 0 ]]; then
   echo
@@ -240,4 +264,4 @@ fi
 step "Publishing build $BUILD to $SEGUE_CLOUD_URL/api/v1/release"
 "${PUBLISH_CMD[@]}"
 echo
-echo "Released $TAG: https://github.com/$REPO/releases/tag/$TAG"
+echo "Released $TAG: ${SEGUE_CLOUD_URL%/}/downloads/ (also https://github.com/$REPO/releases/tag/$TAG)"

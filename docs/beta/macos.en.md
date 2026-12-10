@@ -6,7 +6,7 @@ Segue sends AI services (Claude, ChatGPT, Cursor, Copilot, Gemini and others) on
 
 The app's screens are in Chinese. This guide quotes each button in Chinese with an English gloss, for example **网络急救** (Network rescue).
 
-> **[PENDING]** marks anything that depends on work not finished yet: Apple Developer ID signing and notarization, the production cloud address, the download link and the feedback channel. These get filled in before the beta goes out.
+> **[PENDING]** marks anything that depends on work not finished yet: Apple Developer ID signing and notarization, the production cloud address, the download page address and the feedback channel. These get filled in before the beta goes out.
 
 ## What you need
 
@@ -16,7 +16,7 @@ The app's screens are in Chinese. This guide quotes each button in Chinese with 
 
 ## 1. Install
 
-1. Download `Segue.dmg`: **[PENDING: download link]**
+1. Open the download page **[PENDING: https://production-domain/downloads/]** and download `Segue-<version>-<build>.dmg` under Mac. If the page is slow or won't open, use one of the other entries listed at the bottom of the page; the files are identical.
 2. Open the DMG and drag **Segue** into **Applications**.
 3. Open Segue from Applications. The first time, macOS asks whether you want to open an app downloaded from the internet. Click **Open**.
    - **[PENDING: Developer ID signing and notarization]** Beta builds will be signed with Segue's Apple Developer ID and notarized. Until then macOS blocks the app and the protection service refuses it. Please don't work around that.
@@ -107,7 +107,7 @@ If the notice changes to the warning-colored "当前版本已停止支持，请�
 If an update fails, the notice says why, and the version you have keeps working:
 
 - **Tono 正在完成更新，完成后再更新 Segue。** (Tono is finishing an update): wait for Tono to finish, then click again.
-- **没有权限替换 Segue.app，请从 DMG 手动安装新版本。** (No permission to replace Segue.app; install the new version from the DMG): your account can't change the Applications folder. Download the latest `Segue.dmg` and drag Segue into Applications over the old one, as in section 1.
+- **没有权限替换 Segue.app，请从 DMG 手动安装新版本。** (No permission to replace Segue.app; install the new version from the DMG): your account can't change the Applications folder. Download the latest DMG from the download page in section 1 and drag Segue into Applications over the old one, as in section 1.
 - **下载的更新未通过校验，已丢弃，当前版本未改动。** (The download failed verification and was discarded) or **下载更新失败，请稍后重试。** (Download failed, try again later): try again later. If it keeps failing, export diagnostics and report it.
 
 **[PENDING: Developer ID signing and notarization, production cloud address]** In-app updates come from the Segue cloud and only accept builds signed by Segue. Until both are in place, test builds may never show an update notice; install new versions by hand as in section 1.

@@ -140,6 +140,67 @@ final class AppUpdaterTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: root.appendingPathComponent("work/pending-helper-install").path))
     }
 
+    func testDownloadFailsOverAcrossCloudEntriesUntilTheDigestMatches() async throws {
+        let app = try makeApp(build: 1, in: root.appendingPathComponent("Applications"))
+        let zip = try zipApp(build: 2)
+        let good = try Data(contentsOf: zip)
+        let hosts = HostLog()
+        StubURLProtocol.setHandler { request in
+            let host = request.url?.host ?? ""
+            hosts.append(host + (request.url?.path ?? ""))
+            switch host {
+            case "a.example.test": throw URLError(.timedOut)
+            case "b.example.test": return (200, Data("tampered".utf8))
+            default: return (200, good)
+            }
+        }
+        let entries = ["https://a.example.test", "https://b.example.test/", "https://c.example.test"]
+            .compactMap(URL.init(string:))
+        let updater = AppUpdater(
+            appURL: app,
+            workDirectory: root.appendingPathComponent("work"),
+            requirement: #"identifier "com.raydocs.segue""#,
+            installedBuild: 1,
+            bundleIdentifier: "com.raydocs.segue",
+            entries: entries,
+            session: stubSession()
+        )
+        var onCloud = release(build: 2, zip: zip)
+        onCloud.url = URL(string: "https://a.example.test/downloads/macos/0.2.0-2/Segue-0.2.0-2.zip")!
+
+        try await updater.apply(onCloud)
+
+        XCTAssertEqual(bundleBuild(app), "2")
+        let path = "/downloads/macos/0.2.0-2/Segue-0.2.0-2.zip"
+        XCTAssertEqual(hosts.items, ["a.example.test" + path, "b.example.test" + path, "c.example.test" + path])
+
+        // No entry serves the signed bytes: refused, nothing changes.
+        StubURLProtocol.setHandler { _ in (200, Data("tampered".utf8)) }
+        let next = try zipApp(build: 3)
+        var refused = release(build: 3, zip: next)
+        refused.url = onCloud.url
+        await assertRefused(
+            AppUpdater(
+                appURL: app,
+                workDirectory: root.appendingPathComponent("work"),
+                requirement: #"identifier "com.raydocs.segue""#,
+                installedBuild: 2,
+                bundleIdentifier: "com.raydocs.segue",
+                entries: entries,
+                session: stubSession()
+            ),
+            refused,
+            .digestMismatch
+        )
+        XCTAssertEqual(bundleBuild(app), "2")
+
+        // A URL off the cloud's download path is fetched as is.
+        XCTAssertEqual(
+            updater.downloadURLs(for: release(build: 2, zip: zip)).map(\.absoluteString),
+            ["https://downloads.example.test/Segue-2.zip"]
+        )
+    }
+
     func testModelWaitsForAnInFlightTonoUpdate() async throws {
         let app = try makeApp(build: 1, in: root.appendingPathComponent("Applications"))
         let zip = try zipApp(build: 2)
@@ -245,6 +306,22 @@ final class AppUpdaterTests: XCTestCase {
         try process.run()
         process.waitUntilExit()
         return process.terminationStatus
+    }
+}
+
+private final class HostLog: @unchecked Sendable {
+    private let lock = NSLock()
+    private var list: [String] = []
+    func append(_ item: String) {
+        lock.lock()
+        list.append(item)
+        lock.unlock()
+    }
+
+    var items: [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        return list
     }
 }
 

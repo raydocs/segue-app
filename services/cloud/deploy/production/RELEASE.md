@@ -2,6 +2,8 @@
 
 **下面的凭据都放好以后，发一个测试版就是每个平台一条命令。** 前提是云端已经按 [README.md](README.md) 上线，并且第 7 步生成了正式的 `cloud.json`。
 
+**测试者下载页是 `https://DOMAIN_A/downloads/`**，`DOMAIN_B`、`DOMAIN_C` 上的同一路径内容完全一样，页面底部列出三个入口，哪个快用哪个。发给测试者的就是这个地址。
+
 | 平台 | 一条命令 |
 | --- | --- |
 | Mac（从 `main` 发） | `gh workflow run release-macos.yml -f version=0.1.0 -f build=7 -f dry_run=false`<br>或者在你的 Mac 上：`apps/macos/scripts/release-macos.sh --version 0.1.0 --build 7` |
@@ -39,15 +41,23 @@ GitHub 里的位置：仓库 **Settings → Secrets and variables → Actions**�
 | --- | --- | --- |
 | **云端地址** | `values.env` 里的 `DOMAIN_A` | variable `SEGUE_CLOUD_URL` = `https://DOMAIN_A`。本地脚本直接读 `values.env`，不用另填 |
 | **正式 cloud.json** | README 第 7 步 `./deploy.sh cloud-json ~/segue-release/cloud.json` | variable `SEGUE_CLOUD_JSON` = 文件全文（只有公钥和地址，不是机密）。本地脚本默认读 `~/segue-release/cloud.json`。发版前会再查一遍：不能有占位域名、每类至少两把公钥、不能有私钥 |
-| **运维令牌** | 源站 `/etc/segue-cloud/secrets/ops_auth_token` | secret `SEGUE_OPS_TOKEN`。本地：复制到 `~/segue-keys/ops_auth_token`，权限 600 |
+| **运维令牌** | 源站 `/etc/segue-cloud/secrets/ops_auth_token` | secret `SEGUE_OPS_TOKEN`。本地：复制到 `~/segue-keys/ops_auth_token`，权限 600。安装包上传到下载页也用它，所以即使不放发布签名密钥，也建议放这个 |
 | **发布签名密钥** | `~/segue-keys/policy-1.pkcs8`（云端用规则公钥校验更新信息，所以用的是规则私钥） | 本地脚本默认就读它。**放不放进 GitHub 由你决定**，见下面 |
 
-**关于 `SEGUE_RELEASE_KEY_PKCS8`。** README 的规矩是规则私钥只留在离线位置。这个 secret 一旦放进 GitHub，Actions 就能全自动发布，代价是规则私钥上了网，而它同时也能签路由规则。不放的话，Actions 照样构建、签名、公证、上传 GitHub 预发布，最后一步打印出发布命令，你在自己电脑上下载 `release.json` 和安装包，跑一次就行：
+**关于 `SEGUE_RELEASE_KEY_PKCS8`。** README 的规矩是规则私钥只留在离线位置。这个 secret 一旦放进 GitHub，Actions 就能全自动发布，代价是规则私钥上了网，而它同时也能签路由规则。不放的话，Actions 照样构建、签名、公证、上传 GitHub 预发布和云端下载页（有 `SEGUE_OPS_TOKEN` 时），最后一步打印出发布命令，你在自己电脑上下载 `release.json` 和安装包，跑一次就行：
 
 ```sh
 SEGUE_RELEASE_KEY_FILE=~/segue-keys/policy-1.pkcs8 SEGUE_OPS_TOKEN_FILE=~/segue-keys/ops_auth_token \
   node scripts/release/feed.mjs publish --platform macos --cloud-url https://DOMAIN_A \
   --release-json release.json --artifact Segue-0.1.0-7.zip
+```
+
+如果 GitHub 里也没放 `SEGUE_OPS_TOKEN`，先在同一台电脑上把安装包传到下载页（`--check-urls` 填三个入口，会逐个下载回来核对 sha256）：
+
+```sh
+SEGUE_OPS_TOKEN_FILE=~/segue-keys/ops_auth_token node scripts/release/feed.mjs upload --platform macos \
+  --cloud-url https://DOMAIN_A --release-json release.json --files Segue-0.1.0-7.dmg,Segue-0.1.0-7.zip \
+  --check-urls https://DOMAIN_A,https://DOMAIN_B,https://DOMAIN_C
 ```
 
 Mac 本地脚本一条命令就包括发布，密钥不用离开你的电脑。
@@ -61,11 +71,12 @@ Xcode、Rust（`rustup`）、Node 22 以上和 pnpm（先在 `services/cloud` �
 1. **检查**：凭据都在；cloud.json 是正式的；新的 `build` 比线上更新信息里的大（每个平台各自递增）；Mac 只从已推到 `main` 的干净提交发版，Windows 只从 `feat/segue-windows` 发。
 2. **构建**：从 `raydocs/segue-core`（默认 `main`，可用 `core_ref` 或 `SEGUE_CORE_REF` 指定）编译正式的 `segue-kernel` 并取它的 `ai-lock.txt`，再构建应用。
 3. **签名**：Mac 用团队 YY57758GS7 的 Developer ID 签名，公证并装订 app 和 DMG（更新 zip 里是装订过的 app），然后核对团队号并用 Gatekeeper 检查。Windows 先用 Azure 签里面的程序，再签 `SegueSetup`，最后核对所有签名。
-4. **上传**：建一个 GitHub 预发布 `macos-v<版本>-<build>` 或 `windows-v<版本>-<build>`，附上安装包、`release.json` 和 `SHA256SUMS`。
-5. **发布**：先下载预发布里的文件，核对 sha256 和 `release.json` 一致，再用 `ops publish-release` 发到 `/api/v1/release`（Mac）或 `/api/v1/release/windows`，最后重新读一遍更新信息确认。
+4. **上传**：建一个 GitHub 预发布 `macos-v<版本>-<build>` 或 `windows-v<版本>-<build>`，附上安装包、`release.json` 和 `SHA256SUMS`（备份用）。再用运维令牌把安装包分块（每块 4 MB）传到源站的下载目录 `/var/lib/segue-cloud/downloads`，更新下载页，然后经 cloud.json 里的每个入口各下载一遍，核对 sha256。
+5. **发布**：更新信息里的下载地址是 `https://DOMAIN_A/downloads/<平台>/<版本>-<build>/<文件>`。先下载它核对 sha256 和 `release.json` 一致，再用 `ops publish-release` 发到 `/api/v1/release`（Mac）或 `/api/v1/release/windows`，最后重新读一遍更新信息确认。App 更新时按 cloud.json 的顺序在每个入口上取同一路径，一个入口 6 秒没响应就换下一个，跟接口调用一样；下载来的文件照旧要过 sha256 和代码签名校验。
 
 ## 已知限制
 
 - Mac 包只含构建机的架构：GitHub 的 `macos-26` 和 Apple 芯片 Mac 都是 arm64，Intel Mac 用不了。
-- 更新包的下载地址是 GitHub 预发布，国内下载可能慢。
+- 下载页和更新包都只在源站存一份，走三个入口出去；三个入口都被墙时，测试者只能用 GitHub 预发布里的备份。
+- 已经上传的文件不能改：同一个版本号和 build 重新上传不同内容会被拒绝，要换一个 build。
 - Windows 应用现在还不会自己读 `/api/v1/release/windows` 去更新，测试者要手动下载新的 `SegueSetup`。

@@ -22,6 +22,7 @@ services:
     volumes:
       - ${SEGUE_ETC:?}/secrets:/run/segue/secrets:ro
       - ${SEGUE_DATA:?}:/data
+      - ${SEGUE_DOWNLOADS:?}:/downloads
     logging: *logging
 
   backup:
