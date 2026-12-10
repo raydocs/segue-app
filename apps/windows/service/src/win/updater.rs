@@ -591,12 +591,8 @@ pub fn spawn_installed_updater(
             ))
         }
     }
-    fs::create_dir_all(paths.logs_dir())?;
-    let log_path = paths.logs_dir().join("update.log");
-    let stdout = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&log_path)?;
+    // Rotated at 1 MiB like the service and kernel logs (rule 5).
+    let stdout = crate::diagnostics::open_log_append(&paths.logs_dir().join("update.log"))?;
     let stderr = stdout.try_clone()?;
     Command::new(&updater_exe)
         .args(["apply", "--source"])
