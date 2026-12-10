@@ -105,6 +105,7 @@ public final class HelperSession {
     /// forgotten when the loop later exits.
     private var convergeGeneration: UInt64 = 0
     private var intentWatch: FileChangeWatch?
+    private var pathWatch: NetworkPathWatch?
 
     /// `reconcileOnInit` is false for the real daemon: it binds the socket
     /// first, then calls `reconcileArmedIntent`. Otherwise a slow (or
@@ -198,6 +199,12 @@ public final class HelperSession {
     /// traffic is direct while the AI layer stays on the guard.
     public static let defaultReconnectDeadline: TimeInterval = 12
 
+    /// A tick that arrives this much later than `interval` means the timer
+    /// did not run: the Mac slept. The wall clock ran through the sleep, so
+    /// the reconnect window would otherwise expire on the first tick after
+    /// wake, before the network is back.
+    static let wakeGap: TimeInterval = 5
+
     /// Poll the kernel's carrier state for the watchdog. `interval <= 0`
     /// does not start it.
     public func startWatchdog(interval: TimeInterval = 1) {
@@ -213,7 +220,14 @@ public final class HelperSession {
         // Leeway lets the system batch this wakeup with others; the 12 s
         // deadline does not need sub-second precision.
         timer.schedule(deadline: .now() + interval, repeating: interval, leeway: .milliseconds(250))
+        // The real clock, not `now`: tests drive `now` by hand.
+        var lastTick = Date()
         timer.setEventHandler { [weak self] in
+            let tick = Date()
+            if tick.timeIntervalSince(lastTick) > interval + Self.wakeGap {
+                self?.networkMayHaveRecovered()
+            }
+            lastTick = tick
             self?.watchdogTick()
             self?.repairDriftTick()
         }
@@ -225,7 +239,8 @@ public final class HelperSession {
     /// not write the intent file and does not release the layer; with the
     /// utun gone the layer converges to the guard like any other kernel
     /// stop. The supervisor's stop flag keeps it from restarting the
-    /// kernel, so the next explicit connect starts a fresh one.
+    /// kernel; the next explicit connect, wake, or network change
+    /// (`networkMayHaveRecovered`) starts a fresh one.
     func watchdogTick() {
         let carrier = kernel.snapshot().carrierState
         lock.lock()
@@ -248,6 +263,40 @@ public final class HelperSession {
         lock.unlock()
         failures?.record(.watchdog, .kernelReconnectTimeout)
         convergeTowardTunnel()
+    }
+
+    /// The network may be usable again: the Mac woke, or the network path
+    /// came back or moved to another interface or address. A kernel still
+    /// reconnecting gets a fresh `reconnectDeadline`, since its window ran
+    /// through the sleep or the dead network. A kernel the watchdog stopped
+    /// is started again, so nobody has to press Connect. Intent and the
+    /// layer are untouched (rule 1): the guard holds while the kernel comes
+    /// back up, as on any start.
+    public func networkMayHaveRecovered() {
+        transitionLock.lock()
+        defer { transitionLock.unlock() }
+        lock.lock()
+        reconnectingSince = nil
+        let restart = intent.armed && watchdogError != nil
+        lock.unlock()
+        guard restart else { return }
+        startKernel()
+    }
+
+    /// Call `networkMayHaveRecovered` when the network path comes back or
+    /// changes (`NetworkPathWatch`).
+    public func startNetworkPathWatch() {
+        lock.lock()
+        if pathWatch != nil {
+            lock.unlock()
+            return
+        }
+        let watch = NetworkPathWatch { [weak self] in
+            self?.networkMayHaveRecovered()
+        }
+        pathWatch = watch
+        lock.unlock()
+        watch.start()
     }
 
     /// How often the watchdog timer re-converges an armed layer on its
@@ -273,6 +322,7 @@ public final class HelperSession {
 
     deinit {
         intentWatch?.cancel()
+        pathWatch?.cancel()
         watchdog?.cancel()
     }
 

@@ -101,8 +101,10 @@ private func runHelper() throws {
     // An intent written after bootstrap (the matrix does this) is picked
     // up here. Restarting the helper to notice it SIGTERMs the kernel.
     session.startIntentWatch()
-    // Stops a kernel stuck in reconnect past its deadline. Nothing else.
+    // Stops a kernel stuck in reconnect past its deadline. After a wake or a
+    // network change (the path watch) a stopped kernel is started again.
     session.startWatchdog()
+    session.startNetworkPathWatch()
 
     signal(SIGPIPE, SIG_IGN)
     signal(SIGTERM, SIG_IGN)
