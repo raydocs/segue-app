@@ -14,6 +14,7 @@ struct SegueApp: App {
     @StateObject private var account: AccountSessionModel
     @StateObject private var iconStore: MenuBarIconStore
     @StateObject private var installer: HelperInstallModel
+    @StateObject private var updates: AppUpdateModel
 
     init() {
         let folder = SeguePaths.userConfigFolder()
@@ -50,13 +51,30 @@ struct SegueApp: App {
         _account = StateObject(wrappedValue: account)
         _iconStore = StateObject(wrappedValue: iconStore)
         _installer = StateObject(wrappedValue: installer)
+        let updater = AppUpdater.forRunningApp()
+        let updates = AppUpdateModel(
+            updater: updater,
+            feed: cloudClient,
+            keys: cloudConfig?.policyPublicKeys ?? [],
+            relaunch: AppRelauncher.relaunch(appAt:)
+        )
+        updates.startPeriodicChecks()
+        _updates = StateObject(wrappedValue: updates)
+        // First run after an update swapped this bundle in: move the daemons
+        // to this build through segue-installer, as Repair would.
+        if updater?.takePendingHelperInstall() == true {
+            Task { @MainActor in
+                await model.refresh()
+                await installer.install(helper: model.helperAvailability)
+            }
+        }
         RuntimeKeepAlive.hold(SystemEventBridge(model: model))
         NSApplication.shared.setActivationPolicy(.accessory)
     }
 
     var body: some Scene {
         MenuBarExtra {
-            SeguePopoverView(model: model, account: account, installer: installer)
+            SeguePopoverView(model: model, account: account, installer: installer, updates: updates)
         } label: {
             Image(nsImage: iconStore.image)
                 .accessibilityLabel("Segue")
@@ -157,6 +175,24 @@ final class MenuBarIconStore: ObservableObject {
     private func stopAnimation() {
         animationTask?.cancel()
         animationTask = nil
+    }
+}
+
+/// Starts the swapped-in bundle once this process has exited, then quits.
+private enum AppRelauncher {
+    @MainActor
+    static func relaunch(appAt url: URL) {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/bin/sh")
+        process.arguments = [
+            "-c",
+            "while /bin/kill -0 \"$1\" 2>/dev/null; do /bin/sleep 0.2; done; /usr/bin/open \"$2\"",
+            "segue-relaunch",
+            String(ProcessInfo.processInfo.processIdentifier),
+            url.path,
+        ]
+        try? process.run()
+        NSApplication.shared.terminate(nil)
     }
 }
 

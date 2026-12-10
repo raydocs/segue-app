@@ -1,0 +1,336 @@
+import CryptoKit
+import Darwin
+import Foundation
+import Security
+import SegueHelperProtocol
+
+/// Where the signed release feed comes from. `LiveCloudClient` serves it.
+public protocol ReleaseFeedFetching: Sendable {
+    func fetchReleaseEnvelope() async throws -> SignedEnvelopeDTO
+}
+
+extension LiveCloudClient: ReleaseFeedFetching {}
+
+public enum AppUpdateError: Error, Equatable {
+    case notNewer
+    case download
+    case tooLarge
+    case digestMismatch
+    case unpack
+    case wrongBundle(String)
+    case signature(Int32)
+    case notWritable
+    case replace(Int32)
+}
+
+/// Replaces the user-owned `Segue.app` with a newer build from the release
+/// feed (`docs/design/macos.md` §4).
+///
+/// The app only swaps its own bundle. The daemons move to the new build
+/// afterwards, when the relaunched app asks `segue-installer` to install
+/// (the same `SMAppService` path as Install and Repair), so the root side
+/// still verifies a root-owned copy against team `YY57758GS7`, takes
+/// `.install.lock`, refuses a lower build (exit 3), and settles Tono first.
+public struct AppUpdater: Sendable {
+    public static let maxDownloadBytes = 512 << 20
+    public static let pendingHelperInstallFile = "pending-helper-install"
+
+    public let appURL: URL
+    public let workDirectory: URL
+    public let requirement: String
+    public let installedBuild: UInt64
+    public let bundleIdentifier: String
+    private let session: URLSession
+
+    public init(
+        appURL: URL,
+        workDirectory: URL,
+        requirement: String,
+        installedBuild: UInt64,
+        bundleIdentifier: String,
+        session: URLSession = .shared
+    ) {
+        self.appURL = appURL
+        self.workDirectory = workDirectory
+        self.requirement = requirement
+        self.installedBuild = installedBuild
+        self.bundleIdentifier = bundleIdentifier
+        self.session = session
+    }
+
+    /// An updater for the running packaged app, or `nil` for `swift run`.
+    /// A Developer ID build only accepts bundles from Segue's publisher. A
+    /// test build (ad-hoc or relaxed) accepts only what
+    /// `SEGUE_UPDATE_REQUIREMENT` names and otherwise does not update.
+    public static func forRunningApp(
+        _ bundle: Bundle = .main,
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> AppUpdater? {
+        guard bundle.isPackagedApp,
+              let buildText = bundle.object(forInfoDictionaryKey: "CFBundleVersion") as? String,
+              let build = UInt64(buildText),
+              let identifier = bundle.bundleIdentifier
+        else {
+            return nil
+        }
+        let publisher = SeguePublisherSigning.requirement
+        let requirement: String
+        if checkSignature(of: bundle.bundleURL, requirement: publisher) == errSecSuccess {
+            requirement = publisher
+        } else if let override = environment["SEGUE_UPDATE_REQUIREMENT"], !override.isEmpty {
+            requirement = override
+        } else {
+            return nil
+        }
+        let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+        return AppUpdater(
+            appURL: bundle.bundleURL,
+            workDirectory: caches.appendingPathComponent("Segue/updates", isDirectory: true),
+            requirement: requirement,
+            installedBuild: build,
+            bundleIdentifier: identifier
+        )
+    }
+
+    /// Downloads, verifies and swaps in `release`. On return the bundle at
+    /// `appURL` is the new build and the old one sits in
+    /// `workDirectory/previous/`. The caller relaunches the app.
+    public func apply(_ release: ReleaseInfo) async throws {
+        guard release.updateAvailable(installedBuild: installedBuild) else {
+            throw AppUpdateError.notNewer
+        }
+        let fm = FileManager.default
+        let buildDir = workDirectory.appendingPathComponent(String(release.build), isDirectory: true)
+        try? fm.removeItem(at: buildDir)
+        try fm.createDirectory(at: buildDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: buildDir) }
+
+        var request = URLRequest(url: release.url)
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        let data: Data
+        do {
+            let (body, response) = try await session.data(for: request)
+            guard (response as? HTTPURLResponse)?.statusCode == 200 else {
+                throw AppUpdateError.download
+            }
+            data = body
+        } catch let error as AppUpdateError {
+            throw error
+        } catch {
+            throw AppUpdateError.download
+        }
+        guard data.count <= Self.maxDownloadBytes else { throw AppUpdateError.tooLarge }
+        let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        guard digest == release.sha256 else { throw AppUpdateError.digestMismatch }
+
+        let zip = buildDir.appendingPathComponent("Segue.zip")
+        try data.write(to: zip)
+        let unpacked = buildDir.appendingPathComponent("unpacked", isDirectory: true)
+        guard Self.run("/usr/bin/ditto", ["-x", "-k", zip.path, unpacked.path]) == 0 else {
+            throw AppUpdateError.unpack
+        }
+        let newApp = try singleApp(in: unpacked)
+        try checkBundle(newApp, build: release.build)
+
+        // Stage beside the app so the swap is one rename on one volume.
+        let parent = appURL.deletingLastPathComponent()
+        guard fm.isWritableFile(atPath: parent.path) else { throw AppUpdateError.notWritable }
+        let staged = parent.appendingPathComponent(".Segue-update-\(release.build).app", isDirectory: true)
+        try? fm.removeItem(at: staged)
+        guard Self.run("/usr/bin/ditto", [newApp.path, staged.path]) == 0 else {
+            try? fm.removeItem(at: staged)
+            throw AppUpdateError.notWritable
+        }
+        do {
+            try checkBundle(staged, build: release.build)
+        } catch {
+            try? fm.removeItem(at: staged)
+            throw error
+        }
+
+        // RENAME_SWAP exchanges both names atomically: `appURL` is always a
+        // whole app, old or new, never missing.
+        let swapped = staged.path.withCString { from in
+            appURL.path.withCString { to in
+                renamex_np(from, to, UInt32(RENAME_SWAP))
+            }
+        }
+        guard swapped == 0 else {
+            let code = errno
+            try? fm.removeItem(at: staged)
+            throw AppUpdateError.replace(code)
+        }
+        let previous = workDirectory.appendingPathComponent("previous", isDirectory: true)
+        try? fm.removeItem(at: previous)
+        try? fm.createDirectory(at: previous, withIntermediateDirectories: true)
+        if (try? fm.moveItem(at: staged, to: previous.appendingPathComponent("Segue.app"))) == nil {
+            try? fm.removeItem(at: staged)
+        }
+        try? Data("\(release.build)\n".utf8).write(
+            to: workDirectory.appendingPathComponent(Self.pendingHelperInstallFile)
+        )
+    }
+
+    /// True once, in the first run of the build an update just installed:
+    /// the relaunched app then moves the daemons to its build.
+    public func takePendingHelperInstall() -> Bool {
+        let marker = workDirectory.appendingPathComponent(Self.pendingHelperInstallFile)
+        guard let text = try? String(contentsOf: marker, encoding: .utf8) else { return false }
+        let build = UInt64(text.trimmingCharacters(in: .whitespacesAndNewlines))
+        // The old build, still running, leaves the marker for the new one.
+        if let build, build > installedBuild { return false }
+        try? FileManager.default.removeItem(at: marker)
+        return build == installedBuild
+    }
+
+    private func singleApp(in directory: URL) throws -> URL {
+        let items = (try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? []
+        guard items.count == 1, let name = items.first, name.hasSuffix(".app") else {
+            throw AppUpdateError.wrongBundle("the download does not hold exactly one app")
+        }
+        let url = directory.appendingPathComponent(name, isDirectory: true)
+        var info = stat()
+        guard url.path.withCString({ lstat($0, &info) }) == 0, (info.st_mode & S_IFMT) == S_IFDIR else {
+            throw AppUpdateError.wrongBundle("the app in the download is not a directory")
+        }
+        return url
+    }
+
+    private func checkBundle(_ app: URL, build: UInt64) throws {
+        let plist = app.appendingPathComponent("Contents/Info.plist")
+        guard let info = NSDictionary(contentsOf: plist) else {
+            throw AppUpdateError.wrongBundle("no Info.plist")
+        }
+        guard info["CFBundleIdentifier"] as? String == bundleIdentifier else {
+            throw AppUpdateError.wrongBundle("bundle identifier is not \(bundleIdentifier)")
+        }
+        guard (info["CFBundleVersion"] as? String).flatMap(UInt64.init) == build else {
+            throw AppUpdateError.wrongBundle("CFBundleVersion is not the feed's build \(build)")
+        }
+        let status = Self.checkSignature(of: app, requirement: requirement)
+        guard status == errSecSuccess else { throw AppUpdateError.signature(status) }
+    }
+
+    /// The same strict static check `segue-installer` runs on its copy.
+    public static func checkSignature(of app: URL, requirement text: String) -> OSStatus {
+        var requirement: SecRequirement?
+        var status = SecRequirementCreateWithString(text as CFString, SecCSFlags(rawValue: 0), &requirement)
+        guard status == errSecSuccess, let requirement else { return status }
+        var code: SecStaticCode?
+        status = SecStaticCodeCreateWithPath(app as CFURL, SecCSFlags(rawValue: 0), &code)
+        guard status == errSecSuccess, let code else { return status }
+        let flags = SecCSFlags(rawValue: UInt32(
+            kSecCSCheckAllArchitectures | kSecCSCheckNestedCode | kSecCSStrictValidate
+        ))
+        return SecStaticCodeCheckValidityWithErrors(code, flags, requirement, nil)
+    }
+
+    private static func run(_ executable: String, _ arguments: [String]) -> Int32 {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: executable)
+        process.arguments = arguments
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        do {
+            try process.run()
+        } catch {
+            return -1
+        }
+        process.waitUntilExit()
+        return process.terminationStatus
+    }
+}
+
+/// The menu's update state: checks the feed, offers the newer build, and
+/// installs it on click (decision 7). A Tono update in flight blocks it,
+/// the same gate the helper applies before arming (§8.2).
+@MainActor
+public final class AppUpdateModel: ObservableObject {
+    public static let checkInterval: TimeInterval = 6 * 60 * 60
+
+    public enum Phase: Equatable {
+        case idle
+        case installing
+        case failed(String)
+    }
+
+    @Published public private(set) var available: ReleaseInfo?
+    @Published public private(set) var phase: Phase = .idle
+
+    private let updater: AppUpdater?
+    private let feed: (any ReleaseFeedFetching)?
+    private let keys: [CloudTrustedKey]
+    private let relaunch: @MainActor (URL) -> Void
+    private var checkTask: Task<Void, Never>?
+
+    public init(
+        updater: AppUpdater?,
+        feed: (any ReleaseFeedFetching)?,
+        keys: [CloudTrustedKey],
+        relaunch: @escaping @MainActor (URL) -> Void
+    ) {
+        self.updater = updater
+        self.feed = feed
+        self.keys = keys
+        self.relaunch = relaunch
+    }
+
+    deinit {
+        checkTask?.cancel()
+    }
+
+    /// The installed build is below the feed's `minimumBuild`.
+    public var isForced: Bool {
+        guard let available, let updater else { return false }
+        return available.forced(installedBuild: updater.installedBuild)
+    }
+
+    public func startPeriodicChecks(clock: any PollClock = SystemPollClock()) {
+        guard updater != nil, feed != nil, checkTask == nil else { return }
+        checkTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                await self?.check()
+                await clock.wait(seconds: Self.checkInterval)
+            }
+        }
+    }
+
+    /// A failed or forged feed changes nothing; the next check retries.
+    public func check() async {
+        guard let updater, let feed else { return }
+        guard let envelope = try? await feed.fetchReleaseEnvelope(),
+              let release = try? ReleaseFeedAdmission.admit(envelope, keys: keys)
+        else {
+            return
+        }
+        available = release.updateAvailable(installedBuild: updater.installedBuild) ? release : nil
+    }
+
+    public func install(tonoUpdateRunning: Bool) async {
+        guard let updater, let release = available, phase != .installing else { return }
+        guard !tonoUpdateRunning else {
+            phase = .failed("Tono 正在完成更新，完成后再更新 Segue。")
+            return
+        }
+        phase = .installing
+        do {
+            try await updater.apply(release)
+            relaunch(updater.appURL)
+        } catch {
+            phase = .failed(Self.message(for: error))
+        }
+    }
+
+    static func message(for error: Error) -> String {
+        switch error as? AppUpdateError {
+        case .digestMismatch, .signature, .wrongBundle:
+            return "下载的更新未通过校验，已丢弃，当前版本未改动。"
+        case .notWritable, .replace:
+            return "没有权限替换 Segue.app，请从 DMG 手动安装新版本。"
+        case .notNewer:
+            return "已是最新版本。"
+        default:
+            return "下载更新失败，请稍后重试。"
+        }
+    }
+}
