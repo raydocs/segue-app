@@ -355,7 +355,9 @@ fn service_body() -> std::io::Result<()> {
         let route_changed = ROUTE_CHANGED.swap(false, Ordering::SeqCst);
         let now = started.elapsed().as_millis() as u64;
         let mut service = service.lock().unwrap_or_else(|p| p.into_inner());
-        if slept || route_changed {
+        if slept {
+            service.system_woke();
+        } else if route_changed {
             service.network_may_have_recovered();
         }
         let status = service.tick(now);

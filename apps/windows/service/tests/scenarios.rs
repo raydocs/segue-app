@@ -42,6 +42,8 @@ struct KernelSim {
     fail_launch: bool,
     /// `POST /v1/connect` requests the running child received.
     connects: u32,
+    /// `POST /v1/wake` requests the running child received.
+    wakes: u32,
 }
 
 type Kernel = Arc<Mutex<KernelSim>>;
@@ -109,6 +111,12 @@ impl KernelControl for FakeControl {
         let mut sim = self.0.lock().unwrap();
         if sim.pid.is_some() {
             sim.connects += 1;
+        }
+    }
+    fn wake(&self) {
+        let mut sim = self.0.lock().unwrap();
+        if sim.pid.is_some() {
+            sim.wakes += 1;
         }
     }
 }
@@ -529,9 +537,11 @@ fn the_watchdog_stops_a_kernel_reconnecting_for_12_s_and_keeps_intent() {
         "a running kernel is left alone"
     );
 
-    // After a wake the reconnect window starts over.
+    // After a wake the reconnect window starts over, and the running
+    // kernel is told at once.
     svc.tick(30_000);
-    svc.network_may_have_recovered();
+    svc.system_woke();
+    assert_eq!(rig.kernel.lock().unwrap().wakes, 1, "POST /v1/wake");
     svc.tick(43_000);
     assert_eq!(rig.kernel.lock().unwrap().launches, 2);
     assert!(

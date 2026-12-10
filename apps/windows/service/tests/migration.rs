@@ -84,6 +84,7 @@ impl KernelControl for FakeControl {
         None
     }
     fn connect(&self) {}
+    fn wake(&self) {}
 }
 
 // ---- fake machine + fake Tono host ----------------------------------------

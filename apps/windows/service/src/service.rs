@@ -299,6 +299,13 @@ impl<M: Machine> Service<M> {
         self.recovery.get_or_insert(None);
     }
 
+    /// The machine woke from sleep: the running kernel hears it at once
+    /// (`POST /v1/wake`), then the usual recovery runs.
+    pub fn system_woke(&mut self) {
+        self.control.wake();
+        self.network_may_have_recovered();
+    }
+
     /// A pending recovery whose route is usable, or whose wait ran out:
     /// a reconnecting kernel gets a fresh window, and a kernel the watchdog
     /// stopped is wanted again. true when the kernel should start now.
