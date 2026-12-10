@@ -90,6 +90,7 @@ impl<M: Machine> Service<M> {
     /// One request line from an authorized caller; the reply line.
     pub fn handle(&mut self, request: Request) -> Vec<u8> {
         let mut kernel_json = None;
+        let disarmed = matches!(request, Request::Disarm(_));
         match request {
             Request::Arm(body) => {
                 let arm = ArmRequest {
@@ -147,6 +148,12 @@ impl<M: Machine> Service<M> {
             }
         }
         let mut status = self.converge();
+        if disarmed && status.ai_layer != AiLayer::System {
+            return error_reply(
+                RefusalCode::ReleaseFailed,
+                "intent is clear but the AI layer could not be released yet",
+            );
+        }
         if kernel_json.is_some() {
             status.kernel_status_json = kernel_json;
         }
@@ -186,7 +193,7 @@ impl<M: Machine> Service<M> {
         let inputs = self.inputs();
         let armed = self.core.intent().armed;
         let desired = self.desired(&inputs);
-        if inputs.list.is_ok() {
+        if !armed || inputs.list.is_ok() {
             self.apply_layer(&desired, armed);
         }
         let guard_ok = self.machine.set_guard(armed).is_ok() || !armed;
@@ -336,18 +343,41 @@ impl<M: Machine> Service<M> {
     /// The read-back after the writes.
     fn status(&mut self, inputs: &Inputs, guard_ok: bool) -> StatusBody {
         let desired = self.desired(inputs);
-        let filters = self
-            .machine
-            .wfp_read()
-            .map(|s| s.filters)
-            .unwrap_or_default();
-        let nrpt = self.machine.nrpt_read().unwrap_or_default();
+        let wfp = self.machine.wfp_read();
+        let nrpt = self.machine.nrpt_read();
+        let provider_left = !self.core.intent().armed && wfp.as_ref().is_ok_and(|s| s.provider);
+        let wfp_ok = wfp.is_ok();
+        let nrpt_ok = nrpt.is_ok();
         let observed = Observation {
-            filter_keys: filters,
-            nrpt_local: nrpt.local,
-            nrpt_policy_rules: nrpt.policy_rules,
+            filter_keys: wfp.map(|s| s.filters).unwrap_or_default(),
+            nrpt_local: nrpt.as_ref().map(|s| s.local.clone()).unwrap_or_default(),
+            nrpt_policy_rules: nrpt.map(|s| s.policy_rules).unwrap_or_default(),
         };
-        let layer = self.core.status(&desired, &observed);
+        let mut layer = self.core.status(&desired, &observed);
+        if !wfp_ok || provider_left {
+            layer.filters_exact = false;
+            layer.held = false;
+            layer.ai_layer = AiLayer::Degraded;
+            if layer.last_error.is_none() {
+                layer.last_error = Some(
+                    if !wfp_ok {
+                        FailureReason::IoFailed
+                    } else {
+                        FailureReason::WfpSetMismatch
+                    }
+                    .as_str()
+                    .to_owned(),
+                );
+            }
+        }
+        if !nrpt_ok {
+            layer.names_held = false;
+            layer.held = false;
+            layer.ai_layer = AiLayer::Degraded;
+            if layer.last_error.is_none() {
+                layer.last_error = Some(FailureReason::IoFailed.as_str().to_owned());
+            }
+        }
         let list_ok = inputs.list.is_ok();
         let mut held = layer.held;
         let mut ai_layer = layer.ai_layer;
@@ -384,7 +414,7 @@ impl<M: Machine> Service<M> {
             kernel: self.supervisor.report(),
             guard_listening: layer.armed && guard_ok,
             dns_mode: layer.dns_mode,
-            ai_list_error: (!list_ok).then(|| "ai_list_invalid".to_owned()),
+            ai_list_error: (layer.armed && !list_ok).then(|| "ai_list_invalid".to_owned()),
             kernel_status_json: inputs.kernel.as_ref().map(|k| k.raw.clone()),
             filters_exact: layer.filters_exact,
             names_held: layer.names_held,

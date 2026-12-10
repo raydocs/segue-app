@@ -31,14 +31,15 @@ pub enum ClientError {
 }
 
 impl ClientError {
-    /// SegueRelease takes over Restore only when the service gave no answer.
-    /// A definitive refusal (version, caller check) would be repeated by the
-    /// release service, which checks callers the same way.
+    /// SegueRelease takes over Restore when the service gave no answer, or when
+    /// the service cleared intent and could not release the layer
+    /// (`release_failed`). A definitive refusal (version, caller check) would
+    /// be repeated by the release service, which checks callers the same way.
     pub fn release_takes_over(&self) -> bool {
         matches!(
             self,
             ClientError::TimedOut | ClientError::Transport | ClientError::NotInstalled
-        )
+        ) || matches!(self, ClientError::Rejected(code) if code == "release_failed")
     }
 }
 
@@ -193,19 +194,29 @@ impl Model {
             Availability::NotInstalled | Availability::VersionMismatch | Availability::Unauthorized
         );
         let armed = h.is_some_and(|h| h.armed);
-        let helper_tun = h
+        let held = h.is_some_and(|h| h.held);
+        let hold_unproved = self.availability == Availability::Ready && armed && !held;
+        let helper_tun_name = h
             .and_then(|h| h.tun_interface.as_deref())
             .filter(|t| !t.is_empty());
+        let helper_tun_luid = h.and_then(|h| h.tun_luid).filter(|&luid| luid != 0);
+        let helper_sees_tun = helper_tun_luid.is_some() || helper_tun_name.is_some();
         let revoked = k.is_some_and(|k| k.revoked);
         let kernel_connected = k.is_some_and(|k| k.state == "connected") && !revoked;
         let shows_connected = self.availability == Availability::Ready
             && kernel_connected
-            && helper_tun.is_some()
-            && armed;
+            && helper_sees_tun
+            && armed
+            && held;
+        let kernel_report = h.and_then(|h| h.kernel.as_ref());
+        let kernel_starting =
+            armed && k.is_none() && kernel_report.is_some_and(|r| r.state == "running");
         let connecting = !unavailable
             && !shows_connected
             && !revoked
-            && (self.connect_in_flight || k.is_some_and(|k| k.posture == "connecting"));
+            && (self.connect_in_flight
+                || kernel_starting
+                || k.is_some_and(|k| k.posture == "connecting"));
         let layer = h.and_then(|h| h.ai_layer.as_deref());
         let dns = h.and_then(|h| h.dns_mode.as_deref());
         let guarding = !unavailable
@@ -216,15 +227,21 @@ impl Model {
                 || layer == Some(ai_layer::GUARD)
                 || k.is_some_and(|k| k.state == "reconnecting"));
         let ai_list_error = h.and_then(|h| h.ai_list_error.as_deref());
-        let degraded = layer == Some(ai_layer::DEGRADED) || ai_list_error.is_some();
-        let kernel_report = h.and_then(|h| h.kernel.as_ref());
+        let degraded =
+            layer == Some(ai_layer::DEGRADED) || ai_list_error.is_some() || hold_unproved;
         let kernel_failed = kernel_report.is_some_and(|r| r.state == KERNEL_FAILED);
         let service_error = h
             .and_then(|h| h.last_error.as_deref())
             .filter(|e| !e.is_empty());
         let control_refused = k.is_some_and(|k| !k.control_refused.is_empty());
         let current_exit = k.and_then(|k| k.current_exit.as_deref());
-        let tun = helper_tun.or_else(|| k.and_then(|k| k.tun.as_ref()?.interface.as_deref()));
+        let kernel_tun_name = k
+            .and_then(|k| k.tun.as_ref()?.interface.as_deref())
+            .filter(|t| !t.is_empty());
+        let tun = helper_tun_name
+            .or(kernel_tun_name)
+            .map(str::to_owned)
+            .or_else(|| helper_tun_luid.map(|luid| format!("0x{luid:x}")));
         let error = self.action_error.as_deref().or(self.poll_error.as_deref());
 
         let phase = if unavailable || revoked || degraded {
@@ -359,8 +376,9 @@ impl Model {
             _ if revoked => Some("此设备已被吊销。".into()),
             _ if kernel_connected && !shows_connected => Some(
                 [
-                    (helper_tun.is_none(), "保护服务没有看到隧道。"),
+                    (!helper_sees_tun, "保护服务没有看到隧道。"),
                     (!armed, "AI 锁尚未开启。"),
+                    (armed && !held, "AI 锁规则尚未读回生效。"),
                 ]
                 .iter()
                 .filter(|(missing, _)| *missing)
@@ -454,7 +472,7 @@ impl Model {
             },
             HealthRow {
                 label: "隧道接口 (WinTun)",
-                value: tun.unwrap_or("未建立").into(),
+                value: tun.clone().unwrap_or_else(|| "未建立".into()),
                 tone: if tun.is_some() { Tone::Ok } else { Tone::Muted },
             },
         ];
@@ -477,7 +495,7 @@ impl Model {
             restore_confirm: confirm,
             restore_disabled: self.busy || confirm,
             health,
-            footer: match tun {
+            footer: match tun.as_deref() {
                 Some(tun) if shows_connected => format!("WinTun {tun} · 托盘常驻"),
                 _ => format!("托盘常驻 · 服务协议 v{PROTOCOL_VERSION}"),
             },
@@ -566,6 +584,10 @@ pub fn refusal_copy(code: &str) -> String {
         "exit_invalid" => "出口名称无效。请换一个出口。",
         "exit_select_failed" => "内核没有切换出口。请重新连接。",
         "disarm_reason_refused" => "保护服务不接受这个解除原因。",
+        "stale_generation" => "请求代数已过期，系统状态没有改变。请重试。",
+        "release_failed" => {
+            "已清除 AI 锁意图，但系统规则暂未全部释放，后台正在重试；也可使用「急救恢复网络」。"
+        }
         "nrpt_rule_foreign" => {
             "另一个程序已为 AI 域名写入 NRPT 规则，Segue 无法接管这些名称。请移除冲突规则后重试。"
         }
@@ -588,5 +610,31 @@ fn release_error_copy(error: &ClientError) -> &'static str {
         ClientError::Malformed => "无法理解 SegueRelease 服务的回复。",
         ClientError::Rejected(_) => "SegueRelease 服务拒绝了请求。",
         ClientError::Transport | ClientError::TimedOut => "无法连接本机的 SegueRelease 服务。",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use segue_helper::RefusalCode;
+
+    use super::*;
+
+    #[test]
+    fn every_rejected_refusal_code_has_a_specific_action() {
+        for code in RefusalCode::ALL {
+            if matches!(
+                code,
+                RefusalCode::UnsupportedVersion
+                    | RefusalCode::Malformed
+                    | RefusalCode::Unauthorized
+            ) {
+                continue;
+            }
+            let copy = refusal_copy(code.as_str());
+            assert!(
+                !copy.starts_with("保护服务拒绝了请求。"),
+                "unmapped refusal code {code}: {copy}"
+            );
+        }
     }
 }

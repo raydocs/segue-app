@@ -62,7 +62,7 @@ impl App {
             return self.view();
         };
         let result = self
-            .service(Envelope::arm(ArmIntent::user_connect(generation)))
+            .fenced(generation, |g| Envelope::arm(ArmIntent::user_connect(g)))
             .await;
         let mut m = self.model();
         m.connect_in_flight = false;
@@ -80,8 +80,11 @@ impl App {
         }) else {
             return self.view();
         };
-        let disarm = DisarmIntent::new(generation, DisarmReason::UserDisconnect);
-        let result = self.service(Envelope::disarm(disarm)).await;
+        let result = self
+            .fenced(generation, |g| {
+                Envelope::disarm(DisarmIntent::new(g, DisarmReason::UserDisconnect))
+            })
+            .await;
         let mut m = self.model();
         m.busy = false;
         m.settle_action(serial, result);
@@ -102,7 +105,8 @@ impl App {
     }
 
     /// Restore network: ask the service to disarm; if it gives no answer in
-    /// time, SegueRelease clears WFP, NRPT, and intent without it.
+    /// time or could not release the layer (`release_failed`), SegueRelease
+    /// clears WFP, NRPT, and intent without it.
     pub async fn confirm_restore(&self) -> View {
         let Some((serial, generation)) = ({
             let mut m = self.model();
@@ -114,10 +118,11 @@ impl App {
         }) else {
             return self.view();
         };
-        let disarm = DisarmIntent::new(generation, DisarmReason::UserDisconnect);
         let outcome = tokio::time::timeout(
             RESTORE_SERVICE_TIMEOUT,
-            self.service(Envelope::disarm(disarm)),
+            self.fenced(generation, |g| {
+                Envelope::disarm(DisarmIntent::new(g, DisarmReason::UserDisconnect))
+            }),
         )
         .await
         .unwrap_or(Err(ClientError::TimedOut));
@@ -135,6 +140,25 @@ impl App {
         let mut m = self.model();
         m.busy = false;
         m.view()
+    }
+
+    /// Sends an `arm` or `disarm` built from a generation. When the service
+    /// refuses it with `stale_generation` (for instance right after
+    /// `SegueRelease` advanced the stored generation, or before the first
+    /// poll), read status once and retry with the stored generation plus one.
+    async fn fenced(
+        &self,
+        known: u64,
+        build: impl Fn(u64) -> Envelope,
+    ) -> Result<HelperStatus, ClientError> {
+        match self.service(build(known)).await {
+            Err(ClientError::Rejected(code)) if code == "stale_generation" => {
+                let fresh = self.service(Envelope::status_read()).await?;
+                self.service(build(fresh.generation.saturating_add(1)))
+                    .await
+            }
+            other => other,
+        }
     }
 
     async fn service(&self, request: Envelope) -> Result<HelperStatus, ClientError> {
@@ -291,5 +315,420 @@ mod tests {
         let alert = view.alert.unwrap();
         assert!(alert.detail.unwrap().contains("create adapter failed"));
         assert!(alert.offer_reconnect && alert.offer_restore);
+    }
+
+    mod real_service {
+        use std::collections::BTreeMap;
+        use std::io;
+        use std::path::PathBuf;
+        use std::sync::{Arc, Mutex};
+
+        use segue_client::Phase;
+        use segue_helper::wfp::{Lifetime, WfpPlan};
+        use segue_helper::{Guid, KernelState, NrptRule, ObservedNrptRule};
+        use segue_service::kernel::{
+            KernelChild, KernelControl, KernelLauncher, KernelStatus as SvcKernelStatus,
+            LaunchRequest,
+        };
+        use segue_service::machine::{Machine, NrptState, WfpState};
+        use segue_service::paths::Paths;
+        use segue_service::protocol::{
+            decode_release_request, decode_request, error_reply, report_reply,
+        };
+        use segue_service::release::{Restorer, ServiceControl};
+        use segue_service::service::Service;
+        use serde_json::Value;
+        use tokio::io::{duplex, AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        use crate::app::App;
+        use crate::model::{Tone, RESTORED_NOTICE};
+        use crate::pipe::{Transport, RELEASE_PIPE};
+        use crate::protocol::fixtures;
+
+        const LIST: &str =
+            "suffix anthropic.com\nsuffix openai.com\ncidr 160.79.104.0/23\ncidr 2607:6bc0::/48\n";
+        const LUID: u64 = 0x0006_0000_0100_0000;
+
+        #[derive(Default)]
+        struct KernelSim {
+            pid: Option<u32>,
+            state: Option<KernelState>,
+            omit_tun_name: bool,
+        }
+
+        struct Child(Arc<Mutex<KernelSim>>);
+
+        impl KernelChild for Child {
+            fn pid(&self) -> u32 {
+                4242
+            }
+            fn try_exit(&mut self) -> Option<i64> {
+                None
+            }
+            fn terminate(&mut self) {
+                self.0.lock().unwrap().pid = None;
+            }
+        }
+
+        struct Launcher(Arc<Mutex<KernelSim>>);
+
+        impl KernelLauncher for Launcher {
+            fn launch(&mut self, _: &LaunchRequest) -> io::Result<Box<dyn KernelChild>> {
+                let mut sim = self.0.lock().unwrap();
+                sim.pid = Some(4242);
+                if sim.state.is_none() {
+                    sim.state = Some(KernelState::Reconnecting);
+                }
+                Ok(Box::new(Child(Arc::clone(&self.0))))
+            }
+        }
+
+        struct Control(Arc<Mutex<KernelSim>>);
+
+        impl KernelControl for Control {
+            fn status(&self) -> Option<SvcKernelStatus> {
+                let sim = self.0.lock().unwrap();
+                sim.pid?;
+                let state = sim.state?;
+                let raw = match state {
+                    KernelState::Connected if sim.omit_tun_name => {
+                        format!(
+                            r#"{{"state":"connected","posture":"connected","tun_luid":{LUID}}}"#
+                        )
+                    }
+                    KernelState::Connected => {
+                        let mut v: Value =
+                            serde_json::from_str(fixtures::KERNEL_CONNECTED).unwrap();
+                        v["control_refused"] = Value::Array(Vec::new());
+                        v["tun"]["interface"] = Value::String("Segue".into());
+                        v["tun_luid"] = Value::from(LUID);
+                        v.to_string()
+                    }
+                    _ => fixtures::KERNEL_RECONNECTING.to_owned(),
+                };
+                let luid = (state == KernelState::Connected).then_some(LUID);
+                Some(SvcKernelStatus { state, luid, raw })
+            }
+            fn select_exit(&self, _: &str) -> Option<String> {
+                None
+            }
+            fn connect(&self) {}
+        }
+
+        #[derive(Default)]
+        struct World {
+            filters: BTreeMap<Guid, Lifetime>,
+            provider: bool,
+            nrpt: BTreeMap<String, ObservedNrptRule>,
+            guard: bool,
+            hide_live_luid: bool,
+            service_fail_nrpt_delete: bool,
+            release_calls: usize,
+        }
+
+        #[derive(Clone)]
+        struct SimMachine {
+            world: Arc<Mutex<World>>,
+            kernel: Arc<Mutex<KernelSim>>,
+            is_release_daemon: bool,
+        }
+
+        impl Machine for SimMachine {
+            fn wfp_read(&mut self) -> io::Result<WfpState> {
+                let w = self.world.lock().unwrap();
+                Ok(WfpState {
+                    filters: w.filters.keys().copied().collect(),
+                    provider: w.provider,
+                })
+            }
+            fn wfp_apply(&mut self, plan: &WfpPlan) -> io::Result<()> {
+                let mut w = self.world.lock().unwrap();
+                if plan.ensure_provider {
+                    w.provider = true;
+                }
+                for f in &plan.install {
+                    w.filters.insert(f.key, f.lifetime);
+                }
+                for k in &plan.remove {
+                    w.filters.remove(k);
+                }
+                if plan.remove_provider {
+                    w.provider = false;
+                }
+                Ok(())
+            }
+            fn nrpt_read(&mut self) -> io::Result<NrptState> {
+                let w = self.world.lock().unwrap();
+                Ok(NrptState {
+                    local: w.nrpt.values().cloned().collect(),
+                    policy_rules: 0,
+                })
+            }
+            fn nrpt_write(&mut self, rule: &NrptRule) -> io::Result<()> {
+                self.world
+                    .lock()
+                    .unwrap()
+                    .nrpt
+                    .insert(rule.key.clone(), ObservedNrptRule::of(rule));
+                Ok(())
+            }
+            fn nrpt_delete(&mut self, key: &str) -> io::Result<()> {
+                if !self.is_release_daemon && self.world.lock().unwrap().service_fail_nrpt_delete {
+                    return Err(io::Error::other("nrpt locked"));
+                }
+                self.world.lock().unwrap().nrpt.remove(key);
+                Ok(())
+            }
+            fn flush_resolver_cache(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+            fn tunnel_luid(&mut self) -> Option<u64> {
+                if self.world.lock().unwrap().hide_live_luid {
+                    return None;
+                }
+                self.kernel.lock().unwrap().pid.map(|_| LUID)
+            }
+            fn set_guard(&mut self, listen: bool) -> io::Result<()> {
+                self.world.lock().unwrap().guard = listen;
+                Ok(())
+            }
+        }
+
+        struct ScmSim {
+            world: Arc<Mutex<World>>,
+            kernel: Arc<Mutex<KernelSim>>,
+        }
+
+        impl ServiceControl for ScmSim {
+            fn stop_service(&mut self) -> bool {
+                self.world
+                    .lock()
+                    .unwrap()
+                    .filters
+                    .retain(|_, l| *l != Lifetime::Session);
+                true
+            }
+            fn stop_kernel(&mut self) -> bool {
+                self.kernel.lock().unwrap().pid = None;
+                true
+            }
+            fn start_service(&mut self) {}
+        }
+
+        struct LiveHarness {
+            dir: PathBuf,
+            paths: Paths,
+            world: Arc<Mutex<World>>,
+            kernel: Arc<Mutex<KernelSim>>,
+            service: Arc<Mutex<Service<SimMachine>>>,
+            app: App,
+        }
+
+        impl LiveHarness {
+            fn new(tag: &str) -> Self {
+                let dir = std::env::temp_dir()
+                    .join(format!("segue-ui-real-svc-{tag}-{}", std::process::id()));
+                let _ = std::fs::remove_dir_all(&dir);
+                let bin = dir.join("bin");
+                std::fs::create_dir_all(&bin).unwrap();
+                std::fs::write(bin.join("ai-lock.txt"), LIST).unwrap();
+                let paths = Paths::new(dir.join("state"), bin);
+                let world = Arc::new(Mutex::new(World::default()));
+                let kernel = Arc::new(Mutex::new(KernelSim::default()));
+                let svc = Self::make_service(&paths, &world, &kernel);
+                let service = Arc::new(Mutex::new(svc));
+
+                let svc_handle = Arc::clone(&service);
+                let paths_for_release = paths.clone();
+                let world_for_release = Arc::clone(&world);
+                let kernel_for_release = Arc::clone(&kernel);
+                let transport = Transport::Duplex(Arc::new(move |pipe| {
+                    let (client, server) = duplex(64 * 1024);
+                    let is_release = pipe == RELEASE_PIPE;
+                    let svc = Arc::clone(&svc_handle);
+                    let paths = paths_for_release.clone();
+                    let world = Arc::clone(&world_for_release);
+                    let kernel = Arc::clone(&kernel_for_release);
+                    tokio::spawn(async move {
+                        let mut stream = BufReader::new(server);
+                        let mut line = Vec::new();
+                        if stream.read_until(b'\n', &mut line).await.is_err() {
+                            return;
+                        }
+                        let trimmed = line.strip_suffix(b"\n").unwrap_or(&line);
+                        let reply = if is_release {
+                            world.lock().unwrap().release_calls += 1;
+                            match decode_release_request(trimmed) {
+                                Ok(()) => {
+                                    let machine = SimMachine {
+                                        world: Arc::clone(&world),
+                                        kernel: Arc::clone(&kernel),
+                                        is_release_daemon: true,
+                                    };
+                                    let scm = ScmSim {
+                                        world: Arc::clone(&world),
+                                        kernel: Arc::clone(&kernel),
+                                    };
+                                    let report =
+                                        Restorer::new(paths.clone(), machine, scm).restore();
+                                    // `SegueRelease` restarts `SegueService`, which reloads intent from disk.
+                                    *svc.lock().unwrap() =
+                                        LiveHarness::make_service(&paths, &world, &kernel);
+                                    report_reply(&report)
+                                }
+                                Err(code) => error_reply(code, "bad release request"),
+                            }
+                        } else {
+                            match decode_request(trimmed) {
+                                Ok(req) => svc.lock().unwrap().handle(req),
+                                Err(code) => error_reply(code, "bad service request"),
+                            }
+                        };
+                        let _ = stream.get_mut().write_all(&reply).await;
+                    });
+                    Ok(client)
+                }));
+
+                Self {
+                    dir,
+                    paths,
+                    world,
+                    kernel,
+                    service,
+                    app: App::new(transport),
+                }
+            }
+
+            fn make_service(
+                paths: &Paths,
+                world: &Arc<Mutex<World>>,
+                kernel: &Arc<Mutex<KernelSim>>,
+            ) -> Service<SimMachine> {
+                let mut svc = Service::start(
+                    paths.clone(),
+                    SimMachine {
+                        world: Arc::clone(world),
+                        kernel: Arc::clone(kernel),
+                        is_release_daemon: false,
+                    },
+                    Box::new(Launcher(Arc::clone(kernel))),
+                    Box::new(Control(Arc::clone(kernel))),
+                    false,
+                );
+                svc.converge();
+                svc
+            }
+        }
+
+        impl Drop for LiveHarness {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.dir);
+            }
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn real_service_status_json_reaches_connected_without_tun_interface() {
+            let h = LiveHarness::new("connected");
+            assert_eq!(h.app.refresh().await.phase, Phase::Off);
+
+            let arming = h.app.connect().await;
+            assert_eq!(arming.phase, Phase::Connecting);
+            assert_eq!(arming.health[1].value, "guard · dns:guard");
+
+            h.kernel.lock().unwrap().state = Some(KernelState::Connected);
+            h.service.lock().unwrap().tick(1_000);
+
+            let connected = h.app.refresh().await;
+            assert_eq!(connected.phase, Phase::Connected);
+            assert_eq!(connected.subtitle, "AI 固定走 ny · 普通流量智能分流");
+            assert_eq!(connected.health[3].value, "Segue");
+            assert_eq!(connected.health[3].tone, Tone::Ok);
+            assert_eq!(connected.footer, "WinTun Segue · 托盘常驻");
+            assert!(connected.alert.is_none());
+
+            // Minimal kernel JSON (no `tun.interface`, only `tun_luid` on the
+            // service read-back) still shows Connected with the LUID.
+            h.kernel.lock().unwrap().omit_tun_name = true;
+            h.service.lock().unwrap().tick(2_000);
+            let minimal = h.app.refresh().await;
+            assert_eq!(minimal.phase, Phase::Connected);
+            assert_eq!(minimal.health[3].value, format!("0x{LUID:x}"));
+            assert_eq!(minimal.health[3].tone, Tone::Ok);
+
+            // When the service no longer sees the live WinTun LUID, Connected
+            // drops immediately even if the kernel still claims connected.
+            h.world.lock().unwrap().hide_live_luid = true;
+            h.service.lock().unwrap().tick(3_000);
+            let missing_tun = h.app.refresh().await;
+            assert_eq!(missing_tun.phase, Phase::ProtectedOffline);
+            assert_eq!(
+                missing_tun.alert.and_then(|a| a.reason).as_deref(),
+                Some("保护服务没有看到隧道。")
+            );
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn stale_generation_retries_and_release_failed_falls_back_to_segue_release() {
+            let h = LiveHarness::new("restore");
+            h.app.refresh().await;
+            h.app.connect().await;
+            h.kernel.lock().unwrap().state = Some(KernelState::Connected);
+            h.service.lock().unwrap().tick(1_000);
+            assert_eq!(h.app.refresh().await.phase, Phase::Connected);
+
+            // Advance the service's stored generation behind the app's back;
+            // `disconnect` hits `stale_generation`, re-reads status, and retries.
+            let bump = decode_request(
+                br#"{"version":1,"kind":"arm","arm":{"schemaVersion":1,"generation":10,"intent":"user_connect","anchor_revision":0,"manifest_digest":"","egress":[],"exit_ifaces":[],"strict":false,"evidence":{"posture":"connecting"}}}"#,
+            )
+            .unwrap();
+            h.service.lock().unwrap().handle(bump);
+            assert_eq!(h.app.disconnect().await.phase, Phase::Off);
+            assert_eq!(
+                h.paths.intent_store().load().unwrap().unwrap().generation,
+                11
+            );
+
+            // `confirm_restore` retries `stale_generation` without needing SegueRelease.
+            h.app.connect().await;
+            let bump = decode_request(
+                br#"{"version":1,"kind":"arm","arm":{"schemaVersion":1,"generation":20,"intent":"user_connect","anchor_revision":0,"manifest_digest":"","egress":[],"exit_ifaces":[],"strict":false,"evidence":{"posture":"connecting"}}}"#,
+            )
+            .unwrap();
+            h.service.lock().unwrap().handle(bump);
+            h.app.request_restore();
+            let restored_by_svc = h.app.confirm_restore().await;
+            assert_eq!(restored_by_svc.phase, Phase::Off);
+            assert_eq!(h.world.lock().unwrap().release_calls, 0);
+
+            // Plain `disconnect` surfaces `release_failed` without calling SegueRelease.
+            h.app.connect().await;
+            h.world.lock().unwrap().service_fail_nrpt_delete = true;
+            let failed_disconnect = h.app.disconnect().await;
+            assert_eq!(h.world.lock().unwrap().release_calls, 0);
+            let alert = failed_disconnect.alert.unwrap();
+            assert!(alert.error.unwrap().ends_with("（release_failed）"));
+            assert!(alert.offer_restore);
+
+            // `confirm_restore` on `release_failed` hands over to `SegueRelease`,
+            // which clears NRPT, WFP, and intent and restarts `SegueService`.
+            h.app.request_restore();
+            let restored = h.app.confirm_restore().await;
+            assert_eq!(h.world.lock().unwrap().release_calls, 1);
+            assert_eq!(
+                restored.alert.and_then(|a| a.notice).as_deref(),
+                Some(RESTORED_NOTICE)
+            );
+            assert!(h.world.lock().unwrap().nrpt.is_empty());
+            assert!(h.world.lock().unwrap().filters.is_empty());
+
+            // Immediately after Restore (while `model.helper` is `None` and the
+            // restarted service holds generation >= 22), `connect` hits
+            // `stale_generation` on generation 1 and retries cleanly.
+            h.world.lock().unwrap().service_fail_nrpt_delete = false;
+            let reconnected = h.app.connect().await;
+            assert_eq!(reconnected.phase, Phase::Connecting);
+            assert!(reconnected.alert.is_none());
+        }
     }
 }

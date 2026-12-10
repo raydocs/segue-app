@@ -17,14 +17,15 @@ use tokio::time::Instant;
 
 use crate::pipe::{PipeError, RELEASE_PIPE};
 use crate::protocol::{
-    ai_layer, fixtures, release, Envelope, HelperStatus, KernelReport, Kind, ProcessReport,
-    ProtocolError, StatusEvidence, KERNEL_FAILED,
+    ai_layer, fixtures, release, DisarmReason, Envelope, HelperStatus, KernelReport, Kind,
+    ProcessReport, ProtocolError, StatusEvidence, KERNEL_FAILED,
 };
 
 /// How long an arm stays in the reconnecting fixture before it connects.
 pub const CONNECT_DELAY: Duration = Duration::from_millis(1500);
 /// The adapter name the Windows kernel will create, in place of `utun4`.
 const WINTUN: &str = "Segue";
+const WINTUN_LUID: u64 = 0x0006_0000_0100_0000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Scenario {
@@ -143,11 +144,30 @@ impl FakeService {
                 if let Scenario::Refuse(code) = &state.scenario {
                     return Envelope::failure(code, "refused by the fake service").encode();
                 }
-                state.generation = arm.generation;
-                state.scenario = Scenario::Connected;
-                state.connecting_until = Some(Instant::now() + CONNECT_DELAY);
+                if arm.generation < state.generation
+                    || (arm.generation == state.generation && !state.is_armed())
+                {
+                    return Envelope::failure("stale_generation", "stale generation").encode();
+                }
+                if arm.generation > state.generation {
+                    state.generation = arm.generation;
+                    state.scenario = Scenario::Connected;
+                    state.connecting_until = Some(Instant::now() + CONNECT_DELAY);
+                }
             }
             (Kind::Disarm, _, Some(disarm)) => {
+                if disarm.intent == DisarmReason::Quit {
+                    return Envelope::failure(
+                        "disarm_reason_refused",
+                        "quit does not release the AI lock",
+                    )
+                    .encode();
+                }
+                if disarm.generation < state.generation
+                    || (disarm.generation == state.generation && state.is_armed())
+                {
+                    return Envelope::failure("stale_generation", "stale generation").encode();
+                }
                 state.generation = disarm.generation;
                 if !matches!(state.scenario, Scenario::Refuse(_)) {
                     state.scenario = Scenario::Off;
@@ -175,19 +195,31 @@ impl FakeService {
 }
 
 impl State {
+    fn is_armed(&self) -> bool {
+        matches!(
+            self.scenario,
+            Scenario::Connected | Scenario::Guard | Scenario::KernelFailed | Scenario::Degraded
+        )
+    }
+
     fn status(&self) -> HelperStatus {
         let mut status = Envelope::decode(fixtures::HELPER_STATUS.as_bytes())
             .ok()
             .and_then(|reply| reply.status)
             .expect("helper-status.json is a status reply");
         status.generation = self.generation;
-        status.tun_interface = Some(WINTUN.into());
+        status.tun_interface = None;
+        status.anchor_loaded = None;
+        status.resolver_files = None;
+        status.filters_exact = Some(true);
+        status.names_held = Some(true);
+        status.tun_luid = Some(WINTUN_LUID);
         status.helper = Some(ProcessReport {
             state: "running".into(),
         });
         status.kernel = Some(kernel("running", Some(4242), None, None));
         let held_on_guard = |status: &mut HelperStatus| {
-            status.tun_interface = None;
+            status.tun_luid = None;
             status.ai_layer = Some(ai_layer::GUARD.into());
             status.dns_mode = Some(ai_layer::GUARD.into());
         };
@@ -218,13 +250,15 @@ impl State {
             }
             Scenario::Degraded => {
                 held_on_guard(&mut status);
+                status.held = false;
+                status.names_held = Some(false);
                 status.ai_layer = Some(ai_layer::DEGRADED.into());
                 status.last_error = Some("dns_readback_mismatch".into());
             }
             _ => {
                 status.armed = false;
                 status.held = false;
-                status.tun_interface = None;
+                status.tun_luid = None;
                 status.evidence = StatusEvidence {
                     tcp_proof_ms: None,
                     dns_readback: false,
@@ -240,7 +274,7 @@ impl State {
 
 fn kernel(
     state: &str,
-    pid: Option<i32>,
+    pid: Option<u32>,
     last_exit: Option<&str>,
     stderr: Option<&str>,
 ) -> KernelReport {

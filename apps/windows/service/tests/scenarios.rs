@@ -576,7 +576,9 @@ fn a_disarm_whose_names_do_not_release_keeps_the_cidr_blocks() {
     arm(&mut svc, 1);
     let held = rig.world.borrow().filters.len();
     rig.world.borrow_mut().fail_nrpt_delete = true;
-    let s = &disarm(&mut svc, 2, "user_disconnect")["status"];
+    let reply = disarm(&mut svc, 2, "user_disconnect");
+    assert_eq!(reply["error"]["code"], "release_failed");
+    let s = status(&mut svc);
     assert_eq!(s["armed"], false);
     assert_eq!(s["ai_layer"], "degraded", "Segue rules left behind");
     assert_eq!(
@@ -587,6 +589,15 @@ fn a_disarm_whose_names_do_not_release_keeps_the_cidr_blocks() {
     rig.world.borrow_mut().fail_nrpt_delete = false;
     assert_eq!(status(&mut svc)["ai_layer"], "system");
     assert!(rig.world.borrow().filters.is_empty());
+
+    // WFP removal failing after names release also reports `release_failed`.
+    arm(&mut svc, 3);
+    rig.world.borrow_mut().fail_wfp = true;
+    let reply = disarm(&mut svc, 4, "user_disconnect");
+    assert_eq!(reply["error"]["code"], "release_failed");
+    assert!(rig.world.borrow().nrpt.is_empty());
+    rig.world.borrow_mut().fail_wfp = false;
+    assert_eq!(status(&mut svc)["ai_layer"], "system");
 }
 
 #[test]

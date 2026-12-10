@@ -40,6 +40,8 @@ codes!(FailureReason {
     PfHookRejected => "pf_hook_rejected",
     InvalidInterface => "invalid_interface",
     DnsReadbackMismatch => "dns_readback_mismatch",
+    ResolverFileForeign => "resolver_file_foreign",
+    GuardPortTaken => "guard_port_taken",
     IoFailed => "io_failed",
     AiListInvalid => "ai_list_invalid",
     KernelStartFailed => "kernel_start_failed",
@@ -57,6 +59,7 @@ codes!(FailureReason {
     DnsCaptureFailed => "dns_capture_failed",
     DnsRestoreFailed => "dns_restore_failed",
     DnsSnapshotRemoveFailed => "dns_snapshot_remove_failed",
+    PfReferenceReleaseFailed => "pf_reference_release_failed",
     Unexpected => "unexpected",
     // Windows.
     PipeCreateFailed => "pipe_create_failed",
@@ -68,7 +71,6 @@ codes!(FailureReason {
     NrptRemoveFailed => "nrpt_remove_failed",
     NrptRuleForeign => "nrpt_rule_foreign",
     NrptOverriddenByPolicy => "nrpt_overridden_by_policy",
-    GuardPortTaken => "guard_port_taken",
     WintunFailed => "wintun_failed",
     TonoActive => "tono_active",
     /// Restore network could not stop `SegueService`, gracefully or by force.
