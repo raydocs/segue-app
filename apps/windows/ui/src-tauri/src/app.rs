@@ -156,15 +156,35 @@ impl App {
         }
     }
 
-    /// Reads the release feed (at launch and every 6 hours).
+    /// Reads the release feed (at launch and every 6 hours), then downloads
+    /// and verifies a newer build in the background so the click only swaps.
     pub async fn check_update(&self) {
-        if let Some(updater) = self.updater.clone() {
-            let _ = tokio::task::spawn_blocking(move || updater.check()).await;
+        let Some(updater) = self.updater.clone() else {
+            return;
+        };
+        let ready = tokio::task::spawn_blocking(move || {
+            updater.check();
+            updater.prepare()
+        })
+        .await
+        .ok()
+        .flatten();
+        if let Some(ready) = ready {
+            let event = Event::new("update")
+                .step("download")
+                .tag("to_build", &ready.build.to_string());
+            let event = match ready.result {
+                Ok(()) => event.outcome("ready"),
+                Err(error) => event
+                    .code(crate::update::error_code(error))
+                    .outcome("failure"),
+            };
+            self.telemetry.record(event.duration(ready.elapsed));
         }
     }
 
-    /// 更新并重启. Holds the window's busy state for the download and the
-    /// setup run, so no other action and no poll lands while setup swaps
+    /// 更新并重启. Holds the window's busy state for the setup run (and for
+    /// the download, when the background one did not finish), so no other action and no poll lands while setup swaps
     /// the services. Returns whether the new build is running and this
     /// process should quit.
     pub async fn install_update(&self) -> bool {

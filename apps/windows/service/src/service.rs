@@ -163,6 +163,10 @@ impl<M: Machine> Service<M> {
                 diagnostics::event(&format!("disarm generation {}", body.generation));
             }
             Request::StatusRead | Request::StatusWait(_) => {}
+            // The host serves it: it needs the caller's process.
+            Request::UpdateRun(_) => {
+                return error_reply(RefusalCode::Internal, "update_run is served by the host");
+            }
             Request::DiagnosticsRead => {
                 return diagnostics_reply(&diagnostics::collect(&self.paths));
             }

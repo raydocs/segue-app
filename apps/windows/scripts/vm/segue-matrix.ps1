@@ -33,7 +33,11 @@ param(
   # Optional: a real Tono setup .exe for the real-Tono handoff row.
   [string]$TonoSetup = "",
   # Optional: run only rows whose names match one of these wildcards.
-  [string[]]$Only = @()
+  [string[]]$Only = @(),
+  # Optional: a second signed SegueSetup packed from the same stage with build
+  # $Build + 1, for the update-run-service row (no UAC update through
+  # SegueService). Without it that row is skipped.
+  [string]$NextSetupExe = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -50,6 +54,7 @@ if (Get-Service SegueService -ErrorAction SilentlyContinue) {
 }
 
 $SetupExe = (Resolve-Path -LiteralPath $SetupExe).Path
+if ($NextSetupExe -ne "") { $NextSetupExe = (Resolve-Path -LiteralPath $NextSetupExe).Path }
 $StageDir = (Resolve-Path -LiteralPath $StageDir).Path
 $PfxPath = (Resolve-Path -LiteralPath $PfxPath).Path
 if ($Build -eq "") { $Build = [IO.Path]::GetFileNameWithoutExtension($SetupExe).Split("-")[-1] }
@@ -122,7 +127,7 @@ function Current-Build {
 # The installed Segue.exe is the only image the service answers. For each
 # call, the signed stand-in takes its place and the original goes back after,
 # so reinstall and update rows still see the shipped file.
-function Invoke-Pipe([string]$Pipe, [string]$Json, [int]$TimeoutMs = 20000) {
+function Invoke-Pipe([string]$Pipe, [string]$Json, [int]$TimeoutMs = 20000, [string]$SetupFile = "") {
   $app = Join-Path $SegueRoot ("app\" + (Current-Build) + "\Segue.exe")
   $saved = "$app.matrix-orig"
   $req = Join-Path $WorkDir "request.json"
@@ -130,7 +135,10 @@ function Invoke-Pipe([string]$Pipe, [string]$Json, [int]$TimeoutMs = 20000) {
   Move-Item -LiteralPath $app -Destination $saved -Force
   try {
     Copy-Item -LiteralPath $script:PipeClient -Destination $app -Force
-    $r = Invoke-Native $app @($Pipe, $req) $TimeoutMs
+    $pipeArgs = @($Pipe, $req)
+    if ($SetupFile -ne "") { $pipeArgs += $SetupFile }
+    $r = Invoke-Native $app $pipeArgs $TimeoutMs
+    $script:PipeErr = $r.Err
   } finally {
     Remove-Item -LiteralPath $app -Force -ErrorAction SilentlyContinue
     Move-Item -LiteralPath $saved -Destination $app -Force
@@ -545,6 +553,88 @@ Row "restore-service-wedged" {
 
 $Payload = Join-Path $StageDir "payload"
 $NextBuild = [int]$Build
+
+# ---- update_run: SegueService runs a setup it verified, no UAC ----------
+#
+# The stand-in Segue.exe plays a user who controls the installed app: it may
+# send any release and any file. Releases are signed with the CI dev cloud's
+# public test policy key (sign-test-release.mjs); a real install never trusts it.
+
+$ReleaseSigner = Join-Path $PSScriptRoot "sign-test-release.mjs"
+$TestPolicyLabel = "segue-cloud-contract-policy-v1"
+
+function Test-Release([int]$B, [string]$File, [string]$Label = $TestPolicyLabel) {
+  $sha = (Get-FileHash -Algorithm SHA256 -LiteralPath $File).Hash.ToLowerInvariant()
+  $out = Join-Path $WorkDir "release-$B.json"
+  $r = Invoke-Native "node" @($ReleaseSigner, "sign", "--label", $Label, "--build", "$B", "--sha256", $sha, "--out", $out)
+  if ($r.Code -ne 0) { throw "sign-test-release: $($r.Err)" }
+  return ([IO.File]::ReadAllText($out)).Trim()
+}
+
+function Send-UpdateRun([string]$Release, [string]$File, [int]$TimeoutMs = 20000) {
+  $json = (@{ version = 1; kind = "update_run"; update_run = @{ schemaVersion = 1; release = $Release; setup_handle = "__SETUP_HANDLE__" } } | ConvertTo-Json -Compress -Depth 4)
+  return Invoke-Pipe "segue-service" $json $TimeoutMs $File
+}
+
+function Assert-TestKeyTrusted {
+  $cloud = Get-Content -LiteralPath (Join-Path $SegueRoot ("bin\" + (Current-Build) + "\cloud.json")) -Raw | ConvertFrom-Json
+  $pub = (Invoke-Native "node" @($ReleaseSigner, "public", "--label", $TestPolicyLabel)).Out.Trim()
+  if (-not (@($cloud.policy_public_keys | ForEach-Object { $_.public_key.Trim() }) -contains $pub)) {
+    Skip "the installed cloud.json does not trust the test policy key (not the CI dev cloud.json)"
+  }
+}
+
+Row "update-run-refuses" {
+  if (-not (Get-Command node -ErrorAction SilentlyContinue)) { Skip "node is not on PATH" }
+  Assert-TestKeyTrusted
+  $old = Current-Build
+  $next = [int]$old + 1
+  # An unsigned exe: the fixture copy that sign-dev.ps1 never signed.
+  $unsigned = $TonoService
+  $cases = @(
+    @("same build", (Test-Release ([int]$old) $SetupExe), $SetupExe),
+    @("older build", (Test-Release ([Math]::Max(1, [int]$old - 1)) $SetupExe), $SetupExe),
+    @("foreign release key", (Test-Release $next $SetupExe "someone-else"), $SetupExe),
+    @("bytes are not the release's", (Test-Release $next $unsigned), $SetupExe),
+    @("unsigned setup", (Test-Release $next $unsigned), $unsigned)
+  )
+  foreach ($c in $cases) {
+    $r = Send-UpdateRun $c[1] $c[2]
+    Assert ($null -ne $r -and $r.kind -eq "error" -and $r.error.code -eq "setup_rejected") "$($c[0]): $($r | ConvertTo-Json -Compress -Depth 4)"
+  }
+  # A forged signature over a valid body.
+  $forged = (Test-Release $next $SetupExe) | ConvertFrom-Json
+  $forged.sig = ("A" * 86) + "=="
+  $r = Send-UpdateRun ($forged | ConvertTo-Json -Compress) $SetupExe
+  Assert ($r.error.code -eq "setup_rejected") "forged signature: $($r | ConvertTo-Json -Compress -Depth 4)"
+  Assert ((Current-Build) -eq $old) "current moved to $(Current-Build)"
+  Assert (-not (Test-Path -LiteralPath (Join-Path $StateDir "setup"))) "a rejected setup copy was left in %ProgramData%\Segue\setup"
+  "6 forged, stale, foreign, swapped and unsigned requests refused; nothing ran"
+}
+
+Row "update-run-service" {
+  if ($NextSetupExe -eq "") { Skip "needs -NextSetupExe (a setup packed with build $Build + 1)" }
+  if (-not (Get-Command node -ErrorAction SilentlyContinue)) { Skip "node is not on PATH" }
+  Assert-TestKeyTrusted
+  $old = Current-Build
+  $next = [int][IO.Path]::GetFileNameWithoutExtension($NextSetupExe).Split("-")[-1]
+  Assert ($next -gt [int]$old) "-NextSetupExe build $next is not above $old"
+  Arm-And-Hold
+  $intent = Intent-Hash
+  # Not elevated: the stand-in runs as this shell's user, but the run is
+  # SegueService's. No UAC can appear on a service-started setup.
+  $r = Send-UpdateRun (Test-Release $next $NextSetupExe) $NextSetupExe 600000
+  Assert ($null -ne $r -and $r.kind -eq "update_started") "update_run: $($r | ConvertTo-Json -Compress -Depth 4)"
+  Assert ($r.update_started.build -eq $next) "update_started build $($r.update_started.build)"
+  Assert ($script:PipeErr -match "setup_exit=0") "setup exit: $($script:PipeErr.Trim())"
+  Assert ((Read-Result).code -eq "ok") "result.json code $((Read-Result).code)"
+  Assert-WholeBuild "$next"
+  Assert ((Intent-Hash) -eq $intent) "ai-lock.intent changed"
+  Wait-Held
+  Assert-AiHeld "after a service-run update"
+  $script:NextBuild = $next
+  "SegueService ran SegueSetup $next as SYSTEM; whole build $next, intent unchanged, held"
+}
 
 Row "update" {
   Arm-And-Hold

@@ -7,17 +7,22 @@
 //!   `cloud.json`. A newer `build` than the running one shows 更新并重启,
 //!   with a stronger notice below `minimumBuild`. A failed or forged feed
 //!   changes nothing; the next check retries.
+//! - Right after, in the background, [`Updater::prepare`] downloads
+//!   `SegueSetup` into `%LOCALAPPDATA%\Segue\updates\<build>\`. A feed URL on
+//!   the cloud's `/downloads/` path is fetched from each `cloud.json` entry in
+//!   turn, 6 s per entry like API calls, until one serves the signed sha256.
+//!   The file is reopened so nothing can write it, and stays open: its
+//!   sha256 and Authenticode publisher (the running `Segue.exe`'s) are
+//!   checked once, and the click runs those same bytes. Other build folders
+//!   are removed. A failed download shows nothing; the click tries again.
 //! - Nothing installs until the user clicks. A Tono update in flight blocks
-//!   the click, as on the Mac.
-//! - On click the app downloads `SegueSetup` into
-//!   `%LOCALAPPDATA%\Segue\updates\<build>\`. A feed URL on the cloud's
-//!   `/downloads/` path is fetched from each `cloud.json` entry in turn, 6 s
-//!   per entry like API calls, until one serves the signed sha256. It
-//!   reopens the file so nothing can write
-//!   it, checks the sha256 and that its Authenticode publisher is the running
-//!   `Segue.exe`'s, and runs it elevated. Setup swaps the build, waits 60 s
-//!   for health and rolls back on its own. Only when `%ProgramData%\Segue\current`
-//!   then names the new build does the app start it and quit.
+//!   the click, as on the Mac. The click hands the open file and the signed
+//!   release to `SegueService` (`update_run`), which checks both again on its
+//!   own copy and runs the setup as SYSTEM, so there is no UAC prompt. Only
+//!   a service too old for `update_run` falls back to running it elevated.
+//!   Setup swaps the build, waits 60 s for health and rolls back on its own.
+//!   Only when `%ProgramData%\Segue\current` then names the new build does
+//!   the app start it and quit.
 //!
 //! The running app updates only from `%ProgramFiles%\Segue\app\<build>\`
 //! and only when its own `Segue.exe` carries a valid signature, so a
@@ -78,8 +83,10 @@ pub enum Installed {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RunError {
-    /// The user declined the UAC prompt.
+    /// The user declined the UAC prompt of the elevated fallback.
     Cancelled,
+    /// `SegueService` refused the setup or the release.
+    Rejected,
     Failed,
 }
 
@@ -87,19 +94,40 @@ pub enum RunError {
 pub trait System: Send + Sync {
     /// The Authenticode publisher once `WinVerifyTrust` accepts the file.
     fn publisher(&self, file: &Path) -> Option<String>;
-    /// Runs the setup elevated and waits for its exit code.
-    fn run_setup(&self, setup: &Path) -> Result<u32, RunError>;
+    /// Runs the verified setup, open as `file` at `path`, for the signed
+    /// `release` envelope, and waits for its exit code.
+    fn run_setup(&self, path: &Path, file: &File, release: &str) -> Result<u32, RunError>;
     /// The build `%ProgramData%\Segue\current` names.
     fn current_build(&self) -> Option<u64>;
     /// Starts the given `Segue.exe` as this user.
     fn launch(&self, exe: &Path) -> bool;
 }
 
+/// A downloaded setup whose sha256 and publisher checked out. The handle
+/// stays open, shared for reading only, until it runs or is dropped.
+struct Prepared {
+    build: u64,
+    path: PathBuf,
+    file: File,
+}
+
 #[derive(Default)]
 struct State {
     available: Option<Release>,
+    /// The signed envelope `available` came from, for `update_run`.
+    envelope: Option<String>,
+    prepared: Option<Prepared>,
+    preparing: bool,
     installing: bool,
     error: Option<String>,
+}
+
+/// How a background download ended, for telemetry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Prepare {
+    pub build: u64,
+    pub result: Result<(), &'static str>,
+    pub elapsed: Duration,
 }
 
 pub struct Updater {
@@ -221,6 +249,9 @@ impl Updater {
         let Ok(release) = admit_release(&reply.body, &self.keys) else {
             return;
         };
+        let Ok(envelope) = String::from_utf8(reply.body) else {
+            return;
+        };
         let mut state = self.state();
         if state.installing {
             return;
@@ -229,15 +260,92 @@ impl Updater {
         if state.available.as_ref() != Some(&release) {
             state.error = None;
         }
-        state.available = newer.then_some(release);
+        if newer {
+            state.available = Some(release);
+            state.envelope = Some(envelope);
+        } else {
+            state.available = None;
+            state.envelope = None;
+        }
+        if !state.preparing {
+            let keep = state.available.as_ref().map(|r| r.build);
+            if state.prepared.as_ref().map(|p| p.build) != keep {
+                state.prepared = None;
+            }
+            self.remove_stale(keep);
+        }
     }
 
-    /// The user's click. Blocks for the download and the whole setup run;
-    /// run it on the blocking pool.
-    pub fn install(&self, tono_update_running: bool) -> Installed {
+    /// Downloads and verifies the offered build in the background, unless it
+    /// is ready, on its way, or being installed. Blocks; run it on the
+    /// blocking pool after [`Updater::check`]. `None` when there was nothing
+    /// to do.
+    pub fn prepare(&self) -> Option<Prepare> {
         let release = {
             let mut state = self.state();
-            let Some(release) = state.available.clone() else {
+            let release = state.available.clone()?;
+            if state.preparing
+                || state.installing
+                || state
+                    .prepared
+                    .as_ref()
+                    .is_some_and(|p| p.build == release.build)
+            {
+                return None;
+            }
+            state.preparing = true;
+            state.prepared = None;
+            release
+        };
+        let started = std::time::Instant::now();
+        let result = self.download_and_verify(&release);
+        let mut state = self.state();
+        state.preparing = false;
+        let result = match result {
+            // The feed moved on while this one downloaded.
+            Ok(_) if state.available.as_ref().map(|r| r.build) != Some(release.build) => {
+                self.remove_stale(state.available.as_ref().map(|r| r.build));
+                return None;
+            }
+            Ok(prepared) => {
+                state.prepared = Some(prepared);
+                Ok(())
+            }
+            Err(message) => Err(message),
+        };
+        Some(Prepare {
+            build: release.build,
+            result,
+            elapsed: started.elapsed(),
+        })
+    }
+
+    /// Removes every download folder but `keep`'s.
+    fn remove_stale(&self, keep: Option<u64>) {
+        let Ok(entries) = std::fs::read_dir(&self.work_dir) else {
+            return;
+        };
+        let keep = keep.map(|b| b.to_string());
+        for entry in entries.flatten() {
+            if keep.as_deref() != entry.file_name().to_str() {
+                let path = entry.path();
+                if path.is_dir() {
+                    let _ = std::fs::remove_dir_all(&path);
+                } else {
+                    let _ = std::fs::remove_file(&path);
+                }
+            }
+        }
+    }
+
+    /// The user's click. Swaps in the build [`Updater::prepare`] verified;
+    /// downloads it first only when the background download did not finish.
+    /// Blocks for the whole setup run; run it on the blocking pool.
+    pub fn install(&self, tono_update_running: bool) -> Installed {
+        let (release, envelope) = {
+            let mut state = self.state();
+            let (Some(release), Some(envelope)) = (state.available.clone(), state.envelope.clone())
+            else {
                 return Installed::Stayed;
             };
             if state.installing {
@@ -249,9 +357,19 @@ impl Updater {
             }
             state.installing = true;
             state.error = None;
-            release
+            (release, envelope)
         };
-        let outcome = self.apply(&release);
+        // A background download under way finishes rather than racing a
+        // second one into the same folder.
+        let prepared = loop {
+            let mut state = self.state();
+            if !state.preparing {
+                break state.prepared.take().filter(|p| p.build == release.build);
+            }
+            drop(state);
+            std::thread::sleep(Duration::from_millis(200));
+        };
+        let outcome = self.apply(&release, &envelope, prepared);
         let mut state = self.state();
         state.installing = false;
         match outcome {
@@ -263,14 +381,27 @@ impl Updater {
         }
     }
 
-    fn apply(&self, release: &Release) -> Result<(), &'static str> {
-        let dir = self.work_dir.join(release.build.to_string());
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).map_err(|_| DOWNLOAD_FAILED)?;
-        let setup = dir.join(format!("SegueSetup-{}.exe", release.build));
-        let result = self.download_verify_run(release, &setup);
-        let _ = std::fs::remove_dir_all(&dir);
-        result?;
+    fn apply(
+        &self,
+        release: &Release,
+        envelope: &str,
+        prepared: Option<Prepared>,
+    ) -> Result<(), &'static str> {
+        let prepared = match prepared {
+            Some(prepared) => prepared,
+            None => self.download_and_verify(release)?,
+        };
+        let exit = self
+            .system
+            .run_setup(&prepared.path, &prepared.file, envelope);
+        drop(prepared);
+        let _ = std::fs::remove_dir_all(self.work_dir.join(release.build.to_string()));
+        match exit {
+            Ok(0) => {}
+            Ok(_) | Err(RunError::Failed) => return Err(SETUP_FAILED),
+            Err(RunError::Cancelled) => return Err(CANCELLED),
+            Err(RunError::Rejected) => return Err(REJECTED),
+        }
         // Setup rolled back on its own when the new build did not come up.
         if self.system.current_build() != Some(release.build) {
             return Err(SETUP_FAILED);
@@ -285,7 +416,21 @@ impl Updater {
         Ok(())
     }
 
-    fn download_verify_run(&self, release: &Release, setup: &Path) -> Result<(), &'static str> {
+    /// Downloads `release` into its own folder and checks it. On failure the
+    /// folder is removed.
+    fn download_and_verify(&self, release: &Release) -> Result<Prepared, &'static str> {
+        let dir = self.work_dir.join(release.build.to_string());
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).map_err(|_| DOWNLOAD_FAILED)?;
+        let setup = dir.join(format!("SegueSetup-{}.exe", release.build));
+        let result = self.fetch_verified(release, &setup);
+        if result.is_err() {
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        result
+    }
+
+    fn fetch_verified(&self, release: &Release, setup: &Path) -> Result<Prepared, &'static str> {
         // An entry that fails, stalls or serves other bytes hands over to
         // the next; only when none matches does the update fail.
         let mut failure = DOWNLOAD_FAILED;
@@ -295,7 +440,7 @@ impl Updater {
                 continue;
             }
             // From here on nobody can rewrite the file: the checks and the
-            // elevated run see the same bytes.
+            // run see the same bytes.
             let Ok(mut locked) = open_locked(setup) else {
                 continue;
             };
@@ -308,19 +453,17 @@ impl Updater {
                 Err(_) => {}
             }
         }
-        let Some(locked) = verified else {
+        let Some(file) = verified else {
             return Err(failure);
         };
         if self.system.publisher(setup).as_deref() != Some(self.publisher.as_str()) {
             return Err(REJECTED);
         }
-        let exit = self.system.run_setup(setup);
-        drop(locked);
-        match exit {
-            Ok(0) => Ok(()),
-            Ok(_) | Err(RunError::Failed) => Err(SETUP_FAILED),
-            Err(RunError::Cancelled) => Err(CANCELLED),
-        }
+        Ok(Prepared {
+            build: release.build,
+            path: setup.to_owned(),
+            file,
+        })
     }
 }
 
@@ -426,9 +569,15 @@ fn platform() -> Option<Box<dyn System>> {
 
 #[cfg(windows)]
 mod windows {
+    use std::fs::{File, OpenOptions};
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::os::windows::io::AsRawHandle;
     use std::path::Path;
+    use std::time::Duration;
 
-    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_CANCELLED};
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, GetLastError, ERROR_CANCELLED, HANDLE, WAIT_OBJECT_0,
+    };
     use windows_sys::Win32::System::Threading::{
         GetExitCodeProcess, WaitForSingleObject, INFINITE,
     };
@@ -439,6 +588,9 @@ mod windows {
 
     use super::{RunError, System};
 
+    const SERVICE_PIPE: &str = r"\\.\pipe\segue-service";
+    const ERROR_PIPE_BUSY: i32 = 231;
+
     pub struct WindowsSystem;
 
     fn wide(text: impl AsRef<std::ffi::OsStr>) -> Vec<u16> {
@@ -446,42 +598,127 @@ mod windows {
         text.as_ref().encode_wide().chain(Some(0)).collect()
     }
 
+    /// What `SegueService` said to `update_run`.
+    enum ServiceRun {
+        /// It started the setup; a wait-only handle to it in this process.
+        Started(HANDLE),
+        /// It checked and refused the setup or the release.
+        Rejected,
+        /// Another setup still runs, or the service failed to start it.
+        Failed,
+        /// No service, or one too old for `update_run` or that does not
+        /// take this app: run it elevated as before.
+        Unavailable,
+    }
+
+    fn ask_service(file: &File, release: &str) -> ServiceRun {
+        let request = serde_json::json!({
+            "version": 1,
+            "kind": "update_run",
+            "update_run": {
+                "schemaVersion": 1,
+                "release": release,
+                "setup_handle": file.as_raw_handle() as usize as u64,
+            },
+        });
+        let mut pipe = None;
+        for _ in 0..50 {
+            match OpenOptions::new().read(true).write(true).open(SERVICE_PIPE) {
+                Ok(p) => {
+                    pipe = Some(p);
+                    break;
+                }
+                Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY) => {
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                Err(_) => return ServiceRun::Unavailable,
+            }
+        }
+        let Some(mut pipe) = pipe else {
+            return ServiceRun::Unavailable;
+        };
+        let mut line = serde_json::to_vec(&request).expect("request serializes");
+        line.push(b'\n');
+        if pipe.write_all(&line).and_then(|()| pipe.flush()).is_err() {
+            return ServiceRun::Unavailable;
+        }
+        let mut reply = Vec::new();
+        if BufReader::new(&mut pipe)
+            .take(1 << 20)
+            .read_until(b'\n', &mut reply)
+            .is_err()
+        {
+            return ServiceRun::Failed;
+        }
+        let Ok(reply) = serde_json::from_slice::<serde_json::Value>(&reply) else {
+            return ServiceRun::Failed;
+        };
+        match reply["kind"].as_str() {
+            Some("update_started") => match reply["update_started"]["process_handle"].as_u64() {
+                Some(handle) if handle != 0 => ServiceRun::Started(handle as usize as HANDLE),
+                _ => ServiceRun::Failed,
+            },
+            _ => match reply["error"]["code"].as_str() {
+                Some("setup_rejected") => ServiceRun::Rejected,
+                Some("malformed" | "unsupported_version" | "unauthorized") => {
+                    ServiceRun::Unavailable
+                }
+                _ => ServiceRun::Failed,
+            },
+        }
+    }
+
+    /// Waits for `process` and closes it.
+    fn exit_code(process: HANDLE) -> Result<u32, RunError> {
+        let mut code = 0u32;
+        let ok = unsafe {
+            WaitForSingleObject(process, INFINITE) == WAIT_OBJECT_0
+                && GetExitCodeProcess(process, &mut code) != 0
+        };
+        unsafe { CloseHandle(process) };
+        if ok {
+            Ok(code)
+        } else {
+            Err(RunError::Failed)
+        }
+    }
+
+    fn run_elevated(setup: &Path) -> Result<u32, RunError> {
+        let verb = wide("runas");
+        let file = wide(setup);
+        let mut info = SHELLEXECUTEINFOW {
+            cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+            fMask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC,
+            lpVerb: verb.as_ptr(),
+            lpFile: file.as_ptr(),
+            nShow: SW_SHOWNORMAL,
+            ..Default::default()
+        };
+        if unsafe { ShellExecuteExW(&mut info) } == 0 {
+            return Err(if unsafe { GetLastError() } == ERROR_CANCELLED {
+                RunError::Cancelled
+            } else {
+                RunError::Failed
+            });
+        }
+        if info.hProcess.is_null() {
+            return Err(RunError::Failed);
+        }
+        exit_code(info.hProcess)
+    }
+
     impl System for WindowsSystem {
         fn publisher(&self, file: &Path) -> Option<String> {
             segue_service::win::trust::publisher(file)
         }
 
-        fn run_setup(&self, setup: &Path) -> Result<u32, RunError> {
-            let verb = wide("runas");
-            let file = wide(setup);
-            let mut info = SHELLEXECUTEINFOW {
-                cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
-                fMask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC,
-                lpVerb: verb.as_ptr(),
-                lpFile: file.as_ptr(),
-                nShow: SW_SHOWNORMAL,
-                ..Default::default()
-            };
-            if unsafe { ShellExecuteExW(&mut info) } == 0 {
-                return Err(if unsafe { GetLastError() } == ERROR_CANCELLED {
-                    RunError::Cancelled
-                } else {
-                    RunError::Failed
-                });
+        fn run_setup(&self, path: &Path, file: &File, release: &str) -> Result<u32, RunError> {
+            match ask_service(file, release) {
+                ServiceRun::Started(process) => exit_code(process),
+                ServiceRun::Rejected => Err(RunError::Rejected),
+                ServiceRun::Failed => Err(RunError::Failed),
+                ServiceRun::Unavailable => run_elevated(path),
             }
-            if info.hProcess.is_null() {
-                return Err(RunError::Failed);
-            }
-            let mut code = 0u32;
-            let ok = unsafe {
-                WaitForSingleObject(info.hProcess, INFINITE);
-                GetExitCodeProcess(info.hProcess, &mut code)
-            };
-            unsafe { CloseHandle(info.hProcess) };
-            if ok == 0 {
-                return Err(RunError::Failed);
-            }
-            Ok(code)
         }
 
         fn current_build(&self) -> Option<u64> {
@@ -501,6 +738,7 @@ mod windows {
 mod tests {
     use std::io::{BufRead, BufReader};
     use std::net::TcpListener;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
     use segue_client::{ApiResponse, TransportError};
@@ -550,6 +788,8 @@ mod tests {
         /// `current` after setup ran.
         current_after: Option<u64>,
         ran: Mutex<Vec<Vec<u8>>>,
+        /// The release envelope each run was handed.
+        releases: Mutex<Vec<String>>,
         launched: Mutex<Vec<PathBuf>>,
     }
 
@@ -559,12 +799,16 @@ mod tests {
         fn publisher(&self, _: &Path) -> Option<String> {
             self.0.setup_publisher.clone()
         }
-        fn run_setup(&self, setup: &Path) -> Result<u32, RunError> {
-            self.0
-                .ran
-                .lock()
-                .unwrap()
-                .push(std::fs::read(setup).unwrap());
+        fn run_setup(&self, setup: &Path, file: &File, release: &str) -> Result<u32, RunError> {
+            use std::io::{Seek, SeekFrom};
+            // What the service reads: the open handle, from the start.
+            let mut handle = file.try_clone().unwrap();
+            handle.seek(SeekFrom::Start(0)).unwrap();
+            let mut bytes = Vec::new();
+            handle.read_to_end(&mut bytes).unwrap();
+            assert_eq!(bytes, std::fs::read(setup).unwrap());
+            self.0.ran.lock().unwrap().push(bytes);
+            self.0.releases.lock().unwrap().push(release.to_owned());
             self.0.exit.unwrap()
         }
         fn current_build(&self) -> Option<u64> {
@@ -596,10 +840,18 @@ mod tests {
     /// Serves `body` once per connection over plain loopback HTTP; returns
     /// the base URL.
     fn serve_at(body: &'static [u8]) -> String {
+        serve_counting(body).0
+    }
+
+    /// [`serve_at`], also counting the requests.
+    fn serve_counting(body: &'static [u8]) -> (String, Arc<AtomicUsize>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&hits);
         std::thread::spawn(move || {
             for stream in listener.incoming() {
+                counter.fetch_add(1, Ordering::SeqCst);
                 let mut stream = stream.unwrap();
                 let mut reader = BufReader::new(stream.try_clone().unwrap());
                 let mut line = String::new();
@@ -614,7 +866,7 @@ mod tests {
                 let _ = stream.write_all(body);
             }
         });
-        format!("http://127.0.0.1:{port}")
+        (format!("http://127.0.0.1:{port}"), hits)
     }
 
     fn serve(body: &'static [u8]) -> String {
@@ -722,9 +974,10 @@ mod tests {
     }
 
     #[test]
-    fn a_declined_prompt_failed_setup_or_rollback_keeps_this_build() {
+    fn a_refusal_declined_prompt_failed_setup_or_rollback_keeps_this_build() {
         const SETUP: &[u8] = b"MZ signed setup bytes";
         for (tag, exit, current_after, message) in [
+            ("service", Err(RunError::Rejected), Some(41), REJECTED),
             ("uac", Err(RunError::Cancelled), Some(41), CANCELLED),
             ("exit", Ok(3), Some(41), SETUP_FAILED),
             ("rollback", Ok(0), Some(41), SETUP_FAILED),
@@ -741,6 +994,87 @@ mod tests {
             assert_eq!(updater.view().unwrap().error.as_deref(), Some(message));
             assert!(machine.launched.lock().unwrap().is_empty(), "{tag}");
         }
+    }
+
+    #[test]
+    fn the_background_download_is_what_the_click_runs_without_fetching_again() {
+        const SETUP: &[u8] = b"MZ signed setup bytes";
+        let machine = Arc::new(Machine {
+            setup_publisher: Some(PUBLISHER.into()),
+            exit: Some(Ok(0)),
+            current_after: Some(42),
+            ..Default::default()
+        });
+        let updater = updater(41, Feed(200, feed_bytes()), &machine, "background");
+        // Leftovers of an older offer and an interrupted download.
+        for stale in ["40", "41", "junk"] {
+            std::fs::create_dir_all(updater.work_dir.join(stale)).unwrap();
+        }
+        let (base, hits) = serve_counting(SETUP);
+        updater.check();
+        {
+            let mut state = updater.state();
+            let release = state.available.as_mut().unwrap();
+            release.url = format!("{base}/SegueSetup.exe");
+            release.sha256 = digest(SETUP);
+        }
+        let ready = updater.prepare().expect("a download ran");
+        assert_eq!((ready.build, ready.result), (42, Ok(())));
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert!(
+            updater.prepare().is_none(),
+            "a ready build is not fetched again"
+        );
+        updater.check();
+        let mut left: Vec<String> = std::fs::read_dir(&updater.work_dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        left.sort();
+        assert_eq!(left, ["42"], "only the offered build's folder stays");
+        assert!(
+            machine.ran.lock().unwrap().is_empty(),
+            "nothing runs before the click"
+        );
+
+        assert_eq!(updater.install(false), Installed::Relaunched);
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "the click does not download"
+        );
+        assert_eq!(*machine.ran.lock().unwrap(), [SETUP.to_vec()]);
+        assert_eq!(
+            *machine.releases.lock().unwrap(),
+            [String::from_utf8(feed_bytes()).unwrap()],
+            "the service gets the signed envelope as served"
+        );
+        assert!(
+            !updater.work_dir.join("42").exists(),
+            "the download is removed"
+        );
+    }
+
+    #[test]
+    fn a_failed_background_download_stays_quiet_and_the_click_retries() {
+        const SETUP: &[u8] = b"MZ signed setup bytes";
+        let machine = Arc::new(Machine {
+            setup_publisher: Some(PUBLISHER.into()),
+            exit: Some(Ok(0)),
+            current_after: Some(42),
+            ..Default::default()
+        });
+        let updater = updater(41, Feed(200, feed_bytes()), &machine, "quiet");
+        offer(&updater, b"MZ tampered", digest(SETUP));
+        let failed = updater.prepare().expect("a download ran");
+        assert_eq!(failed.result, Err(REJECTED));
+        assert_eq!(updater.view().unwrap().error, None, "nothing shows");
+        assert!(!updater.work_dir.join("42").exists());
+
+        // The click downloads again; this time the entry serves the build.
+        updater.state().available.as_mut().unwrap().url = serve(SETUP);
+        assert_eq!(updater.install(false), Installed::Relaunched);
+        assert_eq!(*machine.ran.lock().unwrap(), [SETUP.to_vec()]);
     }
 
     #[test]

@@ -31,6 +31,7 @@ pub mod paths;
 pub mod protocol;
 pub mod release;
 pub mod service;
+pub mod setup_run;
 pub mod spec;
 pub mod status_feed;
 pub mod supervisor;

@@ -293,18 +293,40 @@ swapped atomically the way `rename(2)` swaps a symlink. The Mac's property
 6. **In the tray app.** `Segue.exe` reads the Windows feed at launch and
    every 6 hours and admits it with `admit_release` under the policy keys in
    its `cloud.json`. A newer build shows 更新并重启, with a stronger notice
-   below `minimumBuild`. On click, unless a Tono update is in flight, it
-   downloads the setup into `%LOCALAPPDATA%\Segue\updates\<build>\`
+   below `minimumBuild`. Right after a check finds it, in the background,
+   the app downloads the setup into `%LOCALAPPDATA%\Segue\updates\<build>\`
    (a feed URL on the cloud's `/downloads/` path comes from each
    `cloud.json` entry in turn, 6 s per entry like API calls, until one
-   serves the signed sha256), reopens it shared for reading only, checks the sha256 and that its
-   Authenticode publisher equals the running `Segue.exe`'s, and runs it
-   elevated. Setup does the swap, health check and rollback above. The app
+   serves the signed sha256), reopens it shared for reading only and keeps
+   that handle, checks the sha256 and that its Authenticode publisher equals
+   the running `Segue.exe`'s, and removes other build folders. Nothing runs
+   until the click. On click, unless a Tono update is in flight, the app
+   sends `update_run` on the service pipe with the signed release envelope
+   and the open file handle; a service too old for `update_run` makes it fall
+   back to running the setup elevated. Setup does the swap, health check and
+   rollback above. The app
    starts `app\<build>\Segue.exe` and quits only when `current` names the
    new build. A copy outside `%ProgramFiles%\Segue\app\<build>\` or an
    unsigned one never offers an update.
 
 Updates install on click; automatic after a month (Mac decision 7).
+
+7. **`update_run`: no UAC on update.** `SegueService` runs as SYSTEM, so it
+   runs the setup itself (`setup_run.rs`, `win/setup.rs`). Only the
+   installed `Segue.exe` of an allowed user reaches the verb (the caller
+   check), and nothing it sends is trusted. The service admits the release
+   under the policy keys of its own `cloud.json` and requires a build above
+   its own before it reads any bytes; duplicates the caller's file handle
+   with the caller's own access (`DUPLICATE_SAME_ACCESS`, disk files only),
+   never opening a path the caller names; copies it, capped at 512 MiB, into
+   `%ProgramData%\Segue\setup\` (SYSTEM and Administrators only); and
+   checks the sha256 and the Authenticode publisher (the service's own) of
+   that copy through a handle that denies writes and deletes until the
+   process exists. The setup runs with `/S` only, TEMP inside that folder,
+   one at a time (`setup_busy`); `segue-update` refuses a lower build again.
+   Refusals are `setup_rejected`. The service hands back a wait-only
+   process handle; the app reads the exit code and `current` as before. A
+   first install still runs behind UAC.
 
 ## 5. Signing
 
