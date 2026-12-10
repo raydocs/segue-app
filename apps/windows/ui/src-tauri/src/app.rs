@@ -373,6 +373,24 @@ impl App {
         self.view()
     }
 
+    pub async fn load_devices(&self) -> View {
+        if self.account.begin() {
+            let account = Arc::clone(&self.account);
+            let _ = tokio::task::spawn_blocking(move || account.load_devices()).await;
+            self.account.end();
+        }
+        self.view()
+    }
+
+    pub async fn remove_device(&self, id: u64) -> View {
+        if self.account.begin() {
+            let account = Arc::clone(&self.account);
+            let _ = tokio::task::spawn_blocking(move || account.remove_device(id)).await;
+            self.account.end();
+        }
+        self.view()
+    }
+
     pub fn cancel_sign_in(&self) -> View {
         self.account.cancel_sign_in();
         self.view()

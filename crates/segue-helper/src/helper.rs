@@ -224,9 +224,26 @@ impl HelperCore {
         Ok(verdict)
     }
 
+    /// The network may be usable again: the machine woke, or a physical
+    /// default route appeared or changed. A kernel still reconnecting gets a
+    /// fresh window, since the old one ran through the sleep or the dead
+    /// network. true when a kernel the watchdog stopped may run again
+    /// (armed intent); the service converges, which starts it. Intent is
+    /// untouched.
+    pub fn network_may_have_recovered(&mut self) -> bool {
+        self.watchdog = ReconnectWatchdog::default();
+        let restart =
+            self.intent.armed && self.kernel_error == Some(StatusError::KernelReconnectTimeout);
+        if restart {
+            self.kernel_error = None;
+        }
+        restart
+    }
+
     /// Feed the kernel's carrier state. true when the service must stop the
-    /// kernel now; it stays stopped until the next arm or service start, and
-    /// the layer converges to the guard. Intent is untouched.
+    /// kernel now; it stays stopped until the next arm, service start, or
+    /// [`HelperCore::network_may_have_recovered`], and the layer converges
+    /// to the guard. Intent is untouched.
     pub fn kernel_tick(&mut self, state: KernelState, now_ms: u64) -> bool {
         let stop = self.intent.armed && self.watchdog.tick(state, now_ms);
         if stop {

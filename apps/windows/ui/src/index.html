@@ -104,7 +104,13 @@
             <div class="hint" id="account-sync"></div>
             <div class="actions">
               <button class="btn" id="account-sync-now">同步配置</button>
+              <button class="btn" id="account-devices-toggle">我的设备</button>
               <button class="btn" id="account-sign-out">退出登录</button>
+            </div>
+            <div class="devices" id="devices" hidden>
+              <div class="card-head"><span>我的设备</span><b id="devices-count"></b></div>
+              <div id="devices-list"></div>
+              <p class="hint" id="devices-note"></p>
             </div>
           </div>
           <form class="account-form" id="account-email-form" hidden>

@@ -503,11 +503,46 @@ fn the_watchdog_stops_a_kernel_reconnecting_for_12_s_and_keeps_intent() {
     );
     assert!(after.armed && after.held);
     assert_eq!(after.ai_layer, segue_helper::AiLayer::Guard);
-    // Stays stopped across ticks until the next arm.
+    // Stays stopped across ticks until the next arm or network recovery.
     svc.tick(20_000);
     assert_eq!(rig.kernel.lock().unwrap().launches, 1);
     let intent = rig.paths.intent_store().load().unwrap().unwrap();
     assert!(intent.armed, "rule 1: the watchdog never writes intent");
+
+    // A wake or a new default route starts it again, intent untouched.
+    svc.network_may_have_recovered();
+    let back = svc.tick(21_000);
+    assert_eq!(rig.kernel.lock().unwrap().launches, 2);
+    assert!(back.kernel.pid.is_some());
+    assert_eq!(back.last_error, None);
+    assert!(back.armed && back.held);
+    svc.network_may_have_recovered();
+    svc.tick(22_000);
+    assert_eq!(
+        rig.kernel.lock().unwrap().launches,
+        2,
+        "a running kernel is left alone"
+    );
+
+    // After a wake the reconnect window starts over.
+    svc.tick(30_000);
+    svc.network_may_have_recovered();
+    svc.tick(43_000);
+    assert_eq!(rig.kernel.lock().unwrap().launches, 2);
+    assert!(
+        svc.tick(54_999).kernel.pid.is_some(),
+        "inside the fresh window"
+    );
+    assert!(
+        svc.tick(55_000).kernel.pid.is_none(),
+        "the fresh window still ends"
+    );
+
+    // Disarmed: recovery starts nothing.
+    disarm(&mut svc, 2, "user_disconnect");
+    svc.network_may_have_recovered();
+    svc.tick(60_000);
+    assert_eq!(rig.kernel.lock().unwrap().launches, 2);
 }
 
 #[test]

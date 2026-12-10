@@ -17,10 +17,14 @@ use std::os::windows::io::IntoRawHandle;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use windows_sys::core::PWSTR;
-use windows_sys::Win32::Foundation::NO_ERROR;
+use windows_sys::Win32::Foundation::{HANDLE, NO_ERROR};
+use windows_sys::Win32::NetworkManagement::IpHelper::{
+    MibDeleteInstance, NotifyRouteChange2, MIB_IPFORWARD_ROW2, MIB_NOTIFICATION_TYPE,
+};
+use windows_sys::Win32::Networking::WinSock::AF_UNSPEC;
 use windows_sys::Win32::System::Console::{SetStdHandle, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE};
 use windows_sys::Win32::System::Services::*;
 
@@ -45,6 +49,36 @@ use crate::service::{Service, TICK_MS};
 use crate::spec::{SEGUE_RELEASE, SEGUE_SERVICE};
 
 static STOP: AtomicBool = AtomicBool::new(false);
+/// Set when a physical default route appears or changes; the service loop
+/// reads and clears it.
+static ROUTE_CHANGED: AtomicBool = AtomicBool::new(false);
+/// How much later than `TICK_MS` a tick may arrive before it counts as a
+/// wake from sleep.
+const WAKE_GAP: Duration = Duration::from_secs(5);
+
+/// Watch for a default route (`0.0.0.0/0`, `::/0`) being added or changed:
+/// another Wi-Fi, a cable plugged in, the network back after sleep. The
+/// kernel's own split defaults are /1 and its exclusions /32 and /128, so
+/// the tunnel never triggers it. The registration lives as long as the
+/// process. A failure leaves the wake check as the only trigger.
+fn watch_default_route() {
+    unsafe extern "system" fn changed(
+        _: *const core::ffi::c_void,
+        row: *const MIB_IPFORWARD_ROW2,
+        kind: MIB_NOTIFICATION_TYPE,
+    ) {
+        if kind != MibDeleteInstance && !row.is_null() && (*row).DestinationPrefix.PrefixLength == 0
+        {
+            ROUTE_CHANGED.store(true, Ordering::SeqCst);
+        }
+    }
+    let mut handle: HANDLE = std::ptr::null_mut();
+    // SAFETY: `changed` only reads the row the OS passes for the call's
+    // duration and touches a static.
+    let _ =
+        unsafe { NotifyRouteChange2(AF_UNSPEC, Some(changed), std::ptr::null(), 0, &mut handle) };
+}
+
 /// The thread that waits for `STOP`; the control handler unparks it.
 static MAIN: std::sync::OnceLock<std::thread::Thread> = std::sync::OnceLock::new();
 static STATUS: AtomicPtr<core::ffi::c_void> = AtomicPtr::new(std::ptr::null_mut());
@@ -282,13 +316,27 @@ fn service_body() -> std::io::Result<()> {
     let started = Instant::now();
     service.lock().unwrap_or_else(|p| p.into_inner()).converge();
     let _ = MAIN.set(std::thread::current());
+    watch_default_route();
+    // Wall clock, which runs through sleep: a tick this late means the
+    // machine slept.
+    let mut last_tick = SystemTime::now();
     while !STOP.load(Ordering::SeqCst) {
         std::thread::park_timeout(Duration::from_millis(TICK_MS));
         if STOP.load(Ordering::SeqCst) {
             break;
         }
+        let tick = SystemTime::now();
+        let slept = tick
+            .duration_since(last_tick)
+            .is_ok_and(|gap| gap > Duration::from_millis(TICK_MS) + WAKE_GAP);
+        last_tick = tick;
+        let route_changed = ROUTE_CHANGED.swap(false, Ordering::SeqCst);
         let now = started.elapsed().as_millis() as u64;
-        service.lock().unwrap_or_else(|p| p.into_inner()).tick(now);
+        let mut service = service.lock().unwrap_or_else(|p| p.into_inner());
+        if slept || route_changed {
+            service.network_may_have_recovered();
+        }
+        service.tick(now);
     }
     service.lock().unwrap_or_else(|p| p.into_inner()).shutdown();
     Ok(())

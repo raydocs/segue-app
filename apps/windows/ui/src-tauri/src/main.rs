@@ -99,6 +99,16 @@ async fn sign_out(app: Shared<'_>) -> Result<Screen, ()> {
     Ok(app.screen(app.sign_out().await))
 }
 
+#[tauri::command]
+async fn devices_load(app: Shared<'_>) -> Result<Screen, ()> {
+    Ok(app.screen(app.load_devices().await))
+}
+
+#[tauri::command]
+async fn device_remove(app: Shared<'_>, id: u64) -> Result<Screen, ()> {
+    Ok(app.screen(app.remove_device(id).await))
+}
+
 /// The account for this build's `cloud.json`; without one, no account
 /// section and no sign-in gate. The refresh token lives in Credential
 /// Manager, the sync floors in `%LOCALAPPDATA%\Segue\account.json`.
@@ -196,6 +206,8 @@ fn main() {
             sign_in_cancel,
             sync,
             sign_out,
+            devices_load,
+            device_remove,
             clear_dead_proxy,
             uninstall_tono,
             quit

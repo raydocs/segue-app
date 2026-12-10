@@ -1,37 +1,87 @@
 //! The app and tray icon, drawn in code so the repository carries no image
 //! files. `build.rs` includes this module to write the `.ico` that Windows
-//! embeds in `Segue.exe`.
+//! embeds in `Segue.exe` and the installer uses.
+//!
+//! The drawing is the placeholder `assets/icon/segue.svg` (made with the
+//! painter tool), cropped to its icon body: a blue-to-indigo rounded square
+//! with a white double chevron. Change both together.
 
-/// A blue-to-indigo disc with a white wing mark, as straight RGBA rows.
+/// SVG units of the icon body: 100..924 on a 1024 canvas.
+const BODY: (f32, f32) = (100.0, 824.0);
+const CORNER: f32 = 185.0;
+const STROKE_HALF: f32 = 60.0;
+const CHEVRONS: [[(f32, f32); 3]; 2] = [
+    [(337.0, 337.0), (497.0, 512.0), (337.0, 687.0)],
+    [(527.0, 337.0), (687.0, 512.0), (527.0, 687.0)],
+];
+/// Samples per pixel side, so 16 px edges stay smooth.
+const GRID: u32 = 4;
+
+/// The icon body as straight RGBA rows, `size` x `size`.
 pub fn rgba(size: u32) -> Vec<u8> {
-    let s = size as f32;
+    let scale = BODY.1 / size as f32;
     let mut pixels = Vec::with_capacity((size * size * 4) as usize);
-    for y in 0..size {
-        for x in 0..size {
-            let (fx, fy) = ((x as f32 + 0.5) / s, (y as f32 + 0.5) / s);
-            let (dx, dy) = (fx - 0.5, fy - 0.5);
-            let distance = (dx * dx + dy * dy).sqrt();
-            let coverage = ((0.5 - distance) * s).clamp(0.0, 1.0);
-            let t = (fx + fy) / 2.0;
-            let mut rgb = [
-                59.0 + (99.0 - 59.0) * t,
-                130.0 + (102.0 - 130.0) * t,
-                246.0 + (241.0 - 246.0) * t,
-            ];
-            // Wing: a shallow chevron across the middle of the disc.
-            let wing = (fy - (0.46 + dx.abs() * 0.55)).abs() < 0.075 && dx.abs() < 0.32;
-            if wing {
-                rgb = [255.0, 255.0, 255.0];
+    for py in 0..size {
+        for px in 0..size {
+            let (mut r, mut g, mut b, mut a) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+            for sy in 0..GRID {
+                for sx in 0..GRID {
+                    let x = BODY.0 + (px as f32 + (sx as f32 + 0.5) / GRID as f32) * scale;
+                    let y = BODY.0 + (py as f32 + (sy as f32 + 0.5) / GRID as f32) * scale;
+                    if !in_body(x, y) {
+                        continue;
+                    }
+                    let rgb = if in_glyph(x, y) {
+                        [255.0, 255.0, 255.0]
+                    } else {
+                        let t = ((x - BODY.0) + (y - BODY.0)) / (2.0 * BODY.1);
+                        [
+                            59.0 + (99.0 - 59.0) * t,
+                            130.0 + (102.0 - 130.0) * t,
+                            246.0 + (241.0 - 246.0) * t,
+                        ]
+                    };
+                    r += rgb[0];
+                    g += rgb[1];
+                    b += rgb[2];
+                    a += 1.0;
+                }
             }
-            pixels.extend_from_slice(&[
-                rgb[0] as u8,
-                rgb[1] as u8,
-                rgb[2] as u8,
-                (coverage * 255.0) as u8,
-            ]);
+            if a == 0.0 {
+                pixels.extend_from_slice(&[0, 0, 0, 0]);
+            } else {
+                let samples = (GRID * GRID) as f32;
+                pixels.extend_from_slice(&[
+                    (r / a).round() as u8,
+                    (g / a).round() as u8,
+                    (b / a).round() as u8,
+                    (a / samples * 255.0).round() as u8,
+                ]);
+            }
         }
     }
     pixels
+}
+
+fn in_body(x: f32, y: f32) -> bool {
+    let (lo, hi) = (BODY.0 + CORNER, BODY.0 + BODY.1 - CORNER);
+    let dx = (lo - x).max(x - hi).max(0.0);
+    let dy = (lo - y).max(y - hi).max(0.0);
+    let edge = BODY.0..=BODY.0 + BODY.1;
+    edge.contains(&x) && edge.contains(&y) && dx * dx + dy * dy <= CORNER * CORNER
+}
+
+/// Within half the stroke width of a chevron segment (round caps and joins).
+fn in_glyph(x: f32, y: f32) -> bool {
+    CHEVRONS.iter().any(|points| {
+        points.windows(2).any(|seg| {
+            let ((ax, ay), (bx, by)) = (seg[0], seg[1]);
+            let (vx, vy) = (bx - ax, by - ay);
+            let t = (((x - ax) * vx + (y - ay) * vy) / (vx * vx + vy * vy)).clamp(0.0, 1.0);
+            let (cx, cy) = (ax + t * vx - x, ay + t * vy - y);
+            cx * cx + cy * cy <= STROKE_HALF * STROKE_HALF
+        })
+    })
 }
 
 /// An RGBA PNG with stored (uncompressed) deflate blocks, so no encoder
@@ -91,17 +141,33 @@ fn crc32(bytes: &[u8]) -> u32 {
     !crc
 }
 
-/// A one-image `.ico`: 32-bit BMP, bottom-up BGRA, empty AND mask.
+/// An `.ico` with one 32-bit BMP image (bottom-up BGRA, empty AND mask)
+/// per size, so Windows picks a sharp one for each place it shows the icon.
 #[allow(dead_code)]
-pub fn ico(size: u32) -> Vec<u8> {
+pub fn ico(sizes: &[u32]) -> Vec<u8> {
+    let images: Vec<Vec<u8>> = sizes.iter().map(|&size| bmp(size)).collect();
+    let mut out = vec![0, 0, 1, 0];
+    out.extend_from_slice(&(sizes.len() as u16).to_le_bytes());
+    let mut offset = 6 + 16 * sizes.len() as u32;
+    for (&size, image) in sizes.iter().zip(&images) {
+        // 256 is written as 0.
+        let side = if size >= 256 { 0 } else { size as u8 };
+        out.extend_from_slice(&[side, side, 0, 0, 1, 0, 32, 0]);
+        out.extend_from_slice(&(image.len() as u32).to_le_bytes());
+        out.extend_from_slice(&offset.to_le_bytes());
+        offset += image.len() as u32;
+    }
+    for image in &images {
+        out.extend_from_slice(image);
+    }
+    out
+}
+
+#[allow(dead_code)]
+fn bmp(size: u32) -> Vec<u8> {
     let rgba = rgba(size);
     let mask_row = size.div_ceil(32) * 4;
-    let image_len = 40 + size * size * 4 + mask_row * size;
-    let mut out = Vec::with_capacity(22 + image_len as usize);
-    out.extend_from_slice(&[0, 0, 1, 0, 1, 0]);
-    out.extend_from_slice(&[size as u8, size as u8, 0, 0, 1, 0, 32, 0]);
-    out.extend_from_slice(&image_len.to_le_bytes());
-    out.extend_from_slice(&22u32.to_le_bytes());
+    let mut out = Vec::with_capacity((40 + size * size * 4 + mask_row * size) as usize);
     out.extend_from_slice(&40u32.to_le_bytes());
     out.extend_from_slice(&size.to_le_bytes());
     out.extend_from_slice(&(size * 2).to_le_bytes());
