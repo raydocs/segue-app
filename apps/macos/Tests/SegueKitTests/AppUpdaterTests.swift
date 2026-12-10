@@ -222,7 +222,7 @@ final class AppUpdaterTests: XCTestCase {
         )
     }
 
-    func testModelWaitsForAnInFlightTonoUpdate() async throws {
+    func testModelInstallsAForcedUpdateAndRecordsTheAttempt() async throws {
         let app = try makeApp(build: 1, in: root.appendingPathComponent("Applications"))
         let zip = try zipApp(build: 2)
         serve(zip)
@@ -241,15 +241,9 @@ final class AppUpdaterTests: XCTestCase {
         let forced = await model.isForced
         XCTAssertTrue(forced)
 
-        await model.install(tonoUpdateRunning: true)
-        let blocked = await model.phase
-        XCTAssertEqual(blocked, .failed("Tono 正在完成更新，完成后再更新 Segue。"))
         XCTAssertEqual(bundleBuild(app), "1")
-        let gated = await model.lastAttempt
-        XCTAssertEqual(gated?.outcome, "failure")
-        XCTAssertEqual(gated?.step, "gate")
 
-        await model.install(tonoUpdateRunning: false)
+        await model.install()
         XCTAssertEqual(relaunched, app)
         XCTAssertEqual(bundleBuild(app), "2")
 
@@ -312,7 +306,7 @@ final class AppUpdaterTests: XCTestCase {
 
         // A second check does not download again; the click fetches nothing.
         await model.check()
-        await model.install(tonoUpdateRunning: false)
+        await model.install()
         XCTAssertEqual(relaunched, app)
         XCTAssertEqual(bundleBuild(app), "2")
         XCTAssertEqual(hosts.items, [AppUpdater.lzmaEnvelopeFile, "Segue-2.zip"])
@@ -375,7 +369,7 @@ final class AppUpdaterTests: XCTestCase {
         // A signed sidecar for the same build: only the archive is fetched.
         var model = try await publish(build: 2)
         await model.check()
-        await model.install(tonoUpdateRunning: false)
+        await model.install()
         XCTAssertEqual(bundleBuild(app), "2")
         XCTAssertEqual(hosts.items, [AppUpdater.lzmaEnvelopeFile, "Segue-2.aar"])
 
@@ -383,7 +377,7 @@ final class AppUpdaterTests: XCTestCase {
         hosts.clear()
         model = try await publish(build: 3, aarBytes: Data("tampered".utf8))
         await model.check()
-        await model.install(tonoUpdateRunning: false)
+        await model.install()
         XCTAssertEqual(bundleBuild(app), "3")
         XCTAssertEqual(hosts.items, [AppUpdater.lzmaEnvelopeFile, "Segue-3.aar", "Segue-3.zip"])
 
@@ -391,7 +385,7 @@ final class AppUpdaterTests: XCTestCase {
         hosts.clear()
         model = try await publish(build: 4, sidecarBuild: 5)
         await model.check()
-        await model.install(tonoUpdateRunning: false)
+        await model.install()
         XCTAssertEqual(bundleBuild(app), "4")
         XCTAssertEqual(hosts.items, [AppUpdater.lzmaEnvelopeFile, "Segue-4.zip"])
     }

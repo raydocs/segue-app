@@ -7,8 +7,9 @@ on a censored network. The headline is the AI lock: AI traffic leaves only
 through the connected IDC exit, and other traffic keeps working. This is not
 a block-everything kill switch (`docs/design/ai-lock.md`).
 
-Tono is the same owner's product, and Segue replaces it. Segue is the
-product; Tono's users move to it (§8). Segue keeps the helper, AI lock and
+Tono is the same owner's earlier product. Segue does not detect, migrate or
+take over a Tono install; a Mac that still has Tono gets Segue's normal
+checks (§2). Segue keeps the helper, AI lock and
 release daemon already in `apps/macos`, which were written fresh for this
 repository, and takes only ideas from Tono, never its code. Tono file names
 below (`KillSwitchPF.swift` and so on) are Tono's, cited for the lesson
@@ -86,7 +87,7 @@ when it breaks (stage 1, §6).
 | Update transaction (`UpdateTransaction`, `UpdateExecutor`, `UpdateStorage`, `UpdatePackage`, `UpdateRuntime`) and the app's updater and recovery screens | Dropped. §4's symlink swap replaces it. |
 | Socket server and HTTP layer | Dropped. `HelperSocketServer` exists. |
 | Kill-switch manager and PF renderer | Dropped; Segue has no block-everything mode. Kept as lessons: one `label` per rule, no `load anchor … from` in `pf.conf`, and kill states only for the armed CIDRs. |
-| Protected DNS manager | Dropped (rule 3). Migration only reads per-service DNS. |
+| Protected DNS manager | Dropped (rule 3). |
 | Selective fail-open layer | Dropped. Its 25 AI suffixes join the built-in list (§2). |
 | Core manager, release worker | Already rewritten as `KernelSupervisor` and `segue-release`. |
 | Sleep/wake gate | Ported only if the VM sleep row fails. |
@@ -183,8 +184,8 @@ Two different layers, both owned by the helper, neither of them
    a failed read-back used to remove the resolver files and leave armed names
    on system DNS. That is more open, so tunnel-up does not rewrite per-service
    DNS at all. Other names keep whatever the system already uses.
-   - A resolver file without Segue's marker belongs to someone else (Tono,
-     a VPN, MDM). The helper neither overwrites nor removes it, and reports
+   - A resolver file without Segue's marker belongs to someone else (another
+     app, a VPN, MDM). The helper neither overwrites nor removes it, and reports
      `resolver_file_foreign`; that name is not held. If the guard listener
      cannot bind its port, another listener there could answer, so Segue's
      own files are rewritten to `nameserver 127.0.0.2` (loopback, nothing
@@ -582,7 +583,6 @@ next status read-back says it can succeed.
 | `bundle_write_failed` | a bundle file could not be written | retry, then export diagnostics |
 | `exit_invalid` | exit name is not `auto` or 1–32 of `a-z0-9-` | choose another exit |
 | `exit_select_failed` | kernel did not switch exit | reconnect |
-| `tono_active` | a Tono update is running, or Tono refused to hand off | wait for Tono or resolve Tono's refusal |
 
 Status `last_error` is a separate set that describes the machine, not a
 refused request, and every value keeps the AI lock held: the AI layer's
@@ -643,8 +643,7 @@ so there is no `update_stage` verb and no separate root updater yet:
    removed. A failed background download records `update` step `prefetch`
    and shows nothing; the click downloads again. Nothing installs until the
    click.
-3. On click, unless a Tono update is in flight (`updateRunning`, §8.2),
-   `AppUpdater.swap` checks the cached bundle again (the cache is the
+3. On click, `AppUpdater.swap` checks the cached bundle again (the cache is the
    user's; a copy that no longer verifies is downloaded once more), copies
    the app beside the installed one, checks that copy again, and
    swaps them with one `renamex_np(RENAME_SWAP)`, so the app path always
@@ -653,7 +652,7 @@ so there is no `update_stage` verb and no separate root updater yet:
 4. The relaunched build, and only that build, consumes the marker and runs
    the in-app install: `segue-installer` verifies a root-owned copy against
    team `YY57758GS7`, and `install-helper.sh --apply` takes `.install.lock`,
-   refuses a lower build (exit 3), settles Tono, and swaps `bin/current`.
+   refuses a lower build (exit 3), and swaps `bin/current`.
    `SMAppServiceHelperInstaller` re-registers the daemon when the changed
    bundle makes BTM's checksum stale.
 
@@ -777,7 +776,6 @@ vendor networks:
 | Restore network, helper paused in `sleep` | the release daemon clears files and the anchor |
 | Update, killed at each `segue-update` step, and a power cut mid-swap | ends on one whole build; intent unchanged; AI layer matches intent; `result.json` names the stage |
 | Same build installed twice, and again after a failed update | both succeed (rule 7) |
-| Tono migration: clean, armed, stuck ledger, foreign loopback proxy (§8) | ends online; Tono's ledger byte-identical; no Tono label loaded |
 | Hard-coded DoH and QUIC to an unlisted IP | **expected leak**, asserted so nobody "fixes" the test by claiming the lock |
 
 The same VM runs the app end to end (`apps/macos/scripts/vm-app-e2e.sh`,
@@ -798,13 +796,12 @@ land as PRs into `main`. Sizes are one person, estimated.
 
 | | What | Done when | Size |
 | --- | --- | --- | --- |
-| 0 | This document: rules, Tono verdicts, updater, migration, stages. | Merged. | 1 day |
+| 0 | This document: rules, Tono verdicts, updater, stages. | Merged. | 1 day |
 | 1 | Helper rules (lane L1, helper, release and AI-layer sources and tests). A test per rule 1, 2, 4, 5, 8. Durable last-failure files. Kernel-reconnect watchdog at 12 s, `WAIT_DEADLINE` in segue-core's `killswitch.rs` (copied as a constant in the helper, since that crate is not a dependency; change both together), reporting `kernel_reconnect_timeout`, that stops the kernel and never touches intent. Delete the legacy per-service DNS restore. | Tests green; VM matrix still green. | 3 days |
 | 2 | Versioned install and DMG (lane L2, scripts, plists, `HelperPaths`, `Package.swift`). `bin/<build>` plus `bin/current` swapped by `rename(2)`; allowed-uid under `Application Support/Segue`; launchd output to `/Library/Logs/Segue`; `vm/lib.sh` moved to the new layout; Developer ID, notarization, DMG. | A Mac that has never seen Segue installs with one prompt; installing the same DMG twice is a no-op. Owner beta. | 4 days |
 | 3 | Policy and cloud (lane L3, `segue-client`, `services/cloud`, `AILockList.swift`). The built-in AI list as the union of segue-core's 42 suffixes and 3 CIDRs with Tono's 25 names; rule 9 in the compiler and in bundle admission; the release feed endpoint. | A bundle with a direct rule over an AI name or CIDR is refused at publish and on the Mac. | 4 days |
-| 4 | App: refusal-code-to-action map (rule 6), update button, migration screen. | The owner uses it daily. | 1 week |
-| 5 | Tono migration (§8) and `segue-update` (§4). | VM rows for updates and migration pass. | 2.5 weeks |
-| 6 | Move Tono customers: owner's Macs, then tianqin0414, then everyone. Tono's control plane serves until the last macOS user has moved. | No active Tono macOS installs. | ongoing |
+| 4 | App: refusal-code-to-action map (rule 6), update button. | The owner uses it daily. | 1 week |
+| 5 | `segue-update` (§4) and the dead loopback repair (§8). | VM rows for updates pass. | 2.5 weeks |
 
 Out of this list, on purpose: per-app filter, system extension, App Store,
 Sparkle, running `segue-core-helper` itself as a `BundleProgram` via `SMAppService.daemon` (as opposed to the on-demand `com.segue.installer` launcher in §3), Windows, mobile FFI kernel mode, billing.
@@ -815,19 +812,14 @@ Settled by the owner, 2026-12-08:
 
 1. **AI lock only.** Tono's block-everything modes (Stable, Three-tier) do
    not come over.
-2. **Separate app.** Segue ships as its own DMG, not through Tono's updater.
-3. **Tono.app** is offered for the Trash during migration, on the user's
-   click. Tono's data folder and ledger stay.
-4. **Accounts.** Tono accounts are not imported into `segue-cloud`; Tono
-   users create new Segue accounts, and the app's migration prompts say so.
-5. **Exits.** The catalog points at Tono's existing VLESS REALITY nodes
+2. **Separate app.** Segue ships as its own DMG.
+3. **No Tono handling** (owner, 2026-12-10). Segue does not detect, migrate,
+   take over or uninstall Tono, and says nothing about Tono or Tono accounts.
+4. **Exits.** The catalog points at Tono's existing VLESS REALITY nodes
    during the move if `segue-kernel` dials them unchanged; otherwise
    `segue-relay` runs on those hosts first.
-6. **AI names.** Tono's 25 join segue-core's built-in list from day one, and the signed bundle carries them too. The bundle can only add (§2).
-7. **Updates** install on click; automatic after a month.
-8. **No final Tono release** announcing the move; users are told by email.
-   Whether Tono's macOS appcast is pulled back to 0.0.88 is the owner's
-   call and is not part of this plan.
+5. **AI names.** Tono's 25 join segue-core's built-in list from day one, and the signed bundle carries them too. The bundle can only add (§2).
+6. **Updates** install on click; automatic after a month.
 
 Still as before: re-arm the narrow layer across reboot from
 `ai-lock.intent`, never a full block; full tunnel while healthy; bundle id
@@ -836,53 +828,16 @@ Still as before: re-arm the narrow layer across reboot from
 copy of `install-helper.sh`), with CLI `sudo install-helper.sh --apply` kept
 on the same layout.
 
-## 8. Moving Tono users
+## 8. Dead loopback proxies and DNS
 
-A Mac may still have Tono's three LaunchDaemons
-(`com.raydocs.tono.core-helper`, `.release`, `.update-executor`), its
-`pf.conf` hook and anchors, `/etc/resolver/<suffix>` files containing
-`nameserver 192.0.2.1`, blackhole routes for Tono's Anthropic prefixes, a
-DNS snapshot, and a pending update ledger in
-`/Library/Application Support/Tono/Updates`. Both helpers write the same
-resolver files, so they cannot run at once. Segue settles this once, inside
-its install prompt, using Tono's own recovery commands. It never writes
-into Tono's directory.
-
-1. **Survey**, read-only: loaded Tono labels, whether the executor process
-   runs, the ledger's `execution` and `phase`, loaded `tono` anchors,
-   Tono-content resolver files, per-service DNS, system proxies.
-2. **Wait** if a Tono update is running (executor alive, or the ledger says
-   `replacing` or `rollingBack`). Segue's helper installs but refuses to arm
-   with `tono_active`, and the app says Tono is finishing an update.
-3. **Hand off to Tono.** No pending attempt: `tono-core-helper
-   --emergency-reset`, which releases PF, restores DNS, removes Tono's AI
-   layer and hook, and removes its daemons. A pending attempt (such as a
-   stuck `consumed / installationUncertain` ledger): `--emergency-disarm`,
-   which releases the network before the retire step a proxy check can
-   refuse, and keeps the ledger. Then `launchctl bootout` and
-   `launchctl disable` all three Tono labels; `disable` persists across
-   reboots.
-4. **Check by observation.** Arm only when no `tono` anchor is loaded, no
-   Tono-content resolver file remains and no Tono label is loaded. If Tono's
-   tool reports `refused` or `dnsRestoreFailed`, leave Tono exactly as it
-   was, do not arm, and show Tono's reason. The user is no worse off.
-5. **Clean up by content** only if Tono's binary is gone: anchors named
-   `com.raydocs.tono*`, Tono hook lines in `pf.conf`, resolver files whose
-   whole body is `nameserver 192.0.2.1`, and the two blackhole routes.
-   Ownership never comes from a config file that may have vanished.
-6. **Leave other apps' settings to the user.** A loopback system proxy or
-   loopback per-service DNS with nothing listening is broken for every app;
-   Segue shows the port and offers a button the user presses to turn it
-   off. One with a listener, such as Clash Verge on 7897, belongs to a
-   working app and is left alone.
-7. **Offer to move `Tono.app` to the Trash, and prompt for a new Segue
-   account.** Tono accounts are not imported; the app's Tono prompts tell
-   users to sign up for a new Segue account. `/Library/Application
-   Support/Tono`, ledger included, stays; Segue only reports it in
-   diagnostics.
-
-The user is online at every step: Tono releases before Segue arms, and if
-Tono cannot release, Segue does not arm.
+An app that sets a loopback system proxy or loopback per-service DNS server
+and then quits without undoing it leaves every app on the Mac offline. The
+helper surveys each network service's web, secure web and SOCKS proxies and
+DNS servers (`LoopbackSettings`, reported as `loopback` in `status_read`),
+and the menu names each loopback entry with nothing listening. A button the
+user presses sends `clear_broken_loopback`, which turns those entries off.
+One with a listener, such as Clash Verge on 7897, belongs to a working app
+and is left alone. It does not matter which app set the entry.
 
 ## Appendix. `segue-kernel` exit codes
 

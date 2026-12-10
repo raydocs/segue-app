@@ -46,13 +46,10 @@ public struct HelperPaths: Equatable, Sendable {
     /// `--paths-root`. Gates dev-only verbs (`kernel_pause`). Production
     /// launchd sets neither, so the verb is refused.
     public var devVerbs: Bool
-    /// Tono migration paths (`docs/design/macos.md` §8). Set in production and
-    /// when `--tono-root` opts a sandboxed run in; nil under `--paths-root`
-    /// alone so hermetic helper tests never inspect the host Mac.
-    public var tonoPaths: TonoMigrationPaths?
-    /// One-shot installer migration mode (`--migrate-tono`): runs §8 steps 1–5
-    /// and exits without binding the helper socket.
-    public var migrateTonoOnly: Bool
+    /// `networksetup` for the dead loopback proxy and DNS survey. Set in
+    /// production and by `--networksetup`; nil under `--paths-root` alone so
+    /// hermetic helper tests never inspect the host Mac.
+    public var networksetupPath: String?
 
     public init(
         socketPath: String,
@@ -69,8 +66,7 @@ public struct HelperPaths: Equatable, Sendable {
         pfctlPath: String = "/sbin/pfctl",
         requirement: String = "",
         devVerbs: Bool = false,
-        tonoPaths: TonoMigrationPaths? = nil,
-        migrateTonoOnly: Bool = false
+        networksetupPath: String? = nil
     ) {
         self.socketPath = socketPath
         self.intentPath = intentPath
@@ -86,8 +82,7 @@ public struct HelperPaths: Equatable, Sendable {
         self.pfctlPath = pfctlPath
         self.requirement = requirement
         self.devVerbs = devVerbs
-        self.tonoPaths = tonoPaths
-        self.migrateTonoOnly = migrateTonoOnly
+        self.networksetupPath = networksetupPath
     }
 
     /// `bin/current`: the symlink the LaunchDaemon plists name.
@@ -106,7 +101,7 @@ public struct HelperPaths: Equatable, Sendable {
         guardPort: 5354,
         resolverDirectory: "/etc/resolver",
         requirement: "",
-        tonoPaths: TonoMigrationPaths()
+        networksetupPath: "/usr/sbin/networksetup"
     )
 
     /// `arguments` includes argv0. Unknown tokens are skipped.
@@ -117,11 +112,6 @@ public struct HelperPaths: Equatable, Sendable {
         var paths = defaults
         var index = 1
         var sawPathsRoot = false
-        var tonoRoot: String?
-        var launchctlOverride: String?
-        var routeOverride: String?
-        var networksetupOverride: String?
-        var psOverride: String?
         while index < arguments.count {
             let flag = arguments[index]
             let next = index + 1 < arguments.count ? arguments[index + 1] : nil
@@ -161,54 +151,16 @@ public struct HelperPaths: Equatable, Sendable {
                     sawPathsRoot = true
                     index += 1
                 }
-            case "--tono-root":
-                if let next {
-                    tonoRoot = next
-                    index += 1
-                }
-            case "--launchctl":
-                if let next { launchctlOverride = next; index += 1 }
-            case "--route":
-                if let next { routeOverride = next; index += 1 }
             case "--networksetup":
-                if let next { networksetupOverride = next; index += 1 }
-            case "--ps":
-                if let next { psOverride = next; index += 1 }
-            case "--migrate-tono":
-                paths.migrateTonoOnly = true
+                if let next { paths.networksetupPath = next; index += 1 }
             default:
                 break
             }
             index += 1
         }
-        let handoffPath = URL(fileURLWithPath: paths.intentPath)
-            .deletingLastPathComponent()
-            .appendingPathComponent("tono-handoff.json")
-            .path
-        if let tonoRoot {
-            paths.tonoPaths = TonoMigrationPaths.rooted(
-                at: tonoRoot,
-                resolverDirectory: paths.resolverDirectory,
-                handoffFailurePath: handoffPath,
-                pfctlPath: paths.pfctlPath,
-                launchctlPath: launchctlOverride ?? "/bin/launchctl",
-                routePath: routeOverride ?? "/sbin/route",
-                networksetupPath: networksetupOverride ?? "/usr/sbin/networksetup",
-                psPath: psOverride ?? "/bin/ps"
-            )
-        } else if var tono = paths.tonoPaths {
-            tono.resolverDirectory = paths.resolverDirectory
-            tono.handoffFailurePath = handoffPath
-            tono.pfctlPath = paths.pfctlPath
-            if let launchctlOverride { tono.launchctlPath = launchctlOverride }
-            if let routeOverride { tono.routePath = routeOverride }
-            if let networksetupOverride { tono.networksetupPath = networksetupOverride }
-            if let psOverride { tono.psPath = psOverride }
-            paths.tonoPaths = tono
-        }
-        // `--requirement` (even a non-default one), `--paths-root`, and
-        // `--tono-root` are the dev/test entries. Production plists pass none.
-        if sawPathsRoot || tonoRoot != nil || !paths.requirement.isEmpty {
+        // `--requirement` (even a non-default one) and `--paths-root` are the
+        // dev/test entries. Production plists pass neither.
+        if sawPathsRoot || !paths.requirement.isEmpty {
             paths.devVerbs = true
         }
         return paths
@@ -229,6 +181,6 @@ public struct HelperPaths: Equatable, Sendable {
         paths.allowedUIDFile = base + "/allowed-uid"
         paths.aiLockPath = base + "/ai-lock.txt"
         paths.resolverDirectory = base + "/etc/resolver"
-        paths.tonoPaths = nil
+        paths.networksetupPath = nil
     }
 }

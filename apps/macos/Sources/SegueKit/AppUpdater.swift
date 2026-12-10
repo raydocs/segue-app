@@ -66,7 +66,7 @@ public struct PreparedUpdate: Equatable, Sendable {
 /// afterwards, when the relaunched app asks `segue-installer` to install
 /// (the same `SMAppService` path as Install and Repair), so the root side
 /// still verifies a root-owned copy against team `YY57758GS7`, takes
-/// `.install.lock`, refuses a lower build (exit 3), and settles Tono first.
+/// `.install.lock`, and refuses a lower build (exit 3).
 public struct AppUpdater: Sendable {
     public static let maxDownloadBytes = 512 << 20
     public static let pendingHelperInstallFile = "pending-helper-install"
@@ -498,8 +498,7 @@ public struct UpdateAttempt: Codable, Equatable, Sendable {
 
 /// The menu's update state: checks the feed, offers the newer build,
 /// downloads and verifies it in the background, and swaps it in on click
-/// (decision 7). Nothing installs without the click. A Tono update in flight blocks it,
-/// the same gate the helper applies before arming (§8.2).
+/// (decision 7). Nothing installs without the click.
 @MainActor
 public final class AppUpdateModel: ObservableObject {
     public static let checkInterval: TimeInterval = 6 * 60 * 60
@@ -626,19 +625,12 @@ public final class AppUpdateModel: ObservableObject {
         }
     }
 
-    public func install(tonoUpdateRunning: Bool) async {
+    public func install() async {
         guard let updater, let release = available, phase != .installing else { return }
         let builds: [String: TelemetryValue] = [
             "from_build": .token(String(updater.installedBuild)),
             "to_build": .token(String(release.build)),
         ]
-        guard !tonoUpdateRunning else {
-            telemetry?.record(TelemetryEvent(kind: "update", code: "tono_update_running", step: "gate", outcome: "failure", attrs: builds))
-            let message = "Tono 正在完成更新，完成后再更新 Segue。"
-            recordAttempt(release, outcome: "failure", step: "gate", code: "tono_update_running", message: message)
-            phase = .failed(message)
-            return
-        }
         phase = .installing
         let started = Date()
         // A background download under way finishes rather than racing a

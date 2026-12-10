@@ -11,15 +11,11 @@ final class ConnectionModelTests: XCTestCase {
     func testEveryHelperRefusalCodeMapsToItsOwnAction() {
         let generic = ConnectionModel.refusalMessage(code: "not_a_code")
         XCTAssertEqual(generic, "保护服务拒绝了请求。（not_a_code）")
-        for code in HelperErrorCode.all where code != HelperErrorCode.tonoActive {
+        for code in HelperErrorCode.all {
             let line = ConnectionModel.refusalMessage(code: code)
             XCTAssertTrue(line.hasSuffix("（\(code)）"), line)
             XCTAssertNotEqual(line, "保护服务拒绝了请求。（\(code)）", code)
         }
-        XCTAssertEqual(
-            ConnectionModel.refusalMessage(code: HelperErrorCode.tonoActive),
-            ConnectionModel.tonoActiveRefusalMessage
-        )
     }
 
     func testStartsWithoutClaimingConnected() {

@@ -32,25 +32,6 @@ private func runHelper() throws {
         ),
         daemon: LastFailureStore.helperDaemon
     )
-    let tonoMigrator = TonoMigrator.live(paths: paths)
-    if paths.migrateTonoOnly {
-        if let tonoMigrator {
-            switch tonoMigrator.settleForSegue() {
-            case .ready:
-                break
-            case .updateRunning:
-                FileHandle.standardError.write(Data(
-                    "segue-core-helper: tono update is running; migration deferred\n".utf8
-                ))
-            case let .handoffFailed(failure, _):
-                failures.record(.tonoMigration, .tonoActive)
-                FileHandle.standardError.write(Data(
-                    "segue-core-helper: tono handoff deferred (\(failure.kind.rawValue)): \(failure.reason)\n".utf8
-                ))
-            }
-        }
-        return
-    }
     let uidText = (try? String(contentsOfFile: paths.allowedUIDFile, encoding: .utf8)) ?? ""
     let uids = parseAllowedUIDs(uidText)
     if uids.isEmpty {
@@ -81,7 +62,7 @@ private func runHelper() throws {
         allowDevVerbs: paths.devVerbs,
         bundlePaths: HelperBundlePaths.from(helperPaths: paths),
         failures: failures,
-        tonoMigrator: tonoMigrator
+        loopback: LoopbackSettings.live(paths: paths)
     )
     let server = HelperSocketServer(
         path: paths.socketPath,
