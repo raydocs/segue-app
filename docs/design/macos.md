@@ -406,7 +406,8 @@ Application leaf), and installs every binary, plist and `ai-lock.txt` from
 the verified copy. The team is never read from the app being installed. An
 `ai-lock.extra.txt` that an older build kept in `bin/<build>/` moves beside
 the intent, on apply and on uninstall, before `bin/` is touched; uninstall
-keeps it while the intent or policy remain. The installer works in a fresh
+keeps it while the signed policy remains. Uninstall deletes
+`ai-lock.intent`, so a reinstall starts with the AI lock off. The installer works in a fresh
 root-owned 0700 directory under `/private/tmp`, signals only a
 `segue-kernel` whose path is under `Application Support/Segue/bin/`, keeps
 any PF token it cannot prove released, flushes the pre-`com.apple`

@@ -2,7 +2,8 @@
 # Privileged helper & release daemon installer for macOS.
 #   --dry-run   Print planned root commands without changing the system.
 #   --apply     Install a build and (re)load the LaunchDaemons (requires root).
-#   --uninstall Bootout LaunchDaemons and remove the installed binaries (requires root).
+#   --uninstall Bootout LaunchDaemons, remove the installed binaries, and clear
+#               the AI-lock intent so a reinstall starts with the lock off (requires root).
 #
 # On-disk layout (the same primitive the stage-5 updater uses):
 #   /Library/Application Support/Segue/bin/<build>/   segue-core-helper, segue-release,
@@ -112,6 +113,7 @@ SUPPORT_DIR="$SANDBOX/Library/Application Support/Segue"
 BIN_DIR="$SUPPORT_DIR/bin"
 CURRENT_LINK="$BIN_DIR/current"
 UID_DST="$SUPPORT_DIR/allowed-uid"
+INTENT="$SUPPORT_DIR/ai-lock.intent"
 LOG_DIR="$SANDBOX/Library/Logs/Segue"
 DAEMON_DIR="$SANDBOX/Library/LaunchDaemons"
 KERNEL_PID_DST="$SUPPORT_DIR/kernel/kernel.pid"
@@ -460,6 +462,7 @@ if [[ "$MODE" == "dry-run" ]]; then
     echo "launchctl bootout system/$HELPER_LABEL || true"
     echo "launchctl bootout system/$RELEASE_LABEL || true"
     echo "stop each segue-kernel whose executable is under $INSTALLED_BIN_PREFIX (SIGTERM, then SIGKILL)"
+    echo "rm -f $INTENT (a reinstall starts with the AI lock off)"
     echo "pfctl -a segue.ailock -F all (retire the older top-level anchor)"
     echo "pfctl -X each token in $PF_REFERENCE; keep the record if one does not release"
     echo "pfctl -a com.apple/segue.ailock -F all 2>/dev/null || true"
@@ -514,6 +517,10 @@ if [[ "$MODE" == "uninstall" ]]; then
   lc bootout "system/$HELPER_LABEL" 2>/dev/null || true
   lc bootout "system/$RELEASE_LABEL" 2>/dev/null || true
   stop_kernel
+  # Uninstall turns the AI lock off for good: with the intent gone, a later
+  # reinstall starts disarmed instead of re-arming from a stale record. The
+  # daemons are already out, so nothing writes it back.
+  rm -f "$INTENT"
 
   # The anchor and the marked resolver files outlive the daemons; leaving
   # them behind would keep DNS and AI names pointed at a listener that no
@@ -526,11 +533,11 @@ if [[ "$MODE" == "uninstall" ]]; then
   # The helper's `pfctl -E` reference; PF goes back off if nothing else
   # holds one.
   release_pf_reference
-  # The policy-added AI list belongs with the signed policy and the intent,
-  # which uninstall keeps. Dropping it alone would let a reinstall re-arm
-  # the same policy with a narrower list. An older layout kept it inside
-  # bin/<build>/, which is removed below, so it is carried out first.
-  if [[ ! -e "$SUPPORT_DIR/ai-lock.intent" && ! -e "$SUPPORT_DIR/policy.bundle" ]]; then
+  # The policy-added AI list belongs with the signed policy, which uninstall
+  # keeps. Dropping it alone would let the next arm use the same policy with
+  # a narrower list. An older layout kept it inside bin/<build>/, which is
+  # removed below, so it is carried out first.
+  if [[ ! -e "$SUPPORT_DIR/policy.bundle" ]]; then
     rm -f "$EXTRA_LIST"
   else
     migrate_extra_list
@@ -546,7 +553,7 @@ if [[ "$MODE" == "uninstall" ]]; then
 
   rm -f "$PLIST_DST" "$RELEASE_PLIST_DST" "$UID_DST" "${LEGACY_FILES[@]}"
   rm -rf "$BIN_DIR"
-  echo "Uninstalled Segue launchd helpers and every installed build, stopped segue-kernel, flushed com.apple/segue.ailock, removed Segue resolver files."
+  echo "Uninstalled Segue launchd helpers and every installed build, stopped segue-kernel, cleared the AI-lock intent, flushed com.apple/segue.ailock, removed Segue resolver files."
   exit 0
 fi
 

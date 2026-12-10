@@ -61,7 +61,7 @@ Common cases:
 
 ## 3. Connect and pick an exit
 
-1. Click the **main switch** to the right of the status text. The first connect downloads your configuration automatically. If you are not signed in, the panel says "Sign in before connecting."; finish step 2 first.
+1. Click the **main switch** to the right of the status text. The first connect downloads your configuration automatically. If you are not signed in, the panel says "请先登录再连接。" (Sign in before connecting); finish step 2 first.
 2. The title shows **正在跃动建连…** (connecting), then **已保护连接** (protected). The two cards below read:
    - **AI 专属锁** (AI lock): **隧道锁定** (locked to the tunnel). AI traffic only leaves through Segue's exit.
    - **普通流量** (Other traffic): **智能分流** (smart routing). Domestic sites go direct, overseas sites go through the faster route.
@@ -139,7 +139,7 @@ Try these in order and stop when one works:
    sudo "/Applications/Segue.app/Contents/Resources/install-helper.sh" --uninstall
    ```
 
-   It stops Segue's background services and removes every network rule Segue wrote, and only those, so other apps' settings are untouched. Your network should come back right away, with no restart. To keep testing, install the protection service again as in section 1.
+   It stops Segue's background services and removes every network rule Segue wrote, and only those, so other apps' settings are untouched. Your network should come back right away, with no restart. It also clears the AI lock's on/off record. To keep testing, install the protection service again as in section 1, then turn the main switch back on.
 
 Remember: while Segue is on but the tunnel is down, **AI sites don't open and other sites do.** That is the protection working, not a fault. You only need these steps when ordinary sites fail too.
 
@@ -159,4 +159,4 @@ Remember: while Segue is on but the tunnel is down, **AI sites don't open and ot
    - `~/Library/Application Support/Segue` (your configuration)
    - `/Library/Application Support/Segue` and `/Library/Logs/Segue` (service state and logs; needs an administrator)
 
-Step 3 keeps the on/off record in `/Library/Application Support/Segue`. If you uninstall without turning the switch off, the AI lock comes back when you reinstall; open Segue and turn the switch off.
+Step 3 clears the AI lock's on/off record, so after a reinstall the AI lock starts off. Turn the main switch on when you want it.
