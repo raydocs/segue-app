@@ -295,6 +295,8 @@ dependencies = [
 name = "segue-service"
 version = "0.1.0"
 dependencies = [
+ "base64",
+ "segue-client",
  "segue-helper",
  "serde",
  "serde_json",

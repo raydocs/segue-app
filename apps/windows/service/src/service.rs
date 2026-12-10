@@ -120,13 +120,13 @@ impl<M: Machine> Service<M> {
                 self.supervisor.pause();
             }
             Request::InstallBundle(body) => {
-                if let Err(code) = bundle::install(&self.paths, &body) {
-                    if code == RefusalCode::BundleWriteFailed {
+                if let Err(refusal) = bundle::install(&self.paths, &body, unix_now()) {
+                    if refusal.code == RefusalCode::BundleWriteFailed {
                         self.core
                             .failures()
                             .record(FailureStage::BundleInstall, FailureReason::IoFailed);
                     }
-                    return error_reply(code, "bundle refused");
+                    return error_reply(refusal.code, &refusal.message);
                 }
                 // Never a disarm: the layer stays and converges to the new
                 // list; the kernel restarts on the new files.
@@ -410,6 +410,12 @@ pub fn kernel_launch(paths: &Paths) -> LaunchRequest {
         stdout: logs.join("kernel.stdout.log"),
         stderr: logs.join("kernel.stderr.log"),
     }
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
 }
 
 /// `auto`, or 1 to 32 of `a-z0-9-`.
