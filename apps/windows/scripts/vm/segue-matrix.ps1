@@ -182,9 +182,12 @@ function Ensure-Disarmed {
 function Test-Tcp([string]$Ip, [int]$Port = 443, [int]$TimeoutMs = 4000) {
   $c = New-Object Net.Sockets.Socket([Net.Sockets.AddressFamily]::InterNetwork, [Net.Sockets.SocketType]::Stream, [Net.Sockets.ProtocolType]::Tcp)
   try {
-    $ar = $c.BeginConnect($Ip, $Port, $null, $null)
-    if (-not $ar.AsyncWaitHandle.WaitOne($TimeoutMs)) { return "timeout" }
-    try { $c.EndConnect($ar); return "open" } catch [Net.Sockets.SocketException] { return "refused:" + $_.Exception.ErrorCode }
+    # WFP can refuse the connect synchronously, so BeginConnect throws too.
+    try {
+      $ar = $c.BeginConnect($Ip, $Port, $null, $null)
+      if (-not $ar.AsyncWaitHandle.WaitOne($TimeoutMs)) { return "timeout" }
+      $c.EndConnect($ar); return "open:" + $c.LocalEndPoint.Address
+    } catch [Net.Sockets.SocketException] { return "refused:" + $_.Exception.ErrorCode }
     catch { $inner = $_.Exception.InnerException; if ($inner -is [Net.Sockets.SocketException]) { return "refused:" + $inner.ErrorCode }; throw }
   } finally { $c.Close() }
 }
@@ -197,11 +200,21 @@ function Resolve-A([string]$Name) {
   } catch { return @() }
 }
 
+# Armed, AI traffic either fails at the guard or goes into the tunnel. With
+# -BundleDir the kernel may be connected: AI names then get fake IPs from
+# its DNS (198.18.0.0/15) and AI connects leave from the Segue adapter. A real
+# answer, or a connect from any other address, is a leak.
 function Assert-AiHeld([string]$Context) {
   $a = Resolve-A $AiName
-  Assert ($a.Count -eq 0) "$Context`: $AiName resolved to $($a -join ',')"
+  $real = @($a | Where-Object { $_ -notmatch '^198\.(18|19)\.' })
+  Assert ($real.Count -eq 0) "$Context`: $AiName resolved to $($real -join ',')"
   $t = Test-Tcp $AiIp
-  Assert ($t -eq "refused:10013") "$Context`: TCP to AI CIDR $AiIp was $t, expected refused:10013 (WFP block)"
+  if ($t -like "open:*") {
+    $tunnel = @(Get-NetIPAddress -InterfaceAlias "Segue" -AddressFamily IPv4 -ErrorAction SilentlyContinue | ForEach-Object { $_.IPAddress })
+    Assert ($tunnel -contains $t.Substring(5)) "$Context`: TCP to AI CIDR $AiIp left from $($t.Substring(5)), not the Segue tunnel ($($tunnel -join ','))"
+    return
+  }
+  Assert ($t -eq "refused:10013") "$Context`: TCP to AI CIDR $AiIp was $t, expected refused:10013 (WFP block) or the tunnel"
 }
 
 function Assert-Ordinary([string]$Context) {
@@ -383,7 +396,7 @@ Row "armed-guard" {
 Row "expected-leak-literal-ip" {
   $t = Test-Tcp $PlainIp
   if ($t -eq "timeout") { Skip "no route to $PlainIp from this machine" }
-  Assert ($t -eq "open") "TCP to $PlainIp was $t"
+  Assert ($t -like "open:*") "TCP to $PlainIp was $t"
   "literal IP outside the AI CIDRs connects (stated leak, section 2.5)"
 }
 
@@ -467,7 +480,11 @@ Row "diagnostics-zip" {
       $script:UiWindow = $win
       $all = $win.FindAll([Windows.Automation.TreeScope]::Descendants, (& $byName $ExportLabel))
       foreach ($b in $all) { if (-not $b.Current.IsOffscreen) { $script:UiButton = $b; return $true } }
-      $tools = $win.FindFirst([Windows.Automation.TreeScope]::Descendants, (& $byName $ToolsLabel))
+      # The drawer summary reads "<label> <chevron>" (CSS ::after), so match its start.
+      $tools = $null
+      foreach ($e in $win.FindAll([Windows.Automation.TreeScope]::Descendants, [Windows.Automation.Condition]::TrueCondition)) {
+        if ($e.Current.Name.StartsWith($ToolsLabel)) { $tools = $e; break }
+      }
       if ($null -ne $tools) {
         $pat = $null
         if ($tools.TryGetCurrentPattern([Windows.Automation.ExpandCollapsePattern]::Pattern, [ref]$pat)) { $pat.Expand() }

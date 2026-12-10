@@ -28,7 +28,10 @@ an AI layer matching `ai-lock.intent` within 60 s, `segue-update` rolls
 ## Packaging with the dev test certificate
 
 On an elevated Windows machine with NSIS (`makensis`), Rust, and a built
-`segue-kernel.exe`:
+`segue-kernel.exe`, in a PowerShell prompt at the repository root. Call the
+scripts with `&`, not `pwsh <script>` or `powershell -File`: a new process
+gets `(Get-Content ...)` as separate arguments, `sign-dev.ps1` refuses them,
+and nothing is signed.
 
 ```powershell
 cargo build --release --locked -p segue-service
@@ -43,7 +46,7 @@ python apps/windows/installer/package.py stage `
   --kernel-exe C:\path\to\segue-kernel.exe `
   --cloud-json C:\path\to\cloud.json
 
-pwsh apps/windows/installer/sign-dev.ps1 `
+& apps/windows/installer/sign-dev.ps1 `
   -Files (Get-Content target/win-stage/sign-inner.txt) `
   -PfxPath target/win-stage/dev-test.pfx `
   -TrustMachine
@@ -55,11 +58,11 @@ python apps/windows/installer/package.py pack `
   --allow-dev `
   --out target/win-dist/SegueSetup-0.1.0-1.exe
 
-pwsh apps/windows/installer/sign-dev.ps1 `
+& apps/windows/installer/sign-dev.ps1 `
   -Files target/win-dist/SegueSetup-0.1.0-1.exe `
   -PfxPath target/win-stage/dev-test.pfx
 
-pwsh apps/windows/installer/verify-signatures.ps1 `
+& apps/windows/installer/verify-signatures.ps1 `
   -StageDir target/win-stage `
   -SetupExe target/win-dist/SegueSetup-0.1.0-1.exe
 ```
