@@ -27,8 +27,8 @@ use segue_helper::last_failure::{FailureReason, FailureStage};
 use segue_helper::nrpt::is_segue_key;
 use segue_helper::wfp;
 use segue_helper::{
-    AiLayer, AiLockList, ArmRequest, Desired, DisarmRequest, HelperCore, KernelState, KernelWant,
-    LastFailureStore, Observation, RefusalCode, TunnelIdentity,
+    fence, AiLayer, AiLockList, ArmRequest, Desired, DisarmRequest, HelperCore, KernelState,
+    KernelWant, LastFailureStore, Observation, RefusalCode, StoredIntent, TunnelIdentity,
 };
 
 use crate::bundle;
@@ -54,6 +54,7 @@ pub struct Service<M: Machine> {
     supervisor: Supervisor,
     control: Box<dyn KernelControl>,
     allow_dev_verbs: bool,
+    last_tono_refusal: Option<String>,
     /// What the last converging tick saw, when, and its read-back.
     last_tick: Option<(TickSeen, u64, StatusBody)>,
 }
@@ -98,6 +99,7 @@ impl<M: Machine> Service<M> {
             supervisor,
             control,
             allow_dev_verbs,
+            last_tono_refusal: None,
             last_tick: None,
         }
     }
@@ -111,6 +113,22 @@ impl<M: Machine> Service<M> {
         let mut kernel_json = None;
         match request {
             Request::Arm(body) => {
+                let candidate = StoredIntent {
+                    armed: true,
+                    generation: body.generation,
+                    name: body.intent.as_str().to_owned(),
+                };
+                if let Err(code) = fence(self.core.intent(), &candidate) {
+                    return error_reply(code, "arm refused");
+                }
+                if let Err(refusal) = self.machine.tono_prepare_arm() {
+                    self.core
+                        .failures()
+                        .record(FailureStage::Converge, FailureReason::TonoActive);
+                    self.last_tono_refusal = Some(refusal.reason.clone());
+                    return error_reply(refusal.code(), &refusal.wire_message());
+                }
+                self.last_tono_refusal = None;
                 let arm = ArmRequest {
                     generation: body.generation,
                     intent: body.intent,
@@ -398,14 +416,21 @@ impl<M: Machine> Service<M> {
         };
         let layer = self.core.status(&desired, &observed);
         let list_ok = inputs.list.is_ok();
+        let mut tono = self.machine.tono_survey();
+        if self.last_tono_refusal.is_some() {
+            tono.last_refusal = self.last_tono_refusal.clone();
+        }
+        let tono_clear = tono.can_arm_observed();
         let mut held = layer.held;
         let mut ai_layer = layer.ai_layer;
-        if layer.armed && !(list_ok && guard_ok) {
+        if layer.armed && !(list_ok && guard_ok && tono_clear) {
             held = false;
             ai_layer = AiLayer::Degraded;
         }
         let last_error = if layer.armed && !list_ok {
             Some(FailureReason::AiListInvalid.as_str().to_owned())
+        } else if layer.armed && !tono_clear {
+            Some(RefusalCode::TonoActive.as_str().to_owned())
         } else if layer.last_error.is_some() {
             layer.last_error
         } else if !guard_ok {
@@ -438,6 +463,7 @@ impl<M: Machine> Service<M> {
             filters_exact: layer.filters_exact,
             names_held: layer.names_held,
             tun_luid: inputs.tunnel.permitted_luid(),
+            tono: tono.is_notable().then_some(tono),
         }
     }
 }
