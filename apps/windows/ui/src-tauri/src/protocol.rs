@@ -34,10 +34,12 @@ pub enum Kind {
     Arm,
     Disarm,
     StatusRead,
+    DiagnosticsRead,
     KernelPause,
     InstallBundle,
     SelectExit,
     Status,
+    Diagnostics,
     Error,
 }
 
@@ -174,6 +176,23 @@ pub struct ErrorBody {
     pub message: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiagnosticsFile {
+    pub name: String,
+    pub body: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiagnosticsPayload {
+    pub service_version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub installed_build: Option<String>,
+    #[serde(default)]
+    pub last_failures: Vec<DiagnosticsFile>,
+    #[serde(default)]
+    pub logs: Vec<DiagnosticsFile>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TonoUpdateStatus {
     #[serde(default)]
@@ -287,6 +306,8 @@ pub struct Envelope {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<HelperStatus>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diagnostics: Option<DiagnosticsPayload>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<ErrorBody>,
 }
 
@@ -300,12 +321,17 @@ impl Envelope {
             install_bundle: None,
             select_exit: None,
             status: None,
+            diagnostics: None,
             error: None,
         }
     }
 
     pub fn status_read() -> Self {
         Self::bare(Kind::StatusRead)
+    }
+
+    pub fn diagnostics_read() -> Self {
+        Self::bare(Kind::DiagnosticsRead)
     }
 
     pub fn arm(body: ArmIntent) -> Self {
@@ -344,6 +370,13 @@ impl Envelope {
         Self {
             status: Some(body),
             ..Self::bare(Kind::Status)
+        }
+    }
+
+    pub fn diagnostics(body: DiagnosticsPayload) -> Self {
+        Self {
+            diagnostics: Some(body),
+            ..Self::bare(Kind::Diagnostics)
         }
     }
 
@@ -397,6 +430,7 @@ impl Envelope {
             self.install_bundle.is_some(),
             self.select_exit.is_some(),
             self.status.is_some(),
+            self.diagnostics.is_some(),
             self.error.is_some(),
         ];
         let expected = match self.kind {
@@ -405,8 +439,9 @@ impl Envelope {
             Kind::InstallBundle => Some(2),
             Kind::SelectExit => Some(3),
             Kind::Status => Some(4),
-            Kind::Error => Some(5),
-            Kind::StatusRead | Kind::KernelPause => None,
+            Kind::Diagnostics => Some(5),
+            Kind::Error => Some(6),
+            Kind::StatusRead | Kind::DiagnosticsRead | Kind::KernelPause => None,
         };
         present
             .iter()
@@ -417,13 +452,13 @@ impl Envelope {
 
 /// The kernel status the service proxies in `kernel_status_json`. Only the
 /// fields the window shows; unknown fields are ignored.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KernelStatus {
     pub state: String,
     pub posture: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exit_choice: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub current_exit: Option<String>,
     /// Exit names, from either kernel form: names, or objects with `name`
     /// and quality.
@@ -433,9 +468,9 @@ pub struct KernelStatus {
     pub revoked: bool,
     #[serde(default)]
     pub control_refused: Vec<Value>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub policy: Option<KernelPolicy>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tun: Option<KernelTun>,
 }
 
@@ -448,16 +483,16 @@ fn exit_names<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::
         .collect())
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KernelPolicy {
     pub valid: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<u64>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KernelTun {
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub interface: Option<String>,
 }
 
@@ -667,6 +702,7 @@ mod tests {
                 state: "running".into(),
                 pid: Some(u32::MAX - 3),
                 last_exit: None,
+                last_stderr: None,
             },
             guard_listening: true,
             dns_mode: DnsMode::Kernel,
@@ -709,5 +745,26 @@ mod tests {
             .unwrap();
         assert_eq!(report.outcome, release::RESTORED);
         assert!(report.failures.is_empty());
+
+        let diag_line =
+            segue_service::protocol::diagnostics_reply(&segue_service::protocol::DiagnosticsBody {
+                service_version: "0.1.0".into(),
+                installed_build: Some("2026.12.10-1".into()),
+                last_failures: vec![segue_service::protocol::DiagnosticsFile {
+                    name: "service.last-failure.json".into(),
+                    body: "{}".into(),
+                }],
+                logs: vec![segue_service::protocol::DiagnosticsFile {
+                    name: "service.stderr.log".into(),
+                    body: "ok\n".into(),
+                }],
+            });
+        let diag = Envelope::decode(diag_line.strip_suffix(b"\n").unwrap())
+            .unwrap()
+            .diagnostics
+            .unwrap();
+        assert_eq!(diag.installed_build.as_deref(), Some("2026.12.10-1"));
+        assert_eq!(diag.last_failures.len(), 1);
+        assert_eq!(diag.logs.len(), 1);
     }
 }

@@ -117,6 +117,7 @@ fn windows_status() -> Value {
             state: "running".into(),
             pid: Some(4),
             last_exit: None,
+            last_stderr: None,
         },
         guard_listening: true,
         dns_mode: segue_helper::DnsMode::Kernel,

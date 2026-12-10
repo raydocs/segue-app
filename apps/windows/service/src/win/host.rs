@@ -13,6 +13,7 @@
 //! `SegueRelease.exe` only runs under the SCM.
 
 use std::io::{BufRead, BufReader, Read, Write};
+use std::os::windows::io::IntoRawHandle;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 use std::sync::{Arc, Mutex};
@@ -20,6 +21,7 @@ use std::time::{Duration, Instant};
 
 use windows_sys::core::PWSTR;
 use windows_sys::Win32::Foundation::NO_ERROR;
+use windows_sys::Win32::System::Console::{SetStdHandle, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE};
 use windows_sys::Win32::System::Services::*;
 
 use segue_helper::last_failure::{FailureReason, FailureStage};
@@ -105,6 +107,22 @@ fn dispatch(name: &str, main: unsafe extern "system" fn(u32, *mut PWSTR)) -> i32
     0
 }
 
+/// Redirects standard output and standard error to
+/// `%ProgramData%\Segue\logs\<daemon>.{stdout,stderr}.log` (rule 5). Both file
+/// handles remain open for the lifetime of the service process; a failed open
+/// is ignored so logging never prevents protection or Restore from starting.
+fn redirect_daemon_stdio(daemon: &str) {
+    let Ok(paths) = paths() else {
+        return;
+    };
+    if let Ok(stdout) = crate::diagnostics::open_log_append(&paths.daemon_stdout_log(daemon)) {
+        unsafe { SetStdHandle(STD_OUTPUT_HANDLE, stdout.into_raw_handle()) };
+    }
+    if let Ok(stderr) = crate::diagnostics::open_log_append(&paths.daemon_stderr_log(daemon)) {
+        unsafe { SetStdHandle(STD_ERROR_HANDLE, stderr.into_raw_handle()) };
+    }
+}
+
 /// Runs `body` as the service named `name`, reporting state to the SCM. An
 /// error stops the service with a failure code, so SCM recovery restarts it.
 fn run_service(name: &str, body: fn() -> std::io::Result<()>) {
@@ -115,7 +133,10 @@ fn run_service(name: &str, body: fn() -> std::io::Result<()>) {
     report(SERVICE_START_PENDING, NO_ERROR);
     let exit = match body() {
         Ok(()) => NO_ERROR,
-        Err(error) => error.raw_os_error().map_or(1, |c| c as u32).max(1),
+        Err(error) => {
+            eprintln!("{name}: {error}");
+            error.raw_os_error().map_or(1, |c| c as u32).max(1)
+        }
     };
     report(SERVICE_STOPPED, exit);
 }
@@ -274,10 +295,12 @@ fn release_body() -> std::io::Result<()> {
 }
 
 unsafe extern "system" fn service_main(_: u32, _: *mut PWSTR) {
+    redirect_daemon_stdio(LastFailureStore::SERVICE_DAEMON);
     run_service(SEGUE_SERVICE.name, service_body);
 }
 
 unsafe extern "system" fn release_main(_: u32, _: *mut PWSTR) {
+    redirect_daemon_stdio(LastFailureStore::RELEASE_DAEMON);
     run_service(SEGUE_RELEASE.name, release_body);
 }
 

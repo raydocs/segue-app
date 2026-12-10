@@ -178,6 +178,7 @@ impl Supervisor {
     }
 
     pub fn report(&self) -> KernelReport {
+        let failed = self.phase == Phase::Failed;
         let state = match self.phase {
             Phase::Stopped => "stopped".to_owned(),
             Phase::Running => "running".to_owned(),
@@ -189,6 +190,9 @@ impl Supervisor {
             state,
             pid: self.child.as_ref().map(|c| c.pid()),
             last_exit: self.last_exit.map(KernelExit::state_name),
+            last_stderr: failed
+                .then(|| crate::diagnostics::redacted_stderr_tail(&self.request.stderr))
+                .flatten(),
         }
     }
 }

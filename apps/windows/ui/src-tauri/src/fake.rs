@@ -19,9 +19,9 @@ use tokio::time::Instant;
 
 use crate::pipe::{PipeError, RELEASE_PIPE};
 use crate::protocol::{
-    ai_layer, fixtures, release, DisarmReason, Envelope, HelperStatus, KernelReport, Kind,
-    ProcessReport, ProtocolError, StatusEvidence, TonoProxyStatus, TonoStatus, TonoUpdateStatus,
-    KERNEL_FAILED,
+    ai_layer, fixtures, release, DiagnosticsFile, DiagnosticsPayload, DisarmReason, Envelope,
+    HelperStatus, KernelReport, Kind, ProcessReport, ProtocolError, StatusEvidence,
+    TonoProxyStatus, TonoStatus, TonoUpdateStatus, KERNEL_FAILED,
 };
 
 /// How long an arm stays in the reconnecting fixture before it connects.
@@ -214,6 +214,9 @@ impl FakeService {
         };
         match request.kind {
             Kind::StatusRead => {}
+            Kind::DiagnosticsRead => {
+                return Envelope::diagnostics(state.diagnostics()).encode();
+            }
             Kind::Arm if request.arm.is_some() => {
                 match &state.scenario {
                     Scenario::TonoUpdating => {
@@ -393,6 +396,35 @@ impl State {
         }
         status.tono = self.tono.clone();
         status
+    }
+
+    fn diagnostics(&self) -> DiagnosticsPayload {
+        let mut last_failures = Vec::new();
+        if matches!(
+            self.scenario,
+            Scenario::KernelFailed | Scenario::Degraded | Scenario::Guard | Scenario::Refuse(_)
+        ) {
+            last_failures.push(DiagnosticsFile {
+                name: "service.last-failure.json".into(),
+                body: r#"{"daemon":"service","stage":"kernel_run","reason":"kernel_failed","at":1700000000}"#.into(),
+            });
+        }
+        let logs = vec![
+            DiagnosticsFile {
+                name: "service.stderr.log".into(),
+                body: "SegueService: fixture pipe ready\n".into(),
+            },
+            DiagnosticsFile {
+                name: "kernel.stderr.log".into(),
+                body: "segue-kernel: wintun: create adapter failed (os error 5)\n".into(),
+            },
+        ];
+        DiagnosticsPayload {
+            service_version: env!("CARGO_PKG_VERSION").into(),
+            installed_build: Some("dev".into()),
+            last_failures,
+            logs,
+        }
     }
 }
 

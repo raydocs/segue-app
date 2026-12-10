@@ -88,18 +88,20 @@ pub enum Request {
     Arm(ArmBody),
     Disarm(DisarmBody),
     StatusRead,
+    DiagnosticsRead,
     /// Dev only: stop the kernel without releasing the layer.
     KernelPause,
     InstallBundle(InstallBundle),
     SelectExit(SelectExit),
 }
 
-const BODY_KEYS: [&str; 6] = [
+const BODY_KEYS: [&str; 7] = [
     "arm",
     "disarm",
     "install_bundle",
     "select_exit",
     "status",
+    "diagnostics",
     "error",
 ];
 
@@ -160,6 +162,7 @@ pub fn decode_request(line: &[u8]) -> Result<Request, RefusalCode> {
             body(&object, "select_exit", |b: &SelectExit| b.schema_version).map(Request::SelectExit)
         }
         "status_read" => only_body(&object, None).map(|()| Request::StatusRead),
+        "diagnostics_read" => only_body(&object, None).map(|()| Request::DiagnosticsRead),
         "kernel_pause" => only_body(&object, None).map(|()| Request::KernelPause),
         _ => Err(RefusalCode::Malformed),
     }
@@ -185,6 +188,28 @@ pub struct KernelReport {
     pub pid: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_exit: Option<String>,
+    /// Redacted tail (≤2 KiB) of `kernel.stderr.log`, set only while `state`
+    /// is `kernel_failed`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_stderr: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DiagnosticsFile {
+    pub name: String,
+    pub body: String,
+}
+
+/// Redacted service-side diagnostics snapshot (`diagnostics_read`), letting the
+/// unprivileged tray app collect `%ProgramData%\Segue\logs\*.log` and
+/// `*.last-failure.json` without weakening the state directory DACL.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DiagnosticsBody {
+    pub service_version: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub installed_build: Option<String>,
+    pub last_failures: Vec<DiagnosticsFile>,
+    pub logs: Vec<DiagnosticsFile>,
 }
 
 /// The status read-back. The keys the macOS `HelperStatus` requires are
@@ -233,6 +258,8 @@ struct Reply<'a, T: Serialize> {
     #[serde(skip_serializing_if = "Option::is_none")]
     status: Option<&'a StatusBody>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    diagnostics: Option<&'a DiagnosticsBody>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     report: Option<&'a T>,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<ErrorBody>,
@@ -249,6 +276,18 @@ pub fn status_reply(status: &StatusBody) -> Vec<u8> {
         version: PROTOCOL_VERSION,
         kind: "status",
         status: Some(status),
+        diagnostics: None,
+        report: None,
+        error: None,
+    })
+}
+
+pub fn diagnostics_reply(diagnostics: &DiagnosticsBody) -> Vec<u8> {
+    line::<()>(&Reply {
+        version: PROTOCOL_VERSION,
+        kind: "diagnostics",
+        status: None,
+        diagnostics: Some(diagnostics),
         report: None,
         error: None,
     })
@@ -259,6 +298,7 @@ pub fn error_reply(code: RefusalCode, message: &str) -> Vec<u8> {
         version: PROTOCOL_VERSION,
         kind: "error",
         status: None,
+        diagnostics: None,
         report: None,
         error: Some(ErrorBody {
             code,
@@ -281,6 +321,7 @@ pub fn report_reply<T: Serialize>(report: &T) -> Vec<u8> {
         version: PROTOCOL_VERSION,
         kind: "report",
         status: None,
+        diagnostics: None,
         report: Some(report),
         error: None,
     })
