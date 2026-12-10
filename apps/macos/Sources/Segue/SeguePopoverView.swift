@@ -322,6 +322,7 @@ struct SeguePopoverView: View {
                     .foregroundStyle(subtleText)
                 TextField("6 位验证码", text: $codeInput)
                     .textFieldStyle(.roundedBorder)
+                    .textContentType(.oneTimeCode)
                 HStack(spacing: 6) {
                     Button("验证登录") {
                         Task {
