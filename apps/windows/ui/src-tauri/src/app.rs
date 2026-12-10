@@ -23,6 +23,7 @@ use crate::protocol::{
 #[cfg(test)]
 use crate::tono::FakeUserEnv;
 use crate::tono::UserEnv;
+use crate::update::{Installed, UpdateView, Updater};
 
 /// How long Restore waits for the service before going to SegueRelease,
 /// the same 3 s as the macOS menu.
@@ -33,14 +34,17 @@ pub struct App {
     transport: Transport,
     env: Arc<dyn UserEnv>,
     account: Arc<Account>,
+    updater: Option<Arc<Updater>>,
 }
 
-/// What the window renders: the protection view and the account beside it.
+/// What the window renders: the protection view, the account beside it,
+/// and a newer build when the release feed offers one.
 #[derive(Debug, Serialize)]
 pub struct Screen {
     #[serde(flatten)]
     pub view: View,
     pub account: AccountView,
+    pub update: Option<UpdateView>,
 }
 
 impl App {
@@ -61,14 +65,50 @@ impl App {
             transport,
             env,
             account: Arc::new(account),
+            updater: None,
         }
+    }
+
+    pub fn with_updater(mut self, updater: Option<Updater>) -> Self {
+        self.updater = updater.map(Arc::new);
+        self
     }
 
     pub fn screen(&self, view: View) -> Screen {
         Screen {
             view,
             account: self.account.view(),
+            update: self.updater.as_ref().and_then(|u| u.view()),
         }
+    }
+
+    /// Reads the release feed (at launch and every 6 hours).
+    pub async fn check_update(&self) {
+        if let Some(updater) = self.updater.clone() {
+            let _ = tokio::task::spawn_blocking(move || updater.check()).await;
+        }
+    }
+
+    /// 更新并重启. Holds the window's busy state for the download and the
+    /// setup run, so no other action and no poll lands while setup swaps
+    /// the services. Returns whether the new build is running and this
+    /// process should quit.
+    pub async fn install_update(&self) -> bool {
+        let Some(updater) = self.updater.clone() else {
+            return false;
+        };
+        let tono_updating = {
+            let mut m = self.model();
+            if !m.begin() {
+                return false;
+            }
+            m.tono_update_in_flight()
+        };
+        let outcome = tokio::task::spawn_blocking(move || updater.install(tono_updating))
+            .await
+            .unwrap_or(Installed::Stayed);
+        self.model().busy = false;
+        outcome == Installed::Relaunched
     }
 
     fn model(&self) -> MutexGuard<'_, Model> {

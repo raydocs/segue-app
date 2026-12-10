@@ -18,7 +18,13 @@ const trustedProxyCidrs = parseTrustedProxyCidrs(process.env.TRUSTED_PROXY_CIDRS
 
 const db = createSqliteD1(migrationsDir, dbPath);
 const env = loadNodeEnvFromProcess(process.env, db);
-const handle = createNodeCloudServer({ env, db, host, port, trustProxy, trustedProxyCidrs });
+// DOWNLOADS_DIR turns on /downloads/ and the ops upload routes;
+// DOWNLOAD_ENTRIES lists every entry's https base for the page.
+const downloadsDir = process.env.DOWNLOADS_DIR?.trim();
+const downloads = downloadsDir
+  ? { dir: downloadsDir, entries: (process.env.DOWNLOAD_ENTRIES ?? '').split(',').map((e) => e.trim()).filter(Boolean) }
+  : undefined;
+const handle = createNodeCloudServer({ env, db, host, port, trustProxy, trustedProxyCidrs, downloads });
 
 const addr = await handle.listen();
 console.log(

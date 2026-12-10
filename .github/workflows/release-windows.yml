@@ -210,7 +210,12 @@ jobs:
         if: env.DRY_RUN == 'true'
         run: ./apps/windows/installer/sign-dev.ps1 -Files @("${{ steps.paths.outputs.setup }}") -PfxPath "${{ steps.paths.outputs.pfx }}"
       - name: Verify signatures and write release.json
+        env:
+          # The feed points at the cloud's own download path; the app fetches
+          # the same path from each cloud.json entry in turn.
+          DOWNLOAD_BASE: ${{ (github.event_name == 'pull_request' || inputs.dry_run) && 'https://cloud.example.test' || vars.SEGUE_CLOUD_URL }}
         run: |
+          if ([string]::IsNullOrWhiteSpace($env:DOWNLOAD_BASE)) { throw "vars.SEGUE_CLOUD_URL is not set (see RELEASE.md)" }
           ./apps/windows/installer/verify-signatures.ps1 -StageDir "${{ steps.paths.outputs.stage }}" -SetupExe "${{ steps.paths.outputs.setup }}"
           $name = Split-Path -Leaf "${{ steps.paths.outputs.setup }}"
           python apps/windows/installer/package.py manifest `
@@ -218,7 +223,7 @@ jobs:
             --build $env:BUILD `
             --minimum-build $env:MINIMUM_BUILD `
             --version $env:VERSION `
-            --url "https://github.com/${{ github.repository }}/releases/download/$env:TAG/$name" `
+            --url "$($env:DOWNLOAD_BASE.TrimEnd('/'))/downloads/windows/$env:VERSION-$env:BUILD/$name" `
             --out "${{ steps.paths.outputs.dist }}\release.json"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Get-Content "${{ steps.paths.outputs.dist }}\release.json"
@@ -272,6 +277,23 @@ jobs:
             --title "Segue for Windows $VERSION ($BUILD)" \
             --notes "Segue for Windows beta $VERSION, build $BUILD. Testers: run SegueSetup and accept the UAC prompt." \
             dist/SegueSetup-*.exe dist/release.json dist/SHA256SUMS
+      - name: Upload to the download page on every cloud entry
+        if: env.DRY_RUN != 'true'
+        env:
+          SEGUE_CLOUD_URL: ${{ vars.SEGUE_CLOUD_URL }}
+          SEGUE_OPS_TOKEN: ${{ secrets.SEGUE_OPS_TOKEN }}
+          CLOUD_JSON_VAR: ${{ vars.SEGUE_CLOUD_JSON || vars.WINDOWS_CLOUD_JSON }}
+        run: |
+          printf '%s\n' "$CLOUD_JSON_VAR" > "$RUNNER_TEMP/cloud.json"
+          entries="$(node scripts/release/feed.mjs entries --file "$RUNNER_TEMP/cloud.json")"
+          cmd=(node scripts/release/feed.mjs upload --platform windows --cloud-url "$SEGUE_CLOUD_URL"
+               --release-json dist/release.json --files "$(ls dist/SegueSetup-*.exe)" --check-urls "$entries")
+          if [[ -z "$SEGUE_OPS_TOKEN" ]]; then
+            echo "::notice::SEGUE_OPS_TOKEN is not set: not uploaded to the download page."
+            echo "From a machine with the ops token: ${cmd[*]}  (with SEGUE_OPS_TOKEN_FILE set)"
+            exit 0
+          fi
+          "${cmd[@]}"
       - name: Publish to /api/v1/release/windows
         if: env.DRY_RUN != 'true'
         env:

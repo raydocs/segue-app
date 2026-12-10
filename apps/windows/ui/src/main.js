@@ -69,6 +69,19 @@ function render(view) {
     for (const id of ["clear-proxy", "uninstall-tono"]) $(id).disabled = view.busy;
   }
 
+  // A newer build from the release feed; it installs only on this click.
+  const update = view.update;
+  $("update").hidden = !update;
+  if (update) {
+    $("update").classList.toggle("forced", update.forced);
+    $("update-title").textContent = update.forced
+      ? `当前版本已停止支持，请更新到 Segue ${update.version}。`
+      : `Segue ${update.version} 可以更新了。`;
+    setText("update-error", update.error);
+    $("update-install").textContent = update.installing ? "正在更新…" : "更新并重启";
+    $("update-install").disabled = update.installing || view.busy;
+  }
+
   $("confirm").hidden = !view.restore_confirm;
   for (const id of ["confirm-restore", "cancel-restore"]) $(id).disabled = view.busy;
   $("export-diag").disabled = view.export_disabled;
@@ -305,6 +318,7 @@ $("confirm-restore").addEventListener("click", () => run("confirm_restore"));
 $("cancel-restore").addEventListener("click", () => run("cancel_restore"));
 $("clear-proxy").addEventListener("click", () => run("clear_dead_proxy"));
 $("uninstall-tono").addEventListener("click", () => run("uninstall_tono"));
+$("update-install").addEventListener("click", () => run("install_update"));
 $("quit").addEventListener("click", () => {
   if (quitArmed) {
     invoke("quit");

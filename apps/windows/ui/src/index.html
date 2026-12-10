@@ -66,6 +66,20 @@
         </div>
       </section>
 
+      <section class="update" id="update" hidden>
+        <p class="update-title" id="update-title"></p>
+        <p class="update-error" id="update-error" hidden></p>
+        <div class="actions">
+          <button
+            class="btn accent"
+            id="update-install"
+            title="下载并校验签名后运行 Segue 安装程序，装好后自动重启 Segue；连接状态不变"
+          >
+            更新并重启
+          </button>
+        </div>
+      </section>
+
       <section class="confirm" id="confirm" hidden>
         <p>
           恢复系统网络将立即断开隧道并解除 AI 锁（保护服务无响应时，由独立的 SegueRelease 服务清理 WFP 过滤器与 NRPT 规则）。确认前不会修改系统状态。
