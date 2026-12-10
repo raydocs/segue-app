@@ -130,7 +130,7 @@ T_RESTORE_TOOL="网络急救"
 T_RESTORE_CONFIRM="确认恢复网络"
 T_QUIT="退出图标"
 T_QUIT_CONFIRM="确认退出"
-T_RELEASE_RESTORED="The release daemon restored this Mac's network."
+T_RELEASE_RESTORED="已通过恢复网络守护进程恢复此 Mac 的网络"
 
 as_user() {
   /bin/launchctl asuser "$CONSOLE_UID" /usr/bin/sudo -u "$CONSOLE_USER" -- "$@"
@@ -386,14 +386,21 @@ connect_from_ui() {
 }
 
 row_connect() {
-  local ok=1 resolved
+  local ok=1 resolved non_ai
   connect_from_ui || ok=0
   flush_resolver_cache
   resolved=$(system_resolve "www.${FIXTURE_SUFFIX}")
   resolve_fake_only "$resolved" || ok=0
+  # Non-AI names keep resolving while connected. The kernel answers every
+  # name it captures on the utun, often with a fake-IP; before segue-core
+  # d30f9e2 its upstream queries failed and every non-AI name was SERVFAIL.
+  non_ai=$(system_resolve example.com)
+  resolve_has_any "$non_ai" || ok=0
   ui_has "$T_OFF_SWITCH" || ok=0
   local evidence="getaddrinfo www.${FIXTURE_SUFFIX}:
 ${resolved}
+getaddrinfo example.com:
+${non_ai}
 $(state_text)"
   if [[ "$ok" == 1 ]]; then
     record connect PASS "$evidence"

@@ -43,7 +43,12 @@ must be root.
 ## What the VM needs
 
 - A throwaway macOS volume (Tart or UTM). Not the Mac mini CI runner.
-- Outbound DNS, so `dig example.com` can get a real answer.
+- Outbound DNS, so `dig example.com` can get a real answer. While connected,
+  the fixture kernel (configured like the app's: `"tun": {}`, so IPv6 on)
+  resolves non-AI names through the app's default domestic resolvers
+  `223.5.5.5` and `119.29.29.29`, so the VM must reach them on UDP 53. The
+  `connected` and `connect` rows check that `example.com` still resolves (to a
+  fake-IP or a real address).
 - A default route, so the fixture CIDR probe leaves the machine and hits PF.
   The probe address is TEST-NET `198.51.100.10`, not a host you own.
 - Rust and Swift on `PATH`. If `/Volumes/dev/ci/cargo` exists, the script uses

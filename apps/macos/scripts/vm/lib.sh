@@ -72,6 +72,12 @@ FIXTURE_LIST="${SUPPORT}/ai-lock.extra.txt"
 PRODUCT_LIST="${SUPPORT}/bin/current/ai-lock.txt"
 RESOLVER_FILE="/etc/resolver/${FIXTURE_SUFFIX}"
 PROBES="${VM_DIR}/probes.py"
+# The kernel.json the app writes (BootstrapAdmission.renderKernelConfig) has
+# "tun": {} and, without a cloud override, CloudConfiguration.defaultDomesticDNS.
+# The fixture kernel.json uses both, so a connected row exercises the IPv6
+# utun address and non-AI DNS through the tunnel the way a tester's Mac does.
+APP_DOMESTIC_DNS="223.5.5.5:53 119.29.29.29:53"
+APP_DOMESTIC_DNS_JSON='"223.5.5.5:53", "119.29.29.29:53"'
 REPORT="${VM_DIR}/report.py"
 
 SEEN_ROWS=" "
@@ -368,6 +374,11 @@ resolve_has_real() {
 # A fake-IP and no real address: a mixed answer leaks the AI name.
 resolve_fake_only() {
   resolve_has_fake "$1" && ! resolve_has_real "$1"
+}
+
+# Some address, fake-IP or real: the name did not fail to resolve.
+resolve_has_any() {
+  resolve_has_fake "$1" || resolve_has_real "$1"
 }
 
 resolve_empty() {
@@ -983,7 +994,7 @@ EOF
     plan "${RELAY_DST}" keygen "$relay_key"
     plan "${RELAY_DST}" issue-ticket --key "$relay_key" --key-id 1 --device 7 --classes ai,overseas --ttl 86400
     note "synthetic Ed25519 ticket and key are written under ${WORK}/state at run time (mode 0600) and are not committed"
-    note "kernel.json: AI route is segue tag ai (exit_class ai, role home) via exit lab, carrier direct, relay ${RELAY_DIAL_HOST}:${RELAY_PORT} (exit-via ${EXIT_VIA}); tun ipv6 is false; dns.listen is 127.0.0.1:${KERNEL_DNS_PORT}; domestic resolver is 192.0.2.53 (TEST-NET, not a real server)"
+    note "kernel.json: AI route is segue tag ai (exit_class ai, role home) via exit lab, carrier direct, relay ${RELAY_DIAL_HOST}:${RELAY_PORT} (exit-via ${EXIT_VIA}); tun is {} like the app's (IPv6 on, fd00:5e9e::1); dns.listen is 127.0.0.1:${KERNEL_DNS_PORT}; domestic resolvers are the app's defaults ${APP_DOMESTIC_DNS}, so non-AI names resolve through the tunnel while connected"
     note "relay.json: listen 127.0.0.1:${RELAY_PORT}, node_id 1, metrics 127.0.0.1:${RELAY_METRICS_PORT}, ticket key from keygen, same policy bundle, home line 127.0.0.1:${SOCKS_PORT}, dev_allow_cidrs ${FIXTURE_HOST}/32"
     return 0
   fi
@@ -1043,10 +1054,10 @@ EOF
   },
   "dns": {
     "listen": "127.0.0.1:${KERNEL_DNS_PORT}",
-    "domestic": ["192.0.2.53:53"],
+    "domestic": [${APP_DOMESTIC_DNS_JSON}],
     "fake_ip_state": "fakeip.state"
   },
-  "tun": {"ipv6": false},
+  "tun": {},
   "sniff": {"timeout_ms": 300, "max_bytes": 16384}
 }
 EOF
@@ -1593,6 +1604,7 @@ row_connected() {
     system_resolve "www.${FIXTURE_SUFFIX}" || true
     plan /usr/bin/dig +time=2 +tries=1 @127.0.0.1 -p "$KERNEL_DNS_PORT" "www.${FIXTURE_SUFFIX}" A
     plan /usr/bin/python3 "$PROBES" dns 127.0.0.1 "$KERNEL_DNS_PORT" "www.${FIXTURE_SUFFIX}"
+    system_resolve example.com || true
     plan /usr/bin/python3 "$PROBES" egress 198.18.0.1 "$FIXTURE_TCP_PORT" "$RELAY_METRICS_PORT" "$UNLISTED_HOST" "$UNLISTED_PORT" "$LOOPBACK_PORT" "${WORK}/state/ai-host.peers" "$FIXTURE_HOST"
     plan /usr/bin/python3 "$PROBES" relay-metrics "$RELAY_METRICS_PORT"
     note "relay metrics: the relay writes HTTP/1.0 200 on accept and does not read a request. The probe reads that banner; sending a request first is reset and the counter is missing. segue_relay_connects_home increments once the home SOCKS dial succeeds; segue_relay_connects_overseas is a direct connect; segue_relay_ssrf_blocked is a resolved address the guard refused. GET /v1/status has no per-flow counter."
@@ -1600,7 +1612,7 @@ row_connected() {
     if [[ -n "${ARM_BLOCK:-}" ]]; then
       note "blocked_by=${ARM_BLOCK}: the arm failed, so this row re-sends the socket arm and waits for the kernel itself; if it never comes up the row is FAIL with blocked_by=${ARM_BLOCK}, not SKIP"
     fi
-    record "$name" DRY-RUN "the kernel arm started is up: resolver file is nameserver 127.0.0.1 port ${KERNEL_DNS_PORT}; getaddrinfo/dscacheutil of www.${FIXTURE_SUFFIX} is a 198.18.0.0/15 fake-IP; dig @127.0.0.1 -p ${KERNEL_DNS_PORT} is the same fake-IP; a TCP connection to that address increments segue_relay_connects_home (metrics banner read on accept, no request) and the fixture server's new peer is the home SOCKS path; a non-AI address does not increment connects_home or connects_overseas and is not accepted by the fixture; loopback still connects."
+    record "$name" DRY-RUN "the kernel arm started is up: resolver file is nameserver 127.0.0.1 port ${KERNEL_DNS_PORT}; getaddrinfo/dscacheutil of www.${FIXTURE_SUFFIX} is a 198.18.0.0/15 fake-IP; dig @127.0.0.1 -p ${KERNEL_DNS_PORT} is the same fake-IP; getaddrinfo of example.com returns an address, fake-IP or real (non-AI DNS through the utun); a TCP connection to that address increments segue_relay_connects_home (metrics banner read on accept, no request) and the fixture server's new peer is the home SOCKS path; a non-AI address does not increment connects_home or connects_overseas and is not accepted by the fixture; loopback still connects."
     return 0
   fi
   if ! kernel_pidfile_alive; then
@@ -1640,9 +1652,24 @@ ${kern_dig}
 dns:${dns}"
     return 0
   fi
+  # A non-AI name still resolves while connected. The kernel answers every
+  # name it captures on the utun (often a fake-IP) and asks the domestic
+  # resolvers over the physical NIC; before segue-core d30f9e2 that upstream
+  # query failed and every non-AI name was SERVFAIL.
+  local sys_ex
+  sys_ex=$(system_resolve example.com)
+  if ! resolve_has_any "$sys_ex"; then
+    record "$name" FAIL "example.com did not resolve while connected utun=${utun}
+--- system resolver example.com ---
+${sys_ex}
+$(log_tail "${WORK}/logs/kernel.log")"
+    return 0
+  fi
   egress=$(/usr/bin/python3 "$PROBES" egress "$ip" "$FIXTURE_TCP_PORT" "$RELAY_METRICS_PORT" "$UNLISTED_HOST" "$UNLISTED_PORT" "$LOOPBACK_PORT" "${WORK}/state/ai-host.peers" "$FIXTURE_HOST" 2>&1 || true)
   local evidence="utun=${utun}
 dns:${dns}
+example.com:
+${sys_ex}
 egress:
 ${egress}
 $(log_tail "${WORK}/logs/kernel.log")
