@@ -648,6 +648,11 @@ so there is no `update_stage` verb and no separate root updater yet:
    `SMAppServiceHelperInstaller` re-registers the daemon when the changed
    bundle makes BTM's checksum stale.
 
+The feed's `url` points at the cloud's own `/downloads/<platform>/<version>-<build>/`
+path, and `AppUpdater` fetches that path from each `cloud.json` entry in
+order, 6 s per entry like `LiveCloudClient`, until one serves bytes with the
+signed sha256. A URL off that path is fetched as is.
+
 A failed check leaves the installed app untouched. The app cannot roll
 itself back after a swap; reinstalling from the DMG always works. Publish a
 build with `package-macos.sh --zip Segue-<build>.zip`, upload the zip,

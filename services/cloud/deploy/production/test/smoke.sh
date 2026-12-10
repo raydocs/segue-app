@@ -58,6 +58,7 @@ KEYS_DIR=$work/origin-keys
 SEGUE_ETC=$work/origin-etc
 SEGUE_DATA=$work/origin-data
 SEGUE_BACKUPS=$work/origin-backups
+SEGUE_DOWNLOADS=$work/origin-downloads
 HTTP_PORT=18080
 HTTPS_PORT=18443
 EOF
@@ -145,6 +146,41 @@ grep -q '198\.51\.100\.' <<<"$keys" && bad "a client-supplied address reached th
 grep -qx 'ip:verify:172.28.73.99' <<<"$keys" && ok "A: direct client is its own TCP peer" || bad "A: direct client address missing"
 grep -qx 'ip:verify:192.0.2.77' <<<"$keys" && ok "B: Cloudflare's visitor address used" || bad "B: visitor address missing"
 grep -qx "ip:verify:$fwd_gw" <<<"$keys" && ok "C: forwarder's client address used ($fwd_gw)" || bad "C: forwarded client address missing"
+
+echo "== release downloads (feed.mjs upload via A, read back via A, B, C)"
+repo="$(cd "$cloud_dir/../.." && pwd)"
+dl="$work/dl"
+mkdir -p "$dl"
+# 9 MB, so the upload goes in three pieces.
+head -c 9000000 /dev/urandom >"$dl/Segue-0.1.0-7.zip"
+head -c 1000000 /dev/urandom >"$dl/Segue-0.1.0-7.dmg"
+zip_sha="$(sha256sum "$dl/Segue-0.1.0-7.zip" | cut -d' ' -f1)"
+printf '{"build":7,"minimumBuild":1,"sha256":"%s","url":"https://a.segue.test/downloads/macos/0.1.0-7/Segue-0.1.0-7.zip","version":"0.1.0"}\n' \
+  "$zip_sha" >"$dl/release.json"
+ops_token="$("${docker_cmd[@]}" compose -p segue-origin exec -T cloud cat /run/segue/secrets/ops_auth_token)"
+entries="https://a.segue.test:18443,https://b.segue.test:38443,https://c.segue.test:28443"
+if SEGUE_OPS_TOKEN="$ops_token" NODE_TLS_REJECT_UNAUTHORIZED=0 \
+  NODE_OPTIONS="--import=$here/test/resolve-segue-test.mjs" \
+  node "$repo/scripts/release/feed.mjs" upload --platform macos --cloud-url https://a.segue.test:18443 \
+  --release-json "$dl/release.json" --files "$dl/Segue-0.1.0-7.dmg,$dl/Segue-0.1.0-7.zip" \
+  --check-urls "$entries" 2>&1 | sed 's/^/      /'; then
+  ok "feed.mjs upload: three pieces, sha256 matches through A, B and C"
+else
+  bad "feed.mjs upload"
+fi
+for e in "a.segue.test 18443" "b.segue.test 38443" "c.segue.test 28443"; do
+  set -- $e
+  got="$(get "$1" "$2" /downloads/macos/0.1.0-7/Segue-0.1.0-7.zip -f | sha256sum | cut -d' ' -f1)"
+  [[ "$got" == "$zip_sha" ]] && ok "zip via $1 matches release.json" || bad "zip via $1: $got"
+  page="$(get "$1" "$2" /downloads/ -f || true)"
+  [[ "$page" == *'href="macos/0.1.0-7/Segue-0.1.0-7.dmg"'* && "$page" == *"$zip_sha"* &&
+    "$page" == *'href="https://c.segue.test/downloads/"'* ]] &&
+    ok "download page via $1 lists the DMG, the zip digest and every entry" || bad "download page via $1"
+done
+status="$(get a.segue.test 18443 /api/v1/ops/downloads/macos/0.1.0-7/x.zip?offset=0 -X PUT --data-binary x -o /dev/null -w '%{http_code}')"
+[[ "$status" == 401 ]] && ok "upload without the ops token is 401" || bad "upload without token: $status"
+[[ -f "$work/origin-downloads/macos/0.1.0-7/Segue-0.1.0-7.zip" ]] &&
+  ok "files live on the host in SEGUE_DOWNLOADS" || bad "downloads not in SEGUE_DOWNLOADS"
 
 echo "== container health, log rotation, backups"
 for svc in cloud caddy; do

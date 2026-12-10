@@ -58,7 +58,7 @@ struct SegueApp: App {
         _account = StateObject(wrappedValue: account)
         _iconStore = StateObject(wrappedValue: iconStore)
         _installer = StateObject(wrappedValue: installer)
-        let updater = AppUpdater.forRunningApp()
+        let updater = AppUpdater.forRunningApp(entries: (try? cloudConfig?.validatedBaseURLs()) ?? [])
         let updates = AppUpdateModel(
             updater: updater,
             feed: cloudClient,

@@ -31,6 +31,7 @@ read -r -a curl_opts <<<"${CURL_OPTS:-}"
 SEGUE_ETC="${SEGUE_ETC:-/etc/segue-cloud}"
 SEGUE_DATA="${SEGUE_DATA:-/var/lib/segue-cloud/data}"
 SEGUE_BACKUPS="${SEGUE_BACKUPS:-/var/lib/segue-cloud/backups}"
+SEGUE_DOWNLOADS="${SEGUE_DOWNLOADS:-/var/lib/segue-cloud/downloads}"
 HTTP_PORT="${HTTP_PORT:-80}"
 HTTPS_PORT="${HTTPS_PORT:-443}"
 ORIGIN_NET_SUBNET="${ORIGIN_NET_SUBNET:-172.28.73.0/24}"
@@ -103,6 +104,7 @@ deploy_origin() {
   info "checking keys"
   install -d -m 700 "$SEGUE_ETC" "$SEGUE_ETC/secrets"
   install -d -m 750 "$SEGUE_DATA" "$SEGUE_BACKUPS"
+  install -d -m 755 "$SEGUE_DOWNLOADS"
   # Public keys must be complete and ticket-1.pkcs8 must be ticket key 1.
   run_node "$here/make-cloud-json.mjs" --api-url https://check.invalid --allow-placeholder \
     --keys "$KEYS_DIR/public-keys.json" >/dev/null
@@ -135,7 +137,7 @@ EOF
     random_secret "$SEGUE_ETC/secrets/$s"
   done
   chmod 600 "$SEGUE_ETC/secrets"/*
-  chown -R "$CONTAINER_UID:$CONTAINER_UID" "$SEGUE_ETC/secrets" "$SEGUE_DATA" "$SEGUE_BACKUPS" 2>/dev/null ||
+  chown -R "$CONTAINER_UID:$CONTAINER_UID" "$SEGUE_ETC/secrets" "$SEGUE_DATA" "$SEGUE_BACKUPS" "$SEGUE_DOWNLOADS" 2>/dev/null ||
     [[ "$(id -u)" == "$CONTAINER_UID" ]] || die "run as root (chown of secrets and data failed)"
 
   info "building trusted proxy list"
@@ -150,6 +152,9 @@ EOF
   local trusted
   trusted="$(echo $cf $FORWARDER_IPS | tr -s ' \n' ' ')"
 
+  # The download page links every entry, so a tester can switch when one is slow.
+  local entries="https://$DOMAIN_A,https://$DOMAIN_B"
+  [[ -n "${DOMAIN_C:-}" ]] && entries="$entries,https://$DOMAIN_C"
   local s=/run/segue/secrets
   cat >"$SEGUE_ETC/cloud.env" <<EOF
 HOST=0.0.0.0
@@ -171,6 +176,8 @@ POLICY_PUBLIC_KEYS_JSON_FILE=$s/policy_public_keys.json
 TICKET_TTL_SECS=${TICKET_TTL_SECS:-43200}
 ACCESS_TTL_SECS=${ACCESS_TTL_SECS:-900}
 REFRESH_TTL_SECS=${REFRESH_TTL_SECS:-2592000}
+DOWNLOADS_DIR=/downloads
+DOWNLOAD_ENTRIES=$entries
 EOF
   local sha
   sha="$(git -C "$here" rev-parse --short HEAD 2>/dev/null || echo dev)"
@@ -178,6 +185,7 @@ EOF
 SEGUE_ETC=$SEGUE_ETC
 SEGUE_DATA=$SEGUE_DATA
 SEGUE_BACKUPS=$SEGUE_BACKUPS
+SEGUE_DOWNLOADS=$SEGUE_DOWNLOADS
 BUILD_SHA=$sha
 DOMAIN_A=$DOMAIN_A
 DOMAIN_B=$DOMAIN_B

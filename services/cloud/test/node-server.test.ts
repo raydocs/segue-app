@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -273,5 +274,85 @@ describe('Node + SQLite WAL origin server', () => {
       .bind(user.id)
       .first<{ email: string; home_line_id: string }>();
     expect(restoredUser).toEqual({ email: 'origin@example.com', home_line_id: 'us-home-a' });
+  });
+});
+
+describe('release downloads on the Node origin', () => {
+  it('stores pieces, commits by digest, refuses changed bytes and lists the latest build', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'segue-downloads-'));
+    const ticketKey = await generateEd25519Keypair();
+    const db = createSqliteD1(migrationsDir, path.join(tmpDir, 'db.sqlite'));
+    const srv = createNodeCloudServer({
+      env: loadNodeEnvFromProcess(
+        {
+          JWT_SECRET: 'downloads-jwt-secret-123456',
+          TICKET_SIGNING_KEY_PKCS8: ticketKey.pkcs8B64,
+          OPS_AUTH_TOKEN: 'downloads-ops-123456',
+          RELAY_SYNC_TOKEN: 'downloads-relay-123456',
+        },
+        db,
+      ),
+      db,
+      port: 0,
+      cronIntervalMs: 0,
+      downloads: { dir: path.join(tmpDir, 'downloads'), entries: ['https://a.example', 'https://b.example'] },
+    });
+    const { port } = await srv.listen();
+    const base = `http://127.0.0.1:${port}`;
+    try {
+      const ops = { Authorization: 'Bearer downloads-ops-123456' };
+      // Two uneven pieces, so an append bug or a dropped piece changes the digest.
+      const bytes = Buffer.from(Array.from({ length: 3000 }, (_, i) => (i * 7) % 251));
+      const sha = (b: Buffer) => crypto.createHash('sha256').update(b).digest('hex');
+      const up = `${base}/api/v1/ops/downloads/macos/0.1.0-7/Segue-0.1.0-7.zip`;
+
+      expect((await fetch(`${up}?offset=0`, { method: 'PUT', body: bytes.subarray(0, 1000) })).status).toBe(401);
+      expect((await fetch(`${up}?offset=0`, { method: 'PUT', headers: ops, body: bytes.subarray(0, 1000) })).status).toBe(200);
+      const skipped = await fetch(`${up}?offset=2000`, { method: 'PUT', headers: ops, body: bytes.subarray(2000) });
+      expect(skipped.status).toBe(409);
+      expect(((await skipped.json()) as { size: number }).size).toBe(1000);
+      expect((await fetch(`${up}?offset=1000`, { method: 'PUT', headers: ops, body: bytes.subarray(1000) })).status).toBe(200);
+      const wrong = await fetch(`${up}?size=3000&sha256=${'0'.repeat(64)}`, { method: 'POST', headers: ops });
+      expect(wrong.status).toBe(409);
+      // The mismatched upload is gone; upload again and commit the real digest.
+      await fetch(`${up}?offset=0`, { method: 'PUT', headers: ops, body: bytes });
+      expect((await fetch(`${up}?size=3000&sha256=${sha(bytes)}`, { method: 'POST', headers: ops })).status).toBe(200);
+
+      const served = await fetch(`${base}/downloads/macos/0.1.0-7/Segue-0.1.0-7.zip`);
+      expect(served.status).toBe(200);
+      expect(sha(Buffer.from(await served.arrayBuffer()))).toBe(sha(bytes));
+
+      // A committed file never changes.
+      const other = Buffer.from('different bytes');
+      await fetch(`${up}?offset=0`, { method: 'PUT', headers: ops, body: other });
+      expect((await fetch(`${up}?size=${other.length}&sha256=${sha(other)}`, { method: 'POST', headers: ops })).status).toBe(409);
+      expect((await fetch(`${base}/downloads/macos/0.1.0-7/..%2F..%2Fdb.sqlite`)).status).toBe(404);
+
+      const latestUrl = `${base}/api/v1/ops/downloads/macos/latest`;
+      const missing = await fetch(latestUrl, {
+        method: 'PUT',
+        headers: ops,
+        body: JSON.stringify({ version: '0.1.0', build: 7, files: ['Segue-0.1.0-7.dmg'] }),
+      });
+      expect(missing.status).toBe(409);
+      expect(
+        (await fetch(latestUrl, {
+          method: 'PUT',
+          headers: ops,
+          body: JSON.stringify({ version: '0.1.0', build: 7, files: ['Segue-0.1.0-7.zip'] }),
+        })).status,
+      ).toBe(200);
+      const page = await (await fetch(`${base}/downloads/`)).text();
+      expect(page).toContain('href="macos/0.1.0-7/Segue-0.1.0-7.zip"');
+      expect(page).toContain(sha(bytes));
+      expect(page).toContain('href="https://b.example/downloads/"');
+      expect((await fetch(`${base}/`, { redirect: 'manual' })).headers.get('location')).toBe('/downloads/');
+      // The API still answers next to the download routes.
+      expect((await fetch(`${base}/api/v1/health`)).status).toBe(200);
+    } finally {
+      await srv.close();
+      db.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });

@@ -40,6 +40,10 @@ public struct AppUpdater: Sendable {
     public let requirement: String
     public let installedBuild: UInt64
     public let bundleIdentifier: String
+    /// The cloud entries (`cloud.json` `api_urls`, in order). A feed URL on
+    /// the cloud's `/downloads/` path is fetched from each entry in turn, the
+    /// way `LiveCloudClient` fails over its API calls.
+    public let entries: [URL]
     private let session: URLSession
 
     public init(
@@ -48,14 +52,51 @@ public struct AppUpdater: Sendable {
         requirement: String,
         installedBuild: UInt64,
         bundleIdentifier: String,
-        session: URLSession = .shared
+        entries: [URL] = [],
+        session: URLSession = AppUpdater.makeDownloadSession()
     ) {
         self.appURL = appURL
         self.workDirectory = workDirectory
         self.requirement = requirement
         self.installedBuild = installedBuild
         self.bundleIdentifier = bundleIdentifier
+        self.entries = entries
         self.session = session
+    }
+
+    /// `LiveCloudClient.requestTimeout` (6 s) to connect and between bytes,
+    /// so a silently dropped entry hands over quickly; a long overall budget
+    /// for the download itself.
+    public static func makeDownloadSession() -> URLSession {
+        let config = URLSessionConfiguration.ephemeral
+        config.httpCookieAcceptPolicy = .never
+        config.httpShouldSetCookies = false
+        config.httpCookieStorage = nil
+        config.urlCache = nil
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        config.timeoutIntervalForRequest = LiveCloudClient.requestTimeout
+        config.timeoutIntervalForResource = 15 * 60
+        config.waitsForConnectivity = false
+        return URLSession(configuration: config)
+    }
+
+    /// Where to fetch `release.url`: the same path on every entry, in
+    /// `cloud.json` order, when it is a cloud download; otherwise the URL
+    /// alone. The signed sha256 decides which bytes are accepted, so the
+    /// host only picks a route.
+    public func downloadURLs(for release: ReleaseInfo) -> [URL] {
+        guard release.url.path.hasPrefix("/downloads/") else { return [release.url] }
+        var urls: [URL] = []
+        for entry in entries {
+            guard var components = URLComponents(url: entry, resolvingAgainstBaseURL: false) else { continue }
+            components.path = entry.path.replacingOccurrences(of: #"/+$"#, with: "", options: .regularExpression)
+                + release.url.path
+            components.query = nil
+            components.fragment = nil
+            if let url = components.url, !urls.contains(url) { urls.append(url) }
+        }
+        if !urls.contains(release.url) { urls.append(release.url) }
+        return urls
     }
 
     /// An updater for the running packaged app, or `nil` for `swift run`.
@@ -64,6 +105,7 @@ public struct AppUpdater: Sendable {
     /// `SEGUE_UPDATE_REQUIREMENT` names and otherwise does not update.
     public static func forRunningApp(
         _ bundle: Bundle = .main,
+        entries: [URL] = [],
         environment: [String: String] = ProcessInfo.processInfo.environment
     ) -> AppUpdater? {
         guard bundle.isPackagedApp,
@@ -88,7 +130,8 @@ public struct AppUpdater: Sendable {
             workDirectory: caches.appendingPathComponent("Segue/updates", isDirectory: true),
             requirement: requirement,
             installedBuild: build,
-            bundleIdentifier: identifier
+            bundleIdentifier: identifier,
+            entries: entries
         )
     }
 
@@ -105,23 +148,7 @@ public struct AppUpdater: Sendable {
         try fm.createDirectory(at: buildDir, withIntermediateDirectories: true)
         defer { try? fm.removeItem(at: buildDir) }
 
-        var request = URLRequest(url: release.url)
-        request.cachePolicy = .reloadIgnoringLocalCacheData
-        let data: Data
-        do {
-            let (body, response) = try await session.data(for: request)
-            guard (response as? HTTPURLResponse)?.statusCode == 200 else {
-                throw AppUpdateError.download
-            }
-            data = body
-        } catch let error as AppUpdateError {
-            throw error
-        } catch {
-            throw AppUpdateError.download
-        }
-        guard data.count <= Self.maxDownloadBytes else { throw AppUpdateError.tooLarge }
-        let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
-        guard digest == release.sha256 else { throw AppUpdateError.digestMismatch }
+        let data = try await download(release)
 
         let zip = buildDir.appendingPathComponent("Segue.zip")
         try data.write(to: zip)
@@ -169,6 +196,33 @@ public struct AppUpdater: Sendable {
         try? Data("\(release.build)\n".utf8).write(
             to: workDirectory.appendingPathComponent(Self.pendingHelperInstallFile)
         )
+    }
+
+    /// The first entry that serves bytes matching the signed sha256. An
+    /// entry that fails, times out or serves other bytes hands over to the
+    /// next; only when none matches does the update fail.
+    private func download(_ release: ReleaseInfo) async throws -> Data {
+        var failure = AppUpdateError.download
+        for url in downloadURLs(for: release) {
+            var request = URLRequest(url: url)
+            request.cachePolicy = .reloadIgnoringLocalCacheData
+            guard let (body, response) = try? await session.data(for: request),
+                  (response as? HTTPURLResponse)?.statusCode == 200
+            else {
+                continue
+            }
+            guard body.count <= Self.maxDownloadBytes else {
+                failure = .tooLarge
+                continue
+            }
+            let digest = SHA256.hash(data: body).map { String(format: "%02x", $0) }.joined()
+            guard digest == release.sha256 else {
+                failure = .digestMismatch
+                continue
+            }
+            return body
+        }
+        throw failure
     }
 
     /// True once, in the first run of the build an update just installed:
