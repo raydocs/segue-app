@@ -50,7 +50,14 @@ Common cases:
 - **This account is pending activation.**: same as above.
 - **Too many sign-in attempts.**: wait a few minutes and try again.
 - **Couldn't reach the Segue cloud service.**: Segue cannot reach its cloud. **[PENDING: production cloud address]** Test builds may not be able to sign in until the production cloud is live.
-- Each account allows **2 devices** by default, counting Macs and Windows PCs together. Before moving to another computer, click **退出登录** (Sign out) on the old one to free its slot.
+- Each account allows **2 devices** by default, counting Macs and Windows PCs together. Before moving to another computer, click **退出登录** (Sign out) on the old one to free its slot. If you no longer have the old computer (you reinstalled it or replaced it), see "Manage your devices" below.
+
+### Manage your devices
+
+1. In the account area, click **我的设备** (My devices). The list shows the devices signed in to your account, when each was last used, and how many slots are used, for example **已用 2/2** (2 of 2 used). This Mac is marked **本机** (This device).
+2. To free a slot, click **移除** (Remove) next to the device you no longer use, then **确认移除** (Confirm). That device is signed out at once and must sign in again to be used.
+3. You can't remove this Mac from the list. To take it off your account, click **退出登录** (Sign out).
+4. When every slot is used, you can also just sign in on the new device: Segue removes the device that went unused the longest.
 
 ## 3. Connect and pick an exit
 

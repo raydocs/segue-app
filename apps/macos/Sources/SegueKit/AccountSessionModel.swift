@@ -12,6 +12,16 @@ public enum ServerLogoutOutcome: Equatable, Sendable {
     case rejected
 }
 
+/// One active device on the signed-in account, as listed by `GET /api/v1/me`.
+public struct AccountDevice: Equatable, Identifiable, Sendable {
+    public let id: UInt64
+    public let name: String
+    public let platform: String
+    public let lastSeenAt: UInt64?
+    /// True for the device this app signed in as.
+    public let isCurrent: Bool
+}
+
 @MainActor
 public final class AccountSessionModel: ObservableObject {
     public static let ticketRefreshMarginSecs: UInt64 = 3600
@@ -29,6 +39,9 @@ public final class AccountSessionModel: ObservableObject {
     @Published public private(set) var isWorking: Bool
     @Published public private(set) var statusMessage: String?
     @Published public private(set) var errorMessage: String?
+    /// Active devices on the account, this one first; nil until `loadDevices()` succeeds.
+    @Published public private(set) var devices: [AccountDevice]?
+    @Published public private(set) var deviceLimit: Int?
 
     public let configuration: CloudConfiguration?
 
@@ -206,11 +219,11 @@ public final class AccountSessionModel: ObservableObject {
 
         do {
             let token = try await validAccessToken(configuration: configuration, client: cloudClient)
-            let (bootstrap, serverDate) = try await fetchBootstrapWithRefreshFallback(
+            let (bootstrap, serverDate) = try await withRefreshFallback(
                 initialToken: token,
                 configuration: configuration,
                 client: cloudClient
-            )
+            ) { try await cloudClient.fetchBootstrap(accessToken: $0) }
             let expectedDeviceId = activeDeviceId ?? bootstrap.device.deviceId
             let prevState = try stateStore.load(fileManager: fileManager)
             let admitted = try BootstrapAdmission.admitAndPrepare(
@@ -267,6 +280,66 @@ public final class AccountSessionModel: ObservableObject {
             errorMessage = "云端同步失败。"
             return false
         }
+    }
+
+    /// Fetches the account's active devices into `devices` and `deviceLimit`.
+    public func loadDevices() async {
+        guard let configuration, let cloudClient, isSignedIn, !isWorking else { return }
+        isWorking = true
+        errorMessage = nil
+        defer { isWorking = false }
+        do {
+            try await fetchDevices(configuration: configuration, client: cloudClient)
+        } catch let err as CloudAPIError {
+            handleAccountError(err, configuration: configuration)
+        } catch {
+            errorMessage = "无法读取设备列表。"
+        }
+    }
+
+    /// Signs another device out of the account, frees its slot, and reloads the list.
+    /// This device signs out with `signOutFromServerAndClearLocal()` instead.
+    public func removeDevice(_ device: AccountDevice) async {
+        guard let configuration, let cloudClient, isSignedIn, !device.isCurrent, !isWorking else { return }
+        isWorking = true
+        errorMessage = nil
+        statusMessage = nil
+        defer { isWorking = false }
+        do {
+            let token = try await validAccessToken(configuration: configuration, client: cloudClient)
+            try await withRefreshFallback(initialToken: token, configuration: configuration, client: cloudClient) {
+                try await cloudClient.revokeDevice(accessToken: $0, deviceId: device.id)
+            }
+            statusMessage = "已移除设备「\(device.name)」，空出一个设备名额。"
+            try await fetchDevices(configuration: configuration, client: cloudClient)
+        } catch let err as CloudAPIError {
+            handleAccountError(err, configuration: configuration)
+        } catch {
+            errorMessage = "无法移除设备。"
+        }
+    }
+
+    private func fetchDevices(configuration: CloudConfiguration, client: any CloudControlling) async throws {
+        let token = try await validAccessToken(configuration: configuration, client: client)
+        let me = try await withRefreshFallback(initialToken: token, configuration: configuration, client: client) {
+            try await client.fetchMe(accessToken: $0)
+        }
+        let installId = try credentialStore.loadOrCreateInstallationId(accountKey: configuration.accountKey)
+        let active = me.devices
+            .filter { $0.status == "active" }
+            .map {
+                AccountDevice(
+                    id: $0.deviceId,
+                    name: $0.name,
+                    platform: $0.platform,
+                    lastSeenAt: $0.lastSeenAt,
+                    isCurrent: $0.installId == installId
+                )
+            }
+        devices = active.filter(\.isCurrent) + active.filter { !$0.isCurrent }
+        deviceLimit = me.user.deviceLimit
+        userEmail = me.user.email
+        planName = me.user.plan
     }
 
     /// Revoke the server session, then clear local credentials.
@@ -336,6 +409,8 @@ public final class AccountSessionModel: ObservableObject {
         pendingEmail = nil
         userEmail = nil
         planName = nil
+        devices = nil
+        deviceLimit = nil
         entitlement = .active
         isSignedIn = false
         needsSignIn = configuration != nil
@@ -513,17 +588,18 @@ public final class AccountSessionModel: ObservableObject {
         return try await refreshAccessToken(configuration: configuration, client: client)
     }
 
-    private func fetchBootstrapWithRefreshFallback(
+    private func withRefreshFallback<T>(
         initialToken: String,
         configuration: CloudConfiguration,
-        client: any CloudControlling
-    ) async throws -> (response: BootstrapResponse, serverDateUnix: UInt64?) {
+        client: any CloudControlling,
+        _ call: (String) async throws -> T
+    ) async throws -> T {
         do {
-            return try await client.fetchBootstrap(accessToken: initialToken)
+            return try await call(initialToken)
         } catch CloudAPIError.sessionEnded {
             // Try one refresh-token rotation in case access JWT expired cleanly.
             let fresh = try await refreshAccessToken(configuration: configuration, client: client)
-            return try await client.fetchBootstrap(accessToken: fresh)
+            return try await call(fresh)
         }
     }
 

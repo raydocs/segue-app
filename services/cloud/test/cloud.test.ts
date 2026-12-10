@@ -884,6 +884,52 @@ describe('segue-cloud Worker e2e', () => {
     expect(device?.status).toBe('revoked');
   });
 
+  it('lets a user list their devices and revoke one, but not another account’s', async () => {
+    for (const email of ['owner@example.com', 'stranger@example.com']) {
+      await h.req('PUT', '/api/v1/ops/users', {
+        token: h.env.OPS_AUTH_TOKEN,
+        body: { email, status: 'active', plan: 'beta', device_limit: 2 },
+      });
+    }
+    const mac = await signIn('owner@example.com', 'inst-owner-mac', 'Owner Mac');
+    const pc = await signIn('owner@example.com', 'inst-owner-pc', 'Owner PC');
+    const stranger = await signIn('stranger@example.com', 'inst-stranger', 'Stranger');
+
+    const listed = await h.req('GET', '/api/v1/me', { token: mac.accessToken });
+    const listedJson = (await listed.json()) as {
+      user: { device_limit: number };
+      devices: Array<{ device_id: number; name: string; status: string; install_id: string }>;
+    };
+    expect(listedJson.user.device_limit).toBe(2);
+    expect(listedJson.devices.map((d) => [d.device_id, d.name, d.status, d.install_id])).toEqual([
+      [mac.deviceId, 'Owner Mac', 'active', 'inst-owner-mac'],
+      [pc.deviceId, 'Owner PC', 'active', 'inst-owner-pc'],
+    ]);
+
+    const foreign = await h.req('DELETE', `/api/v1/devices/${pc.deviceId}`, {
+      token: stranger.accessToken,
+    });
+    expect(foreign.status).toBe(403);
+    expect((await h.req('GET', '/api/v1/me', { token: pc.accessToken })).status).toBe(200);
+
+    const removed = await h.req('DELETE', `/api/v1/devices/${pc.deviceId}`, { token: mac.accessToken });
+    expect(removed.status).toBe(200);
+    expect(((await removed.json()) as { newly_revoked: boolean }).newly_revoked).toBe(true);
+    expect((await h.req('GET', '/api/v1/me', { token: pc.accessToken })).status).toBe(401);
+    const pcRefresh = await h.req('POST', '/api/v1/auth/refresh', {
+      body: { refreshToken: pc.refreshToken, installationId: 'inst-owner-pc' },
+    });
+    expect(pcRefresh.status).toBe(401);
+
+    const after = (await (await h.req('GET', '/api/v1/me', { token: mac.accessToken })).json()) as {
+      devices: Array<{ device_id: number; status: string }>;
+    };
+    expect(after.devices.map((d) => [d.device_id, d.status])).toEqual([
+      [mac.deviceId, 'active'],
+      [pc.deviceId, 'revoked'],
+    ]);
+  });
+
   it('keeps expires_at when an ops upsert omits it', async () => {
     const h = await createHarness();
     const created = await h.req('PUT', '/api/v1/ops/users', {
