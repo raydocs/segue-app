@@ -18,7 +18,7 @@ use crate::diagnostics::{
 use crate::loopback_proxy::FakeUserEnv;
 use crate::loopback_proxy::UserEnv;
 use crate::model::{refusal_copy, ClientError, Model, View};
-use crate::pipe::{PipeError, Transport, RELEASE_PIPE, SERVICE_PIPE};
+use crate::pipe::{PipeError, Transport, RELEASE_PIPE, SERVICE_PIPE, TRANSACT_TIMEOUT};
 use crate::protocol::{
     release, ArmIntent, DiagnosticsPayload, DisarmIntent, DisarmReason, Envelope, ErrorBody,
     HelperStatus, Kind, ProtocolError,
@@ -29,6 +29,9 @@ use crate::update::{Installed, Prepare, UpdateView, Updater};
 /// How long Restore waits for the service before going to SegueRelease,
 /// the same 3 s as the macOS menu.
 pub const RESTORE_SERVICE_TIMEOUT: Duration = Duration::from_secs(3);
+/// An exported zip's `diagnostics_read`, which carries up to 16 MiB of
+/// crash dumps.
+pub const EXPORT_DIAGNOSTICS_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// How long one `status_wait` may hold when nothing changes. The local
 /// survey (proxy settings) is read at least this often.
@@ -116,7 +119,7 @@ impl App {
         let mut service_build = None;
         if with_health && self.telemetry.enabled() {
             if let Ok(Ok(payload)) =
-                tokio::time::timeout(RESTORE_SERVICE_TIMEOUT, self.service_diagnostics()).await
+                tokio::time::timeout(RESTORE_SERVICE_TIMEOUT, self.service_diagnostics(false)).await
             {
                 service_build = payload.installed_build.clone();
                 let files: Vec<(String, String)> = payload
@@ -125,6 +128,7 @@ impl App {
                     .map(|f| (f.name.clone(), f.body.clone()))
                     .collect();
                 self.telemetry.note_service_records(&files);
+                self.telemetry.note_crash_dumps(&payload.dumps);
             }
             if let Some(health) = health {
                 self.telemetry.record(self.telemetry.take_dropped(health));
@@ -438,7 +442,7 @@ impl App {
         };
 
         let (payload, collection_note) =
-            match tokio::time::timeout(RESTORE_SERVICE_TIMEOUT, self.service_diagnostics())
+            match tokio::time::timeout(EXPORT_DIAGNOSTICS_TIMEOUT, self.service_diagnostics(true))
                 .await
                 .unwrap_or(Err(ClientError::TimedOut))
             {
@@ -451,6 +455,7 @@ impl App {
                             installed_build: None,
                             last_failures: Vec::new(),
                             logs: Vec::new(),
+                            dumps: Vec::new(),
                         });
                     (
                         fallback,
@@ -642,10 +647,18 @@ impl App {
         status_of(&reply)
     }
 
-    async fn service_diagnostics(&self) -> Result<DiagnosticsPayload, ClientError> {
+    async fn service_diagnostics(&self, dumps: bool) -> Result<DiagnosticsPayload, ClientError> {
         let reply = self
             .transport
-            .transact(SERVICE_PIPE, &Envelope::diagnostics_read().encode())
+            .transact_within(
+                SERVICE_PIPE,
+                &Envelope::diagnostics_read(dumps).encode(),
+                if dumps {
+                    EXPORT_DIAGNOSTICS_TIMEOUT
+                } else {
+                    TRANSACT_TIMEOUT
+                },
+            )
             .await
             .map_err(pipe_error)?;
         let reply = Envelope::decode(&reply).map_err(protocol_error)?;

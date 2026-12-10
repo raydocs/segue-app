@@ -89,6 +89,11 @@ Section "Remove Segue" SecRemove
     DeleteRegKey HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\Segue"
   ${EndIf}
 
+  ; segue.nsi's crash-dump keys. The dumps themselves stay with logs\.
+  DeleteRegKey HKLM "Software\Microsoft\Windows\Windows Error Reporting\LocalDumps\SegueService.exe"
+  DeleteRegKey HKLM "Software\Microsoft\Windows\Windows Error Reporting\LocalDumps\segue-kernel.exe"
+  DeleteRegKey HKLM "Software\Microsoft\Windows\Windows Error Reporting\LocalDumps\Segue.exe"
+
   Delete /REBOOTOK "$PROGRAMFILES64\Segue\uninstall.exe"
   RMDir /REBOOTOK "$PROGRAMFILES64\Segue"
 SectionEnd

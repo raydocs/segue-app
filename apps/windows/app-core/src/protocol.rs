@@ -192,6 +192,27 @@ pub struct DiagnosticsPayload {
     pub last_failures: Vec<DiagnosticsFile>,
     #[serde(default)]
     pub logs: Vec<DiagnosticsFile>,
+    /// Windows Error Reporting minidumps of `SegueService`, `segue-kernel`
+    /// and `Segue`, newest first. Older services send none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dumps: Vec<DiagnosticsDump>,
+}
+
+/// One crash dump the service found in `%ProgramData%\Segue\dumps`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiagnosticsDump {
+    pub name: String,
+    /// `SegueService`, `segue-kernel` or `Segue`.
+    pub process: String,
+    pub at: u64,
+    #[serde(default)]
+    pub size: u64,
+    /// Such as `0xc0000005`, from the dump's exception stream.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exception: Option<String>,
+    /// The dump itself, base64, only when the request set `include_dumps`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data: Option<String>,
 }
 
 /// The service read-back. Everything after `last_error` is omitted by older
@@ -264,6 +285,9 @@ pub struct Envelope {
     pub diagnostics: Option<DiagnosticsPayload>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<ErrorBody>,
+    /// `diagnostics_read` only: also send the crash dumps' bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub include_dumps: Option<bool>,
 }
 
 impl Envelope {
@@ -279,6 +303,7 @@ impl Envelope {
             status: None,
             diagnostics: None,
             error: None,
+            include_dumps: None,
         }
     }
 
@@ -299,8 +324,13 @@ impl Envelope {
         }
     }
 
-    pub fn diagnostics_read() -> Self {
-        Self::bare(Kind::DiagnosticsRead)
+    /// With `dumps`, the reply also carries the newest crash dumps' bytes,
+    /// for an exported zip; telemetry reads without them.
+    pub fn diagnostics_read(dumps: bool) -> Self {
+        Self {
+            include_dumps: dumps.then_some(true),
+            ..Self::bare(Kind::DiagnosticsRead)
+        }
     }
 
     pub fn arm(body: ArmIntent) -> Self {
@@ -735,6 +765,14 @@ mod tests {
                     name: "service.stderr.log".into(),
                     body: "ok\n".into(),
                 }],
+                dumps: vec![segue_service::protocol::DiagnosticsDump {
+                    name: "segue-kernel.exe.42.dmp".into(),
+                    process: "segue-kernel".into(),
+                    at: 1_700_000_100,
+                    size: 6,
+                    exception: Some("0xc0000005".into()),
+                    data: Some("TURNUP8A".into()),
+                }],
             });
         let diag = Envelope::decode(diag_line.strip_suffix(b"\n").unwrap())
             .unwrap()
@@ -743,5 +781,16 @@ mod tests {
         assert_eq!(diag.installed_build.as_deref(), Some("2026.12.10-1"));
         assert_eq!(diag.last_failures.len(), 1);
         assert_eq!(diag.logs.len(), 1);
+        assert_eq!(diag.dumps[0].process, "segue-kernel");
+        assert_eq!(diag.dumps[0].exception.as_deref(), Some("0xc0000005"));
+        assert_eq!(diag.dumps[0].data.as_deref(), Some("TURNUP8A"));
+
+        for (dumps, want) in [(false, false), (true, true)] {
+            let line = Envelope::diagnostics_read(dumps).encode();
+            assert_eq!(
+                segue_service::protocol::decode_request(&line),
+                Ok(segue_service::protocol::Request::DiagnosticsRead { dumps: want })
+            );
+        }
     }
 }

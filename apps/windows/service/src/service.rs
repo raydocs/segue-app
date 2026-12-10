@@ -160,8 +160,8 @@ impl<M: Machine> Service<M> {
             Request::UpdateRun(_) => {
                 return error_reply(RefusalCode::Internal, "update_run is served by the host");
             }
-            Request::DiagnosticsRead => {
-                return diagnostics_reply(&diagnostics::collect(&self.paths));
+            Request::DiagnosticsRead { dumps } => {
+                return diagnostics_reply(&diagnostics::collect(&self.paths, dumps));
             }
             Request::KernelPause => {
                 if !self.allow_dev_verbs {

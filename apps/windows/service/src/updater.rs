@@ -1203,7 +1203,11 @@ impl<'a, H: UpdateHost> Updater<'a, H> {
 
         // Ensure a boot updater copy exists before registering the boot task;
         // on an upgrade, keep the previously committed copy until commit_build.
+        // Boot repair runs boot\segue-update.exe itself, and Windows refuses to
+        // replace a running image, so a rollback from boot repair keeps the
+        // running copy (a signed updater) and the next commit_build replaces it.
         let boot_exe = self.layout.boot_updater_exe();
+        let force_boot_copy = force_boot_copy && !is_running_image(&boot_exe);
         if force_boot_copy || !boot_exe.is_file() {
             if let Some(parent) = boot_exe.parent() {
                 fs::create_dir_all(parent)
@@ -1594,6 +1598,17 @@ fn same_file_digest(a: &Path, b: &Path) -> bool {
         (Ok(da), Ok(db)) => da == db,
         _ => false,
     }
+}
+
+/// True when `path` is this process's own executable.
+fn is_running_image(path: &Path) -> bool {
+    let (Ok(own), Ok(path)) = (
+        std::env::current_exe().and_then(fs::canonicalize),
+        fs::canonicalize(path),
+    ) else {
+        return false;
+    };
+    own == path
 }
 
 fn copy_atomic(src: &Path, dst: &Path) -> io::Result<()> {
