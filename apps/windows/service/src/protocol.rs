@@ -8,6 +8,8 @@ use serde_json::{Map, Value};
 
 use segue_helper::{AiLayer, ArmIntent, DisarmReason, DnsMode, RefusalCode};
 
+use crate::migration::TonoSurvey;
+
 pub const PROTOCOL_VERSION: i64 = 1;
 /// A request line longer than this is refused unread. `install_bundle`
 /// carries up to 2 MiB of kernel config and 8 MiB of policy.
@@ -213,6 +215,9 @@ pub struct StatusBody {
     /// The LUID the tunnel permit names, while it exists.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tun_luid: Option<u64>,
+    /// Read-only Tono migration and loopback proxy report when notable.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tono: Option<TonoSurvey>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]

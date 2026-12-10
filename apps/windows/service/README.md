@@ -12,6 +12,7 @@ Written fresh in Rust on `crates/segue-helper`; no Tono code.
 | Kernel supervisor (restart budget 10 in 10 min) and 12 s reconnect watchdog | `src/supervisor.rs`, `src/service.rs` | `tests/scenarios.rs` with a fake kernel |
 | Converge: WFP → NRPT → guard → kernel; disarm names before CIDRs | `src/service.rs` | `tests/scenarios.rs` with a fake machine |
 | Restore network without the main service | `src/release.rs`, `src/win/scm.rs` | `tests/scenarios.rs` |
+| Tono survey, handoff (`tono-service-uninstall.exe` / `--emergency-disarm`), observation gate, binary-gone key cleanup | `src/migration/`, `src/win/tono.rs` | `tests/migration.rs` and unit tests |
 | `Fwpm*` engine, NRPT registry, job object, SCM | `src/win/` | `cargo check --target x86_64-pc-windows-msvc` only |
 
 ## Contract with lane W1 (WinTun kernel)

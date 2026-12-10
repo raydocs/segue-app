@@ -10,6 +10,7 @@ mod icon;
 mod model;
 mod pipe;
 mod protocol;
+mod tono;
 
 use std::sync::Arc;
 
@@ -58,6 +59,16 @@ async fn confirm_restore(app: Shared<'_>) -> Result<View, ()> {
     Ok(app.confirm_restore().await)
 }
 
+#[tauri::command]
+async fn clear_dead_proxy(app: Shared<'_>) -> Result<View, ()> {
+    Ok(app.clear_dead_proxy().await)
+}
+
+#[tauri::command]
+async fn uninstall_tono(app: Shared<'_>) -> Result<View, ()> {
+    Ok(app.uninstall_tono().await)
+}
+
 /// Quits the tray app only. Protection stays as the service holds it.
 #[tauri::command]
 fn quit(handle: AppHandle) {
@@ -87,7 +98,10 @@ fn toggle_window(handle: &AppHandle) {
 
 fn main() {
     tauri::Builder::default()
-        .manage(Arc::new(App::new(pipe::Transport::from_env())))
+        .manage(Arc::new(App::with_env(
+            pipe::Transport::from_env(),
+            tono::from_env(),
+        )))
         .invoke_handler(tauri::generate_handler![
             view,
             refresh,
@@ -96,6 +110,8 @@ fn main() {
             request_restore,
             cancel_restore,
             confirm_restore,
+            clear_dead_proxy,
+            uninstall_tono,
             quit
         ])
         .setup(|app| {

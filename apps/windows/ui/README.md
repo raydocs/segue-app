@@ -26,6 +26,7 @@ owns the kernel plan.
 | `src-tauri/src/pipe.rs` | Line-framed named-pipe client, 5 s per request, 1 MiB reply cap |
 | `src-tauri/src/app.rs` | Poll, Connect, Disconnect, Restore (service first, then SegueRelease) |
 | `src-tauri/src/model.rs` | The window's view, derived from the read-back like the Mac `ConnectionModel` |
+| `src-tauri/src/tono.rs` | User-session Tono migration actions: turn off a dead loopback WinINet proxy and launch Tono's registered uninstaller on click |
 | `src-tauri/src/fake.rs` | A fixture-backed stand-in for SegueService and SegueRelease |
 
 ## Running without the service
