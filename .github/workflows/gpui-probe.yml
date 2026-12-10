@@ -1,0 +1,88 @@
+# Scratch branch only, not for merge: build a GPUI 0.3 tray probe and the
+# Tauri Segue.exe, then measure both on one hosted Windows runner.
+name: gpui-probe
+on:
+  push:
+    branches: [scratch/gpui-tray-probe]
+  workflow_dispatch:
+
+jobs:
+  build-gpui:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    defaults:
+      run:
+        working-directory: apps/windows/gpui-probe
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: apps/windows/gpui-probe
+      - name: Build
+        shell: pwsh
+        run: |
+          $sw = [Diagnostics.Stopwatch]::StartNew()
+          cargo build --release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "clean release build s: $([math]::Round($sw.Elapsed.TotalSeconds))" | Tee-Object build-time.txt
+          cargo tree -e normal --prefix none | Sort-Object -Unique | Measure-Object | ForEach-Object { "dependency crates: $($_.Count)" } | Tee-Object -Append build-time.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: gpui
+          path: |
+            apps/windows/gpui-probe/target/release/segue-gpui-probe.exe
+            apps/windows/gpui-probe/build-time.txt
+
+  build-tauri:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    defaults:
+      run:
+        working-directory: apps/windows/ui/src-tauri
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: apps/windows/ui/src-tauri
+      - name: Build
+        shell: pwsh
+        run: |
+          $sw = [Diagnostics.Stopwatch]::StartNew()
+          cargo build --release --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "clean release build s: $([math]::Round($sw.Elapsed.TotalSeconds))" | Tee-Object build-time.txt
+          cargo tree -e normal --prefix none | Sort-Object -Unique | Measure-Object | ForEach-Object { "dependency crates: $($_.Count)" } | Tee-Object -Append build-time.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tauri
+          path: |
+            apps/windows/ui/src-tauri/target/release/Segue.exe
+            apps/windows/ui/src-tauri/build-time.txt
+
+  measure:
+    needs: [build-gpui, build-tauri]
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: bin
+      - name: Measure
+        shell: pwsh
+        run: |
+          Get-CimInstance Win32_VideoController | Select-Object Name, DriverVersion | Format-Table | Out-String | Tee-Object env.txt
+          ./apps/windows/gpui-probe/measure.ps1 -Gpui bin/gpui/target/release/segue-gpui-probe.exe -Tauri bin/tauri/target/release/Segue.exe -Out results
+          Get-Content bin/gpui/build-time.txt, bin/tauri/build-time.txt
+          Copy-Item env.txt, bin/gpui/build-time.txt results/
+          Copy-Item bin/tauri/build-time.txt results/tauri-build-time.txt
+          "``````" >> $env:GITHUB_STEP_SUMMARY
+          Get-Content results/summary.txt >> $env:GITHUB_STEP_SUMMARY
+          "``````" >> $env:GITHUB_STEP_SUMMARY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: results
+          path: results

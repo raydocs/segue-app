@@ -1,0 +1,26 @@
+[package]
+name = "segue-gpui-probe"
+version = "0.0.0"
+edition = "2024"
+publish = false
+license = "LicenseRef-Segue-Proprietary"
+description = "Scratch probe: a Segue-sized GPUI 0.3 tray window, to measure memory on Windows. Not for merge."
+
+# Own workspace: GPUI 0.3 needs Rust 1.100, newer than the repo's 1.96 pin.
+[workspace]
+
+# Same release profile as apps/windows/ui/src-tauri, so the comparison is fair.
+[profile.release]
+lto = true
+codegen-units = 1
+opt-level = "s"
+strip = true
+
+[dependencies]
+gpui = "=0.3.0"
+gpui_platform = "=0.3.0"
+futures = "0.3"
+
+[target.'cfg(windows)'.dependencies]
+tray-icon = "0.28"
+windows-sys = { version = "0.61", features = ["Win32_System_ProcessStatus", "Win32_System_Threading"] }
