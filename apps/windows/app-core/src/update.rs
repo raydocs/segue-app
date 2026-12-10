@@ -749,7 +749,7 @@ mod tests {
     const PUBLISHER: &str = "CN=Segue Test";
     const VECTORS: &str = concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../../../../crates/segue-client/vectors/cloud"
+        "/../../../crates/segue-client/vectors/cloud"
     );
 
     /// The cloud contract vector: build 42, `minimumBuild` 40, signed with

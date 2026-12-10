@@ -602,22 +602,22 @@ pub mod release {
 /// The macOS helper fixtures, read in place so the two apps cannot drift.
 pub mod fixtures {
     pub const HELPER_STATUS: &str =
-        include_str!("../../../../macos/Tests/SegueKitTests/Fixtures/helper-status.json");
+        include_str!("../../../macos/Tests/SegueKitTests/Fixtures/helper-status.json");
     pub const KERNEL_CONNECTED: &str =
-        include_str!("../../../../macos/Tests/SegueKitTests/Fixtures/status-connected.json");
+        include_str!("../../../macos/Tests/SegueKitTests/Fixtures/status-connected.json");
     pub const KERNEL_RECONNECTING: &str =
-        include_str!("../../../../macos/Tests/SegueKitTests/Fixtures/status-reconnecting.json");
+        include_str!("../../../macos/Tests/SegueKitTests/Fixtures/status-reconnecting.json");
     pub const HELPER_VERSION_2: &str =
-        include_str!("../../../../macos/Tests/SegueKitTests/Fixtures/helper-version-2.json");
+        include_str!("../../../macos/Tests/SegueKitTests/Fixtures/helper-version-2.json");
     #[cfg(test)]
     pub const HELPER_ARM: &str =
-        include_str!("../../../../macos/Tests/SegueKitTests/Fixtures/helper-arm.json");
+        include_str!("../../../macos/Tests/SegueKitTests/Fixtures/helper-arm.json");
     #[cfg(test)]
     pub const HELPER_DISARM: &str =
-        include_str!("../../../../macos/Tests/SegueKitTests/Fixtures/helper-disarm.json");
+        include_str!("../../../macos/Tests/SegueKitTests/Fixtures/helper-disarm.json");
     #[cfg(test)]
     pub const HELPER_STATUS_READ: &str =
-        include_str!("../../../../macos/Tests/SegueKitTests/Fixtures/helper-status-read.json");
+        include_str!("../../../macos/Tests/SegueKitTests/Fixtures/helper-status-read.json");
 }
 
 #[cfg(test)]
