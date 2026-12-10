@@ -94,8 +94,10 @@ function Invoke-Native([string]$Exe, [string[]]$ArgList = @(), [int]$TimeoutMs =
     try { $p.Kill(); $null = $p.WaitForExit(5000) } catch {}
     return [pscustomobject]@{ Code = -1; Out = ""; Err = "timed out after $TimeoutMs ms"; TimedOut = $true }
   }
-  $p.WaitForExit()
-  return [pscustomobject]@{ Code = $p.ExitCode; Out = $outTask.Result; Err = $errTask.Result; TimedOut = $false }
+  # Bounded: a grandchild that inherited the pipes must not hang the matrix.
+  $out = if ($outTask.Wait(15000)) { $outTask.Result } else { "" }
+  $err = if ($errTask.Wait(5000)) { $errTask.Result } else { "" }
+  return [pscustomobject]@{ Code = $p.ExitCode; Out = $out; Err = $err; TimedOut = $false }
 }
 
 function Wait-Until([scriptblock]$Condition, [int]$Seconds, [int]$StepMs = 500) {
@@ -255,6 +257,7 @@ function Row([string]$Name, [scriptblock]$Body) {
   if ($Only.Count -gt 0 -and -not ($Only | Where-Object { $Name -like $_ })) {
     $result = "SKIP"; $note = "not in -Only"; $secs = 0
   } else {
+    Write-Host ("....  {0} started {1:HH:mm:ss}" -f $Name, (Get-Date))
     $sw = [Diagnostics.Stopwatch]::StartNew()
     try {
       $out = & $Body
@@ -326,10 +329,21 @@ Row "install" {
 }
 
 Row "install-state-dacl" {
+  # Users get traverse only (FX, not inherited) so they can open the
+  # *.last-failure.json files; never list, read, or write.
   $acl = Get-Acl -LiteralPath $StateDir
-  $users = @($acl.Access | Where-Object { $_.IdentityReference -match "Users$|Everyone$" -and $_.AccessControlType -eq "Allow" })
-  Assert ($users.Count -eq 0) "ProgramData\Segue grants $($users[0].IdentityReference) $($users[0].FileSystemRights)"
-  "ProgramData\Segue: SYSTEM and Administrators only"
+  $deny = [Security.AccessControl.FileSystemRights]"ListDirectory,CreateFiles,CreateDirectories,WriteAttributes,WriteExtendedAttributes,DeleteSubdirectoriesAndFiles,Delete,ChangePermissions,TakeOwnership"
+  foreach ($ace in @($acl.Access | Where-Object { $_.IdentityReference -match "Users$|Everyone$|Authenticated Users$" -and $_.AccessControlType -eq "Allow" })) {
+    Assert (($ace.FileSystemRights -band $deny) -eq 0) "ProgramData\Segue grants $($ace.IdentityReference) $($ace.FileSystemRights)"
+    Assert ($ace.InheritanceFlags -eq "None") "ProgramData\Segue Users entry is inherited by children"
+  }
+  foreach ($f in @("allowed-sid", "ai-lock.intent", "control.json")) {
+    $path = Join-Path $StateDir $f
+    if (-not (Test-Path -LiteralPath $path)) { continue }
+    $leak = @((Get-Acl -LiteralPath $path).Access | Where-Object { $_.IdentityReference -match "Users$|Everyone$" -and $_.AccessControlType -eq "Allow" })
+    Assert ($leak.Count -eq 0) "$f grants $($leak[0].IdentityReference) $($leak[0].FileSystemRights)"
+  }
+  "ProgramData\Segue: Users traverse only; secrets SYSTEM and Administrators only"
 }
 
 Row "reinstall-noop" {

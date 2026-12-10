@@ -260,6 +260,7 @@ jobs:
       - name: Windows test matrix (W7) on the dev-signed setup
         if: env.USE_AZURE_SIGNING != 'true'
         shell: powershell
+        timeout-minutes: 40
         env:
           SEGUE_WIN_MATRIX: throwaway
         run: |
@@ -267,6 +268,7 @@ jobs:
             -SetupExe "${{ steps.kernel.outputs.setup }}" `
             -StageDir "${{ steps.kernel.outputs.stage }}" `
             -PfxPath "${{ steps.kernel.outputs.pfx }}" `
+            -Build "${{ github.run_number }}" `
             -WorkDir "${{ steps.kernel.outputs.work }}\matrix"
           exit $LASTEXITCODE
 
