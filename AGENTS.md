@@ -7,7 +7,7 @@
   - macOS Swift: `cd apps/macos && swift test`
   - Cloud: `cd services/cloud && pnpm typecheck && pnpm test`
   - Checks: `python3 scripts/check-repo-hygiene.py && python3 apps/macos/scripts/check-swift-compat.py`
-- Cloud: edit `services/cloud` only on `main` (production deploys it); `feat/segue-windows` gets a byte-identical copy (CI checks). After wire changes, rerun `pnpm export-contract-fixtures` (CI diffs the vectors).
+- Cloud: edit `services/cloud` only on `main` (production deploys it); `feat/segue-windows` gets a byte-identical copy (CI checks; `sync-cloud-to-windows.yml` opens the copy PR from `sync/cloud-from-main`, merge it once every hosted check passed). After wire changes, rerun `pnpm export-contract-fixtures` (CI diffs the vectors).
 - AI-lock floor: `apps/macos/scripts/ai-lock.floor.txt`, `apps/macos/Sources/SegueAILayer/AILockList.swift`, and `services/cloud/src/ai-lock.ts` mirror `raydocs/segue-core`'s `crates/segue-kernel/data/ai-lock.txt` (add-only).
 - CI: hosted `rust`, `cloud`, and `macos` (`macos-26`) jobs run on PRs into `main` and `feat/**`. `macos-xcode27` is opt-in (`workflow_dispatch` with `run_xcode27=true`).
 

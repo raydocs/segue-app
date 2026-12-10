@@ -1,0 +1,85 @@
+name: Sync cloud to feat/segue-windows
+
+# Production deploys the cloud from main, so services/cloud lands on main
+# first and feat/segue-windows carries a byte-identical copy (AGENTS.md; the
+# `cloud-matches-main` CI job checks it). When a push to main changes the
+# cloud, this opens or refreshes one PR from `sync/cloud-from-main` that
+# copies services/cloud and the contract vectors it generates
+# (crates/segue-client/vectors/cloud, which that branch's `cloud` job diffs)
+# from main.
+#
+# A PR opened with GITHUB_TOKEN does not trigger `pull_request` workflows, so
+# this dispatches CI on the sync branch; its checks land on the PR's head
+# commit. feat/segue-windows has no required checks: merge only after every
+# hosted check on the PR passed. Needs the repository setting "Allow GitHub
+# Actions to create and approve pull requests".
+on:
+  push:
+    branches: [main]
+    paths:
+      - "services/cloud/**"
+      - "crates/segue-client/vectors/cloud/**"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+  actions: write
+
+concurrency:
+  group: sync-cloud-to-windows
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+      SYNC_BRANCH: sync/cloud-from-main
+      BASE_BRANCH: feat/segue-windows
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: feat/segue-windows
+          fetch-depth: 0
+      - name: Copy services/cloud from main
+        id: copy
+        run: |
+          git fetch --quiet origin main
+          main_sha="$(git rev-parse origin/main)"
+          git checkout -B "$SYNC_BRANCH" "origin/$BASE_BRANCH"
+          paths=(services/cloud crates/segue-client/vectors/cloud)
+          git rm -rq --ignore-unmatch -- "${paths[@]}"
+          git checkout origin/main -- "${paths[@]}"
+          if git diff --cached --quiet; then
+            echo "feat/segue-windows already matches main ($main_sha)."
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          git diff --cached --stat
+          git -c user.name="github-actions[bot]" \
+              -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+              commit -q -m "chore(cloud): copy services/cloud from main ${main_sha:0:7}" \
+                        -m "Byte-identical copy of services/cloud and crates/segue-client/vectors/cloud at ${main_sha}."
+          # Fail before pushing if anything still differs from main.
+          for p in "${paths[@]}"; do git diff --quiet "$main_sha" HEAD -- "$p"; done
+          # The sync branch belongs to this workflow; it is rebuilt from the
+          # base each time so the PR always holds one current copy commit.
+          git push --force origin "HEAD:refs/heads/$SYNC_BRANCH"
+          echo "changed=true" >> "$GITHUB_OUTPUT"
+          echo "main_sha=$main_sha" >> "$GITHUB_OUTPUT"
+      - name: Open or refresh the PR and run CI on it
+        if: steps.copy.outputs.changed == 'true'
+        env:
+          MAIN_SHA: ${{ steps.copy.outputs.main_sha }}
+        run: |
+          body="Copies services/cloud and crates/segue-client/vectors/cloud byte for byte from main at ${MAIN_SHA} (AGENTS.md: cloud lands on main first). Opened by the sync-cloud-to-windows workflow. Merge only after every hosted check on this PR passed; feat/segue-windows has no required checks."
+          pr="$(gh pr list --head "$SYNC_BRANCH" --base "$BASE_BRANCH" --state open --json number --jq '.[0].number')"
+          if [[ -z "$pr" ]]; then
+            gh pr create --head "$SYNC_BRANCH" --base "$BASE_BRANCH" \
+              --title "chore(cloud): copy services/cloud from main" --body "$body"
+          else
+            gh pr edit "$pr" --body "$body"
+          fi
+          gh workflow run ci.yml --ref "$SYNC_BRANCH"
