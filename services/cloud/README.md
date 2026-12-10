@@ -38,6 +38,7 @@ scripts/    serve / backup / ops-cli / export-contract-fixtures (.ts + .mjs wrap
 migrations/ D1-dialect SQL, applied by the SQLite shim and by wrangler
 test/       vitest: Worker e2e, Node origin WAL/backup, ops CLI
 deploy/     systemd unit, Caddyfiles, env example
+            production/: Docker go-live kit (origin, forwarder, cloud.json, runbook)
 ```
 
 ## Develop
@@ -56,6 +57,15 @@ pnpm ops --help       # operator CLI (keygen, publish catalog/policy, revoke dev
 
 The Node origin reads `HOST`, `PORT`, `SQLITE_DB_PATH`, secrets and public-key
 lists from the process environment or `*_FILE` paths; see `deploy/env.example`.
+
+## Production go-live
+
+[`deploy/production/`](deploy/production/README.md) runs the Node origin with
+Caddy TLS for entries A (direct) and B (Cloudflare), a SQLite backup sidecar and
+rotated logs; a Caddy forwarder for entry C; and builds the production
+`cloud.json` from the three entry URLs and the public keys. Everything is driven
+by one git-ignored `values.env`. The runbook is in Chinese, for the operator.
+`deploy/production/test/smoke.sh` exercises the whole kit on one Docker host.
 
 ## AI lock and release feed
 
