@@ -45,7 +45,6 @@ pub fn install() {
         loopback_proxy::from_env(),
         account(),
     )
-    .with_updater(updater())
     .with_telemetry(telemetry::Telemetry::new(telemetry::default_dir()));
     let _ = CORE.set(Arc::new(app));
 }
@@ -88,6 +87,11 @@ pub fn start_loops(screens: tokio::sync::mpsc::UnboundedSender<Screen>) {
     });
     let updates = core();
     rt.spawn(async move {
+        // Its signature check reads all of Segue.exe: not before the
+        // window shows.
+        if let Ok(updater) = tokio::task::spawn_blocking(updater).await {
+            updates.set_updater(updater);
+        }
         loop {
             updates.check_update().await;
             tokio::time::sleep(update::CHECK_INTERVAL).await;
