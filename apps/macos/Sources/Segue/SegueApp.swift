@@ -2,6 +2,7 @@ import AppKit
 import Combine
 import Network
 import SegueKit
+import ServiceManagement
 import SwiftUI
 
 /// Menu-bar accessory shell (hidden Dock icon). Connect arms the helper;
@@ -17,6 +18,12 @@ struct SegueApp: App {
     @StateObject private var updates: AppUpdateModel
 
     init() {
+        // `install-helper.sh --uninstall` runs `Segue --unregister-installer`
+        // as the desktop user: only this app can remove the SMAppService
+        // record it registered for com.segue.installer.
+        if CommandLine.arguments.dropFirst().first == "--unregister-installer" {
+            exit(Self.unregisterInstallerService())
+        }
         let folder = SeguePaths.userConfigFolder()
         let helper = HelperClient.connectedToHelperSocket()
         let client: any ControlClient
@@ -70,6 +77,26 @@ struct SegueApp: App {
         }
         RuntimeKeepAlive.hold(SystemEventBridge(model: model))
         NSApplication.shared.setActivationPolicy(.accessory)
+    }
+
+    /// Exit status 0 when com.segue.installer is no longer registered.
+    private static func unregisterInstallerService() -> Int32 {
+        let service = SMAppService.daemon(plistName: SeguePaths.installerDaemonPlistName)
+        guard service.status != .notRegistered else { return 0 }
+        // Written before `done.signal()`, read after `done.wait`.
+        final class Outcome: @unchecked Sendable { var error: Error? }
+        let outcome = Outcome()
+        let done = DispatchSemaphore(value: 0)
+        service.unregister { error in
+            outcome.error = error
+            done.signal()
+        }
+        guard done.wait(timeout: .now() + 8) == .success else { return 1 }
+        if let error = outcome.error {
+            FileHandle.standardError.write(Data("segue: unregister com.segue.installer: \(error)\n".utf8))
+            return 1
+        }
+        return 0
     }
 
     var body: some Scene {
