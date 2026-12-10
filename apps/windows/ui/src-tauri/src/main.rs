@@ -22,7 +22,7 @@ use std::sync::Arc;
 use tauri::image::Image;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Manager, State, WindowEvent};
+use tauri::{AppHandle, Manager, RunEvent, State};
 
 use account::Account;
 use app::{App, Screen};
@@ -202,18 +202,34 @@ fn app_icon() -> Image<'static> {
     Image::new_owned(icon::rgba(32), 32, 32)
 }
 
+/// The window and its WebView2 exist only while it is open: closing it
+/// destroys both, and the tray builds it again from tauri.conf.json. A hidden
+/// webview would keep WebView2's processes and the page's status poll alive.
 fn show_window(handle: &AppHandle) {
-    if let Some(window) = handle.get_webview_window("main") {
-        let _ = window.show();
-        let _ = window.unminimize();
-        let _ = window.set_focus();
-    }
+    let window = match handle.get_webview_window("main") {
+        Some(window) => window,
+        None => {
+            let Some(config) = handle.config().app.windows.first() else {
+                return;
+            };
+            match tauri::WebviewWindowBuilder::from_config(handle, config).and_then(|b| b.build()) {
+                Ok(window) => {
+                    let _ = window.set_icon(app_icon());
+                    window
+                }
+                Err(_) => return,
+            }
+        }
+    };
+    let _ = window.show();
+    let _ = window.unminimize();
+    let _ = window.set_focus();
 }
 
 fn toggle_window(handle: &AppHandle) {
     match handle.get_webview_window("main") {
         Some(window) if window.is_visible().unwrap_or(false) => {
-            let _ = window.hide();
+            let _ = window.destroy();
         }
         _ => show_window(handle),
     }
@@ -310,13 +326,13 @@ fn main() {
                 .build(app)?;
             Ok(())
         })
-        .on_window_event(|window, event| {
-            // Closing the window keeps the tray app running.
-            if let WindowEvent::CloseRequested { api, .. } = event {
-                api.prevent_close();
-                let _ = window.hide();
+        .build(tauri::generate_context!())
+        .expect("Segue failed to start")
+        .run(|_, event| {
+            // Closing the last window keeps the tray app running; only quit
+            // (`exit(0)`, which carries a code) ends it.
+            if let RunEvent::ExitRequested { code: None, api, .. } = event {
+                api.prevent_exit();
             }
-        })
-        .run(tauri::generate_context!())
-        .expect("Segue failed to start");
+        });
 }
