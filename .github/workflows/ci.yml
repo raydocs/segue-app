@@ -77,11 +77,38 @@ jobs:
         run: pnpm build:node
       - name: Test
         run: pnpm test
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.4"
+      - name: Test on Bun (the production origin's runtime)
+        run: bun --bun node_modules/vitest/vitest.mjs run
       - name: Contract fixtures match the committed vectors
         run: |
           out="$(mktemp -d)"
           pnpm export-contract-fixtures "$out"
           diff -r "$out" ../../crates/segue-client/vectors/cloud
+
+  cloud-origin-smoke:
+    # Builds the origin image and runs the go-live kit end to end on one
+    # Docker host (deploy/production/test/smoke.sh).
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: "10"
+          run_install: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: pnpm
+          cache-dependency-path: services/cloud/pnpm-lock.yaml
+      - name: Install cloud dependencies (keygen and ops CLI)
+        working-directory: services/cloud
+        run: pnpm install --frozen-lockfile
+      - name: Go-live kit smoke test
+        run: services/cloud/deploy/production/test/smoke.sh
 
   macos:
     runs-on: macos-26

@@ -51,7 +51,7 @@ check_domain() {
   fi
 }
 
-# Node for JSON work: the local one, else the same image the origin builds on.
+# Node for JSON work: the local one, else a Node container.
 run_node() {
   if command -v node >/dev/null 2>&1; then
     node "$@"
