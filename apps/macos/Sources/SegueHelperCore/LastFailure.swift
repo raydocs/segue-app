@@ -25,6 +25,8 @@ public enum FailureReason: String, Codable, CaseIterable, Sendable {
     case pfHookRejected = "pf_hook_rejected"
     case invalidInterface = "invalid_interface"
     case dnsReadbackMismatch = "dns_readback_mismatch"
+    case resolverFileForeign = "resolver_file_foreign"
+    case guardPortTaken = "guard_port_taken"
     case ioFailed = "io_failed"
     case aiListInvalid = "ai_list_invalid"
     // Helper: kernel, intent, startup.

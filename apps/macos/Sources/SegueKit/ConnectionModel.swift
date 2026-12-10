@@ -95,6 +95,15 @@ public final class ConnectionModel: ObservableObject {
     @Published public private(set) var helperLastError: String?
     @Published public private(set) var aiListError: String?
 
+    nonisolated public static let defaultSystemLogsFolder = URL(
+        fileURLWithPath: "/Library/Logs/Segue",
+        isDirectory: true
+    )
+    nonisolated public static let defaultSystemSupportFolder = URL(
+        fileURLWithPath: "/Library/Application Support/Segue",
+        isDirectory: true
+    )
+
     public let configFolder: URL
 
     private let client: any ControlClient
@@ -104,6 +113,9 @@ public final class ConnectionModel: ObservableObject {
     private let clock: (any PollClock)?
     private let fileManager: FileManager
     private let homePath: String
+    private let systemLogsFolder: URL
+    private let systemSupportFolder: URL
+    private let appBundle: Bundle
     private var latestKernel: KernelStatus?
     private var latestHelper: HelperStatus?
     private var mismatchedVersion: Int?
@@ -132,7 +144,10 @@ public final class ConnectionModel: ObservableObject {
         release: (any ReleaseControlling)? = nil,
         restoreHelperTimeout: TimeInterval = RestoreNetworkTiming.helperTimeout,
         clock: (any PollClock)? = nil,
-        startsPolling: Bool = false
+        startsPolling: Bool = false,
+        systemLogsFolder: URL = ConnectionModel.defaultSystemLogsFolder,
+        systemSupportFolder: URL = ConnectionModel.defaultSystemSupportFolder,
+        appBundle: Bundle = .main
     ) {
         self.client = client
         self.helper = helper
@@ -142,6 +157,9 @@ public final class ConnectionModel: ObservableObject {
         self.configFolder = configFolder
         self.fileManager = fileManager
         self.homePath = homePath ?? fileManager.homeDirectoryForCurrentUser.path
+        self.systemLogsFolder = systemLogsFolder
+        self.systemSupportFolder = systemSupportFolder
+        self.appBundle = appBundle
         statusLine = Self.noStatusYet
         reasonText = ""
         showsConnected = false
@@ -348,14 +366,15 @@ public final class ConnectionModel: ObservableObject {
             to: directory,
             now: now,
             home: homePath,
-            secrets: secrets,
+            secrets: secrets + localControlSecrets(),
             peerAddresses: peerAddresses,
             fileManager: fileManager
         )
     }
 
-    /// Zip of the current read-back, the recent read-backs, and logs.
-    /// Home paths, bearer tokens, and utun peer addresses are redacted.
+    /// Zip of the current read-back (with versions), recent read-backs,
+    /// daemon last-failure records, and daemon/kernel/user logs.
+    /// Home paths, tokens, keys, tickets, and utun peer addresses are redacted.
     @discardableResult
     public func exportDiagnosticsZip(
         to directory: URL,
@@ -372,13 +391,16 @@ public final class ConnectionModel: ObservableObject {
             ("status.json", status),
             ("readbacks.json", history),
         ]
-        var seen: Set<String> = []
-        for log in configLogs() + logs {
-            let name = "logs/" + ZipStore.safeLogName(log.name)
-            if seen.contains(name) {
-                continue
-            }
-            seen.insert(name)
+        for failure in systemLastFailures() {
+            let name = "last-failures/" + ZipStore.safeLogName(failure.name)
+            files.append((name, Data(failure.body.utf8)))
+        }
+        var seenLogCounts: [String: Int] = [:]
+        for log in collectedLogs() + logs {
+            let safe = ZipStore.safeLogName(log.name)
+            let count = seenLogCounts[safe, default: 0]
+            seenLogCounts[safe] = count + 1
+            let name = count == 0 ? "logs/\(safe)" : "logs/\(count + 1)-\(safe)"
             files.append((name, Data(log.body.utf8)))
         }
         return try DiagnosticsArchive.write(
@@ -386,7 +408,7 @@ public final class ConnectionModel: ObservableObject {
             to: directory,
             now: now,
             home: homePath,
-            secrets: secrets,
+            secrets: secrets + localControlSecrets(),
             peerAddresses: peerAddresses,
             fileManager: fileManager
         )
@@ -852,6 +874,8 @@ public final class ConnectionModel: ObservableObject {
         }
     }
 
+    private static let maxLastFailureBytes = 64 * 1024
+
     private func makeDocument(now: Date) -> DiagnosticsDocument {
         DiagnosticsDocument(
             schemaVersion: DiagnosticsDocument.currentSchema,
@@ -861,35 +885,110 @@ public final class ConnectionModel: ObservableObject {
             configFolder: configFolder.path,
             kernel: latestKernel,
             helper: latestHelper,
-            lastError: lastError
+            lastError: lastError,
+            versions: makeVersions()
         )
     }
 
-    private func configLogs() -> [DiagnosticsLog] {
-        var isDirectory: ObjCBool = false
-        guard fileManager.fileExists(atPath: configFolder.path, isDirectory: &isDirectory),
-              isDirectory.boolValue,
-              let names = try? fileManager.contentsOfDirectory(atPath: configFolder.path)
+    private func makeVersions() -> DiagnosticsVersions {
+        let appVersion = appBundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
+        let appBuild = appBundle.object(forInfoDictionaryKey: "CFBundleVersion") as? String
+        let currentLink = systemSupportFolder
+            .appendingPathComponent("bin", isDirectory: true)
+            .appendingPathComponent("current")
+            .path
+        let installedHelperBuild = (try? fileManager.destinationOfSymbolicLink(atPath: currentLink))
+            .map { ($0 as NSString).lastPathComponent }
+            .flatMap { $0.isEmpty ? nil : $0 }
+        return DiagnosticsVersions(
+            appVersion: appVersion,
+            appBuild: appBuild,
+            installedHelperBuild: installedHelperBuild,
+            helperProtocolVersion: HelperProtocolVersion.current,
+            osVersion: ProcessInfo.processInfo.operatingSystemVersionString
+        )
+    }
+
+    private func localControlSecrets() -> [String] {
+        let tokenURL = configFolder.appendingPathComponent(SeguePaths.tokenFileName)
+        guard let data = try? Data(contentsOf: tokenURL),
+              let parsed = try? JSONDecoder().decode(ControlTokenFile.self, from: data),
+              parsed.token.count >= 8
         else {
             return []
         }
-        var logs: [DiagnosticsLog] = []
-        for name in names where name.hasSuffix(".log") {
-            let url = configFolder.appendingPathComponent(name)
+        return [parsed.token]
+    }
+
+    private func collectedLogs() -> [DiagnosticsLog] {
+        var directories: [URL] = []
+        var seenDirs: Set<String> = []
+        for folder in [systemLogsFolder, systemSupportFolder, configFolder] {
+            let key = folder.standardizedFileURL.path
+            if seenDirs.insert(key).inserted {
+                directories.append(folder)
+            }
+        }
+        return directories.flatMap { directoryFiles(in: $0, maxBytes: DiagnosticsArchive.maxLogBytes) { name in
+            name.hasSuffix(".log")
+        } }
+    }
+
+    private func systemLastFailures() -> [DiagnosticsLog] {
+        directoryFiles(in: systemSupportFolder, maxBytes: Self.maxLastFailureBytes) { name in
+            name.hasSuffix(".last-failure.json")
+        }
+    }
+
+    private func directoryFiles(
+        in folder: URL,
+        maxBytes: Int,
+        matching predicate: (String) -> Bool
+    ) -> [DiagnosticsLog] {
+        var isDirectory: ObjCBool = false
+        guard fileManager.fileExists(atPath: folder.path, isDirectory: &isDirectory),
+              isDirectory.boolValue,
+              let names = try? fileManager.contentsOfDirectory(atPath: folder.path)
+        else {
+            return []
+        }
+        var items: [DiagnosticsLog] = []
+        for name in names.sorted() where predicate(name) {
+            let url = folder.appendingPathComponent(name)
             guard let values = try? url.resourceValues(forKeys: [
-                .isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey,
+                .isRegularFileKey, .isSymbolicLinkKey,
             ]),
                   values.isSymbolicLink != true,
                   values.isRegularFile == true,
-                  let size = values.fileSize,
-                  size <= DiagnosticsArchive.maxLogBytes,
-                  let data = try? Data(contentsOf: url)
+                  let body = Self.readBoundedText(at: url, maxBytes: maxBytes)
             else {
                 continue
             }
-            logs.append(DiagnosticsLog(name: name, body: String(decoding: data, as: UTF8.self)))
+            items.append(DiagnosticsLog(name: name, body: body))
         }
-        return logs
+        return items
+    }
+
+    private static func readBoundedText(at url: URL, maxBytes: Int) -> String? {
+        guard let handle = try? FileHandle(forReadingFrom: url) else {
+            return nil
+        }
+        defer { try? handle.close() }
+        let end = (try? handle.seekToEnd()) ?? 0
+        let limit = UInt64(maxBytes)
+        let offset = end > limit ? end - limit : 0
+        guard (try? handle.seek(toOffset: offset)) != nil else {
+            return nil
+        }
+        let data = (try? handle.read(upToCount: maxBytes)) ?? Data()
+        if offset > 0 {
+            var start = data.startIndex
+            while start < data.endIndex && (data[start] & 0b1100_0000) == 0b1000_0000 {
+                start = data.index(after: start)
+            }
+            return String(decoding: data[start...], as: UTF8.self)
+        }
+        return String(decoding: data, as: UTF8.self)
     }
 
     private func restartPolling(refreshNow: Bool) {
