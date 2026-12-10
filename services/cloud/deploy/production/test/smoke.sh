@@ -179,6 +179,17 @@ for e in "a.segue.test 18443" "b.segue.test 38443" "c.segue.test 28443"; do
 done
 status="$(get a.segue.test 18443 /api/v1/ops/downloads/macos/0.1.0-7/x.zip?offset=0 -X PUT --data-binary x -o /dev/null -w '%{http_code}')"
 [[ "$status" == 401 ]] && ok "upload without the ops token is 401" || bad "upload without token: $status"
+# Entry B's Cloudflare rule caches /downloads/ by the origin's Cache-Control
+# and bypasses everything else, so the headers through B decide what is cached.
+cc() { get b.segue.test 38443 "$1" -o /dev/null -D - | tr -d '\r' | sed -n 's/^[Cc]ache-[Cc]ontrol: //p'; }
+[[ "$(cc /downloads/macos/0.1.0-7/Segue-0.1.0-7.zip)" == "public, max-age=31536000, immutable" ]] &&
+  ok "B: an uploaded file is cacheable for a year (immutable)" || bad "B: file cache header: $(cc /downloads/macos/0.1.0-7/Segue-0.1.0-7.zip)"
+[[ "$(cc /downloads/)" == "no-cache" && "$(cc /downloads/macos/latest.json)" == "no-cache" ]] &&
+  ok "B: the download page and latest.json revalidate every time" || bad "B: page cache headers: $(cc /downloads/) / $(cc /downloads/macos/latest.json)"
+[[ "$(cc /downloads/macos/0.1.0-8/Segue-0.1.0-8.zip)" == "private, no-store" ]] &&
+  ok "B: a file not uploaded yet (404) is never cached" || bad "B: 404 cache header: $(cc /downloads/macos/0.1.0-8/Segue-0.1.0-8.zip)"
+[[ "$(cc /api/v1/health)" == "private, no-store" ]] &&
+  ok "B: API answers are never cached" || bad "B: API cache header: $(cc /api/v1/health)"
 [[ -f "$work/origin-downloads/macos/0.1.0-7/Segue-0.1.0-7.zip" ]] &&
   ok "files live on the host in SEGUE_DOWNLOADS" || bad "downloads not in SEGUE_DOWNLOADS"
 
