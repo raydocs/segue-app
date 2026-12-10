@@ -185,6 +185,30 @@ final class TelemetryTests: XCTestCase {
         XCTAssertNil(scanner.takeUncleanExit())
     }
 
+    /// Crash reports already on disk are only learned on the first scan;
+    /// a new one for a Segue process is reported once. Uses a real
+    /// suite-backed UserDefaults, which refuses non-property-list values.
+    func testNewCrashReportsAreReportedOnceAndPersistInRealDefaults() throws {
+        let reports = folder.appendingPathComponent("DiagnosticReports", isDirectory: true)
+        try FileManager.default.createDirectory(at: reports, withIntermediateDirectories: true)
+        let ips = #"""
+        {"app_name":"Segue"}
+        {"exception":{"type":"EXC_CRASH","signal":"SIGABRT"}}
+        """#
+        try Data(ips.utf8).write(to: reports.appendingPathComponent("Segue-2026-12-10-010000.ips"))
+        try Data("x".utf8).write(to: reports.appendingPathComponent("Safari-2026-12-10-010000.ips"))
+        let scanner = TelemetryScanner(configFolder: folder, systemSupportFolder: folder, crashReportFolders: [reports])
+
+        XCTAssertTrue(scanner.newCrashReports(defaults: defaults).isEmpty, "first scan only learns")
+        try Data(ips.utf8).write(to: reports.appendingPathComponent("segue-core-helper-2026-12-10-020000.ips"))
+        let fresh = scanner.newCrashReports(defaults: defaults)
+        XCTAssertEqual(fresh.map(\.code), ["EXC_CRASH"])
+        XCTAssertEqual(fresh.first?.attrs["process"], .token("segue-core-helper"))
+        XCTAssertEqual(fresh.first?.attrs["signal"], .token("SIGABRT"))
+        XCTAssertTrue(scanner.newCrashReports(defaults: defaults).isEmpty)
+        XCTAssertEqual(defaults.stringArray(forKey: "segue.telemetry.seenCrashes")?.count, 2)
+    }
+
     /// End to end against a local cloud from
     /// `services/cloud/scripts/telemetry-e2e-cloud.ts`. Skipped unless
     /// `SEGUE_TELEMETRY_E2E_DIR` names its directory.
