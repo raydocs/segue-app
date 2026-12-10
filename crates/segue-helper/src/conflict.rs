@@ -31,6 +31,10 @@ pub const PAC_PROXY: &str = "pac_proxy";
 pub const DNS_OVERRIDE: &str = "dns_override";
 /// Another provider's WFP block filter that can veto Segue's tunnel permit.
 pub const WFP_BLOCK: &str = "wfp_block";
+/// Another provider's WFP block on remote port 53, such as mihomo's strict
+/// route: it stops Segue's own loopback DNS, so AI names do not resolve
+/// even while the tunnel is up.
+pub const DNS_BLOCK: &str = "dns_block";
 /// Another program's NRPT rule names a suffix Segue locks
 /// (`nrpt_rule_foreign` when armed).
 pub const NRPT_RULE: &str = "nrpt_rule";
@@ -106,7 +110,8 @@ pub fn vetoes(filter: &ForeignFilter) -> bool {
     })
 }
 
-/// One conflict per owner of vetoing filters, with how many there are.
+/// One conflict per owner of vetoing filters, with how many there are:
+/// `dns_block` for the ones on remote port 53, `wfp_block` for the rest.
 /// A kill switch lets its own program through: when every program the
 /// owner's permits name is one program (`program` turns BFE's path into
 /// its name), the conflict names that program rather than the provider or
@@ -115,16 +120,20 @@ pub fn wfp_conflicts(
     filters: &[ForeignFilter],
     program: impl Fn(&str) -> Option<String>,
 ) -> Vec<Conflict> {
-    let mut groups: Vec<(Option<String>, usize)> = Vec::new();
+    let mut groups: Vec<(bool, Option<String>, usize)> = Vec::new();
     for filter in filters.iter().filter(|f| vetoes(f)) {
-        match groups.iter_mut().find(|(owner, _)| *owner == filter.owner) {
-            Some((_, count)) => *count += 1,
-            None => groups.push((filter.owner.clone(), 1)),
+        let dns = filter.fields.contains(&FilterField::RemotePort(53));
+        match groups
+            .iter_mut()
+            .find(|(d, owner, _)| *d == dns && *owner == filter.owner)
+        {
+            Some((_, _, count)) => *count += 1,
+            None => groups.push((dns, filter.owner.clone(), 1)),
         }
     }
     groups
         .into_iter()
-        .map(|(owner, count)| {
+        .map(|(dns, owner, count)| {
             let mut exempt: Vec<String> = Vec::new();
             for filter in filters {
                 if filter.block || filter.owner != owner {
@@ -140,7 +149,11 @@ pub fn wfp_conflicts(
                 [one] => Some(one.clone()),
                 _ => owner,
             };
-            Conflict::new(WFP_BLOCK, owner, format!("{count} 条拦截规则"))
+            if dns {
+                Conflict::new(DNS_BLOCK, owner, format!("{count} 条拦截 DNS 的规则"))
+            } else {
+                Conflict::new(WFP_BLOCK, owner, format!("{count} 条拦截规则"))
+            }
         })
         .collect()
 }
@@ -375,7 +388,8 @@ mod tests {
         assert_eq!(
             wfp_conflicts(&filters, |_| None),
             vec![
-                Conflict::new(WFP_BLOCK, Some("Mullvad VPN".into()), "2 条拦截规则"),
+                Conflict::new(WFP_BLOCK, Some("Mullvad VPN".into()), "1 条拦截规则"),
+                Conflict::new(DNS_BLOCK, Some("Mullvad VPN".into()), "1 条拦截 DNS 的规则"),
                 Conflict::new(WFP_BLOCK, None, "1 条拦截规则"),
             ]
         );
@@ -417,7 +431,8 @@ mod tests {
         assert_eq!(
             wfp_conflicts(&filters, program),
             vec![
-                Conflict::new(WFP_BLOCK, Some("Clash Verge".into()), "2 条拦截规则"),
+                Conflict::new(DNS_BLOCK, Some("Clash Verge".into()), "1 条拦截 DNS 的规则"),
+                Conflict::new(WFP_BLOCK, Some("Clash Verge".into()), "1 条拦截规则"),
                 Conflict::new(WFP_BLOCK, Some("Other".into()), "1 条拦截规则"),
             ]
         );
