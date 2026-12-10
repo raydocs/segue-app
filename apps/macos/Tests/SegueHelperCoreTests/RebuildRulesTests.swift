@@ -353,14 +353,18 @@ final class RebuildRulesTests: XCTestCase {
             "bundle_kernel_config_invalid", "bundle_policy_invalid",
             "bundle_ticket_invalid", "bundle_ai_list_invalid", "bundle_write_failed",
             "exit_invalid", "exit_select_failed", "disarm_reason_refused",
-            "stale_generation", "release_failed",
+            "stale_generation", "release_failed", "tono_active",
         ])
         XCTAssertEqual(Set(HelperErrorCode.all).count, HelperErrorCode.all.count)
     }
 
     /// Every code the helper can send is in the inventory a client maps.
     func testInventoryListsEveryRefusalTheHelperSends() {
-        for code in [HelperErrorCode.staleGeneration, HelperErrorCode.releaseFailed] {
+        for code in [
+            HelperErrorCode.staleGeneration,
+            HelperErrorCode.releaseFailed,
+            HelperErrorCode.tonoActive,
+        ] {
             XCTAssertTrue(HelperErrorCode.all.contains(code), code)
         }
     }

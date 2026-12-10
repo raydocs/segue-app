@@ -38,6 +38,7 @@ public enum HelperProtocolError: Error, Equatable {
 /// | `bundle_write_failed` | a bundle file could not be written | retry, then export diagnostics |
 /// | `exit_invalid` | the exit name is not `auto` or 1 to 32 of `a-z0-9-` | choose another exit |
 /// | `exit_select_failed` | the kernel did not switch exit | reconnect |
+/// | `tono_active` | a Tono update is running, or Tono refused to hand off | wait for Tono or resolve Tono's refusal |
 ///
 /// Status `last_error` is a second, separate set of codes (the AI layer's
 /// `command_failed`, `pf_hook_rejected`, `invalid_interface`,
@@ -64,6 +65,8 @@ public enum HelperErrorCode {
     public static let staleGeneration = "stale_generation"
     /// Intent is clear, the layer release failed and is being retried.
     public static let releaseFailed = "release_failed"
+    /// Tono is finishing an update or could not hand off its protection state.
+    public static let tonoActive = "tono_active"
 
     /// Every refusal code, for a client that must map them exhaustively.
     public static let all: [String] = [
@@ -71,6 +74,7 @@ public enum HelperErrorCode {
         intentWriteFailed, bundleNotConfigured, bundleKernelConfigInvalid,
         bundlePolicyInvalid, bundleTicketInvalid, bundleAIListInvalid, bundleWriteFailed,
         exitInvalid, exitSelectFailed, disarmReasonRefused, staleGeneration, releaseFailed,
+        tonoActive,
     ]
 }
 
@@ -114,6 +118,9 @@ public enum HelperMessageKind: String, Codable, Equatable, Sendable {
     /// config directory without ever disarming an active AI lock.
     case installBundle = "install_bundle"
     case selectExit = "select_exit"
+    /// Turns off loopback system proxies and removes loopback per-service DNS
+    /// entries where nothing is currently listening (design `docs/design/macos.md` §8.6).
+    case clearBrokenLoopback = "clear_broken_loopback"
     case status
     case error
 }
@@ -313,6 +320,198 @@ public struct HelperErrorBody: Codable, Equatable, Sendable {
     }
 }
 
+public enum TonoProxyKind: String, Codable, Equatable, Sendable {
+    case web
+    case secureWeb = "secure_web"
+    case socks
+}
+
+public struct TonoSystemProxyReport: Codable, Equatable, Sendable {
+    public var service: String
+    public var kind: TonoProxyKind
+    public var enabled: Bool
+    public var server: String
+    public var port: UInt16
+    /// Non-nil when `enabled` is true on a loopback address with `port > 0`.
+    public var loopbackListening: Bool?
+
+    enum CodingKeys: String, CodingKey {
+        case service
+        case kind
+        case enabled
+        case server
+        case port
+        case loopbackListening = "loopback_listening"
+    }
+
+    public init(
+        service: String,
+        kind: TonoProxyKind,
+        enabled: Bool,
+        server: String,
+        port: UInt16,
+        loopbackListening: Bool? = nil
+    ) {
+        self.service = service
+        self.kind = kind
+        self.enabled = enabled
+        self.server = server
+        self.port = port
+        self.loopbackListening = loopbackListening
+    }
+}
+
+public struct TonoServiceDNSReport: Codable, Equatable, Sendable {
+    public var service: String
+    public var servers: [String]
+    /// Loopback entries in `servers` where nothing is listening on port 53.
+    public var deadLoopbackServers: [String]
+
+    enum CodingKeys: String, CodingKey {
+        case service
+        case servers
+        case deadLoopbackServers = "dead_loopback_servers"
+    }
+
+    public init(
+        service: String,
+        servers: [String],
+        deadLoopbackServers: [String] = []
+    ) {
+        self.service = service
+        self.servers = servers
+        self.deadLoopbackServers = deadLoopbackServers
+    }
+}
+
+public enum TonoHandoffFailureKind: String, Codable, Equatable, Sendable {
+    case refused
+    case dnsRestoreFailed = "dns_restore_failed"
+    case residualState = "residual_state"
+}
+
+public struct TonoHandoffFailure: Codable, Equatable, Sendable {
+    public var kind: TonoHandoffFailureKind
+    public var reason: String
+
+    public init(kind: TonoHandoffFailureKind, reason: String) {
+        self.kind = kind
+        self.reason = reason
+    }
+}
+
+/// Read-only Tono migration survey plus any last handoff refusal
+/// (`docs/design/macos.md` §8). Never contains raw file bodies from Tono's
+/// directory; reported in status read-backs and diagnostics exports.
+public struct TonoMigrationStatus: Codable, Equatable, Sendable {
+    public var loadedLabels: [String]
+    public var executorRunning: Bool
+    public var helperBinaryPresent: Bool
+    public var supportDirectoryPresent: Bool
+    public var ledgerPresent: Bool
+    public var ledgerExecution: String?
+    public var ledgerPhase: String?
+    public var ledgerBlockedReason: String?
+    public var ledgerCorrupt: Bool
+    public var loadedAnchors: [String]
+    public var resolverFiles: [String]
+    public var blackholeRoutes: [String]
+    public var pfConfHasTonoHook: Bool
+    public var serviceDNS: [TonoServiceDNSReport]
+    public var systemProxies: [TonoSystemProxyReport]
+    public var handoffFailure: TonoHandoffFailure?
+
+    enum CodingKeys: String, CodingKey {
+        case loadedLabels = "loaded_labels"
+        case executorRunning = "executor_running"
+        case helperBinaryPresent = "helper_binary_present"
+        case supportDirectoryPresent = "support_directory_present"
+        case ledgerPresent = "ledger_present"
+        case ledgerExecution = "ledger_execution"
+        case ledgerPhase = "ledger_phase"
+        case ledgerBlockedReason = "ledger_blocked_reason"
+        case ledgerCorrupt = "ledger_corrupt"
+        case loadedAnchors = "loaded_anchors"
+        case resolverFiles = "resolver_files"
+        case blackholeRoutes = "blackhole_routes"
+        case pfConfHasTonoHook = "pf_conf_has_tono_hook"
+        case serviceDNS = "service_dns"
+        case systemProxies = "system_proxies"
+        case handoffFailure = "handoff_failure"
+    }
+
+    public init(
+        loadedLabels: [String] = [],
+        executorRunning: Bool = false,
+        helperBinaryPresent: Bool = false,
+        supportDirectoryPresent: Bool = false,
+        ledgerPresent: Bool = false,
+        ledgerExecution: String? = nil,
+        ledgerPhase: String? = nil,
+        ledgerBlockedReason: String? = nil,
+        ledgerCorrupt: Bool = false,
+        loadedAnchors: [String] = [],
+        resolverFiles: [String] = [],
+        blackholeRoutes: [String] = [],
+        pfConfHasTonoHook: Bool = false,
+        serviceDNS: [TonoServiceDNSReport] = [],
+        systemProxies: [TonoSystemProxyReport] = [],
+        handoffFailure: TonoHandoffFailure? = nil
+    ) {
+        self.loadedLabels = loadedLabels
+        self.executorRunning = executorRunning
+        self.helperBinaryPresent = helperBinaryPresent
+        self.supportDirectoryPresent = supportDirectoryPresent
+        self.ledgerPresent = ledgerPresent
+        self.ledgerExecution = ledgerExecution
+        self.ledgerPhase = ledgerPhase
+        self.ledgerBlockedReason = ledgerBlockedReason
+        self.ledgerCorrupt = ledgerCorrupt
+        self.loadedAnchors = loadedAnchors
+        self.resolverFiles = resolverFiles
+        self.blackholeRoutes = blackholeRoutes
+        self.pfConfHasTonoHook = pfConfHasTonoHook
+        self.serviceDNS = serviceDNS
+        self.systemProxies = systemProxies
+        self.handoffFailure = handoffFailure
+    }
+
+    /// True while Tono's update executor is running or the ledger records an
+    /// active `replacing` / `rollingBack` execution (§8.2).
+    public var updateRunning: Bool {
+        if executorRunning { return true }
+        guard ledgerPhase != "committed" else { return false }
+        return ledgerExecution == "replacing" || ledgerExecution == "rollingBack"
+    }
+
+    /// True when any Tono update attempt is unretired on disk (§8.3).
+    public var hasPendingUpdateAttempt: Bool {
+        if ledgerCorrupt { return true }
+        guard ledgerPresent else { return false }
+        guard ledgerExecution != nil || ledgerPhase != nil || ledgerBlockedReason != nil else {
+            return false
+        }
+        return ledgerPhase != "committed"
+    }
+
+    /// True when Tono still holds PF anchors, resolver files, or launchd jobs (§8.4).
+    public var hasActiveState: Bool {
+        !loadedLabels.isEmpty || !loadedAnchors.isEmpty || !resolverFiles.isEmpty
+    }
+
+    public var deadLoopbackProxies: [TonoSystemProxyReport] {
+        systemProxies.filter { $0.enabled && $0.port > 0 && $0.loopbackListening == false }
+    }
+
+    public var servicesWithDeadLoopbackDNS: [TonoServiceDNSReport] {
+        serviceDNS.filter { !$0.deadLoopbackServers.isEmpty }
+    }
+
+    public var hasDeadLoopbackSettings: Bool {
+        !deadLoopbackProxies.isEmpty || !servicesWithDeadLoopbackDNS.isEmpty
+    }
+}
+
 /// Helper read-back. `tunInterface` is set only when the helper sees a utun.
 /// `aiLayer` is `tunnel`, `guard`, `degraded`, or `system`. `dnsMode` is
 /// `kernel`, `guard`, or `system` (where the resolver files point). The
@@ -338,6 +537,8 @@ public struct HelperStatus: Codable, Equatable, Sendable {
     /// Raw JSON from the kernel control API (`GET /v1/status`), proxied by
     /// the helper so the non-root menu never has to read root's `control.json`.
     public var kernelStatusJSON: String?
+    /// Read-only Tono migration survey and last handoff refusal, when present.
+    public var tono: TonoMigrationStatus?
 
     enum CodingKeys: String, CodingKey {
         case armed
@@ -356,6 +557,7 @@ public struct HelperStatus: Codable, Equatable, Sendable {
         case dnsMode = "dns_mode"
         case aiListError = "ai_list_error"
         case kernelStatusJSON = "kernel_status_json"
+        case tono
     }
 
     public init(
@@ -374,7 +576,8 @@ public struct HelperStatus: Codable, Equatable, Sendable {
         guardListening: Bool? = nil,
         dnsMode: String? = nil,
         aiListError: String? = nil,
-        kernelStatusJSON: String? = nil
+        kernelStatusJSON: String? = nil,
+        tono: TonoMigrationStatus? = nil
     ) {
         self.armed = armed
         self.generation = generation
@@ -392,6 +595,7 @@ public struct HelperStatus: Codable, Equatable, Sendable {
         self.dnsMode = dnsMode
         self.aiListError = aiListError
         self.kernelStatusJSON = kernelStatusJSON
+        self.tono = tono
     }
 }
 
@@ -480,6 +684,19 @@ public struct HelperEnvelope: Codable, Equatable, Sendable {
         HelperEnvelope(
             version: HelperProtocolVersion.current,
             kind: .statusRead,
+            arm: nil,
+            disarm: nil,
+            installBundle: nil,
+            selectExit: nil,
+            status: nil,
+            error: nil
+        )
+    }
+
+    public static func clearBrokenLoopback() -> HelperEnvelope {
+        HelperEnvelope(
+            version: HelperProtocolVersion.current,
+            kind: .clearBrokenLoopback,
             arm: nil,
             disarm: nil,
             installBundle: nil,
@@ -596,7 +813,7 @@ public struct HelperEnvelope: Codable, Equatable, Sendable {
             return selectExit != nil && arm == nil && disarm == nil && installBundle == nil && status == nil && error == nil
         case .status:
             return status != nil && arm == nil && disarm == nil && installBundle == nil && selectExit == nil && error == nil
-        case .statusRead, .kernelPause:
+        case .statusRead, .kernelPause, .clearBrokenLoopback:
             return arm == nil && disarm == nil && installBundle == nil && selectExit == nil && status == nil && error == nil
         case .error:
             return error != nil && arm == nil && disarm == nil && installBundle == nil && selectExit == nil && status == nil

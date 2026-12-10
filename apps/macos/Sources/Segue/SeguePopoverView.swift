@@ -23,6 +23,7 @@ struct SeguePopoverView: View {
     @State private var emailInput = ""
     @State private var codeInput = ""
     @State private var powerActionInFlight = false
+    @State private var tonoAccountBannerDismissed = false
 
     private var theme: MantaMaterialTheme {
         MantaMaterialTheme(rawValue: materialThemeRaw) ?? .pearl
@@ -118,6 +119,9 @@ struct SeguePopoverView: View {
             heroSection
             if shouldShowAlertBanner {
                 alertBanner
+            }
+            if shouldShowTonoMigrationBanner {
+                tonoMigrationBanner
             }
             if model.restoreNeedsConfirmation {
                 restoreConfirmBanner
@@ -882,6 +886,129 @@ struct SeguePopoverView: View {
         .overlay(alignment: .bottom) {
             Rectangle().fill(hairlineColor).frame(height: 1)
         }
+    }
+
+    private var shouldShowTonoAccountSignupOnly: Bool {
+        guard !model.canOfferMoveTonoAppToTrash,
+              model.tonoUpdatingNotice == nil,
+              model.tonoHandoffErrorText == nil,
+              model.notice != ConnectionModel.tonoAppTrashedNotice,
+              !account.isSignedIn,
+              !tonoAccountBannerDismissed
+        else {
+            return false
+        }
+        return model.tonoDetectedOnMac
+    }
+
+    private var unshownTonoHandoffError: String? {
+        guard let handoff = model.tonoHandoffErrorText else { return nil }
+        if visibleError == handoff { return nil }
+        return handoff
+    }
+
+    private var shouldShowTonoMigrationBanner: Bool {
+        guard !helperUnavailable else { return false }
+        return model.tonoUpdatingNotice != nil
+            || unshownTonoHandoffError != nil
+            || model.deadLoopbackDescription != nil
+            || model.canOfferMoveTonoAppToTrash
+            || shouldShowTonoAccountSignupOnly
+    }
+
+    private var tonoMigrationBanner: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            if let updating = model.tonoUpdatingNotice {
+                Text(updating)
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(warningColor)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if let handoffError = unshownTonoHandoffError {
+                Text(handoffError)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(dangerColor)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if let deadLoopback = model.deadLoopbackDescription {
+                Text(deadLoopback)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(warningColor)
+                    .fixedSize(horizontal: false, vertical: true)
+                HStack(spacing: 6) {
+                    Button("关闭失效代理/DNS") {
+                        Task {
+                            _ = await model.clearBrokenLoopbackSettings()
+                        }
+                    }
+                    .buttonStyle(
+                        SegueSecondaryButtonStyle(
+                            fill: material.selectedBackground,
+                            hairline: material.selectedBorder,
+                            foreground: material.chipForeground
+                        )
+                    )
+                    .disabled(model.isBusy)
+                }
+            }
+            if model.canOfferMoveTonoAppToTrash {
+                Text("已接管 Tono 的网络保护设置。Tono 账号不会导入，请注册新的 Segue 账号；可将旧版 Tono.app 移到废纸篓（保留 /Library/Application Support/Tono 数据与更新记录）。")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(isDark ? Color.white.opacity(0.88) : Color.black.opacity(0.82))
+                    .fixedSize(horizontal: false, vertical: true)
+                HStack(spacing: 6) {
+                    Button("移到废纸篓") {
+                        trashTonoAppFromClick()
+                    }
+                    .buttonStyle(
+                        SegueSecondaryButtonStyle(
+                            fill: material.selectedBackground,
+                            hairline: material.selectedBorder,
+                            foreground: material.chipForeground
+                        )
+                    )
+                    .disabled(model.isBusy)
+
+                    Button("暂不处理") {
+                        model.dismissTonoTrashOffer()
+                    }
+                    .buttonStyle(SegueSecondaryButtonStyle(fill: surfaceFill, hairline: hairlineColor))
+                    .disabled(model.isBusy)
+                }
+            } else if shouldShowTonoAccountSignupOnly {
+                HStack(alignment: .top, spacing: 8) {
+                    Text(ConnectionModel.tonoAccountSignupNotice)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(mutedText)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 4)
+                    Button("知道了") {
+                        tonoAccountBannerDismissed = true
+                    }
+                    .buttonStyle(.plain)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(subtleText)
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 9)
+        .background(
+            unshownTonoHandoffError != nil
+                ? Color(red: 0.96, green: 0.25, blue: 0.37, opacity: 0.10)
+                : surfaceFill
+        )
+        .overlay(alignment: .bottom) {
+            Rectangle().fill(hairlineColor).frame(height: 1)
+        }
+    }
+
+    private func trashTonoAppFromClick() {
+        for running in NSRunningApplication.runningApplications(withBundleIdentifier: "com.raydocs.tono") {
+            _ = running.terminate()
+        }
+        _ = model.moveTonoAppToTrash()
     }
 
     private var restoreConfirmBanner: some View {

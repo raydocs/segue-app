@@ -21,6 +21,12 @@ public typealias StatusEvidence = SegueHelperProtocol.StatusEvidence
 public typealias HelperProcessReport = SegueHelperProtocol.HelperProcessReport
 public typealias KernelReport = SegueHelperProtocol.KernelReport
 public typealias HelperErrorBody = SegueHelperProtocol.HelperErrorBody
+public typealias TonoProxyKind = SegueHelperProtocol.TonoProxyKind
+public typealias TonoSystemProxyReport = SegueHelperProtocol.TonoSystemProxyReport
+public typealias TonoServiceDNSReport = SegueHelperProtocol.TonoServiceDNSReport
+public typealias TonoHandoffFailureKind = SegueHelperProtocol.TonoHandoffFailureKind
+public typealias TonoHandoffFailure = SegueHelperProtocol.TonoHandoffFailure
+public typealias TonoMigrationStatus = SegueHelperProtocol.TonoMigrationStatus
 public typealias HelperStatus = SegueHelperProtocol.HelperStatus
 public typealias HelperEnvelope = SegueHelperProtocol.HelperEnvelope
 

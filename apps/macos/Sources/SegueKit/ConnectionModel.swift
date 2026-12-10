@@ -51,6 +51,14 @@ public final class ConnectionModel: ObservableObject {
         "The release daemon restored this Mac's network."
     public static let networkPartiallyRestoredNotice =
         "The release daemon restored this Mac's network, but not everything read back clean. Export diagnostics."
+    public static let tonoActiveRefusalMessage =
+        "Tono 正在完成更新，请稍候再连接。Tono 账号不会导入，请注册新的 Segue 账号。"
+    public static let tonoAccountSignupNotice =
+        "检测到此 Mac 曾使用 Tono：Tono 账号不会导入，请注册新的 Segue 账号。"
+    public static let tonoAppTrashedNotice =
+        "已将 Tono.app 移到废纸篓。Tono 账号不会导入，请注册新的 Segue 账号。"
+    public static let brokenLoopbackClearedNotice =
+        "已关闭无进程监听的本地代理与 DNS 设置。"
 
     /// While the menu is open. A closed menu backs off from 4s to 32s.
     public static let openPollInterval: TimeInterval = 2
@@ -94,6 +102,9 @@ public final class ConnectionModel: ObservableObject {
     @Published public private(set) var helperKernelLastStderr: String?
     @Published public private(set) var helperLastError: String?
     @Published public private(set) var aiListError: String?
+    @Published public private(set) var tonoStatus: TonoMigrationStatus?
+    @Published public private(set) var tonoAppURL: URL?
+    @Published public private(set) var tonoTrashDismissed: Bool
 
     nonisolated public static let defaultSystemLogsFolder = URL(
         fileURLWithPath: "/Library/Logs/Segue",
@@ -116,6 +127,8 @@ public final class ConnectionModel: ObservableObject {
     private let systemLogsFolder: URL
     private let systemSupportFolder: URL
     private let appBundle: Bundle
+    private let tonoAppCandidates: [String]
+    private let trashItemHandler: (@MainActor (URL) throws -> Void)?
     private var latestKernel: KernelStatus?
     private var latestHelper: HelperStatus?
     private var mismatchedVersion: Int?
@@ -147,7 +160,9 @@ public final class ConnectionModel: ObservableObject {
         startsPolling: Bool = false,
         systemLogsFolder: URL = ConnectionModel.defaultSystemLogsFolder,
         systemSupportFolder: URL = ConnectionModel.defaultSystemSupportFolder,
-        appBundle: Bundle = .main
+        appBundle: Bundle = .main,
+        tonoAppCandidates: [String]? = nil,
+        trashItemHandler: (@MainActor (URL) throws -> Void)? = nil
     ) {
         self.client = client
         self.helper = helper
@@ -156,10 +171,16 @@ public final class ConnectionModel: ObservableObject {
         self.clock = clock
         self.configFolder = configFolder
         self.fileManager = fileManager
-        self.homePath = homePath ?? fileManager.homeDirectoryForCurrentUser.path
+        let resolvedHome = homePath ?? fileManager.homeDirectoryForCurrentUser.path
+        self.homePath = resolvedHome
         self.systemLogsFolder = systemLogsFolder
         self.systemSupportFolder = systemSupportFolder
         self.appBundle = appBundle
+        self.tonoAppCandidates = tonoAppCandidates ?? [
+            "/Applications/Tono.app",
+            resolvedHome + "/Applications/Tono.app",
+        ]
+        self.trashItemHandler = trashItemHandler
         statusLine = Self.noStatusYet
         reasonText = ""
         showsConnected = false
@@ -192,6 +213,9 @@ public final class ConnectionModel: ObservableObject {
         helperKernelLastStderr = nil
         helperLastError = nil
         aiListError = nil
+        tonoStatus = nil
+        tonoAppURL = Self.locateTonoApp(candidates: self.tonoAppCandidates, fileManager: fileManager)
+        tonoTrashDismissed = false
         if startsPolling {
             restartPolling(refreshNow: true)
         }
@@ -227,6 +251,18 @@ public final class ConnectionModel: ObservableObject {
             apply(kernel: kernel)
             lastError = nil
         } catch {
+            if let helper,
+               case HelperClientError.rejected(code: HelperErrorCode.tonoActive) = error,
+               let refreshed = try? await helper.readStatus() {
+                guard serial == readSerial else {
+                    return
+                }
+                helperAvailability = .ready
+                mismatchedVersion = nil
+                apply(helper: refreshed)
+                lastError = tonoHandoffErrorText ?? Self.tonoActiveRefusalMessage
+                return
+            }
             guard serial == readSerial else {
                 return
             }
@@ -422,6 +458,128 @@ public final class ConnectionModel: ObservableObject {
     public func present(notice message: String) {
         notice = message
         lastError = nil
+    }
+
+    // MARK: - Tono migration prompts & actions (design §8)
+
+    /// True when this Mac shows evidence of a prior Tono installation.
+    public var tonoDetectedOnMac: Bool {
+        tonoAppURL != nil
+            || tonoStatus?.supportDirectoryPresent == true
+            || tonoStatus?.ledgerPresent == true
+            || tonoStatus?.helperBinaryPresent == true
+            || tonoStatus?.hasActiveState == true
+    }
+
+    public var tonoUpdatingNotice: String? {
+        guard tonoStatus?.updateRunning == true else { return nil }
+        return "Tono 正在完成更新，完成后再开启连接。Tono 账号不会导入，请注册新的 Segue 账号。"
+    }
+
+    public var tonoHandoffErrorText: String? {
+        guard let failure = tonoStatus?.handoffFailure else { return nil }
+        let scrubbed = DiagnosticsRedactor.redact(failure.reason, home: homePath)
+        switch failure.kind {
+        case .refused:
+            return "Tono 未能释放网络保护（\(scrubbed)），已保留原状态。"
+        case .dnsRestoreFailed:
+            return "Tono 未能恢复 DNS 设置（\(scrubbed)），已保留原状态。"
+        case .residualState:
+            return "Tono 残留状态尚未清除（\(scrubbed)）。"
+        }
+    }
+
+    /// §8.6: names broken loopback proxy or per-service DNS ports where nothing listens.
+    public var deadLoopbackDescription: String? {
+        guard let tono = tonoStatus, tono.hasDeadLoopbackSettings else { return nil }
+        var items: [String] = []
+        var seenProxies: Set<String> = []
+        for proxy in tono.deadLoopbackProxies {
+            let key = "\(proxy.service):\(proxy.port)"
+            if seenProxies.insert(key).inserted {
+                items.append("\(proxy.service) 代理端口 \(proxy.port)")
+            }
+        }
+        for dns in tono.servicesWithDeadLoopbackDNS {
+            for server in dns.deadLoopbackServers {
+                let formatted = server.contains(":") ? "[\(server)]:53" : "\(server):53"
+                items.append("\(dns.service) DNS \(formatted)")
+            }
+        }
+        guard !items.isEmpty else { return nil }
+        return "检测到无进程监听的本地设置（\(items.joined(separator: "、"))），会导致所有应用无法正常联网。"
+    }
+
+    /// §8.7: offer to move `Tono.app` to the Trash once Tono's privileged state is gone.
+    public var canOfferMoveTonoAppToTrash: Bool {
+        guard tonoAppURL != nil, !tonoTrashDismissed else { return false }
+        if helper != nil {
+            guard helperAvailability == .ready else { return false }
+        }
+        if let tono = tonoStatus {
+            guard !tono.updateRunning, !tono.hasActiveState, tono.handoffFailure == nil else {
+                return false
+            }
+        }
+        return true
+    }
+
+    public func dismissTonoTrashOffer() {
+        tonoTrashDismissed = true
+    }
+
+    @discardableResult
+    public func moveTonoAppToTrash() -> Bool {
+        tonoAppURL = Self.locateTonoApp(candidates: tonoAppCandidates, fileManager: fileManager)
+        guard let url = tonoAppURL else {
+            return false
+        }
+        do {
+            if let trashItemHandler {
+                try trashItemHandler(url)
+            } else {
+                try fileManager.trashItem(at: url, resultingItemURL: nil)
+            }
+            tonoAppURL = Self.locateTonoApp(candidates: tonoAppCandidates, fileManager: fileManager)
+            present(notice: Self.tonoAppTrashedNotice)
+            return true
+        } catch {
+            present(error: "无法将 Tono.app 移到废纸篓，请稍后在访达中手动移除。")
+            return false
+        }
+    }
+
+    @discardableResult
+    public func clearBrokenLoopbackSettings() async -> Bool {
+        guard let helper, begin() else {
+            return false
+        }
+        defer { isBusy = false }
+        let serial = beginRead()
+        do {
+            let status = try await helper.clearBrokenLoopback()
+            guard serial == readSerial else {
+                return false
+            }
+            helperAvailability = .ready
+            mismatchedVersion = nil
+            apply(helper: status)
+            present(notice: Self.brokenLoopbackClearedNotice)
+            return true
+        } catch {
+            guard serial == readSerial else {
+                return false
+            }
+            note(error)
+            return false
+        }
+    }
+
+    private static func locateTonoApp(candidates: [String], fileManager: FileManager) -> URL? {
+        for path in candidates where fileManager.fileExists(atPath: path) {
+            return URL(fileURLWithPath: path)
+        }
+        return nil
     }
 
     public static func versionMismatchReason(version: Int?) -> String {
@@ -740,6 +898,8 @@ public final class ConnectionModel: ObservableObject {
         helperKernelLastStderr = latestHelper?.kernel?.lastStderr
         helperLastError = latestHelper?.lastError
         aiListError = latestHelper?.aiListError
+        tonoStatus = latestHelper?.tono
+        tonoAppURL = Self.locateTonoApp(candidates: tonoAppCandidates, fileManager: fileManager)
         // A read-back that makes Restore impossible closes an open
         // confirmation; confirming would only send a refused request.
         if restoreNeedsConfirmation && !canRestoreNetwork {
@@ -886,7 +1046,8 @@ public final class ConnectionModel: ObservableObject {
             kernel: latestKernel,
             helper: latestHelper,
             lastError: lastError,
-            versions: makeVersions()
+            versions: makeVersions(),
+            tonoAppPresent: tonoAppURL != nil
         )
     }
 
@@ -1049,6 +1210,8 @@ public final class ConnectionModel: ObservableObject {
                 return unauthorizedLine
             case .malformed:
                 return "The helper reply was not understood."
+            case .rejected(code: HelperErrorCode.tonoActive):
+                return tonoActiveRefusalMessage
             case .rejected:
                 return "The helper rejected the request."
             case .transport:
