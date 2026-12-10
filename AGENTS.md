@@ -14,7 +14,5 @@
 ## Telemetry: check it first
 - Debugging a client bug? Query telemetry first: `pnpm ops telemetry summary|builds|trend|device` in `services/cloud`. New failure paths report a code (`docs/design/telemetry.md`).
 
-## Domain Docs
-- macOS: `docs/design/macos.md`, `apps/macos/scripts/vm/README.md`
-- Windows: `docs/design/windows.md`
-- Client & cloud: `docs/design/segue-client.md`, `docs/design/segue-cloud-mvp.md`, `services/cloud/README.md`, `docs/design/telemetry.md`
+## Map
+- Read `docs/map.md` before exploring: where each module lives and which doc section covers it.
