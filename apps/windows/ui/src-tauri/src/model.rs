@@ -117,6 +117,14 @@ impl Model {
         true
     }
 
+    /// The service's last read-back says a Tono update is running.
+    pub fn tono_update_in_flight(&self) -> bool {
+        self.helper
+            .as_ref()
+            .and_then(|h| h.tono.as_ref())
+            .is_some_and(|t| t.update.state == "in_flight")
+    }
+
     pub fn set_local(&mut self, local: LocalSurvey) {
         self.local = local;
     }

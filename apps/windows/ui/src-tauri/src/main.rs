@@ -14,6 +14,7 @@ mod model;
 mod pipe;
 mod protocol;
 mod tono;
+mod update;
 
 use std::sync::Arc;
 
@@ -157,6 +158,25 @@ async fn uninstall_tono(app: Shared<'_>) -> Result<Screen, ()> {
     Ok(app.screen(app.uninstall_tono().await))
 }
 
+/// 更新并重启: on success the new build is already running, so this one
+/// quits.
+#[tauri::command]
+async fn install_update(app: Shared<'_>, handle: AppHandle) -> Result<Screen, ()> {
+    if app.install_update().await {
+        handle.exit(0);
+    }
+    Ok(app.screen(app.view()))
+}
+
+/// The release feed reader for this build's `cloud.json`, verified with its
+/// policy keys. Its own transport, so the feed request never carries the
+/// account's session, as on the Mac.
+fn updater() -> Option<update::Updater> {
+    let config = CloudConfig::load()?;
+    let feed = CloudTransport::new(&config).ok()?;
+    update::Updater::for_running_app(Box::new(feed), cloud::trusted(&config.policy_public_keys))
+}
+
 /// Quits the tray app only. Protection stays as the service holds it.
 #[tauri::command]
 fn quit(handle: AppHandle) {
@@ -186,11 +206,10 @@ fn toggle_window(handle: &AppHandle) {
 
 fn main() {
     tauri::Builder::default()
-        .manage(Arc::new(App::with_env(
-            pipe::Transport::from_env(),
-            tono::from_env(),
-            account(),
-        )))
+        .manage(Arc::new(
+            App::with_env(pipe::Transport::from_env(), tono::from_env(), account())
+                .with_updater(updater()),
+        ))
         .invoke_handler(tauri::generate_handler![
             view,
             refresh,
@@ -210,9 +229,17 @@ fn main() {
             device_remove,
             clear_dead_proxy,
             uninstall_tono,
+            install_update,
             quit
         ])
         .setup(|app| {
+            let shared = Arc::clone(app.state::<Arc<App>>().inner());
+            tauri::async_runtime::spawn(async move {
+                loop {
+                    shared.check_update().await;
+                    tokio::time::sleep(update::CHECK_INTERVAL).await;
+                }
+            });
             if let Some(window) = app.get_webview_window("main") {
                 let _ = window.set_icon(app_icon());
             }
