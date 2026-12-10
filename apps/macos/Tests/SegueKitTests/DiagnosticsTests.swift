@@ -108,7 +108,11 @@ final class DiagnosticsTests: XCTestCase {
                 to: directory,
                 logs: [DiagnosticsLog(name: "helper.log", body: "token \(self.secret) \(self.home)/Library")],
                 now: when,
-                secrets: [self.secret]
+                secrets: [self.secret],
+                lastUpdate: UpdateAttempt(
+                    at: "1970-01-01T00:00:00Z", fromBuild: 41, toBuild: 42, outcome: "failure",
+                    step: "download", code: "download_offline", message: "下载更新失败：无法连接更新服务器，请检查网络后重试。"
+                )
             )
         }
         XCTAssertEqual(url.lastPathComponent, "segue-diagnostics-19700101T000000Z.zip")
@@ -125,6 +129,9 @@ final class DiagnosticsTests: XCTestCase {
         XCTAssertFalse(statusText.contains("2001:db8::7"))
         XCTAssertTrue(statusText.contains("<redacted>"))
         XCTAssertTrue(statusText.contains("<peer>"))
+        let document = try JSONDecoder().decode(DiagnosticsDocument.self, from: status)
+        XCTAssertEqual(document.lastUpdate?.code, "download_offline")
+        XCTAssertEqual(document.lastUpdate?.toBuild, 42)
         XCTAssertFalse(logText.contains(secret))
         XCTAssertFalse(logText.contains(home))
         XCTAssertTrue(logText.contains("<redacted>"))

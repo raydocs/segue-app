@@ -1824,7 +1824,7 @@ struct SeguePopoverView: View {
             return
         }
         do {
-            _ = try model.exportDiagnosticsZip(to: url)
+            _ = try model.exportDiagnosticsZip(to: url, lastUpdate: updates.lastAttempt)
             model.present(notice: "诊断包已导出。")
         } catch {
             model.present(error: "无法写入诊断文件。")

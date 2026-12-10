@@ -194,6 +194,27 @@ final class AppUpdaterTests: XCTestCase {
         )
         XCTAssertEqual(bundleBuild(app), "2")
 
+        // The error names why no entry served: an error status from one
+        // entry outranks a later network failure, and all-offline says so.
+        let later = AppUpdater(
+            appURL: app,
+            workDirectory: root.appendingPathComponent("work"),
+            requirement: #"identifier "com.raydocs.segue""#,
+            installedBuild: 2,
+            bundleIdentifier: "com.raydocs.segue",
+            entries: entries,
+            session: stubSession()
+        )
+        StubURLProtocol.setHandler { request in
+            if request.url?.host == "a.example.test" { return (503, Data()) }
+            throw URLError(.notConnectedToInternet)
+        }
+        await assertRefused(later, refused, .download(.server))
+        StubURLProtocol.setHandler { _ in throw URLError(.notConnectedToInternet) }
+        await assertRefused(later, refused, .download(.offline))
+        let offline = await AppUpdateModel.message(for: AppUpdateError.download(.offline))
+        XCTAssertEqual(offline, "下载更新失败：无法连接更新服务器，请检查网络后重试。")
+
         // A URL off the cloud's download path is fetched as is.
         XCTAssertEqual(
             updater.downloadURLs(for: release(build: 2, zip: zip)).map(\.absoluteString),
@@ -224,10 +245,25 @@ final class AppUpdaterTests: XCTestCase {
         let blocked = await model.phase
         XCTAssertEqual(blocked, .failed("Tono 正在完成更新，完成后再更新 Segue。"))
         XCTAssertEqual(bundleBuild(app), "1")
+        let gated = await model.lastAttempt
+        XCTAssertEqual(gated?.outcome, "failure")
+        XCTAssertEqual(gated?.step, "gate")
 
         await model.install(tonoUpdateRunning: false)
         XCTAssertEqual(relaunched, app)
         XCTAssertEqual(bundleBuild(app), "2")
+
+        // The relaunched build reads the attempt back for diagnostics.
+        let reopened = await AppUpdateModel(
+            updater: makeUpdater(app: app, requirement: #"identifier "com.raydocs.segue""#, installedBuild: 2),
+            feed: feed,
+            keys: [trusted(key)],
+            relaunch: { _ in }
+        )
+        let applied = await reopened.lastAttempt
+        XCTAssertEqual(applied?.outcome, "applied")
+        XCTAssertEqual(applied?.fromBuild, 1)
+        XCTAssertEqual(applied?.toBuild, 2)
     }
 
     // MARK: - helpers
