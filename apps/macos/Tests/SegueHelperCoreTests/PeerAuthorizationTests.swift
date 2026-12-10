@@ -75,6 +75,23 @@ final class PeerAuthorizationTests: XCTestCase {
         _ = try DarwinPeerCredentials(requirement: requirement)
     }
 
+    func testPublisherRequirementPinsTeamDeveloperIDLeafAndNoGetTaskAllow() throws {
+        let publisher = SeguePublisherSigning.requirement
+        XCTAssertTrue(publisher.contains("anchor apple generic"))
+        XCTAssertTrue(publisher.contains("identifier \"com.raydocs.segue\""))
+        XCTAssertTrue(publisher.contains("certificate leaf[subject.OU] = \"YY57758GS7\""))
+        XCTAssertTrue(publisher.contains("certificate leaf[field.1.2.840.113635.100.6.1.13] exists"))
+        XCTAssertTrue(publisher.contains("entitlement[\"com.apple.security.get-task-allow\"] absent"))
+        var parsed: SecRequirement?
+        let status = SecRequirementCreateWithString(
+            publisher as CFString,
+            SecCSFlags(rawValue: 0),
+            &parsed
+        )
+        XCTAssertEqual(status, errSecSuccess)
+        XCTAssertNotNil(parsed)
+    }
+
     func testAllowedUIDFileSkipsCommentsAndJunk() {
         let text = """
         # the logged-in user

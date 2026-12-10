@@ -12,6 +12,7 @@ public enum FailureStage: String, Codable, CaseIterable, Sendable {
     case kernelRun = "kernel_run"
     case watchdog
     case bundleInstall = "bundle_install"
+    case helperInstall = "helper_install"
     case restore
 }
 
@@ -45,6 +46,9 @@ public enum FailureReason: String, Codable, CaseIterable, Sendable {
     case dnsRestoreFailed = "dns_restore_failed"
     case dnsSnapshotRemoveFailed = "dns_snapshot_remove_failed"
     case pfReferenceReleaseFailed = "pf_reference_release_failed"
+    // Privileged installer daemon.
+    case publisherRejected = "publisher_rejected"
+    case installerScriptFailed = "installer_script_failed"
     case unexpected
 
     /// The code the AI layer put in `last_error` (`io_failed errno 13: …`
@@ -98,6 +102,7 @@ public struct LastFailure: Codable, Equatable, Sendable {
 public final class LastFailureStore {
     public static let helperDaemon = "helper"
     public static let releaseDaemon = "release"
+    public static let installerDaemon = "installer"
 
     public let fileURL: URL
     public let daemon: String

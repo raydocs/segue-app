@@ -99,6 +99,24 @@ check_daemon_plist() {
 check_daemon_plist "$MACOS_DIR/Resources/com.segue.core-helper.plist" segue-core-helper
 check_daemon_plist "$MACOS_DIR/Resources/com.segue.release.plist" segue-release
 
+check_installer_plist() {
+  local plist="$1" label prog sock out err
+  label="$(plutil -extract Label raw -o - "$plist")"
+  prog="$(plutil -extract BundleProgram raw -o - "$plist")"
+  sock="$(plutil -extract Sockets.InstallerSocket.SockPathName raw -o - "$plist")"
+  out="$(plutil -extract StandardOutPath raw -o - "$plist")"
+  err="$(plutil -extract StandardErrorPath raw -o - "$plist")"
+  if [[ "$label" != "com.segue.installer" \
+      || "$prog" != "Contents/Helpers/segue-installer" \
+      || "$sock" != "/var/run/segue-installer.sock" \
+      || "$out" != /Library/Logs/Segue/* || "$err" != /Library/Logs/Segue/* ]] \
+      || plutil -extract ProgramArguments raw -o - "$plist" >/dev/null 2>&1; then
+    echo "error: $plist must use BundleProgram Contents/Helpers/segue-installer without ProgramArguments, bind /var/run/segue-installer.sock, and log under /Library/Logs/Segue" >&2
+    exit 1
+  fi
+}
+check_installer_plist "$MACOS_DIR/Resources/com.segue.installer.plist"
+
 notarize() {
   local path="$1" out
   echo "Notarizing $path ..."
@@ -119,7 +137,7 @@ if [[ "$SKIP_SWIFT_BUILD" -eq 0 ]]; then
 fi
 
 RELEASE_DIR="$MACOS_DIR/.build/release"
-for bin in Segue segue-core-helper segue-release segue-release-ctl; do
+for bin in Segue segue-core-helper segue-release segue-release-ctl segue-installer; do
   if [[ ! -x "$RELEASE_DIR/$bin" ]]; then
     echo "missing release binary: $RELEASE_DIR/$bin" >&2
     exit 1
@@ -180,6 +198,7 @@ rm -rf "$APP_PATH"
 mkdir -p \
   "$APP_PATH/Contents/MacOS" \
   "$APP_PATH/Contents/Helpers" \
+  "$APP_PATH/Contents/Library/LaunchDaemons" \
   "$APP_PATH/Contents/Resources"
 
 cat >"$APP_PATH/Contents/Info.plist" <<EOF
@@ -213,11 +232,13 @@ install -m 755 "$RELEASE_DIR/Segue" "$APP_PATH/Contents/MacOS/Segue"
 install -m 755 "$RELEASE_DIR/segue-core-helper" "$APP_PATH/Contents/Helpers/segue-core-helper"
 install -m 755 "$RELEASE_DIR/segue-release" "$APP_PATH/Contents/Helpers/segue-release"
 install -m 755 "$RELEASE_DIR/segue-release-ctl" "$APP_PATH/Contents/Helpers/segue-release-ctl"
+install -m 755 "$RELEASE_DIR/segue-installer" "$APP_PATH/Contents/Helpers/segue-installer"
 
 if [[ -n "$KERNEL_BIN" ]]; then
   install -m 755 "$KERNEL_BIN" "$APP_PATH/Contents/Helpers/segue-kernel"
 fi
 
+install -m 644 "$MACOS_DIR/Resources/com.segue.installer.plist" "$APP_PATH/Contents/Library/LaunchDaemons/com.segue.installer.plist"
 install -m 644 "$MACOS_DIR/Resources/com.segue.core-helper.plist" "$APP_PATH/Contents/Resources/com.segue.core-helper.plist"
 install -m 644 "$MACOS_DIR/Resources/com.segue.release.plist" "$APP_PATH/Contents/Resources/com.segue.release.plist"
 install -m 755 "$MACOS_DIR/scripts/install-helper.sh" "$APP_PATH/Contents/Resources/install-helper.sh"

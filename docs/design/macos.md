@@ -90,7 +90,7 @@ when it breaks (stage 1, §6).
 | Selective fail-open layer | Dropped. Its 25 AI suffixes join the built-in list (§2). |
 | Core manager, release worker | Already rewritten as `KernelSupervisor` and `segue-release`. |
 | Sleep/wake gate | Ported only if the VM sleep row fails. |
-| Peer check, `osascript` install script | Same checks and shape, written fresh (`PeerAuthorization.swift`, `install-helper.sh`). |
+| Peer check, install script | Same peer checks and versioned installer written fresh (`PeerAuthorization.swift`, `install-helper.sh`), invoked in-app through an `SMAppService.daemon`-verified Mach-O launcher (`segue-installer`, §3) instead of `osascript`. |
 | Account client and email sign-in | Same flow, written fresh (`CloudClient`, `AccountSessionModel`). |
 | Routing modes, config pipeline, subscriptions, system proxy, views, telemetry, uploaders, crash reporter, sing-box, mihomo, tailscale | Dropped. |
 
@@ -107,7 +107,7 @@ Three ways to hold a packet path on macOS:
 | Reboot | No macOS product in the survey blocks before launchd. Mullvad documents the window (`mullvadvpn-app/docs/known-issues.md:45-70`). | Same. | Helper starts at load. Tono **refuses** to re-arm a full block (`docs/decisions/035-2026-09-30-boot-does-not-rearm-kill-switch.md`) because a leftover block is an unrequested lockdown. A narrow AI layer is safe to re-arm from persisted intent. See §2. |
 | Sleep / network change | NE gets `NWPath` updates inside the provider. | Same. | Segue does not port Tono's sleep/wake gate unless the VM sleep row fails. The utun's routes vanish if the interface does; the AI layer does not. On wake the helper reads the kernel control API and reconnects, and does not clear intent. |
 | Update | Replacing a system extension needs another user approval and drops the tunnel for the swap. | App Store delivers it; still drops the tunnel. | One symlink rename swaps helper, kernel and release daemon (§4). The AI layer stays in PF and `/etc/resolver` across it; nothing is handed over. |
-| Install | System Settings approval, Developer ID, notarization. Not accepted by the Mac App Store. sing-box's standalone build **also** registers a root helper (`HelperServiceManager.swift:10-22`, `SMAppService.daemon`) for neighbour-table / NAT work, not for the tunnel. | App Store, or Developer ID with a one-time VPN approval. Least friction. Cannot do the lock. | One administrator password via `osascript` (`HelperManager.swift:300-310`), then Login Items "Allow in the Background" (`SMAppService.statusForLegacyPlist`, `HelperManager.swift:725-728`). Same friction Tono and Mullvad already ship. |
+| Install | System Settings approval, Developer ID, notarization. Not accepted by the Mac App Store. sing-box's standalone build **also** registers a root helper (`HelperServiceManager.swift:10-22`, `SMAppService.daemon`) for neighbour-table / NAT work, not for the tunnel. | App Store, or Developer ID with a one-time VPN approval. Least friction. Cannot do the lock. | `SMAppService.daemon` registers `com.segue.installer` (`segue-installer`), approved once in System Settings > Login Items ("Allow in the Background"); `segue-installer` verifies the app bundle and runs `install-helper.sh` into `bin/<build>` + `bin/current` (§3). CLI `sudo install-helper.sh --apply` remains available. |
 | Entitlements | Network Extension system-extension entitlement, `packet-tunnel-provider`. Filter needs a second extension (Proton's packet filter). | App-extension Network Extension entitlement. Sandbox. | No Network Extension entitlement. Hardened runtime, no `com.apple.security.get-task-allow` (the peer requirement rejects it: `PeerAuthorization.swift:30-47`). Developer ID + notarization. |
 | Memory | No 50 MB jetsam in these macOS providers. The process is still a NE the OS can kill, and sing-box keeps an OOM reporter (`Library/Shared/OOMReportManager.swift`). | The iOS cap is real; macOS appex limits are tighter than a normal process and are not something to bet the kernel on. | Ordinary root process. `segue-kernel`'s budget (`docs/design/ffi-kernel-embedding.md` §5.2, ~17 MiB before TLS) is irrelevant as a cap. |
 
@@ -349,13 +349,16 @@ and none of it exists in Tono. Destination, not application.
 Segue.app          menu bar, the logged-in user, not sandboxed
     |  unix socket /var/run/segue/service.sock
     v
-segue-core-helper  root LaunchDaemon, KeepAlive
+segue-core-helper  root LaunchDaemon (bin/current), KeepAlive
     |  exec, supervises, restarts
     v
 segue-kernel       root child; utun, default route, DNS, loopback control API
     ^
     |  /var/run/segue-release.sock   (only Restore network)
-segue-release      second root LaunchDaemon; Restore network without the helper
+segue-release      second root LaunchDaemon (bin/current); Restore network without the helper
+
+segue-installer    on-demand root LaunchDaemon (SMAppService.daemon, /var/run/segue-installer.sock);
+                   OS-verified Mach-O launcher that stages and runs install-helper.sh, then idle-exits
 ```
 
 The app is not the protection authority. It can ask the helper to arm or
@@ -370,16 +373,22 @@ not from a local "I called connect" flag (Tono's
 §6 item 4). Connected means the kernel's control snapshot says `connected`
 **and** the helper sees the utun.
 
-**Helper.** `SMAppService` is how the app *reads* Login Items state
-(`statusForLegacyPlist`), not how it installs. sing-box installs with
-`SMAppService.daemon(plistName:)` (`HelperServiceManager.swift:10-22`). That
-API is the wrong port for this helper: Tono's installer copies a signed
-signed binary into place, writes the allowed-uid file, and checks the
-Developer ID requirement before the `osascript` prompt. `SMAppService.daemon`
-would throw that away for a shorter install. Segue keeps that shape in
-`install-helper.sh`, but nothing goes to `/Library/PrivilegedHelperTools`
-any more: binaries go to `bin/<build>` (§4) and the allowed-uid file is
-`/Library/Application Support/Segue/allowed-uid`. The installer removes the
+**Helper.** Running `segue-core-helper` and `segue-release` themselves
+directly from `Segue.app` with `SMAppService.daemon(plistName:)` (the way
+standalone sing-box runs its helper in `HelperServiceManager.swift:10-22`) is
+the wrong shape here: it would execute daemons straight out of the user-owned
+`/Applications/Segue.app` bundle instead of `/Library/Application
+Support/Segue/bin/<build>` and `bin/current` (§4), drop `allowed-uid`, drop
+the downgrade floor and `.install.lock`, and collide with the command-line
+installer and `segue-update`. Instead, `install-helper.sh` owns the on-disk
+layout — nothing goes to `/Library/PrivilegedHelperTools` any more, binaries
+go to `bin/<build>` (§4), `/Library/LaunchDaemons/com.segue.{core-helper,release}.plist`
+name `bin/current/…` (with `AssociatedBundleIdentifiers` set to
+`com.raydocs.segue`), and the allowed-uid file is
+`/Library/Application Support/Segue/allowed-uid` — while `SMAppService.daemon`
+provides the OS-verified privileged entry point that invokes it safely from a
+user-owned `/Applications/Segue.app`.
+The installer removes the
 legacy `/Library/PrivilegedHelperTools/segue-*` files it finds. It verifies
 each staged binary with `codesign --verify --strict` before the swap,
 treats the same complete build as a no-op only when the installed files
@@ -407,25 +416,50 @@ its owner is gone. A packaged `ai-lock.txt` must carry the product floor
 `apps/macos/scripts/ai-lock.floor.txt`); `package-macos.sh` (whole-line,
 fixed-string match) and the app refuse a list without it. The installer
 keeps a PF token unless `pfctl -X` succeeded or a References read no
-longer lists it. The menu installs through that same script, not a second
-installer: `BundledHelperInstaller` runs the app's own
-`Contents/Resources/install-helper.sh --apply --uid <uid>` with `osascript`
-`do shell script … with administrator privileges`, which shows the system
-password prompt, and reads the script's exit status (0, 3, or a failure line).
-The script runs as root and its publisher check starts only after
-elevation, so it cannot vouch for itself: the app offers the button only
-when the script, after resolving symlinks, and every directory above it
-are owned by root and writable by neither group nor others
-(`BundledHelperInstaller.onlyRootCanModify`, checked at launch and again
-at the click), and the root shell starts with a fixed `PATH` and nothing
-else from the user's environment. A copy a tester dragged to
-`/Applications` is owned by that user (and `/Applications` is
-admin-group writable), so it offers no button; the popover tells the
-tester to run `sudo …/install-helper.sh --apply` in Terminal instead,
-which is the same installer and keeps the team pin, the verified copy,
-the lock and the downgrade floor. An OS-verified entry point
-(`SMAppService` or a signed root-owned launcher) would bring the in-app
-button back for every copy; it is not built yet.
+longer lists it.
+
+The menu installs through that same script without ever running a
+user-writable file directly as root:
+1. `SMAppServiceHelperInstaller` registers
+   `Contents/Library/LaunchDaemons/com.segue.installer.plist`
+   (`BundleProgram = Contents/Helpers/segue-installer`, socket-activated on
+   `/var/run/segue-installer.sock` with no `RunAtLoad` or `KeepAlive`) via
+   `SMAppService.daemon(plistName:)`. macOS (`smd`, BackgroundTaskManagement,
+   and `amfid`) verifies the notarized app and the signed `segue-installer`
+   Mach-O binary before anything executes as root.
+2. On first install, macOS transitions the service to `.requiresApproval`;
+   Segue opens System Settings > General > Login Items & Extensions
+   (`SMAppService.openSystemSettingsLoginItems()`) and watches
+   `SMAppService.status`, completing the socket install automatically as soon
+   as an administrator toggles Segue on. When a newer `Segue.app` replaces
+   the bundle on disk and the socket transaction fails, the installer awaits
+   `SMAppService.unregister()` and re-registers so BTM refreshes the Mach-O
+   checksum under the existing team approval.
+3. Once socket-activated, `segue-installer` authenticates the connecting peer
+   before reading any request line: the peer must be non-root, belong to the
+   `admin` group or already appear in `allowed-uid` (so another non-admin
+   local user cannot rewrite `allowed-uid`), pass `SegueCodeSigning.requirement`
+   on its kernel `audit_token_t`, and resolve to an `.app` bundle via
+   `SecCodeCopyStaticCode` + `SecCodeCopyPath` (the `install` request carries
+   no client-supplied path). `segue-installer` copies that `.app` into a
+   fresh root-owned `0700` directory under `/private/tmp`, checks the staged
+   copy with `SecStaticCodeCheckValidityWithErrors`
+   (`kSecCSCheckAllArchitectures | kSecCSCheckNestedCode | kSecCSStrictValidate`)
+   against `SeguePublisherSigning.requirement` (Apple anchor,
+   `com.raydocs.segue`, team `YY57758GS7`, Developer ID Application leaf
+   `1.2.840.113635.100.6.1.13`, and `get-task-allow` absent — sealing
+   `install-helper.sh`, the plists, `ai-lock.txt`, and nested helpers), and
+   executes `install-helper.sh --apply --uid <peer-uid>` from that verified
+   copy with a fixed `PATH` (`/usr/bin:/bin:/usr/sbin:/sbin`). It idle-exits
+   after 15 s (above launchd's 10 s `ThrottleInterval`) so steady-state memory
+   cost is zero.
+
+Because macOS verifies `segue-installer` before launch and `segue-installer`
+verifies a root-owned copy of `Segue.app` before running `install-helper.sh`,
+a tester's user-owned `/Applications/Segue.app` copy safely offers the in-app
+Install and Repair buttons while keeping `bin/<build>` + `bin/current`, the
+team pin, `.install.lock` (`flock`), the downgrade floor, and CLI
+`sudo …/install-helper.sh --apply` on one code path.
 The popover offers Install when the helper socket is missing and Repair
 when the helper refuses the app or speaks another protocol version, and
 the diagnostics card offers Repair under the same rule
@@ -433,8 +467,9 @@ the diagnostics card offers Repair under the same rule
 no-op). Rule 6 hides the button after exit 3 until a read-back finds no
 helper at all, and after a completed install that the helper still
 refuses or speaks another version to, because running it again changes
-nothing. An app without the bundled script (`swift run`) offers no
-button. Restore network with the helper missing is offered only while
+nothing. An unpackaged run without the bundled plist, Mach-O installer and
+script (`swift run`) offers no button and points to the command-line
+installer. Restore network with the helper missing is offered only while
 the release daemon's socket exists, and a read-back that makes Restore
 impossible closes an open confirmation.
 Manual testers run `install-helper.sh` as root only from a
@@ -703,7 +738,7 @@ them. Sizes are one person, estimated.
 | 6 | Move Tono customers: owner's Macs, then tianqin0414, then everyone. Tono's control plane serves until the last macOS user has moved. | No active Tono macOS installs. | ongoing |
 
 Out of this list, on purpose: per-app filter, system extension, App Store,
-Sparkle, `SMAppService.daemon`, Windows, mobile FFI kernel mode, billing.
+Sparkle, running `segue-core-helper` itself as a `BundleProgram` via `SMAppService.daemon` (as opposed to the on-demand `com.segue.installer` launcher in §3), Windows, mobile FFI kernel mode, billing.
 
 ## 7. Decisions
 
@@ -727,9 +762,10 @@ Settled by the owner, 2026-12-08:
 
 Still as before: re-arm the narrow layer across reboot from
 `ai-lock.intent`, never a full block; full tunnel while healthy; bundle id
-`com.raydocs.segue` and team `YY57758GS7`; install with the `osascript`
-script, reading `SMAppService.statusForLegacyPlist` only to explain "Allow
-in the Background".
+`com.raydocs.segue` and team `YY57758GS7`; install in-app through
+`SMAppService.daemon` (`com.segue.installer` -> `segue-installer` -> verified
+copy of `install-helper.sh`), with CLI `sudo install-helper.sh --apply` kept
+on the same layout.
 
 ## 8. Moving Tono users
 

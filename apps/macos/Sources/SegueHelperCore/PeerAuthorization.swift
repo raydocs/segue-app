@@ -35,8 +35,19 @@ public enum Decision: Equatable, Sendable {
 
 /// Design default (docs/design/macos.md §7). A debugger entitlement fails it.
 public enum SegueCodeSigning {
+    public static let teamID = "YY57758GS7"
+    public static let bundleID = "com.raydocs.segue"
     public static let requirement =
         "anchor apple generic and identifier \"com.raydocs.segue\" and certificate leaf[subject.OU] = \"YY57758GS7\" and entitlement[\"com.apple.security.get-task-allow\"] absent"
+}
+
+/// Static bundle requirement for a release `Segue.app` copy verified before
+/// any bundled installer runs as root (`docs/design/macos.md` §3 and §7):
+/// pins Apple root, `com.raydocs.segue`, team `YY57758GS7`, a Developer ID
+/// Application leaf (`1.2.840.113635.100.6.1.13`), and no `get-task-allow`.
+public enum SeguePublisherSigning {
+    public static let requirement =
+        "anchor apple generic and identifier \"com.raydocs.segue\" and certificate leaf[subject.OU] = \"YY57758GS7\" and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and entitlement[\"com.apple.security.get-task-allow\"] absent"
 }
 
 /// UID and the code-signing requirement are both required. UID is checked

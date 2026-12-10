@@ -60,18 +60,25 @@ enum HelperLineIO {
 /// Connects to a filesystem unix socket, exchanges one line, and closes.
 public final class UnixHelperSocket: HelperSocket, @unchecked Sendable {
     private let path: String
+    private let timeoutSeconds: Int
     private let queue = DispatchQueue(label: "segue.helper.socket")
 
-    public init(path: String) {
+    public init(path: String, timeoutSeconds: Int = 8) {
         self.path = path
+        self.timeoutSeconds = max(1, timeoutSeconds)
     }
 
     public func transact(_ request: Data) async throws -> Data {
         let path = self.path
+        let timeoutSeconds = self.timeoutSeconds
         return try await withCheckedThrowingContinuation { continuation in
             queue.async {
                 do {
-                    let reply = try UnixHelperSocket.exchange(path: path, request: request)
+                    let reply = try UnixHelperSocket.exchange(
+                        path: path,
+                        request: request,
+                        timeoutSeconds: timeoutSeconds
+                    )
                     continuation.resume(returning: reply)
                 } catch {
                     continuation.resume(throwing: error)
@@ -80,7 +87,7 @@ public final class UnixHelperSocket: HelperSocket, @unchecked Sendable {
         }
     }
 
-    private static func exchange(path: String, request: Data) throws -> Data {
+    private static func exchange(path: String, request: Data, timeoutSeconds: Int) throws -> Data {
         try requireSocketPath(path)
         let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
         guard fd >= 0 else {
@@ -96,7 +103,7 @@ public final class UnixHelperSocket: HelperSocket, @unchecked Sendable {
             &noSignal,
             socklen_t(MemoryLayout.size(ofValue: noSignal))
         )
-        setTimeout(fd, seconds: 8)
+        setTimeout(fd, seconds: timeoutSeconds)
         try connect(fd, path: path)
         try HelperLineIO.writeLine(fd: fd, request)
         guard let line = try HelperLineIO.readLine(fd: fd) else {

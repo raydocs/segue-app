@@ -15,6 +15,8 @@ let package = Package(
         .library(name: "SegueReleaseCore", targets: ["SegueReleaseCore"]),
         .executable(name: "segue-release", targets: ["SegueRelease"]),
         .executable(name: "segue-release-ctl", targets: ["SegueReleaseCtl"]),
+        .library(name: "SegueInstallerCore", targets: ["SegueInstallerCore"]),
+        .executable(name: "segue-installer", targets: ["SegueInstaller"]),
     ],
     targets: [
         .target(name: "SegueHelperProtocol"),
@@ -73,6 +75,22 @@ let package = Package(
             name: "SegueReleaseCoreTests",
             dependencies: [
                 "SegueReleaseCore", "SegueHelperProtocol", "SegueAILayer", "SegueHelperCore",
+            ]
+        ),
+        // Privileged installer daemon (design §3) — registered via SMAppService.daemon
+        // so macOS verifies the Mach-O binary before anything runs as root.
+        .target(
+            name: "SegueInstallerCore",
+            dependencies: ["SegueHelperProtocol", "SegueHelperCore"]
+        ),
+        .executableTarget(
+            name: "SegueInstaller",
+            dependencies: ["SegueInstallerCore", "SegueHelperCore"]
+        ),
+        .testTarget(
+            name: "SegueInstallerCoreTests",
+            dependencies: [
+                "SegueInstallerCore", "SegueHelperProtocol", "SegueHelperCore",
             ]
         ),
     ]

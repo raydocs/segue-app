@@ -110,6 +110,10 @@ APP_ID=com.raydocs.segue
 # unmodified requirement refuses this same app.
 APP_REQUIREMENT="identifier \"${APP_ID}\" and entitlement[\"com.apple.security.get-task-allow\"] absent"
 INSTALLER="${APP_BUNDLE}/Contents/Resources/install-helper.sh"
+INSTALLER_BIN="${APP_BUNDLE}/Contents/Helpers/segue-installer"
+INSTALLER_BUNDLED_PLIST="${APP_BUNDLE}/Contents/Library/LaunchDaemons/com.segue.installer.plist"
+INSTALLER_LABEL=com.segue.installer
+INSTALLER_SOCK=/var/run/segue-installer.sock
 
 # Popover text, from SeguePopoverView. A copy change there changes these.
 T_REFUSED="保护服务拒绝连接"
@@ -117,6 +121,8 @@ T_OFF="保护已关闭"
 T_CONNECTED="已保护连接"
 T_ON_SWITCH="开启保护"
 T_OFF_SWITCH="断开保护"
+T_REPAIR_BANNER="修复保护服务"
+T_INSTALLER_REFUSED="the installer service refused this app's signature"
 T_RECHECK="重新检测"
 T_RESTORE_BANNER="急救恢复网络"
 T_TOOLS="保护自检与故障工具"
@@ -245,22 +251,44 @@ install_from_dmg() {
   # A tester's copy carries the quarantine flag the DMG gave it. Gatekeeper
   # would ask about an ad-hoc app before first launch; the VM cannot answer.
   /usr/bin/xattr -dr com.apple.quarantine "$APP_BUNDLE" 2>/dev/null || true
+  # Match a tester's Finder drag-copy: the bundle in /Applications belongs to
+  # the logged-in console user, not root.
+  /usr/sbin/chown -R "${CONSOLE_USER}:staff" "$APP_BUNDLE" || return 1
   return "$status"
+}
+
+# Bootstraps the app's own segue-installer on /var/run/segue-installer.sock
+# from its bundled com.segue.installer.plist (`BundleProgram` is an
+# SMAppService-only key, so a throwaway VM without notarization converts it
+# to `ProgramArguments`). Extra arguments are appended only when passed.
+bootstrap_installer_daemon() {
+  local dst="${WORK}/state/${INSTALLER_LABEL}.plist" arg
+  /bin/launchctl bootout "system/${INSTALLER_LABEL}" >/dev/null 2>&1 || true
+  /bin/rm -f "$INSTALLER_SOCK" "$dst"
+  /bin/cp "$INSTALLER_BUNDLED_PLIST" "$dst" || return 1
+  /usr/bin/xattr -c "$dst" 2>/dev/null || true
+  /usr/bin/plutil -remove BundleProgram "$dst" || return 1
+  /usr/bin/plutil -insert ProgramArguments -xml "<array><string>${INSTALLER_BIN}</string></array>" "$dst" || return 1
+  for arg in "$@"; do
+    /usr/bin/plutil -insert ProgramArguments -string "$arg" -append "$dst" || return 1
+  done
+  /usr/bin/plutil -lint "$dst" >/dev/null || return 1
+  /usr/sbin/chown root:wheel "$dst" || return 1
+  /bin/chmod 644 "$dst" || return 1
+  local attempt
+  for attempt in 1 2 3 4 5; do
+    if /bin/launchctl bootstrap system "$dst" >>"${WORK}/logs/installer-bootstrap.log" 2>&1; then
+      wait_until 10 test -S "$INSTALLER_SOCK" && return 0
+    fi
+    sleep 1
+  done
+  return 1
 }
 
 # Production install: the bundled installer with no test-only flag, so the
 # daemons run the Developer ID requirement and admit the console user.
 install_production() {
   /bin/bash "$INSTALLER" --apply --uid "$CONSOLE_UID" >"${WORK}/logs/install-production.log" 2>&1
-}
-
-# Same build, same installer, plus the relaxed requirement and the kernel
-# log under the work dir. The installer sees different plists and reinstalls.
-install_for_app() {
-  /bin/bash "$INSTALLER" --apply --uid "$CONSOLE_UID" \
-    --dev-requirement "$APP_REQUIREMENT" \
-    --helper-arg --kernel-log --helper-arg "${WORK}/logs/kernel.log" \
-    >"${WORK}/logs/install-app.log" 2>&1
 }
 
 row_production_refuses() {
@@ -271,11 +299,21 @@ row_production_refuses() {
 $(log_tail "${WORK}/logs/install-production.log")"
     return 0
   fi
+  if ! bootstrap_installer_daemon; then
+    record production-requirement-refuses-app FAIL "could not bootstrap production segue-installer
+$(log_tail "${WORK}/logs/installer-bootstrap.log")"
+    return 0
+  fi
   wait_until 20 socket_present || ok=0
   launch_app || ok=0
   ui_wait 20 "$T_REFUSED" || ok=0
-  sleep 2
-  evidence="helper and release daemon run SegueCodeSigning.requirement (no --requirement); the app is ad-hoc
+  # The user-owned /Applications copy offers Repair, and the production
+  # segue-installer (no --requirement) refuses the ad-hoc app too.
+  ui_has "$T_REPAIR_BANNER" || ok=0
+  ui_press "$T_REPAIR_BANNER" >/dev/null 2>&1 || ok=0
+  ui_wait 20 "$T_INSTALLER_REFUSED" || ok=0
+  sleep 1
+  evidence="helper, release and installer daemons run SegueCodeSigning.requirement (no --requirement); the user-owned app is ad-hoc
 $(ui dump 2>&1 | /usr/bin/grep -E 'AXButton' || true)
 $(state_text)"
   # The switch is disabled, and no Restore is offered: both daemons check
@@ -301,12 +339,20 @@ foreign_peer_reply() {
 
 row_app_admitted() {
   local evidence ok=1
-  if ! install_for_app; then
-    record app-admitted FAIL "install-helper.sh --apply --dev-requirement failed
-$(log_tail "${WORK}/logs/install-app.log")"
+  if ! bootstrap_installer_daemon \
+      --requirement "$APP_REQUIREMENT" \
+      --helper-arg --kernel-log \
+      --helper-arg "${WORK}/logs/kernel.log"; then
+    record app-admitted FAIL "could not bootstrap segue-installer with --requirement
+$(log_tail "${WORK}/logs/installer-bootstrap.log")"
     return 0
   fi
-  wait_until 20 socket_present || ok=0
+  # Press Repair in the popover itself: Segue.app talks to segue-installer,
+  # which stages a root-owned 0700 copy, verifies its signature, and runs
+  # install-helper.sh --apply into bin/<build> + bin/current.
+  ui_press "$T_REPAIR_BANNER" || ok=0
+  wait_until 30 socket_present || ok=0
+  ui_wait 30 "$T_OFF" || ok=0
   backup_pf || true
   copy_fixture_list || ok=0
   if ! prepare_kernel_stack; then
@@ -314,8 +360,6 @@ $(log_tail "${WORK}/logs/install-app.log")"
 $(log_tail "${WORK}/logs/relay.pid.log")"
     return 0
   fi
-  # A person presses 重新检测 after installing the helper. The app's own
-  # poll may get there first and take the button away.
   ui open >/dev/null 2>&1 || ok=0
   if ui_has "$T_RECHECK"; then
     ui press "$T_RECHECK" >/dev/null 2>&1 || true
@@ -325,7 +369,7 @@ $(log_tail "${WORK}/logs/relay.pid.log")"
   local foreign
   foreign=$(foreign_peer_reply)
   printf '%s\n' "$foreign" | /usr/bin/grep -q 'peer denied: code_signing' || ok=0
-  evidence="requirement: ${APP_REQUIREMENT}
+  evidence="in-app Repair installed build via segue-installer; requirement: ${APP_REQUIREMENT}
 python3 status_read as ${CONSOLE_USER}: ${foreign}
 $(state_text)"
   if [[ "$ok" == 1 ]]; then
@@ -448,6 +492,8 @@ app_cleanup() {
   pid=$(helper_pid)
   [[ -z "$pid" ]] || kill -CONT "$pid" 2>/dev/null
   quit_app
+  /bin/launchctl bootout "system/${INSTALLER_LABEL}" >/dev/null 2>&1
+  /bin/rm -f "$INSTALLER_SOCK"
   if [[ -f "$INSTALLER" ]]; then
     /bin/bash "$INSTALLER" --uninstall >/dev/null 2>&1
   fi
@@ -481,8 +527,8 @@ if ! install_from_dmg; then
   record install FAIL "could not copy Segue.app out of ${DMG}"
   exit 1
 fi
-if [[ ! -f "$INSTALLER" ]]; then
-  record install FAIL "${APP_BUNDLE} has no Contents/Resources/install-helper.sh"
+if [[ ! -f "$INSTALLER" || ! -x "$INSTALLER_BIN" || ! -f "$INSTALLER_BUNDLED_PLIST" ]]; then
+  record install FAIL "${APP_BUNDLE} is missing install-helper.sh, segue-installer, or com.segue.installer.plist"
   exit 1
 fi
 if /usr/bin/grep -qx 'DEV_FLAGS=0' "$INSTALLER"; then
