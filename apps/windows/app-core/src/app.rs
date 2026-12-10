@@ -1151,6 +1151,7 @@ mod tests {
                 None
             }
             fn connect(&self) {}
+            fn wake(&self) {}
         }
 
         #[derive(Default)]
