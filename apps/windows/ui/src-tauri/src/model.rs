@@ -1065,6 +1065,8 @@ pub fn refusal_copy(code: &str) -> String {
         "tono_active" => {
             "Tono 仍在运行或正在更新。请等 Tono 完成或先卸载 Tono，并注册新的 Segue 账户后再开启 Segue。"
         }
+        "setup_rejected" => "下载的更新未通过校验，已丢弃，当前版本未改动。",
+        "setup_busy" => "上一次更新仍在进行。请稍后再试。",
         _ => "保护服务拒绝了请求。",
     };
     format!("{action}（{code}）")

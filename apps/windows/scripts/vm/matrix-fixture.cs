@@ -3,10 +3,16 @@
 // One C# 5 source (compiled with the .NET Framework csc.exe that every
 // Windows 10/11 has), copied under several names; the file name picks the role:
 //
-//   Segue.exe <pipe> <request-file>   pipe client stand-in: one JSON line out,
+//   Segue.exe <pipe> <request-file> [<setup-file>]
+//                                     pipe client stand-in: one JSON line out,
 //                                     one line back on stdout. The matrix puts it
 //                                     at %ProgramFiles%\Segue\app\<current>\Segue.exe
-//                                     only for the duration of one call.
+//                                     only for the duration of one call. With a
+//                                     setup file (update_run), it opens the file
+//                                     for reading, puts that handle's value where
+//                                     the request says "__SETUP_HANDLE__", and on
+//                                     update_started waits for the setup process
+//                                     and writes setup_exit=<code> to stderr.
 //   SegueService.exe                  an unhealthy build: a service that runs
 //                                     and never opens the pipe (rollback row).
 //   tono-service.exe / tono-release.exe
@@ -92,14 +98,25 @@ static class Fixture
         }
     }
 
+    [DllImport("kernel32.dll")] static extern uint WaitForSingleObject(IntPtr h, uint ms);
+    [DllImport("kernel32.dll")] static extern bool GetExitCodeProcess(IntPtr h, out uint code);
+    [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
+
     static int PipeCall(string[] args)
     {
-        if (args.Length != 2)
+        if (args.Length != 2 && args.Length != 3)
         {
-            Console.Error.WriteLine("usage: Segue.exe <pipe> <request-file>");
+            Console.Error.WriteLine("usage: Segue.exe <pipe> <request-file> [<setup-file>]");
             return 2;
         }
         string line = File.ReadAllText(args[1]).Trim() + "\n";
+        FileStream setup = null;
+        if (args.Length == 3)
+        {
+            setup = new FileStream(args[2], FileMode.Open, FileAccess.Read, FileShare.Read);
+            line = line.Replace("\"__SETUP_HANDLE__\"", setup.SafeFileHandle.DangerousGetHandle().ToInt64().ToString());
+        }
+        using (setup)
         using (var pipe = new NamedPipeClientStream(".", args[0], PipeDirection.InOut))
         {
             try { pipe.Connect(5000); }
@@ -122,6 +139,19 @@ static class Fixture
             byte[] outBytes = new UTF8Encoding(false).GetBytes(reply + "\n");
             stdout.Write(outBytes, 0, outBytes.Length);
             stdout.Flush();
+            var started = System.Text.RegularExpressions.Regex.Match(reply, "\"process_handle\":(\\d+)");
+            if (setup != null && started.Success)
+            {
+                var process = new IntPtr(long.Parse(started.Groups[1].Value));
+                uint code;
+                if (WaitForSingleObject(process, 600000) != 0 || !GetExitCodeProcess(process, out code))
+                {
+                    Console.Error.WriteLine("setup_exit=wait_failed");
+                    return 5;
+                }
+                CloseHandle(process);
+                Console.Error.WriteLine("setup_exit=" + code);
+            }
             return 0;
         }
     }

@@ -200,8 +200,9 @@ fn own_publisher() -> Option<String> {
         .and_then(|exe| trust::publisher(&exe))
 }
 
-/// Answers one request line with one reply line for the caller's role.
-type LineHandler = dyn Fn(CallerRole, &[u8]) -> Vec<u8> + Send + Sync;
+/// Answers one request line with one reply line for the caller's role and
+/// the client process the caller check read.
+type LineHandler = dyn Fn(CallerRole, Option<&super::Handle>, &[u8]) -> Vec<u8> + Send + Sync;
 
 /// Accepts connections on `pipe` forever, one thread each. Every caller is
 /// checked before a byte is read; each line is answered by `handle`.
@@ -235,6 +236,7 @@ fn listen(
             let handle = handle.clone();
             let app_publisher = app_publisher.clone();
             std::thread::spawn(move || {
+                let mut connection = connection;
                 let verdict = connection
                     .caller(|image| app_publisher.publisher(image, policy.app_image.as_deref()))
                     .map_err(|_| "caller unreadable")
@@ -247,7 +249,7 @@ fn listen(
                                 .map_err(|d| d.as_str())
                         }
                     });
-                let mut file = connection.into_file();
+                let (mut file, process) = connection.into_parts();
                 let role = match verdict {
                     Ok(role) => role,
                     Err(why) => {
@@ -270,7 +272,11 @@ fn listen(
                         }
                         Ok(_) => {}
                     }
-                    if file.write_all(&handle(role, &line)).is_err() || file.flush().is_err() {
+                    if file
+                        .write_all(&handle(role, process.as_ref(), &line))
+                        .is_err()
+                        || file.flush().is_err()
+                    {
                         return;
                     }
                 }
@@ -297,31 +303,48 @@ fn service_body() -> std::io::Result<()> {
         dev,
     )));
     let feed = Arc::new(StatusFeed::default());
+    let setups = Arc::new(super::setup::Setups::default());
+    {
+        // Long after any setup that restarted this service has finished.
+        let (paths, setups) = (paths.clone(), setups.clone());
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(15 * 60));
+            super::setup::clean(&paths, &setups);
+        });
+    }
     let handler = {
         let service = service.clone();
         let feed = feed.clone();
+        let paths = paths.clone();
         Arc::new(
-            move |role: CallerRole, line: &[u8]| match decode_request(line) {
-                Ok(request)
-                    if role == CallerRole::StatusReader
-                        && !matches!(request, Request::StatusRead) =>
-                {
-                    error_reply(RefusalCode::Unauthorized, "status_read only")
+            move |role: CallerRole, caller: Option<&super::Handle>, line: &[u8]| {
+                match decode_request(line) {
+                    Ok(request)
+                        if role == CallerRole::StatusReader
+                            && !matches!(request, Request::StatusRead) =>
+                    {
+                        error_reply(RefusalCode::Unauthorized, "status_read only")
+                    }
+                    // Outside the service lock: it copies and verifies a large
+                    // file, and the setup it starts stops this service.
+                    Ok(Request::UpdateRun(run)) => {
+                        super::setup::serve(&paths, &setups, caller, &run)
+                    }
+                    // Held without the service lock; the loop below publishes.
+                    Ok(Request::StatusWait(wait)) => {
+                        feed.wait(&wait.since, wait.timeout_ms).unwrap_or_else(|| {
+                            service
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .handle(Request::StatusRead)
+                        })
+                    }
+                    Ok(request) => service
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .handle(request),
+                    Err(code) => error_reply(code, "request refused"),
                 }
-                // Held without the service lock; the loop below publishes.
-                Ok(Request::StatusWait(wait)) => {
-                    feed.wait(&wait.since, wait.timeout_ms).unwrap_or_else(|| {
-                        service
-                            .lock()
-                            .unwrap_or_else(|p| p.into_inner())
-                            .handle(Request::StatusRead)
-                    })
-                }
-                Ok(request) => service
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .handle(request),
-                Err(code) => error_reply(code, "request refused"),
             },
         )
     };
@@ -376,7 +399,9 @@ fn release_body() -> std::io::Result<()> {
         WinServiceControl,
     )));
     let handler = Arc::new(
-        move |_: CallerRole, line: &[u8]| match decode_release_request(line) {
+        move |_: CallerRole, _: Option<&super::Handle>, line: &[u8]| match decode_release_request(
+            line,
+        ) {
             Ok(()) => {
                 let report = restorer.lock().unwrap_or_else(|p| p.into_inner()).restore();
                 crate::diagnostics::event(&format!(

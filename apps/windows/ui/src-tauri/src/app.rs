@@ -24,7 +24,7 @@ use crate::telemetry::{Event, Metadata, Telemetry};
 #[cfg(test)]
 use crate::tono::FakeUserEnv;
 use crate::tono::UserEnv;
-use crate::update::{Installed, UpdateView, Updater};
+use crate::update::{Installed, Prepare, UpdateView, Updater};
 
 /// How long Restore waits for the service before going to SegueRelease,
 /// the same 3 s as the macOS menu.
@@ -156,15 +156,40 @@ impl App {
         }
     }
 
-    /// Reads the release feed (at launch and every 6 hours).
+    /// Reads the release feed (at launch and every 6 hours), then downloads
+    /// and verifies a newer build in the background so the click only swaps.
     pub async fn check_update(&self) {
-        if let Some(updater) = self.updater.clone() {
-            let _ = tokio::task::spawn_blocking(move || updater.check()).await;
+        let Some(updater) = self.updater.clone() else {
+            return;
+        };
+        let ready = tokio::task::spawn_blocking(move || {
+            updater.check();
+            updater.prepare()
+        })
+        .await
+        .ok()
+        .flatten();
+        // Only failures: a ready download is not something to fix, and the
+        // click reports the update itself.
+        if let Some(Prepare {
+            build,
+            result: Err(error),
+            elapsed,
+        }) = ready
+        {
+            self.telemetry.record(
+                Event::new("update")
+                    .code(crate::update::error_code(error))
+                    .step("prefetch")
+                    .outcome("failure")
+                    .tag("to_build", &build.to_string())
+                    .duration(elapsed),
+            );
         }
     }
 
-    /// 更新并重启. Holds the window's busy state for the download and the
-    /// setup run, so no other action and no poll lands while setup swaps
+    /// 更新并重启. Holds the window's busy state for the setup run (and for
+    /// the download, when the background one did not finish), so no other action and no poll lands while setup swaps
     /// the services. Returns whether the new build is running and this
     /// process should quit.
     pub async fn install_update(&self) -> bool {

@@ -86,15 +86,15 @@ You can install Segue on a PC that still has Tono. Setup does not touch Tono.
 Segue checks for a new version when it starts and every 6 hours after that. When there is one, a notice appears near the top of the window. Segue **never installs it on its own**; it updates only when you click:
 
 1. When the window shows "Segue <version> 可以更新了。" (Segue <version> is ready to update), click **更新并重启** (Update and restart). If it shows "当前版本已停止支持，请更新到 Segue <version>。" (This version is no longer supported, please update to Segue <version>), your version is too old; update soon.
-2. Segue downloads the new installer and checks its checksum and code signature. The button shows **正在更新…** (Updating…) meanwhile. Once the checks pass, User Account Control appears; click **Yes**.
-3. When the setup window (in English) finishes, Segue reopens on the new version by itself. You don't need to turn off the main switch first: the AI lock stays on during the update, and your sign-in and settings are kept.
+2. Segue already downloaded the new installer in the background when it found the update, and checked its checksum and code signature, so the click doesn't wait for a download. The button shows **正在更新…** (Updating…) while the Segue service checks the installer again and installs it. No User Account Control prompt appears and no setup window opens.
+3. After about a minute Segue reopens on the new version by itself. You don't need to turn off the main switch first: the AI lock stays on during the update, and your sign-in and settings are kept.
 
 What the other messages mean:
 
 - **Tono 正在完成更新，完成后再更新 Segue。** (Tono is finishing an update): wait until Tono's update is done, then click again.
 - **下载更新失败，请稍后重试。** (Download failed, try again later): a network problem; click again later.
 - **下载的更新未通过校验，已丢弃，当前版本未改动。** (The download failed verification and was discarded): the file didn't match the published one, and Segue didn't run it. Try again; if it keeps happening, report it.
-- **已取消更新，当前版本未改动。** (Update cancelled): you clicked **No** in User Account Control. Click again when you want to update.
+- **已取消更新，当前版本未改动。** (Update cancelled): only on an install older than this update method, where User Account Control still appears and you clicked **No**. Click again when you want to update.
 - **安装程序没有完成更新，当前版本未改动。请导出诊断包并反馈。** (Setup didn't finish the update): if the new version doesn't come up properly within 60 seconds, the installer switches back to the old version on its own. Export diagnostics (section 6) and report it.
 
 You can also update by hand: download the new `SegueSetup-<version>-<build>.exe` from the download page in section 1, double-click it, and click **Yes** in User Account Control. When it finishes, right-click the tray icon, click **退出托盘图标** (Quit tray icon) → **确认退出** (Confirm quit), then open **Segue** from the **Start menu**.

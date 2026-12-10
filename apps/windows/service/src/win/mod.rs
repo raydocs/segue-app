@@ -12,6 +12,7 @@ pub mod machine;
 pub mod nrpt;
 pub mod pipe;
 pub mod scm;
+pub mod setup;
 pub mod tono;
 pub mod trust;
 pub mod updater;
