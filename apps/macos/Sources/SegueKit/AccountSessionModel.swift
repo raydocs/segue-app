@@ -122,7 +122,7 @@ public final class AccountSessionModel: ObservableObject {
         guard let configuration, let cloudClient, !isWorking else { return }
         let trimmedEmail = email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !trimmedEmail.isEmpty else {
-            errorMessage = "Enter your email address."
+            errorMessage = "请输入邮箱地址。"
             return
         }
         isWorking = true
@@ -139,11 +139,11 @@ public final class AccountSessionModel: ObservableObject {
             )
             challengeId = start.challengeId
             pendingEmail = trimmedEmail
-            statusMessage = "Enter the 6-digit code sent to \(trimmedEmail)."
+            statusMessage = "验证码已发送到 \(trimmedEmail)，请输入 6 位验证码。"
         } catch let err as CloudAPIError {
             errorMessage = err.userMessage
         } catch {
-            errorMessage = "Couldn't start sign-in."
+            errorMessage = "无法开始登录。"
         }
     }
 
@@ -151,7 +151,7 @@ public final class AccountSessionModel: ObservableObject {
         guard let configuration, let cloudClient, let challengeId, !isWorking else { return }
         let trimmedCode = code.trimmingCharacters(in: .whitespacesAndNewlines)
         guard trimmedCode.count == 6, trimmedCode.allSatisfy(\.isNumber) else {
-            errorMessage = "Enter the 6-digit code."
+            errorMessage = "请输入 6 位验证码。"
             return
         }
         isWorking = true
@@ -186,7 +186,7 @@ public final class AccountSessionModel: ObservableObject {
             errorMessage = err.userMessage
         } catch {
             isWorking = false
-            errorMessage = "Verification failed."
+            errorMessage = "验证失败。"
         }
     }
 
@@ -252,7 +252,7 @@ public final class AccountSessionModel: ObservableObject {
             ticketExpiresAt = admitted.ticketNotAfter
             lastSyncedAt = Date(timeIntervalSince1970: TimeInterval(nowProvider()))
             entitlement = .active
-            statusMessage = "Synced catalog v\(admitted.catalogRevision) · policy v\(admitted.policyVersion)."
+            statusMessage = "已同步线路目录 v\(admitted.catalogRevision) · 策略 v\(admitted.policyVersion)。"
             return true
         } catch let err as CloudAPIError {
             handleAccountError(err, configuration: configuration)
@@ -264,7 +264,7 @@ public final class AccountSessionModel: ObservableObject {
             errorMessage = helperErrorMessage(err)
             return false
         } catch {
-            errorMessage = "Cloud sync failed."
+            errorMessage = "云端同步失败。"
             return false
         }
     }
@@ -322,7 +322,7 @@ public final class AccountSessionModel: ObservableObject {
     }
 
     public func noteSignInRequiredForConnect() {
-        errorMessage = "Sign in before connecting."
+        errorMessage = "请先登录再连接。"
     }
 
     /// Clears stored local credentials/in-memory session tokens cleanly without disarming.
@@ -425,7 +425,7 @@ public final class AccountSessionModel: ObservableObject {
                 return .revoked
             case .transport:
                 clearLocalSession()
-                statusMessage = "Couldn't reach the cloud. This device had no refresh token to retry logout. Protection stays on."
+                statusMessage = "无法连接云端，且此设备没有可用于重试退出的刷新令牌。保护仍然开启。"
                 return .queuedOffline
             case .planExpired:
                 errorMessage = err.userMessage
@@ -436,7 +436,7 @@ public final class AccountSessionModel: ObservableObject {
             }
         } catch {
             clearLocalSession()
-            statusMessage = "Couldn't reach the cloud. This device had no refresh token to retry logout. Protection stays on."
+            statusMessage = "无法连接云端，且此设备没有可用于重试退出的刷新令牌。保护仍然开启。"
             return .queuedOffline
         }
     }
@@ -494,11 +494,11 @@ public final class AccountSessionModel: ObservableObject {
         // Without a saved retry the local refresh token is the only handle
         // on the server session. Keep it; the user can sign out again.
         guard queued else {
-            errorMessage = "Couldn't reach the cloud or save the sign-out for later, so you are still signed in. Try again."
+            errorMessage = "无法连接云端，也无法保存稍后退出的请求，因此仍保持登录。请重试。"
             return .rejected
         }
         clearLocalSession()
-        statusMessage = "Couldn't reach the cloud. Sign-out will finish when it is reachable. Protection stays on."
+        statusMessage = "无法连接云端。恢复连接后会自动完成退出。保护仍然开启。"
         return .queuedOffline
     }
 
@@ -571,13 +571,13 @@ public final class AccountSessionModel: ObservableObject {
     private func helperErrorMessage(_ err: HelperClientError) -> String {
         switch err {
         case .notInstalled:
-            return "Downloaded config, but the helper is not installed."
+            return "已下载配置，但未安装保护服务。"
         case .versionMismatch:
-            return "Downloaded config, but the helper version does not match."
+            return "已下载配置，但保护服务版本不匹配。"
         case .unauthorized:
-            return "Downloaded config, but the helper refused this app."
+            return "已下载配置，但保护服务拒绝了此 App。"
         case .malformed, .rejected, .transport:
-            return "Could not install updated config into the helper."
+            return "无法将更新的配置写入保护服务。"
         }
     }
 

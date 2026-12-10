@@ -221,21 +221,21 @@ public struct KernelStatus: Codable, Equatable, Sendable {
     /// Short copy for the menu. Internal refusal codes stay off this line.
     public var statusLine: String {
         if revoked {
-            return "This device was revoked."
+            return "此设备已被撤销。"
         }
         if showsConnected {
             if controlRefused.isEmpty {
-                return "Connected."
+                return "已连接。"
             }
-            return "Connected. Reconnect or update."
+            return "已连接。请重新连接或更新 Segue。"
         }
         switch state {
         case .connected:
-            return "The tunnel is not up."
+            return "隧道尚未建立。"
         case .reconnecting:
-            return "Reconnecting."
+            return "正在重新连接。"
         case .disconnected:
-            return "Not connected."
+            return "未连接。"
         }
     }
 }

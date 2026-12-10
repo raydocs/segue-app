@@ -65,18 +65,18 @@ public enum BootstrapAdmissionError: Error, Equatable, Sendable {
     public var userMessage: String {
         switch self {
         case .badSignature, .unknownKey, .badKey, .noTrustedKeys, .duplicateKey:
-            return "Could not verify signed configuration from the cloud."
+            return "无法验证云端下发配置的签名。"
         case .expired:
-            return "The configuration or device ticket from the cloud has expired."
+            return "云端下发的配置或设备凭证已过期。"
         case .rollback, .digestConflict:
-            return "Refused a stale or conflicting configuration update."
+            return "已拒绝过期或冲突的配置更新。"
         case .wrongDevice:
-            return "The cloud issued a ticket for a different device."
+            return "云端下发的凭证属于另一台设备。"
         case .untrustedOutbound, .nonPublicIP, .invalidRelay, .invalidName, .schema, .malformed, .oversized,
              .directRuleCoversAI:
-            return "The cloud returned an invalid configuration."
+            return "云端返回的配置无效。"
         case .stateUnreadable:
-            return "Stored security state on this Mac could not be read."
+            return "无法读取此 Mac 上保存的安全状态。"
         }
     }
 }

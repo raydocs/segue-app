@@ -125,8 +125,8 @@ enum MantaVisualState: Equatable, Sendable {
         else {
             return false
         }
-        return error == "Couldn't read the kernel control token."
-            || error == "Couldn't reach the kernel on this Mac."
+        return error == "无法读取内核控制令牌。"
+            || error == "无法连接此 Mac 上的内核。"
     }
 }
 

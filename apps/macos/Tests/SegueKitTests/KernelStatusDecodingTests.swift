@@ -20,14 +20,14 @@ final class KernelStatusDecodingTests: XCTestCase {
         XCTAssertEqual(status.tun.interfaceName, "utun4")
         XCTAssertEqual(status.tun.routes, .installed)
         XCTAssertTrue(status.showsConnected)
-        XCTAssertEqual(status.statusLine, "Connected. Reconnect or update.")
+        XCTAssertEqual(status.statusLine, "已连接。请重新连接或更新 Segue。")
 
         var quiet = status
         quiet.controlRefused = []
-        XCTAssertEqual(quiet.statusLine, "Connected.")
+        XCTAssertEqual(quiet.statusLine, "已连接。")
         quiet.tun.routes = .absent
         XCTAssertFalse(quiet.showsConnected)
-        XCTAssertEqual(quiet.statusLine, "The tunnel is not up.")
+        XCTAssertEqual(quiet.statusLine, "隧道尚未建立。")
     }
 
     func testConnectedLiveExitQualityFixture() throws {
@@ -65,7 +65,7 @@ final class KernelStatusDecodingTests: XCTestCase {
         XCTAssertNil(status.tun.interfaceName)
         XCTAssertEqual(status.tun.routes, .absent)
         XCTAssertFalse(status.showsConnected)
-        XCTAssertEqual(status.statusLine, "Reconnecting.")
+        XCTAssertEqual(status.statusLine, "正在重新连接。")
 
         var withTun = status
         withTun.tun = TunState(interfaceName: "utun4", routes: .installed)
@@ -79,12 +79,12 @@ final class KernelStatusDecodingTests: XCTestCase {
         XCTAssertTrue(status.revoked)
         XCTAssertFalse(status.policy.valid)
         XCTAssertEqual(status.policy.highWater, 4)
-        XCTAssertEqual(status.statusLine, "This device was revoked.")
+        XCTAssertEqual(status.statusLine, "此设备已被撤销。")
         XCTAssertFalse(status.showsConnected)
 
         var clear = status
         clear.revoked = false
-        XCTAssertEqual(clear.statusLine, "Not connected.")
+        XCTAssertEqual(clear.statusLine, "未连接。")
     }
 
     func testErrorBodyFixture() throws {
