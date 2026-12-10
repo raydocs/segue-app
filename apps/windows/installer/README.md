@@ -78,6 +78,18 @@ federation on GitHub:
 - `AZURE_SIGNING_ACCOUNT`
 - `AZURE_SIGNING_CERT_PROFILE`
 
+## Releasing a beta
+
+`.github/workflows/release-windows.yml` does every step below in one run:
+`gh workflow run release-windows.yml --ref feat/segue-windows -f version=0.1.0 -f build=7 -f dry_run=false`.
+It builds `segue-kernel` and takes `ai-lock.txt` from `raydocs/segue-core`,
+signs with Azure Artifact Signing, attaches `SegueSetup` to a GitHub
+prerelease, and publishes it to the feed. It needs the `AZURE_*` variables
+above and an Azure federated credential for the `windows-release` environment,
+not `WINDOWS_ARTIFACT_SIGNING_ENABLED`. The default `dry_run=true` signs with
+the dev certificate and rehearses the publish locally. The full credential
+checklist is `services/cloud/deploy/production/RELEASE.md` on `main`.
+
 ## Publishing to the Windows release feed
 
 After outer signing, generate `release.json` and publish to
