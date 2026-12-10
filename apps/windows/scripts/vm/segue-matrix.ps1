@@ -767,6 +767,25 @@ Row "update" {
   "now on build $script:NextBuild, intent unchanged, held"
 }
 
+# Boot repair runs boot\segue-update.exe, the committed copy. When the current
+# build is incomplete it rolls back to the previous one, and the rollback must
+# not try to replace the running boot\segue-update.exe.
+Row "repair-rollback-incomplete" {
+  $res = Read-Result
+  $bad = Current-Build
+  $prev = "$($res.previous_build)"
+  Assert ($res.code -eq "ok" -and $prev -and $prev -ne $bad) "needs a committed update with a previous build; result.json $($res | ConvertTo-Json -Compress)"
+  $intent = Intent-Hash
+  Remove-Item -Force -LiteralPath (Join-Path $SegueRoot "bin\$bad\segue-update.exe")
+  $rep = Invoke-Native (Join-Path $StateDir "boot\segue-update.exe") @("repair")
+  Assert ($rep.Code -eq 0) "boot repair exit $($rep.Code): $($rep.Err.Trim())"
+  Assert ((Read-Result).code -eq "rolled_back") "result.json code $((Read-Result).code), expected rolled_back"
+  Assert-WholeBuild $prev
+  Assert ((Intent-Hash) -eq $intent) "ai-lock.intent changed"
+  Wait-Held 60
+  "bin\$bad incomplete; boot repair rolled back to $prev"
+}
+
 foreach ($stage in @("verify_source", "place_folders", "stop_services", "swap_current", "write_bindings", "start_services", "verify_health", "commit")) {
   foreach ($edge in @("before", "after")) {
     $script:KillStage = $stage; $script:KillEdge = $edge
