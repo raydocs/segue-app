@@ -547,6 +547,9 @@ impl Model {
             .or_else(|| helper_tun_luid.map(|luid| format!("0x{luid:x}")));
         let error = self.action_error.as_deref().or(self.poll_error.as_deref());
         let conflicts = self.conflicts();
+        // The tunnel is up, but another program blocks Segue's DNS, so AI
+        // names do not resolve: never a plain "connected".
+        let dns_blocked = conflict::blocks_dns(&conflicts);
 
         let phase = if unavailable || revoked || degraded {
             Phase::Failed
@@ -565,6 +568,7 @@ impl Model {
         };
 
         let chip = match phase {
+            Phase::Connected if dns_blocked => "需要处理",
             Phase::Connected => "AI 锁已生效",
             Phase::Connecting => "正在锁定 AI",
             Phase::ProtectedOffline => "仅锁 AI · 不泄漏",
@@ -573,6 +577,10 @@ impl Model {
         };
 
         let (title, subtitle): (&str, String) = match phase {
+            Phase::Connected if dns_blocked => (
+                "已连接，但 AI 域名无法解析",
+                "另一个程序拦截了 DNS，请按下方提示处理".into(),
+            ),
             Phase::Connected => (
                 "已保护连接",
                 current_exit.map_or(
@@ -619,6 +627,7 @@ impl Model {
         };
 
         let (ai_badge, ai_detail): (&str, String) = match phase {
+            Phase::Connected if dns_blocked => ("解析被拦截", "AI 域名无法解析".into()),
             Phase::Connected => (
                 "隧道锁定",
                 current_exit.map_or("固定 IDC 出口".into(), |exit| {

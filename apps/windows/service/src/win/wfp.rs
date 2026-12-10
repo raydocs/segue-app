@@ -233,13 +233,14 @@ impl Engine {
                             name
                         }
                     };
+                    let conditions = (0..filter.numFilterConditions as usize)
+                        .map(|c| unsafe { &*filter.filterCondition.add(c) });
                     out.push(ForeignFilter {
                         provider: provider.as_ref().map(from_guid),
                         owner,
                         block: filter.action.r#type == FWP_ACTION_BLOCK,
-                        fields: (0..filter.numFilterConditions as usize)
-                            .map(|c| field(unsafe { &*filter.filterCondition.add(c) }))
-                            .collect(),
+                        fields: conditions.clone().map(field).collect(),
+                        app: conditions.filter_map(app_id).next(),
                     });
                 }
                 if !entries.is_null() {
@@ -295,6 +296,26 @@ fn display_name(name: windows_sys::core::PWSTR) -> Option<String> {
     let text = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(name, len) });
     let text = text.trim();
     (!text.is_empty()).then(|| text.to_owned())
+}
+
+/// The native path an `ALE_APP_ID` condition holds (UTF-16 with its NUL).
+fn app_id(condition: &FWPM_FILTER_CONDITION0) -> Option<String> {
+    let value = &condition.conditionValue;
+    if !same(&condition.fieldKey, &FWPM_CONDITION_ALE_APP_ID) || value.r#type != FWP_BYTE_BLOB_TYPE
+    {
+        return None;
+    }
+    let blob = unsafe { value.Anonymous.byteBlob.as_ref()? };
+    if blob.data.is_null() {
+        return None;
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(blob.data, blob.size as usize) };
+    let units: Vec<u16> = bytes
+        .chunks_exact(2)
+        .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+        .collect();
+    let path = super::from_wide(&units);
+    (!path.is_empty()).then_some(path)
 }
 
 /// One condition, by field. A remote address is its prefix length; an

@@ -73,6 +73,8 @@ struct State {
     bundles: u32,
     /// `,clash_tun`: the service reports another program's TUN takeover.
     clash_tun: bool,
+    /// `,clash_strict`: and its strict route's DNS block.
+    clash_strict: bool,
 }
 
 pub struct FakeService {
@@ -89,6 +91,7 @@ impl FakeService {
                 exit_choice: None,
                 bundles: 0,
                 clash_tun: scenario.split(',').any(|t| t.trim() == "clash_tun"),
+                clash_strict: scenario.split(',').any(|t| t.trim() == "clash_strict"),
             }),
         }
     }
@@ -333,6 +336,13 @@ impl State {
                 Some("Clash Verge".into()),
                 "Mihomo",
             )];
+        }
+        if self.clash_strict {
+            status.conflicts.push(crate::conflict::Conflict::new(
+                crate::conflict::DNS_BLOCK,
+                Some("Clash Verge".into()),
+                "1 条拦截 DNS 的规则",
+            ));
         }
         status
     }

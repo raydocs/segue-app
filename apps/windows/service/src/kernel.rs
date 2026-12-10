@@ -104,6 +104,10 @@ pub trait KernelControl: Send {
     /// and waits for its first proxied flow; this makes it establish a
     /// carrier now. It finishes the probe after the caller has timed out.
     fn connect(&self);
+    /// `POST /v1/wake`, reply ignored: the machine just woke, so the kernel
+    /// re-reads routes and replaces carriers now instead of noticing the
+    /// clock jump on its next 10 s check.
+    fn wake(&self);
 }
 
 pub fn parse_status(body: &str) -> Option<KernelStatus> {
@@ -214,6 +218,10 @@ impl KernelControl for HttpControl {
 
     fn connect(&self) {
         let _ = self.call("POST", "/v1/connect", None, self.timeout);
+    }
+
+    fn wake(&self) {
+        let _ = self.call("POST", "/v1/wake", None, self.timeout);
     }
 }
 
