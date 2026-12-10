@@ -1,0 +1,109 @@
+# Segue for Windows: beta tester guide
+
+[中文](windows.md) · The Mac guide is `docs/beta/macos.en.md` on `main`.
+
+Segue sends AI services (Claude, ChatGPT, Cursor, Copilot, Gemini and others) only through Segue's dedicated exit, while other sites and apps keep working, either directly or through a faster overseas route. If Segue quits or fails, AI sites still cannot leak out over your own connection. They simply stop opening until Segue reconnects, and everything else keeps working.
+
+The app's screens are in Chinese. This guide quotes each button in Chinese with an English gloss, for example **网络急救** (Network rescue).
+
+> **[PENDING]** marks anything that depends on work not finished yet: Azure Artifact Signing, the production cloud address, the download link, the feedback channel, and the diagnostics export that has not merged yet. These get filled in before the beta goes out.
+
+## What you need
+
+- A 64-bit PC on Windows 10 (22H2) or Windows 11, where you can approve an administrator prompt.
+- An email address enabled for the beta. The beta is invite-only, so send your email to the Segue team first.
+- If you used Tono: **Tono accounts are not imported.** Sign up for a new Segue account with your email (see "Sign in").
+
+## 1. Install
+
+1. Download `SegueSetup-<version>-<build>.exe`: **[PENDING: download link]**
+2. Run it. Windows shows one User Account Control prompt; click **Yes**.
+   - **[PENDING: Azure Artifact Signing]** Beta builds will carry Segue's code signature. Until then Windows (SmartScreen or Smart App Control) blocks the installer and the protection service refuses the app. Please don't work around that. Even after signing, a new publisher can see "Windows protected your PC" until it builds a reputation; click **More info** → **Run anyway**.
+3. The setup window shows its progress; close it when it finishes. Setup installs Segue's background protection service too, with no further approval.
+4. Open **Segue** from the **Start menu**. Segue lives in the **system tray** at the bottom right of the taskbar. Left-click the tray icon to show or hide the Segue window; right-click for **打开 Segue** (Open Segue) and **退出托盘图标** (Quit tray icon). Closing the window only hides it in the tray.
+5. When the title reads **保护已关闭** (protection off), Segue is ready for sign-in.
+
+If the window shows **未安装保护服务** (service not installed), **保护服务版本不匹配** (service version mismatch) or **保护服务拒绝连接** (service refused), run SegueSetup again. Reinstalling the same build is safe: it changes nothing when the install is healthy and repairs it when something is damaged. The Segue window itself never installs the service.
+
+## 2. Sign in
+
+1. In the **账号** (Account) section, type your email and click **发送验证码** (Send code).
+2. Enter the 6-digit code from the email and click **验证登录** (Verify).
+3. The account section now shows your email and plan.
+
+Common cases:
+
+- **No code arrives**: usually your email is not enabled for the beta yet. Segue only sends codes to enabled addresses. Ask the team to enable it, then try again.
+- **此账号尚待激活。** (This account is pending activation.): same as above.
+- **尝试次数过多，请稍后再试。** (Too many attempts): wait a few minutes and try again.
+- **无法连接 Segue 云端服务。** (Couldn't reach the Segue cloud service): **[PENDING: production cloud address]** Test builds may not be able to sign in until the production cloud is live.
+- Each account allows **2 devices** by default, counting Windows PCs and Macs together. Before moving to another computer, click **退出登录** (Sign out) on the old one to free its slot.
+
+## 3. Connect and pick an exit
+
+1. Click the **main switch** to the right of the status text. The first connect downloads your configuration automatically. If you are not signed in, the window asks you to sign in first.
+2. The title shows **正在跃动建连…** (connecting), then **已保护连接** (protected). The two cards below read:
+   - **AI 专属锁** (AI lock): **隧道锁定** (locked to the tunnel). AI traffic only leaves through Segue's exit.
+   - **普通流量** (Other traffic): **智能分流** (smart routing). Domestic sites go direct, overseas sites go through the faster route.
+3. Click **出口路线** (Exit route) to open the exit list:
+   - **自动优选** (Auto, tagged 推荐, recommended): Segue picks the best exit. This is the right choice for most people.
+   - Or click a specific exit.
+   - The list appears once you are connected, and you can only switch while connected.
+4. To turn protection off, click the switch again. Everything then goes direct and the AI lock is released.
+
+**States you may see:**
+
+| Window title | Meaning | What to do |
+| --- | --- | --- |
+| 已保护连接 (protected) | Everything works | Nothing |
+| 隧道重连中 (reconnecting) | Your network changed or the exit is briefly unavailable. AI sites don't open for now; everything else works | Wait. If it doesn't recover, click **重新连接** (Reconnect) |
+| 内核服务异常 (connection engine failed) | The connection engine did not start | Click **重新连接** (Reconnect). If that fails, report it |
+| AI 护盾降级 (AI shield degraded) | Some protection rules didn't reach the system | Report it. Use **急救恢复网络** (Restore network) if you need to |
+| 未安装保护服务 / 保护服务版本不匹配 / 保护服务拒绝连接 (service missing, wrong version, or refused) | The background protection service is missing, out of date, or doesn't accept this copy of the app | Run SegueSetup again |
+
+**退出托盘图标** (Quit tray icon), at the bottom of the window and in the tray menu, closes the window and the tray icon. **It does not release the AI lock**: AI sites stay blocked and everything else works. To switch Segue off completely, turn off the main switch first, then quit.
+
+## 4. Moving off Tono
+
+You can install Segue on a PC that still has Tono. Setup does not touch Tono.
+
+- **The first time you turn on the switch**: Segue asks Tono to release its network protection and remove its background services with Tono's own tools. Segue checks that Tono's rules are gone before it turns its own protection on. You stay online the whole time: Tono lets go before Segue takes over, and if Tono can't let go, Segue does not turn on.
+- **Tono is updating**: the window says Tono is finishing an update and asks you to wait. Turn on the switch after Tono's update finishes.
+- **Tono couldn't release**: the window says Tono could not release its network protection and Segue did not turn on, followed by Tono's reason. Your PC stays as it was. Report it.
+- **A dead local proxy**: if the system proxy points at a local port nothing listens on, which stops web pages loading, the window names the address and offers **关闭失效代理** (Turn off broken proxy). You decide whether to press it. Segue never touches a proxy app that is running, such as Clash Verge.
+- **Removing the Tono app**: while Tono is still installed, the window offers **卸载 Tono** (Uninstall Tono). It starts Tono's own uninstaller; approve the administrator prompt and follow its steps. Tono's records in `%ProgramData%\Tono` are kept.
+- **Your account**: Tono accounts are not imported. When the window notes that this PC had Tono and asks you to sign up for a new Segue account, sign in with your email as in step 2.
+
+## 5. Export diagnostics and report a bug
+
+**[PENDING: diagnostics export]** The export button is still in review (PR #35) and is not in current test builds. Once it ships:
+
+1. Expand **保护自检与故障工具** (Self-check and troubleshooting) and click **导出诊断包** (Export diagnostics). When something is wrong, the red banner offers the same button.
+2. The window says the diagnostics were exported and gives the path. The file `segue-diagnostics-<date-time>.zip` is in your **Downloads** folder.
+
+The zip holds Segue's status, recent checks and its background services' logs. Sign-in credentials, keys, your user folder path and tunnel addresses are removed, and nothing is uploaded automatically.
+
+Send the zip (or, until export ships, a screenshot of the window) to **[PENDING: feedback channel]** with:
+
+- what happened and what you were doing;
+- roughly when;
+- the window's title and any red message (a screenshot is best);
+- whether this PC used Tono before.
+
+## 6. If your network breaks
+
+Try these in order and stop when one works:
+
+1. **Turn off the main switch.** Everything goes direct and the AI lock is released.
+2. **Network rescue.** Expand **保护自检与故障工具** and click **网络急救** (Network rescue). When something is wrong, the red banner also offers **急救恢复网络** (Restore network). Then click **确认恢复网络** (Confirm). This disconnects the tunnel, releases the AI lock, and removes the rules Segue wrote into the system. It works even when the protection service is not responding, because a separate SegueRelease service carries it out. When it succeeds, the window says SegueRelease has restored the network.
+3. **Uninstall Segue.** If Segue won't open, or Network rescue fails, uninstall it as in section 7. Uninstalling removes every network rule Segue wrote, and only those, so other apps' settings are untouched. To keep testing, run SegueSetup again.
+
+Remember: while Segue is on but the tunnel is down, **AI sites don't open and other sites do.** That is the protection working, not a fault. You only need these steps when ordinary sites fail too.
+
+## 7. Uninstall
+
+1. Click **退出登录** (Sign out) in the Segue window. This removes the PC from your account and frees a device slot.
+2. Turn off the main switch, then click **退出托盘图标** (Quit tray icon) → **确认退出** (Confirm quit).
+3. Open **Settings → Apps → Installed apps** (**Apps & features** on Windows 10), find **Segue**, click **Uninstall**, and click **Yes** at the User Account Control prompt.
+4. The uninstaller stops and removes Segue's background services and deletes all of Segue's network rules, the Start menu shortcut and the program files. A few files in use may only disappear after a restart.
+5. Optional: the logs in `%ProgramData%\Segue\logs` are kept to help with bug reports. Delete that folder yourself if you don't need it (needs an administrator).
