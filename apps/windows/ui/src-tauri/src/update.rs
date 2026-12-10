@@ -10,7 +10,10 @@
 //! - Nothing installs until the user clicks. A Tono update in flight blocks
 //!   the click, as on the Mac.
 //! - On click the app downloads `SegueSetup` into
-//!   `%LOCALAPPDATA%\Segue\updates\<build>\`, reopens it so nothing can write
+//!   `%LOCALAPPDATA%\Segue\updates\<build>\`. A feed URL on the cloud's
+//!   `/downloads/` path is fetched from each `cloud.json` entry in turn, 6 s
+//!   per entry like API calls, until one serves the signed sha256. It
+//!   reopens the file so nothing can write
 //!   it, checks the sha256 and that its Authenticode publisher is the running
 //!   `Segue.exe`'s, and runs it elevated. Setup swaps the build, waits 60 s
 //!   for health and rolls back on its own. Only when `%ProgramData%\Segue\current`
@@ -98,6 +101,8 @@ pub struct Updater {
     feed: Box<dyn HttpTransport + Send + Sync>,
     keys: Vec<TrustedKey>,
     system: Box<dyn System>,
+    /// The cloud entries (`CloudConfig::base_urls`, in order).
+    entries: Vec<String>,
     state: Mutex<State>,
 }
 
@@ -119,8 +124,39 @@ impl Updater {
             feed,
             keys,
             system,
+            entries: Vec::new(),
             state: Mutex::default(),
         }
+    }
+
+    /// Fetch `/downloads/` URLs from these cloud entries, in order.
+    pub fn with_entries(mut self, entries: Vec<String>) -> Self {
+        self.entries = entries;
+        self
+    }
+
+    /// Where to fetch `release.url`: the same path on every entry when it is
+    /// a cloud download, then the URL itself; otherwise the URL alone. The
+    /// signed sha256 decides which bytes are accepted, so the host only
+    /// picks a route.
+    pub fn download_urls(&self, release: &Release) -> Vec<String> {
+        let Ok(url) = reqwest::Url::parse(&release.url) else {
+            return vec![release.url.clone()];
+        };
+        if !url.path().starts_with("/downloads/") {
+            return vec![release.url.clone()];
+        }
+        let mut out: Vec<String> = Vec::new();
+        for entry in &self.entries {
+            let candidate = format!("{}{}", entry.trim_end_matches('/'), url.path());
+            if !out.contains(&candidate) {
+                out.push(candidate);
+            }
+        }
+        if !out.contains(&release.url) {
+            out.push(release.url.clone());
+        }
+        out
     }
 
     /// An updater for the installed `Segue.exe` at
@@ -238,13 +274,31 @@ impl Updater {
     }
 
     fn download_verify_run(&self, release: &Release, setup: &Path) -> Result<(), &'static str> {
-        download(&release.url, setup).map_err(|()| DOWNLOAD_FAILED)?;
-        // From here on nobody can rewrite the file: the checks and the
-        // elevated run see the same bytes.
-        let mut locked = open_locked(setup).map_err(|_| DOWNLOAD_FAILED)?;
-        if sha256_hex(&mut locked).map_err(|_| DOWNLOAD_FAILED)? != release.sha256 {
-            return Err(REJECTED);
+        // An entry that fails, stalls or serves other bytes hands over to
+        // the next; only when none matches does the update fail.
+        let mut failure = DOWNLOAD_FAILED;
+        let mut verified = None;
+        for url in self.download_urls(release) {
+            if download(&url, setup).is_err() {
+                continue;
+            }
+            // From here on nobody can rewrite the file: the checks and the
+            // elevated run see the same bytes.
+            let Ok(mut locked) = open_locked(setup) else {
+                continue;
+            };
+            match sha256_hex(&mut locked) {
+                Ok(digest) if digest == release.sha256 => {
+                    verified = Some(locked);
+                    break;
+                }
+                Ok(_) => failure = REJECTED,
+                Err(_) => {}
+            }
         }
+        let Some(locked) = verified else {
+            return Err(failure);
+        };
         if self.system.publisher(setup).as_deref() != Some(self.publisher.as_str()) {
             return Err(REJECTED);
         }
@@ -291,6 +345,8 @@ fn download(url: &str, path: &Path) -> Result<(), ()> {
             }
         }))
         .connect_timeout(crate::cloud::CONNECT_TIMEOUT)
+        // A silently dropped entry hands over after 6 s, as API calls do.
+        .read_timeout(crate::cloud::CONNECT_TIMEOUT)
         .timeout(DOWNLOAD_TIMEOUT)
         .build()
         .map_err(|_| ())?;
@@ -525,8 +581,9 @@ mod tests {
         )
     }
 
-    /// Serves `body` once per connection over plain loopback HTTP.
-    fn serve(body: &'static [u8]) -> String {
+    /// Serves `body` once per connection over plain loopback HTTP; returns
+    /// the base URL.
+    fn serve_at(body: &'static [u8]) -> String {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         std::thread::spawn(move || {
@@ -545,7 +602,11 @@ mod tests {
                 let _ = stream.write_all(body);
             }
         });
-        format!("http://127.0.0.1:{port}/SegueSetup.exe")
+        format!("http://127.0.0.1:{port}")
+    }
+
+    fn serve(body: &'static [u8]) -> String {
+        format!("{}/SegueSetup.exe", serve_at(body))
     }
 
     /// Points the admitted release at a loopback copy of `body`.
@@ -668,6 +729,71 @@ mod tests {
             assert_eq!(updater.view().unwrap().error.as_deref(), Some(message));
             assert!(machine.launched.lock().unwrap().is_empty(), "{tag}");
         }
+    }
+
+    #[test]
+    fn the_download_fails_over_across_cloud_entries_until_the_digest_matches() {
+        const SETUP: &[u8] = b"MZ signed setup bytes";
+        let refused = {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port())
+        };
+        let tampered = serve_at(b"MZ tampered");
+        let good = serve_at(SETUP);
+        let path = "/downloads/windows/0.2.0-42/SegueSetup-0.2.0-42.exe";
+
+        let machine = Arc::new(Machine {
+            setup_publisher: Some(PUBLISHER.into()),
+            exit: Some(Ok(0)),
+            current_after: Some(42),
+            ..Default::default()
+        });
+        let failover = updater(41, Feed(200, feed_bytes()), &machine, "entries")
+            .with_entries(vec![refused.clone(), format!("{tampered}/"), good.clone()]);
+        failover.check();
+        {
+            let mut state = failover.state();
+            let release = state.available.as_mut().unwrap();
+            release.url = format!("https://a.example.test{path}");
+            release.sha256 = digest(SETUP);
+        }
+        let release = failover.state().available.clone().unwrap();
+        assert_eq!(
+            failover.download_urls(&release),
+            [
+                format!("{refused}{path}"),
+                format!("{tampered}{path}"),
+                format!("{good}{path}"),
+                release.url.clone(),
+            ]
+        );
+        assert_eq!(failover.install(false), Installed::Relaunched);
+        assert_eq!(*machine.ran.lock().unwrap(), [SETUP.to_vec()]);
+
+        // No entry serves the signed bytes: setup never runs.
+        let machine = Arc::new(Machine {
+            setup_publisher: Some(PUBLISHER.into()),
+            exit: Some(Ok(0)),
+            current_after: Some(42),
+            ..Default::default()
+        });
+        let blocked = updater(41, Feed(200, feed_bytes()), &machine, "entries-bad")
+            .with_entries(vec![refused, tampered]);
+        blocked.check();
+        {
+            let mut state = blocked.state();
+            let release = state.available.as_mut().unwrap();
+            release.url = format!("https://a.example.test{path}");
+            release.sha256 = digest(SETUP);
+        }
+        assert_eq!(blocked.install(false), Installed::Stayed);
+        assert_eq!(blocked.view().unwrap().error.as_deref(), Some(REJECTED));
+        assert!(machine.ran.lock().unwrap().is_empty());
+
+        // A URL off the cloud's download path is fetched as is.
+        let mut plain = release;
+        plain.url = "https://github.example.test/SegueSetup.exe".into();
+        assert_eq!(blocked.download_urls(&plain), [plain.url.clone()]);
     }
 
     #[test]

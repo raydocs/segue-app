@@ -175,6 +175,7 @@ fn updater() -> Option<update::Updater> {
     let config = CloudConfig::load()?;
     let feed = CloudTransport::new(&config).ok()?;
     update::Updater::for_running_app(Box::new(feed), cloud::trusted(&config.policy_public_keys))
+        .map(|updater| updater.with_entries(config.base_urls().unwrap_or_default()))
 }
 
 /// Quits the tray app only. Protection stays as the service holds it.
