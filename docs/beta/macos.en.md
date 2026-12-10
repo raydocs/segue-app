@@ -154,7 +154,7 @@ Remember: while Segue is on but the tunnel is down, **AI sites don't open and ot
    ```
 
 4. Click **退出图标** (Quit icon) → **确认退出** (Confirm quit) at the bottom right of the panel, then drag Segue from Applications to the Trash.
-5. If Segue still appears in **System Settings → General → Login Items & Extensions**, turn it off.
+5. Step 3 already turned off Segue's background installer service. If Segue is still switched on in **System Settings → General → Login Items & Extensions**, turn it off.
 6. Optional, to remove everything:
    - `~/Library/Application Support/Segue` (your configuration)
    - `/Library/Application Support/Segue` and `/Library/Logs/Segue` (service state and logs; needs an administrator)

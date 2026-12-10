@@ -2,7 +2,8 @@
 # Privileged helper & release daemon installer for macOS.
 #   --dry-run   Print planned root commands without changing the system.
 #   --apply     Install a build and (re)load the LaunchDaemons (requires root).
-#   --uninstall Bootout LaunchDaemons, remove the installed binaries, and clear
+#   --uninstall Bootout LaunchDaemons (including com.segue.installer, whose
+#               SMAppService record Segue.app unregisters), remove the installed binaries, and clear
 #               the AI-lock intent so a reinstall starts with the lock off (requires root).
 #
 # On-disk layout (the same primitive the stage-5 updater uses):
@@ -124,6 +125,10 @@ EXTRA_LIST="$SUPPORT_DIR/ai-lock.extra.txt"
 RESOLVER_DIR="$SANDBOX/etc/resolver"
 HELPER_LABEL="com.segue.core-helper"
 RELEASE_LABEL="com.segue.release"
+# The in-app installer daemon. Segue.app registers it with SMAppService; a
+# test VM may bootstrap it by hand. Uninstall removes it either way.
+INSTALLER_LABEL="com.segue.installer"
+INSTALLER_SOCK="$SANDBOX/var/run/segue-installer.sock"
 PLIST_DST="$DAEMON_DIR/$HELPER_LABEL.plist"
 RELEASE_PLIST_DST="$DAEMON_DIR/$RELEASE_LABEL.plist"
 # Files an older layout left behind; removed once the new one is running.
@@ -296,6 +301,30 @@ daemon_loaded() {
   lc print "system/$1" >/dev/null 2>&1
 }
 
+# Only the app that registered com.segue.installer can remove its
+# SMAppService (Login Items) record, so ask the Segue.app this script ships
+# in, or /Applications/Segue.app, as the desktop user. Best effort, at most
+# 10 seconds: the bootout below stops the daemon even if this fails.
+unregister_installer_service() {
+  [[ -z "$SANDBOX" ]] || return 0
+  local uid="${SUDO_UID:-}" app_bin pid i
+  [[ "$uid" =~ ^[1-9][0-9]*$ ]] || uid="$(stat -f %u /dev/console 2>/dev/null || true)"
+  [[ "$uid" =~ ^[1-9][0-9]*$ ]] || return 0
+  for app_bin in "$SCRIPT_DIR/../MacOS/Segue" "/Applications/Segue.app/Contents/MacOS/Segue"; do
+    [[ -x "$app_bin" ]] || continue
+    /bin/launchctl asuser "$uid" /usr/bin/sudo -u "#$uid" "$app_bin" --unregister-installer \
+      >/dev/null 2>&1 &
+    pid=$!
+    for ((i = 0; i < 100; i++)); do
+      kill -0 "$pid" 2>/dev/null || break
+      sleep 0.1
+    done
+    kill "$pid" 2>/dev/null || true
+    wait "$pid" 2>/dev/null || true
+    return 0
+  done
+}
+
 valid_build() {
   [[ "$1" =~ ^[1-9][0-9]{0,17}$ ]]
 }
@@ -461,6 +490,8 @@ if [[ "$MODE" == "dry-run" ]]; then
   if [[ "$UNINSTALL" == "1" ]]; then
     echo "launchctl bootout system/$HELPER_LABEL || true"
     echo "launchctl bootout system/$RELEASE_LABEL || true"
+    echo "Segue.app --unregister-installer as the desktop user (removes the SMAppService record)"
+    echo "launchctl bootout system/$INSTALLER_LABEL || true; rm -f $INSTALLER_SOCK"
     echo "stop each segue-kernel whose executable is under $INSTALLED_BIN_PREFIX (SIGTERM, then SIGKILL)"
     echo "rm -f $INTENT (a reinstall starts with the AI lock off)"
     echo "pfctl -a segue.ailock -F all (retire the older top-level anchor)"
@@ -516,6 +547,9 @@ trap release_lock EXIT
 if [[ "$MODE" == "uninstall" ]]; then
   lc bootout "system/$HELPER_LABEL" 2>/dev/null || true
   lc bootout "system/$RELEASE_LABEL" 2>/dev/null || true
+  unregister_installer_service
+  lc bootout "system/$INSTALLER_LABEL" 2>/dev/null || true
+  rm -f "$INSTALLER_SOCK"
   stop_kernel
   # Uninstall turns the AI lock off for good: with the intent gone, a later
   # reinstall starts disarmed instead of re-arming from a stale record. The
@@ -553,7 +587,7 @@ if [[ "$MODE" == "uninstall" ]]; then
 
   rm -f "$PLIST_DST" "$RELEASE_PLIST_DST" "$UID_DST" "${LEGACY_FILES[@]}"
   rm -rf "$BIN_DIR"
-  echo "Uninstalled Segue launchd helpers and every installed build, stopped segue-kernel, cleared the AI-lock intent, flushed com.apple/segue.ailock, removed Segue resolver files."
+  echo "Uninstalled Segue launchd helpers, the installer service, and every installed build, stopped segue-kernel, cleared the AI-lock intent, flushed com.apple/segue.ailock, removed Segue resolver files."
   exit 0
 fi
 
