@@ -210,7 +210,8 @@ fn main() {
         if flag == "--survey" {
             let conflicts = loopback_proxy::from_env().survey().conflicts;
             let json = serde_json::to_string(&conflicts).unwrap_or_default();
-            std::process::exit(if std::fs::write(path, json).is_ok() { 0 } else { 1 });
+            let written = std::fs::write(path, json).is_ok();
+            std::process::exit(if written { 0 } else { 1 });
         }
     }
     tauri::Builder::default()
