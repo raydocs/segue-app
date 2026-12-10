@@ -9,6 +9,8 @@ use std::io;
 use segue_helper::wfp::WfpPlan;
 use segue_helper::{Guid, NrptRule, ObservedNrptRule};
 
+use crate::migration::{MigrationRefusal, TonoSurvey};
+
 /// What BFE holds under Segue's provider.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct WfpState {
@@ -43,4 +45,15 @@ pub trait Machine {
     /// Starts or stops the guard DNS responder. Starting an already running
     /// guard is a no-op; an error means something else holds the address.
     fn set_guard(&mut self, listen: bool) -> io::Result<()>;
+
+    /// Read-only survey of Tono services, update state, WFP/NRPT keys, and proxy.
+    fn tono_survey(&mut self) -> TonoSurvey {
+        TonoSurvey::clean()
+    }
+
+    /// Ensures Tono is not mid-update, hands off or cleans up by key when its
+    /// binaries are gone, and verifies by observation before Segue arms.
+    fn tono_prepare_arm(&mut self) -> Result<TonoSurvey, MigrationRefusal> {
+        Ok(TonoSurvey::clean())
+    }
 }

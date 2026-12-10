@@ -369,10 +369,11 @@ Settled by the owner, 2026-12-08:
 2. **Start now.** W0, W1, W2 and W5 start now. W4's cloud change waits for
    the Mac release feed to merge.
 3. **Tauri UI**, written fresh.
-4. **Mac Tono decisions apply to Windows users** (`macos.md` §7): separate
-   app, Tono uninstalled on the user's click, accounts imported into
-   `segue-cloud`, users told by email. Tono's Windows update feed stays up
-   until the last Windows user has moved.
+4. **Mac Tono decisions apply to Windows users, without account import**
+   (`macos.md` §7, revised 2026-12-10): separate app, Tono uninstalled on the
+   user's click, Tono accounts are not imported (Tono users sign up for a new
+   Segue account, and the app's Tono prompts say so), users told by email.
+   Tono's Windows update feed stays up until the last Windows user has moved.
 5. **Signing.** The publisher is in the US, so Segue for Windows signs with
    Azure Artifact Signing ($9.99/month plus a paid Azure subscription),
    from GitHub Actions (§5).
@@ -417,7 +418,8 @@ writes into Tono's folder.
    listening gets a button the user presses to turn it off; one with a
    listener, such as Clash Verge, is left alone.
 7. **Offer to uninstall Tono** through its registered uninstaller, on the
-   user's click. `%ProgramData%\Tono` stays.
+   user's click, and tell Tono users to sign up for a new Segue account (Tono
+   accounts are not imported). `%ProgramData%\Tono` stays.
 
 The user is online at every step: Tono releases before Segue arms, and if
 Tono cannot release, Segue does not arm.

@@ -2750,6 +2750,7 @@ dependencies = [
  "tauri",
  "tauri-build",
  "tokio",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
