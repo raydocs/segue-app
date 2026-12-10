@@ -78,6 +78,7 @@ public final class HelperSession {
     private let bundlePaths: HelperBundlePaths?
     private let failures: LastFailureStore?
     private let loopback: LoopbackSettings?
+    private let conflicts: NetworkConflictScanner?
     private let reconnectDeadline: TimeInterval
     private let now: () -> Date
     private let lock = NSLock()
@@ -124,6 +125,7 @@ public final class HelperSession {
         bundlePaths: HelperBundlePaths? = nil,
         failures: LastFailureStore? = nil,
         loopback: LoopbackSettings? = nil,
+        conflicts: NetworkConflictScanner? = nil,
         reconnectDeadline: TimeInterval = HelperSession.defaultReconnectDeadline,
         now: @escaping () -> Date = Date.init
     ) {
@@ -137,6 +139,7 @@ public final class HelperSession {
         self.bundlePaths = bundlePaths
         self.failures = failures
         self.loopback = loopback
+        self.conflicts = conflicts
         self.reconnectDeadline = reconnectDeadline
         self.now = now
         // An unreadable file is a clear bit in memory only. Nothing here
@@ -349,6 +352,13 @@ public final class HelperSession {
             lock.lock()
             releasePending = false
             lock.unlock()
+            // Scan fresh on every arm, so a takeover that started since the
+            // last read-back is named in this reply.
+            _ = conflicts?.scan(
+                loopback: loopback?.currentStatus(forceRefresh: true),
+                ownTun: kernel.snapshotWithStatusJSON().snapshot.tunInterface,
+                forceRefresh: true
+            )
             converge { try layer.arm() }
             startKernel()
         case .disarm:
@@ -876,6 +886,7 @@ public final class HelperSession {
                 dnsMode = AILayerState.guardMode
             }
         }
+        let loopbackStatus = loopback?.currentStatus()
         return HelperStatus(
             armed: intent.armed,
             generation: intent.generation,
@@ -898,7 +909,8 @@ public final class HelperSession {
             dnsMode: dnsMode,
             aiListError: intent.armed ? layer.listError() : nil,
             kernelStatusJSON: kernelJSON,
-            loopback: loopback?.currentStatus()
+            loopback: loopbackStatus,
+            conflicts: conflicts?.scan(loopback: loopbackStatus, ownTun: kernelSnap.tunInterface)
         )
     }
 }

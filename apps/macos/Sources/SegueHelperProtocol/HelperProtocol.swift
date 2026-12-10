@@ -411,6 +411,42 @@ public struct LoopbackSettingsStatus: Codable, Equatable, Sendable {
     }
 }
 
+/// Another program taking over part of the network in a way that can stop
+/// Segue from connecting or from holding the AI lock. Found by what it does
+/// (a route, a proxy, a resolver), never by a list of app names. `kind` is
+/// a string so a newer helper's kind does not fail an older app's decode.
+public struct NetworkConflict: Codable, Equatable, Sendable {
+    /// Another utun holds the default route or a wide split route (/8 or
+    /// shorter) to public addresses: a TUN mode such as Clash's.
+    public static let tunRoute = "tun_route"
+    /// A VPN configuration in Network settings is connected.
+    public static let vpnService = "vpn_service"
+    /// A system HTTP, HTTPS or SOCKS proxy points at a live local listener.
+    public static let systemProxy = "system_proxy"
+    /// The automatic proxy (PAC) URL is served by a live local listener.
+    public static let pacProxy = "pac_proxy"
+    /// A network service's DNS points at a live local resolver or at the
+    /// fake-IP range 198.18.0.0/15.
+    public static let dnsOverride = "dns_override"
+    /// `/etc/resolver/<suffix>` for a name Segue locks, written by another
+    /// program. Arming refuses it as `resolver_file_foreign`.
+    public static let resolverFile = "resolver_file"
+
+    public var kind: String
+    /// The program behind it when the helper can tell: an app name such as
+    /// `Clash Verge`, or an executable name. Shown to the user only.
+    public var owner: String?
+    /// What it holds: an interface, `service proxy port`, or a suffix.
+    /// Shown to the user and kept in diagnostics, never sent in telemetry.
+    public var detail: String
+
+    public init(kind: String, owner: String? = nil, detail: String) {
+        self.kind = kind
+        self.owner = owner
+        self.detail = detail
+    }
+}
+
 /// Helper read-back. `tunInterface` is set only when the helper sees a utun.
 /// `aiLayer` is `tunnel`, `guard`, `degraded`, or `system`. `dnsMode` is
 /// `kernel`, `guard`, or `system` (where the resolver files point). The
@@ -438,6 +474,8 @@ public struct HelperStatus: Codable, Equatable, Sendable {
     public var kernelStatusJSON: String?
     /// Loopback proxy and DNS survey, when the helper runs one.
     public var loopback: LoopbackSettingsStatus?
+    /// Other programs' network takeovers, when the helper runs the scan.
+    public var conflicts: [NetworkConflict]?
 
     enum CodingKeys: String, CodingKey {
         case armed
@@ -457,6 +495,7 @@ public struct HelperStatus: Codable, Equatable, Sendable {
         case aiListError = "ai_list_error"
         case kernelStatusJSON = "kernel_status_json"
         case loopback
+        case conflicts
     }
 
     public init(
@@ -476,7 +515,8 @@ public struct HelperStatus: Codable, Equatable, Sendable {
         dnsMode: String? = nil,
         aiListError: String? = nil,
         kernelStatusJSON: String? = nil,
-        loopback: LoopbackSettingsStatus? = nil
+        loopback: LoopbackSettingsStatus? = nil,
+        conflicts: [NetworkConflict]? = nil
     ) {
         self.armed = armed
         self.generation = generation
@@ -495,6 +535,7 @@ public struct HelperStatus: Codable, Equatable, Sendable {
         self.aiListError = aiListError
         self.kernelStatusJSON = kernelStatusJSON
         self.loopback = loopback
+        self.conflicts = conflicts
     }
 }
 

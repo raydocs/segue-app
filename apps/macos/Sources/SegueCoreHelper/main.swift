@@ -53,16 +53,18 @@ private func runHelper() throws {
         logPath: paths.kernelLogPath,
         control: control
     )
+    let layer = AILayerController.live(kernel: supervisor, paths: paths)
     let session = HelperSession(
         store: IntentStore(fileURL: URL(fileURLWithPath: paths.intentPath)),
         kernel: supervisor,
-        layer: AILayerController.live(kernel: supervisor, paths: paths),
+        layer: layer,
         control: control,
         reconcileOnInit: false,
         allowDevVerbs: paths.devVerbs,
         bundlePaths: HelperBundlePaths.from(helperPaths: paths),
         failures: failures,
-        loopback: LoopbackSettings.live(paths: paths)
+        loopback: LoopbackSettings.live(paths: paths),
+        conflicts: NetworkConflictScanner.live(paths: paths, layer: layer)
     )
     let server = HelperSocketServer(
         path: paths.socketPath,
