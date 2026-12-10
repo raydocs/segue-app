@@ -50,6 +50,15 @@ public enum AppUpdateError: Error, Equatable {
     case replace(Int32)
 }
 
+/// A newer build downloaded and verified into the update cache, ready to
+/// swap in.
+public struct PreparedUpdate: Equatable, Sendable {
+    /// The release actually downloaded: the LZMA copy or the zip.
+    public let release: ReleaseInfo
+    /// `workDirectory/<build>/unpacked/<name>.app`.
+    public let app: URL
+}
+
 /// Replaces the user-owned `Segue.app` with a newer build from the release
 /// feed (`docs/design/macos.md` §4).
 ///
@@ -165,36 +174,65 @@ public struct AppUpdater: Sendable {
         )
     }
 
-    /// Downloads, verifies and swaps in `release`. On return the bundle at
-    /// `appURL` is the new build and the old one sits in
-    /// `workDirectory/previous/`. The caller relaunches the app.
+    /// Downloads, verifies and swaps in `release`: [`prepare`] then
+    /// [`swap`]. On return the bundle at `appURL` is the new build and the
+    /// old one sits in `workDirectory/previous/`. The caller relaunches.
     public func apply(_ release: ReleaseInfo) async throws {
+        let prepared = try await prepare(release)
+        try swap(prepared)
+    }
+
+    /// Downloads `release` to disk, unpacks it, and checks the bundle into
+    /// `workDirectory/<build>/unpacked/`, without touching the installed
+    /// app. `AppUpdateModel` runs this in the background as soon as a check
+    /// finds a newer build, so the click only swaps. A copy an earlier run
+    /// left there is reused when it still verifies.
+    public func prepare(_ release: ReleaseInfo) async throws -> PreparedUpdate {
         guard release.updateAvailable(installedBuild: installedBuild) else {
             throw AppUpdateError.notNewer
         }
         let fm = FileManager.default
-        let buildDir = workDirectory.appendingPathComponent(String(release.build), isDirectory: true)
+        let buildDir = buildDirectory(release.build)
+        let unpacked = buildDir.appendingPathComponent("unpacked", isDirectory: true)
+        if let app = try? singleApp(in: unpacked), (try? checkBundle(app, build: release.build)) != nil {
+            return PreparedUpdate(release: release, app: app)
+        }
         try? fm.removeItem(at: buildDir)
         try Self.cacheWrite { try fm.createDirectory(at: buildDir, withIntermediateDirectories: true) }
-        defer { try? fm.removeItem(at: buildDir) }
+        do {
+            let file = buildDir.appendingPathComponent(
+                release.url.pathExtension == "aar" ? "Segue.aar" : "Segue.zip"
+            )
+            try await download(release, to: file)
+            try Self.unpack(archive: file, to: unpacked)
+            try? fm.removeItem(at: file)
+            let app = try singleApp(in: unpacked)
+            try checkBundle(app, build: release.build)
+            return PreparedUpdate(release: release, app: app)
+        } catch {
+            try? fm.removeItem(at: buildDir)
+            throw error
+        }
+    }
 
-        let data = try await download(release)
-
-        let file = buildDir.appendingPathComponent(
-            release.url.pathExtension == "aar" ? "Segue.aar" : "Segue.zip"
-        )
-        try Self.cacheWrite { try data.write(to: file) }
-        let unpacked = buildDir.appendingPathComponent("unpacked", isDirectory: true)
-        try Self.unpack(archive: file, to: unpacked)
-        let newApp = try singleApp(in: unpacked)
-        try checkBundle(newApp, build: release.build)
+    /// Swaps in a build [`prepare`] verified. The cache is user-writable,
+    /// so the bundle is checked again first, and once more as the staged
+    /// copy beside the app. The download folder goes either way.
+    public func swap(_ prepared: PreparedUpdate) throws {
+        let release = prepared.release
+        guard release.updateAvailable(installedBuild: installedBuild) else {
+            throw AppUpdateError.notNewer
+        }
+        let fm = FileManager.default
+        defer { try? fm.removeItem(at: buildDirectory(release.build)) }
+        try checkBundle(prepared.app, build: release.build)
 
         // Stage beside the app so the swap is one rename on one volume.
         let parent = appURL.deletingLastPathComponent()
         guard fm.isWritableFile(atPath: parent.path) else { throw AppUpdateError.notWritable }
         let staged = parent.appendingPathComponent(".Segue-update-\(release.build).app", isDirectory: true)
         try? fm.removeItem(at: staged)
-        guard Self.run("/usr/bin/ditto", [newApp.path, staged.path]) == 0 else {
+        guard Self.run("/usr/bin/ditto", [prepared.app.path, staged.path]) == 0 else {
             try? fm.removeItem(at: staged)
             throw AppUpdateError.notWritable
         }
@@ -228,41 +266,81 @@ public struct AppUpdater: Sendable {
         )
     }
 
-    /// The first entry that serves bytes matching the signed sha256. An
-    /// entry that fails, times out or serves other bytes hands over to the
-    /// next; only when none matches does the update fail.
-    private func download(_ release: ReleaseInfo) async throws -> Data {
+    /// Removes every download folder but `build`'s: offers the feed moved
+    /// past and downloads an earlier run left behind.
+    public func removeStaleDownloads(keeping build: UInt64?) {
+        let fm = FileManager.default
+        let names = (try? fm.contentsOfDirectory(atPath: workDirectory.path)) ?? []
+        for name in names where !name.isEmpty && name.allSatisfy(\.isASCII) && name.allSatisfy(\.isNumber) {
+            if name != build.map(String.init) {
+                try? fm.removeItem(at: workDirectory.appendingPathComponent(name, isDirectory: true))
+            }
+        }
+    }
+
+    private func buildDirectory(_ build: UInt64) -> URL {
+        workDirectory.appendingPathComponent(String(build), isDirectory: true)
+    }
+
+    /// Streams the first entry that serves bytes matching the signed sha256
+    /// to `file`, never holding the archive in memory. An entry that fails,
+    /// times out or serves other bytes hands over to the next; only when
+    /// none matches does the update fail.
+    private func download(_ release: ReleaseInfo, to file: URL) async throws {
+        let fm = FileManager.default
         var failure = AppUpdateError.download(.other)
         for url in downloadURLs(for: release) {
             var request = URLRequest(url: url)
             request.cachePolicy = .reloadIgnoringLocalCacheData
             // A bad body outranks an error status, which outranks a network cause.
-            let body: Data
+            let temp: URL
             do {
-                let (data, response) = try await session.data(for: request)
+                let (location, response) = try await session.download(for: request)
                 guard (response as? HTTPURLResponse)?.statusCode == 200 else {
+                    try? fm.removeItem(at: location)
                     if case .download = failure { failure = .download(.server) }
                     continue
                 }
-                body = data
+                temp = location
             } catch {
                 if case let .download(cause) = failure, cause != .server {
                     failure = .download(DownloadCause.of(error))
                 }
                 continue
             }
-            guard body.count <= Self.maxDownloadBytes else {
+            defer { try? fm.removeItem(at: temp) }
+            let size = (try? fm.attributesOfItem(atPath: temp.path)[.size] as? NSNumber)?.intValue ?? Int.max
+            guard size <= Self.maxDownloadBytes else {
                 failure = .tooLarge
                 continue
             }
-            let digest = SHA256.hash(data: body).map { String(format: "%02x", $0) }.joined()
-            guard digest == release.sha256 else {
+            guard (try? Self.sha256(of: temp)) == release.sha256 else {
                 failure = .digestMismatch
                 continue
             }
-            return body
+            try? fm.removeItem(at: file)
+            try Self.cacheWrite { try fm.moveItem(at: temp, to: file) }
+            return
         }
         throw failure
+    }
+
+    /// Lowercase hex SHA-256 of a file, read 1 MiB at a time. Each chunk is
+    /// released before the next: `FileHandle` hands back autoreleased data,
+    /// which would otherwise pile up to the file's size.
+    static func sha256(of file: URL) throws -> String {
+        let handle = try FileHandle(forReadingFrom: file)
+        defer { try? handle.close() }
+        var hasher = SHA256()
+        var more = true
+        while more {
+            try autoreleasepool {
+                let chunk = try handle.read(upToCount: 1 << 20) ?? Data()
+                hasher.update(data: chunk)
+                more = !chunk.isEmpty
+            }
+        }
+        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
     }
 
     /// The LZMA copy of `release`, when the release folder holds a
@@ -418,8 +496,9 @@ public struct UpdateAttempt: Codable, Equatable, Sendable {
     }
 }
 
-/// The menu's update state: checks the feed, offers the newer build, and
-/// installs it on click (decision 7). A Tono update in flight blocks it,
+/// The menu's update state: checks the feed, offers the newer build,
+/// downloads and verifies it in the background, and swaps it in on click
+/// (decision 7). Nothing installs without the click. A Tono update in flight blocks it,
 /// the same gate the helper applies before arming (§8.2).
 @MainActor
 public final class AppUpdateModel: ObservableObject {
@@ -440,6 +519,11 @@ public final class AppUpdateModel: ObservableObject {
     private let keys: [CloudTrustedKey]
     private let relaunch: @MainActor (URL) -> Void
     private var checkTask: Task<Void, Never>?
+    /// The background download of `available`, while it runs.
+    private var prepareTask: Task<Void, Never>?
+    private var preparingBuild: UInt64?
+    /// What the background download verified, ready to swap.
+    private var prepared: PreparedUpdate?
 
     /// Update results for telemetry. Set by the app.
     public var telemetry: TelemetryReporter?
@@ -505,6 +589,41 @@ public final class AppUpdateModel: ObservableObject {
             return
         }
         available = release.updateAvailable(installedBuild: updater.installedBuild) ? release : nil
+        if prepared?.release.build != available?.build { prepared = nil }
+        if preparingBuild == nil { updater.removeStaleDownloads(keeping: available?.build) }
+        if let available { startPreparing(available, with: updater) }
+    }
+
+    /// Downloads and verifies `release` in the background, unless it is
+    /// ready or on its way. A failure shows nothing; the click retries.
+    private func startPreparing(_ release: ReleaseInfo, with updater: AppUpdater) {
+        guard prepared?.release.build != release.build, preparingBuild != release.build,
+              phase != .installing
+        else {
+            return
+        }
+        preparingBuild = release.build
+        prepareTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            let started = Date()
+            do {
+                let ready = try await self.prepareBest(release, with: updater)
+                if self.available?.build == release.build { self.prepared = ready }
+            } catch {
+                // Only failures: a ready download is not something to fix,
+                // and the swap reports the update itself.
+                self.telemetry?.record(TelemetryEvent(
+                    kind: "update", code: Telemetry.caseName(error), step: "prefetch", outcome: "failure",
+                    durationMs: Int(Date().timeIntervalSince(started) * 1000),
+                    attrs: [
+                        "from_build": .token(String(updater.installedBuild)),
+                        "to_build": .token(String(release.build)),
+                    ]
+                ))
+            }
+            self.preparingBuild = nil
+            self.prepareTask = nil
+        }
     }
 
     public func install(tonoUpdateRunning: Bool) async {
@@ -522,8 +641,11 @@ public final class AppUpdateModel: ObservableObject {
         }
         phase = .installing
         let started = Date()
+        // A background download under way finishes rather than racing a
+        // second one into the same folder.
+        if let prepareTask { await prepareTask.value }
         do {
-            try await apply(release, with: updater)
+            try await swapIn(release, with: updater)
             // Success is reported by the new build once it runs
             // (`recordUpdateFinished`); this marks the swap.
             telemetry?.record(TelemetryEvent(
@@ -550,23 +672,39 @@ public final class AppUpdateModel: ObservableObject {
         }
     }
 
-    /// The LZMA archive when the release offers one, else the zip. A failed
-    /// LZMA attempt that could be the archive's fault (missing, bad bytes,
-    /// unpacking, verification) retries the zip; the zip's error stands.
-    private func apply(_ release: ReleaseInfo, with updater: AppUpdater) async throws {
-        guard let lzma = await updater.lzmaRelease(for: release, keys: keys) else {
-            try await updater.apply(release)
+    /// Swaps in what the background download verified, or downloads it now
+    /// when that did not finish. A cached copy that no longer verifies (the
+    /// cache is the user's) is downloaded again once.
+    private func swapIn(_ release: ReleaseInfo, with updater: AppUpdater) async throws {
+        let cached = prepared.flatMap { $0.release.build == release.build ? $0 : nil }
+        prepared = nil
+        guard let cached else {
+            try updater.swap(try await prepareBest(release, with: updater))
             return
         }
         do {
-            try await updater.apply(lzma)
+            try updater.swap(cached)
+        } catch AppUpdateError.wrongBundle, AppUpdateError.signature {
+            try updater.swap(try await prepareBest(release, with: updater))
+        }
+    }
+
+    /// The LZMA archive when the release offers one, else the zip. A failed
+    /// LZMA attempt that could be the archive's fault (missing, bad bytes,
+    /// unpacking, verification) retries the zip; the zip's error stands.
+    private func prepareBest(_ release: ReleaseInfo, with updater: AppUpdater) async throws -> PreparedUpdate {
+        guard let lzma = await updater.lzmaRelease(for: release, keys: keys) else {
+            return try await updater.prepare(release)
+        }
+        do {
+            return try await updater.prepare(lzma)
         } catch let error as AppUpdateError {
             switch error {
             case .notNewer, .notWritable, .replace, .diskFull, .cacheUnwritable,
                  .download(.offline), .download(.timedOut):
                 throw error
             default:
-                try await updater.apply(release)
+                return try await updater.prepare(release)
             }
         }
     }

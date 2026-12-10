@@ -100,7 +100,7 @@ You don't need to uninstall Tono first. Segue takes over using Tono's own recove
 Segue checks for a new version each time it starts and every 6 hours after that. It never updates on its own: you always click the button.
 
 1. When a new version is out, the panel shows "Segue <version> 可以更新了。" (Segue <version> is ready to update).
-2. Click **更新并重启** (Update and restart). The button changes to **正在更新…** (Updating…) while Segue downloads the new version, checks its signature, replaces Segue.app in Applications and reopens itself.
+2. Click **更新并重启** (Update and restart). Segue already downloaded the new version in the background and checked its signature when it found it, so this takes seconds: the button changes to **正在更新…** (Updating…) while Segue replaces Segue.app in Applications and reopens itself. If the background download failed, nothing is shown; the click downloads it again.
 3. After it reopens, Segue moves the background protection service to the new version too. Your connection and the main switch stay as they were, and you stay signed in.
 
 If the notice changes to the warning-colored "当前版本已停止支持，请更新到 Segue <version>。" (This version is no longer supported), your version is too old. Click **更新并重启** soon.
