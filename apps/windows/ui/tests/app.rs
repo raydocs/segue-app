@@ -1,0 +1,38 @@
+//! The window over the fixture stand-in (`SEGUE_FAKE_PIPE=off`), headless.
+//! The core is one per process, so the flows run in one test, in order.
+
+use std::time::Duration;
+
+use nsh_engine::{EngineConfig, Root};
+use nsh_testing::Headless;
+
+#[test]
+fn the_window_drives_the_core() -> Result<(), String> {
+    // SAFETY: set before anything reads the environment in this process.
+    unsafe { std::env::set_var("SEGUE_FAKE_PIPE", "off") };
+    let mut app = Headless::start(EngineConfig::new(Root::of::<segue_windows_ui::App>())).unwrap();
+    app.wait_for("保护已关闭")?;
+
+    // The tools drawer holds the export button UI Automation presses.
+    assert!(!app.shows("导出诊断包"));
+    app.press("label:保护自检与故障工具")?;
+    app.wait_for("导出诊断包")?;
+    app.wait_for("自动发送错误报告")?;
+
+    // Restore asks first, and cancelling changes nothing.
+    app.press("网络急救")?;
+    app.wait_for("确认恢复网络")?;
+    app.press("取消")?;
+    app.wait_for_gone("确认恢复网络", Duration::from_secs(2))?;
+
+    // The master switch connects through the service.
+    app.press("label:AI 保护总开关")?;
+    app.wait_for_within("AI 锁已生效", Duration::from_secs(5))?;
+
+    // Quitting the tray icon asks first, and says protection stays.
+    app.press("退出托盘图标")?;
+    app.wait_for("退出托盘图标不会解除 AI 保护锁，如需彻底关闭请先拨动上方总开关。")?;
+    app.press("取消")?;
+    app.wait_for_gone("确认退出", Duration::from_secs(2))?;
+    Ok(())
+}

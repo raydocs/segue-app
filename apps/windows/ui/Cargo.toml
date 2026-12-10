@@ -1,0 +1,46 @@
+[package]
+name = "segue-windows-ui"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.97"
+# Segue's own code, all rights reserved (no open-source licence yet).
+license = "LicenseRef-Segue-Proprietary"
+publish = false
+description = "Segue for Windows: the tray app (Native Shell) that talks to SegueService over its named pipe"
+
+# Own workspace and toolchain: NSH needs a newer Rust than the root
+# workspace's pinned 1.96.
+[workspace]
+
+[profile.release]
+lto = true
+codegen-units = 1
+opt-level = "s"
+strip = true
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "Segue"
+path = "src/main.rs"
+
+[dependencies]
+segue-app-core = { path = "../app-core" }
+segue-client = { path = "../../../crates/segue-client" }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }
+# A Rust-only app: no JS engine, shaders, editors, web views, media or
+# network stack of NSH's own. Everything NSH turns on by default is off.
+nsh-core = { git = "https://github.com/longbridge/nsh", tag = "v0.9.0", default-features = false }
+nsh-base = { git = "https://github.com/longbridge/nsh", tag = "v0.9.0", default-features = false }
+
+[target.'cfg(windows)'.dependencies]
+nsh-platform-windows = { git = "https://github.com/longbridge/nsh", tag = "v0.9.0", default-features = false }
+
+[dev-dependencies]
+nsh-engine = { git = "https://github.com/longbridge/nsh", tag = "v0.9.0", default-features = false }
+nsh-testing = { git = "https://github.com/longbridge/nsh", tag = "v0.9.0", default-features = false }
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"

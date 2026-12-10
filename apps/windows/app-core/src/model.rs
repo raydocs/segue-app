@@ -835,14 +835,14 @@ pub enum Tone {
     Muted,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct HealthRow {
     pub label: &'static str,
     pub value: String,
     pub tone: Tone,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Alert {
     pub danger: bool,
     pub notice: Option<String>,
@@ -858,7 +858,7 @@ pub struct Alert {
 
 /// The window's one input. `phase` is `segue-client`'s `Phase`, derived the
 /// way the macOS popover derives its visual state; the copy mirrors the popover.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct View {
     pub phase: Phase,
     pub chip: &'static str,

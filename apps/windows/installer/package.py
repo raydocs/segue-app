@@ -52,7 +52,7 @@ INSTALLER_DIR = pathlib.Path(__file__).resolve().parent
 REPO_ROOT = INSTALLER_DIR.parents[2]
 # Written by the UI crate's build.rs from the placeholder icon drawing, so
 # build the UI before staging.
-APP_ICON = REPO_ROOT / "apps" / "windows" / "ui" / "src-tauri" / "icons" / "icon.ico"
+APP_ICON = REPO_ROOT / "apps" / "windows" / "ui" / "icons" / "icon.ico"
 DEFAULT_AI_LOCK = REPO_ROOT / "apps" / "macos" / "Tests" / "SegueAILayerTests" / "Fixtures" / "ai-lock.txt"
 
 

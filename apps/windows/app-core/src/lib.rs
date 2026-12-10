@@ -1,7 +1,7 @@
 //! Segue for Windows without its UI: the pipe protocol and client for
 //! SegueService and SegueRelease, the window's view model, the account and
 //! cloud client, the updater, diagnostics export, and telemetry. The tray
-//! app's UI layer (`apps/windows/ui/src-tauri`) only draws `app::Screen` and
+//! app's UI layer (`apps/windows/ui`, Native Shell) only draws `app::Screen` and
 //! calls `app::App`; another toolkit can do the same.
 
 // The modules moved here unchanged from the Tauri binary, where these

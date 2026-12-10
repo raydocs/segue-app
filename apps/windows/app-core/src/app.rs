@@ -47,7 +47,7 @@ pub struct App {
 
 /// What the window renders: the protection view, the account beside it,
 /// and a newer build when the release feed offers one.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Screen {
     #[serde(flatten)]
     pub view: View,

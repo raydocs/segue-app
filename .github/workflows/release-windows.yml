@@ -88,7 +88,7 @@ jobs:
         with:
           workspaces: |
             .
-            apps/windows/ui/src-tauri
+            apps/windows/ui
             .segue-core
       - uses: actions/setup-node@v4
         with:
@@ -102,8 +102,12 @@ jobs:
         run: |
           cargo build --release --locked -p segue-service
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo build --release --locked --manifest-path apps/windows/ui/src-tauri/Cargo.toml
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # From its folder, so its rust-toolchain.toml applies.
+          Push-Location apps/windows/ui
+          cargo build --release --locked
+          $code = $LASTEXITCODE
+          Pop-Location
+          if ($code -ne 0) { exit $code }
           Push-Location .segue-core
           cargo build --release --locked -p segue-kernel
           $code = $LASTEXITCODE
@@ -149,7 +153,7 @@ jobs:
             "--build", $env:BUILD,
             "--version", $env:VERSION,
             "--service-bin-dir", "target/release",
-            "--app-exe", "apps/windows/ui/src-tauri/target/release/Segue.exe",
+            "--app-exe", "apps/windows/ui/target/release/Segue.exe",
             "--kernel-exe", ".segue-core/target/release/segue-kernel.exe",
             "--ai-lock", ".segue-core/crates/segue-kernel/data/ai-lock.txt",
             "--cloud-json", "${{ steps.paths.outputs.cloud }}"
