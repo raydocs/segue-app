@@ -277,6 +277,7 @@ fn healthy_status(build: &str, armed: bool) -> StatusBody {
         names_held: true,
         tun_luid: None,
         build: Some(build.to_owned()),
+        conflicts: Vec::new(),
     }
 }
 

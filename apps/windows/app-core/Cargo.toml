@@ -13,6 +13,7 @@ description = "Segue for Windows: the tray app without its UI (pipe protocol, vi
 base64 = "0.22"
 reqwest = { version = "0.13", default-features = false, features = ["native-tls"] }
 segue-client = { path = "../../../crates/segue-client" }
+segue-helper = { path = "../../../crates/segue-helper" }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 sha2.workspace = true
@@ -28,7 +29,9 @@ keyring = { version = "3", features = ["windows-native"] }
 version = "0.101"
 features = [
     "Win32_Foundation",
+    "Win32_NetworkManagement_IpHelper",
     "Win32_Networking_WinInet",
+    "Win32_Networking_WinSock",
     "Win32_Storage_FileSystem",
     "Win32_System_Registry",
     "Win32_System_Threading",
@@ -37,6 +40,5 @@ features = [
 ]
 
 [dev-dependencies]
-segue-helper = { path = "../../../crates/segue-helper" }
 segue-service = { path = "../service" }
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "sync", "time", "test-util", "rt-multi-thread"] }

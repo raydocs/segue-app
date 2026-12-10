@@ -127,6 +127,7 @@ fn windows_status() -> Value {
         names_held: true,
         tun_luid: Some(1),
         build: Some("42".into()),
+        conflicts: Vec::new(),
     };
     serde_json::from_slice(&status_reply(&body)).unwrap()
 }

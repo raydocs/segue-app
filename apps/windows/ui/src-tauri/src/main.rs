@@ -203,6 +203,16 @@ fn toggle_window(handle: &AppHandle) {
 }
 
 fn main() {
+    // `Segue.exe --survey <file>`: this user's proxy conflicts as JSON, for
+    // the W7 matrix (a windows-subsystem exe has no stdout).
+    let args: Vec<String> = std::env::args().collect();
+    if let [_, flag, path] = args.as_slice() {
+        if flag == "--survey" {
+            let conflicts = loopback_proxy::from_env().survey().conflicts;
+            let json = serde_json::to_string(&conflicts).unwrap_or_default();
+            std::process::exit(if std::fs::write(path, json).is_ok() { 0 } else { 1 });
+        }
+    }
     tauri::Builder::default()
         .manage(Arc::new(
             App::with_env(

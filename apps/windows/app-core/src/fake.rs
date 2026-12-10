@@ -71,6 +71,8 @@ struct State {
     /// Set by `select_exit`; `None` keeps the fixture's choice.
     exit_choice: Option<String>,
     bundles: u32,
+    /// `,clash_tun`: the service reports another program's TUN takeover.
+    clash_tun: bool,
 }
 
 pub struct FakeService {
@@ -86,6 +88,7 @@ impl FakeService {
                 connecting_until: None,
                 exit_choice: None,
                 bundles: 0,
+                clash_tun: scenario.split(',').any(|t| t.trim() == "clash_tun"),
             }),
         }
     }
@@ -323,6 +326,13 @@ impl State {
                 status.dns_mode = Some(ai_layer::SYSTEM.into());
                 status.kernel = Some(kernel("stopped", None, None, None));
             }
+        }
+        if self.clash_tun {
+            status.conflicts = vec![crate::conflict::Conflict::new(
+                crate::conflict::TUN_ROUTE,
+                Some("Clash Verge".into()),
+                "Mihomo",
+            )];
         }
         status
     }

@@ -6,6 +6,7 @@
 use segue_client::Phase;
 use serde::Serialize;
 
+use crate::conflict::{self, Conflict};
 use crate::diagnostics::{ReadbackSample, SnapshotInput};
 use crate::loopback_proxy::{ClearProxyOutcome, LocalSurvey};
 use crate::protocol::{
@@ -87,6 +88,9 @@ pub struct Model {
     /// Click to first fully connected read-back.
     pub connect_started: Option<std::time::Instant>,
     reconnect_started: Option<std::time::Instant>,
+    /// Conflict kinds in the last read-back and survey, so each kind is
+    /// reported once when it appears.
+    conflict_kinds: Vec<String>,
 }
 
 /// How long a Connect may take before it is reported as a timeout.
@@ -112,6 +116,7 @@ impl Default for Model {
             events: Vec::new(),
             connect_started: None,
             reconnect_started: None,
+            conflict_kinds: Vec::new(),
         }
     }
 }
@@ -131,6 +136,48 @@ impl Model {
 
     pub fn set_local(&mut self, local: LocalSurvey) {
         self.local = local;
+        self.note_conflicts();
+    }
+
+    /// Other programs in Segue's way: the service's scan, then this user's
+    /// own proxy settings.
+    pub fn conflicts(&self) -> Vec<Conflict> {
+        let mut all: Vec<Conflict> = self
+            .helper
+            .as_ref()
+            .map(|h| h.conflicts.clone())
+            .unwrap_or_default();
+        all.extend(self.local.conflicts.iter().cloned());
+        all
+    }
+
+    /// One telemetry event per conflict kind when it appears. The kind is
+    /// the only part sent: no program name, adapter, port or suffix.
+    fn note_conflicts(&mut self) {
+        let mut kinds: Vec<String> = Vec::new();
+        for c in self.conflicts() {
+            if !kinds.contains(&c.kind) {
+                kinds.push(c.kind);
+            }
+        }
+        let armed = self.helper.as_ref().is_some_and(|h| h.armed);
+        for kind in kinds.iter().filter(|k| !self.conflict_kinds.contains(k)) {
+            self.events.push(
+                Event::new("error")
+                    .code(&format!("conflict_{kind}"))
+                    .tag("source", "conflict_scan")
+                    .flag("armed", armed),
+            );
+        }
+        self.conflict_kinds = kinds;
+    }
+
+    /// `reason=conflict_<kind>` on a failed or slow connect.
+    fn with_conflict(&self, event: Event) -> Event {
+        match self.conflicts().first() {
+            Some(c) => event.tag("reason", &conflict::telemetry_code(c)),
+            None => event,
+        }
     }
 
     pub fn apply_clear_proxy(&mut self, outcome: Result<ClearProxyOutcome, String>) {
@@ -247,6 +294,7 @@ impl Model {
             .and_then(|json| serde_json::from_str(json).ok());
         self.note_transitions(old_helper.as_ref(), old_kernel_state.as_deref(), &status);
         self.helper = Some(status);
+        self.note_conflicts();
         self.note_connect_progress();
         let sample = ReadbackSample {
             helper: self.helper.clone(),
@@ -338,24 +386,22 @@ impl Model {
                 .map(|r| r.state.clone())
                 .or_else(|| self.kernel.as_ref().map(|k| k.posture.clone()))
                 .unwrap_or_else(|| "no_readback".into());
-            self.events.push(
-                Event::new("connect")
-                    .code(&state)
-                    .outcome("timeout")
-                    .duration(started.elapsed()),
-            );
+            let event = Event::new("connect")
+                .code(&state)
+                .outcome("timeout")
+                .duration(started.elapsed());
+            self.events.push(self.with_conflict(event));
         }
     }
 
     /// A Connect the service refused or could not answer.
     pub fn connect_failed(&mut self, error: &ClientError) {
         if let Some(started) = self.connect_started.take() {
-            self.events.push(
-                Event::new("connect")
-                    .code(&error_code(error))
-                    .outcome("failure")
-                    .duration(started.elapsed()),
-            );
+            let event = Event::new("connect")
+                .code(&error_code(error))
+                .outcome("failure")
+                .duration(started.elapsed());
+            self.events.push(self.with_conflict(event));
         }
     }
 
@@ -425,6 +471,12 @@ impl Model {
                 Availability::VersionMismatch
             }
             ClientError::Unauthorized => Availability::Unauthorized,
+            ClientError::Rejected { ref code, .. } => {
+                if let Some(reason) = conflict::failure_reason(code, &self.conflicts()) {
+                    return Some((reason, None));
+                }
+                return Some(service_error_copy(&error));
+            }
             other => return Some(service_error_copy(&other)),
         };
         if availability != Availability::VersionMismatch {
@@ -494,6 +546,7 @@ impl Model {
             .map(str::to_owned)
             .or_else(|| helper_tun_luid.map(|luid| format!("0x{luid:x}")));
         let error = self.action_error.as_deref().or(self.poll_error.as_deref());
+        let conflicts = self.conflicts();
 
         let phase = if unavailable || revoked || degraded {
             Phase::Failed
@@ -611,9 +664,10 @@ impl Model {
                 line.chars().take(120).collect::<String>()
             ))
         } else {
-            service_error
-                .filter(|e| *e != KERNEL_FAILED)
-                .map(|e| format!("保护服务报错：{e}"))
+            service_error.filter(|e| *e != KERNEL_FAILED).map(|e| {
+                conflict::failure_reason(e, &conflicts)
+                    .unwrap_or_else(|| format!("保护服务报错：{e}"))
+            })
         };
         let reason = match self.availability {
             Availability::NotInstalled => Some(
@@ -757,6 +811,7 @@ impl Model {
             exit_switchable: shows_connected && !self.busy && !confirm,
             exits,
             alert,
+            conflict: conflict::description(&conflicts),
             dead_proxy,
             restore_confirm: confirm,
             restore_disabled: self.busy || confirm,
@@ -824,6 +879,8 @@ pub struct View {
     /// The kernel's exits, without `auto`.
     pub exits: Vec<String>,
     pub alert: Option<Alert>,
+    /// Another VPN or proxy in Segue's way: one line each, what to turn off.
+    pub conflict: Option<String>,
     /// A loopback system proxy with nothing listening, offered for clearing.
     pub dead_proxy: Option<String>,
     pub restore_confirm: bool,

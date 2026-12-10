@@ -11,6 +11,7 @@
 pub mod account;
 pub mod app;
 pub mod cloud;
+pub mod conflict;
 pub mod diagnostics;
 pub mod fake;
 pub mod icon;

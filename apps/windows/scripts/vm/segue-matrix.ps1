@@ -437,6 +437,99 @@ Row "kill-service" {
   "held while down; SCM restarted and re-armed from intent"
 }
 
+# ---- other VPNs and proxies in the way -------------------------------------
+# Each row fakes what another VPN or proxy does to the machine and checks
+# that Segue names it, leaves it alone, and stops naming it once it is gone.
+
+# Starts a matrix-fixture.exe role and waits for its ready file.
+function Start-FixtureRole([string]$Name, [string[]]$RoleArgs) {
+  $ready = Join-Path $WorkDir "$Name.ready"
+  Remove-Item -LiteralPath $ready -Force -ErrorAction SilentlyContinue
+  $argText = (($RoleArgs + @($ready)) | ForEach-Object { Quote-Arg $_ }) -join " "
+  $p = Start-Process -FilePath $fixture -ArgumentList $argText -PassThru -WindowStyle Hidden
+  if (-not (Wait-Until { Test-Path -LiteralPath $ready } 20)) {
+    Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+    Fail "fixture $Name did not start (exit $($p.ExitCode))"
+  }
+  return $p
+}
+
+function Find-Conflict([string]$Kind, [scriptblock]$Match) {
+  return @((Get-Status).conflicts) | Where-Object { $_ -and $_.kind -eq $Kind -and (& $Match $_) } | Select-Object -First 1
+}
+
+Row "conflict-wfp-block" {
+  # A kill switch's block-all at ALE_AUTH_CONNECT_V4 in its own sublayer,
+  # scoped to an interface no adapter has, so nothing is really blocked.
+  $p = Start-FixtureRole "wfp-block" @("wfp-block")
+  try {
+    $ok = Wait-Until { $null -ne (Find-Conflict "wfp_block" { param($c) $c.owner -eq "Matrix Fake VPN" }) } 25
+    Assert $ok ("status_read did not name the blocking provider: " + (@((Get-Status).conflicts) | ConvertTo-Json -Compress))
+    $c = Find-Conflict "wfp_block" { param($c) $c.owner -eq "Matrix Fake VPN" }
+    Assert-Ordinary "foreign block sublayer present"
+  } finally {
+    Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+  }
+  $gone = Wait-Until { $null -eq (Find-Conflict "wfp_block" { param($c) $c.owner -eq "Matrix Fake VPN" }) } 25
+  Assert $gone "still reported after the provider's dynamic session closed"
+  "wfp_block owner=$($c.owner) detail=$($c.detail); gone after"
+}
+
+Row "conflict-second-tun" {
+  # A second TUN holding a public /8, the way a TUN-mode proxy splits the
+  # default route.
+  $dll = Join-Path $SegueRoot ("bin\" + (Current-Build) + "\wintun.dll")
+  $p = Start-FixtureRole "tun" @("tun", $dll)
+  try {
+    $idx = $null
+    Assert (Wait-Until { $script:tunIdx = (Get-NetAdapter -Name "MatrixTun" -ErrorAction Stop).ifIndex; $true } 15) "MatrixTun adapter did not appear"
+    $idx = $script:tunIdx
+    New-NetIPAddress -InterfaceIndex $idx -IPAddress 198.18.250.1 -PrefixLength 30 -PolicyStore ActiveStore | Out-Null
+    New-NetRoute -InterfaceIndex $idx -DestinationPrefix "11.0.0.0/8" -NextHop 0.0.0.0 -PolicyStore ActiveStore | Out-Null
+    $ok = Wait-Until { $null -ne (Find-Conflict "tun_route" { param($c) $c.detail -eq "MatrixTun" }) } 25
+    Assert $ok ("status_read did not name the second TUN: " + (@((Get-Status).conflicts) | ConvertTo-Json -Compress))
+    $c = Find-Conflict "tun_route" { param($c) $c.detail -eq "MatrixTun" }
+    Assert ($null -eq (Find-Conflict "tun_route" { param($c) $c.detail -like "Segue*" })) "Segue's own adapter reported as a conflict"
+  } finally {
+    Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+  }
+  $gone = Wait-Until { $null -eq (Find-Conflict "tun_route" { param($c) $c.detail -eq "MatrixTun" }) } 25
+  Assert $gone "still reported after the adapter went away"
+  "tun_route owner=$($c.owner) detail=$($c.detail); gone after"
+}
+
+Row "conflict-live-proxy" {
+  # Another program's system-proxy mode: a live listener set as this user's
+  # WinINet proxy. The app (not the service) reads it; Segue.exe --survey
+  # prints what the app sees. The live proxy must stay enabled.
+  $key = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings"
+  $saved = Get-ItemProperty -Path $key
+  $listener = New-Object Net.Sockets.TcpListener([Net.IPAddress]::Loopback, 18097)
+  $listener.Start()
+  try {
+    Set-ItemProperty -Path $key -Name ProxyEnable -Value 1 -Type DWord
+    Set-ItemProperty -Path $key -Name ProxyServer -Value "127.0.0.1:18097"
+    $out = Join-Path $WorkDir "survey.json"
+    Remove-Item -LiteralPath $out -Force -ErrorAction SilentlyContinue
+    $app = Join-Path $SegueRoot ("app\" + (Current-Build) + "\Segue.exe")
+    $r = Invoke-Native $app @("--survey", $out) 30000
+    Assert ($r.Code -eq 0 -and (Test-Path -LiteralPath $out)) "Segue.exe --survey exit $($r.Code)"
+    $c = @([IO.File]::ReadAllText($out) | ConvertFrom-Json) | Where-Object { $_.kind -eq "system_proxy" -and $_.detail -eq "127.0.0.1:18097" } | Select-Object -First 1
+    Assert ($null -ne $c) ("no system_proxy conflict: " + [IO.File]::ReadAllText($out))
+    Assert ($c.owner -like "*owershell*") "owner is '$($c.owner)', not this PowerShell"
+    Assert ((Get-ItemProperty -Path $key).ProxyEnable -eq 1) "the live proxy was turned off"
+  } finally {
+    $listener.Stop()
+    Set-ItemProperty -Path $key -Name ProxyEnable -Value ([int]$saved.ProxyEnable) -Type DWord
+    if ($null -ne $saved.ProxyServer) {
+      Set-ItemProperty -Path $key -Name ProxyServer -Value $saved.ProxyServer
+    } else {
+      Remove-ItemProperty -Path $key -Name ProxyServer -ErrorAction SilentlyContinue
+    }
+  }
+  "system_proxy owner=$($c.owner) detail=$($c.detail); left enabled"
+}
+
 Row "diagnostics-pipe" {
   $script:DiagMarker = "segue-matrix-" + [guid]::NewGuid().ToString("N")
   foreach ($daemon in @("service", "release")) {

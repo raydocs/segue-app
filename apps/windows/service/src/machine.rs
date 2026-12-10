@@ -7,7 +7,7 @@ use std::collections::BTreeSet;
 use std::io;
 
 use segue_helper::wfp::WfpPlan;
-use segue_helper::{Guid, NrptRule, ObservedNrptRule};
+use segue_helper::{Conflict, Guid, NrptRule, ObservedNrptRule};
 
 /// What BFE holds under Segue's provider.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -48,5 +48,11 @@ pub trait Machine {
     /// fails its physical route lookup and exits.
     fn physical_route_ready(&mut self) -> bool {
         true
+    }
+    /// Other programs' WFP blocks, takeover routes through virtual
+    /// adapters, and DNS overrides (`segue_helper::conflict`). Read-only.
+    /// `own_luid` is Segue's adapter, which is never a conflict.
+    fn conflicts(&mut self, _own_luid: Option<u64>) -> Vec<Conflict> {
+        Vec::new()
     }
 }

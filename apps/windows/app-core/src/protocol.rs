@@ -237,6 +237,9 @@ pub struct HelperStatus {
     /// (`SegueService` sends this in place of macOS `tun_interface`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tun_luid: Option<u64>,
+    /// Other programs in Segue's way, as the service sees them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub conflicts: Vec<crate::conflict::Conflict>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -680,6 +683,11 @@ mod tests {
             names_held: true,
             tun_luid: Some(0x0006_0000_0100_0000),
             build: Some("42".into()),
+            conflicts: vec![segue_helper::Conflict::new(
+                "wfp_block",
+                Some("Example VPN".into()),
+                "1 条拦截规则",
+            )],
         });
         let status = Envelope::decode(line.strip_suffix(b"\n").unwrap())
             .unwrap()
@@ -693,6 +701,7 @@ mod tests {
         assert_eq!(status.ai_layer.as_deref(), Some("tunnel"));
         assert_eq!(status.dns_mode.as_deref(), Some("kernel"));
         assert_eq!(status.kernel.unwrap().pid, Some(u32::MAX - 3));
+        assert_eq!(status.conflicts[0].owner.as_deref(), Some("Example VPN"));
 
         let release_line = report_reply(&ReleaseReport {
             anchor_loaded: false,

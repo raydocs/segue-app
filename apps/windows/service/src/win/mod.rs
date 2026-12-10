@@ -6,6 +6,7 @@
 //! `cargo check --target x86_64-pc-windows-msvc`; it runs on the Windows test
 //! machine.
 
+pub mod conflicts;
 pub mod host;
 pub mod job;
 pub mod machine;

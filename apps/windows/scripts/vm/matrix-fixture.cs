@@ -16,6 +16,18 @@
 //   SegueService.exe                  an unhealthy build: a service that runs
 //                                     and never opens the pipe (rollback row).
 //   matrix-fixture.exe                never signed; the matrix's unsigned exe.
+//   matrix-fixture.exe wfp-block <ready-file>
+//                                     another VPN's kill switch: a provider,
+//                                     a sublayer and a block-all filter at
+//                                     ALE_AUTH_CONNECT_V4, scoped to an
+//                                     interface LUID no adapter has, so
+//                                     nothing is actually blocked. Dynamic
+//                                     session: BFE drops all three when this
+//                                     process exits.
+//   matrix-fixture.exe tun <wintun.dll> <ready-file>
+//                                     a second TUN: a WinTun adapter named
+//                                     MatrixTun with a running session, gone
+//                                     when this process exits.
 
 using System;
 using System.Diagnostics;
@@ -40,6 +52,8 @@ static class Fixture
                     ServiceBase.Run(new IdleService());
                     return 0;
             }
+            if (args.Length == 2 && args[0] == "wfp-block") return WfpBlock(args[1]);
+            if (args.Length == 3 && args[0] == "tun") return Tun(args[1], args[2]);
             Console.Error.WriteLine("usage: run as Segue.exe or SegueService.exe");
             return 2;
         }
@@ -106,6 +120,100 @@ static class Fixture
             }
             return 0;
         }
+    }
+
+    // ---- another VPN's WFP kill switch --------------------------------
+    // Raw buffers at the x64 offsets of fwpmtypes.h (checked against
+    // windows-sys), so no marshalling layout can drift.
+
+    [DllImport("fwpuclnt.dll")] static extern uint FwpmEngineOpen0(IntPtr server, uint authn, IntPtr auth, IntPtr session, out IntPtr engine);
+    [DllImport("fwpuclnt.dll")] static extern uint FwpmProviderAdd0(IntPtr engine, IntPtr provider, IntPtr sd);
+    [DllImport("fwpuclnt.dll")] static extern uint FwpmSubLayerAdd0(IntPtr engine, IntPtr sublayer, IntPtr sd);
+    [DllImport("fwpuclnt.dll")] static extern uint FwpmFilterAdd0(IntPtr engine, IntPtr filter, IntPtr sd, out ulong id);
+
+    static readonly Guid LayerConnectV4 = new Guid("c38d57d1-05a7-4c33-904f-7fbceee60e82");
+    static readonly Guid ConditionLocalInterface = new Guid("4cd62a49-59c3-4969-b7f3-bda5d32890a4");
+
+    static IntPtr Zeroed(int size)
+    {
+        IntPtr p = Marshal.AllocHGlobal(size);
+        for (int i = 0; i < size; i++) Marshal.WriteByte(p, i, 0);
+        return p;
+    }
+
+    static void PutGuid(IntPtr p, int offset, Guid g) { Marshal.Copy(g.ToByteArray(), 0, p + offset, 16); }
+
+    static void Check(string what, uint code)
+    {
+        if (code != 0) throw new Exception(what + " 0x" + code.ToString("x8"));
+    }
+
+    static int WfpBlock(string ready)
+    {
+        IntPtr session = Zeroed(72);
+        Marshal.WriteInt32(session, 32, 1); // FWPM_SESSION_FLAG_DYNAMIC
+        IntPtr engine;
+        Check("FwpmEngineOpen0", FwpmEngineOpen0(IntPtr.Zero, 10, IntPtr.Zero, session, out engine));
+
+        Guid providerKey = Guid.NewGuid(), sublayerKey = Guid.NewGuid();
+        IntPtr name = Marshal.StringToHGlobalUni("Matrix Fake VPN");
+        IntPtr providerKeyPtr = Zeroed(16);
+        PutGuid(providerKeyPtr, 0, providerKey);
+
+        IntPtr provider = Zeroed(64);
+        PutGuid(provider, 0, providerKey);
+        Marshal.WriteIntPtr(provider, 16, name);
+        Check("FwpmProviderAdd0", FwpmProviderAdd0(engine, provider, IntPtr.Zero));
+
+        IntPtr sublayer = Zeroed(72);
+        PutGuid(sublayer, 0, sublayerKey);
+        Marshal.WriteIntPtr(sublayer, 16, name);
+        Marshal.WriteIntPtr(sublayer, 40, providerKeyPtr);
+        Marshal.WriteInt16(sublayer, 64, 0x7000);
+        Check("FwpmSubLayerAdd0", FwpmSubLayerAdd0(engine, sublayer, IntPtr.Zero));
+
+        // An interface LUID no adapter has: the filter looks like a kill
+        // switch to anyone reading BFE and blocks nothing.
+        IntPtr luid = Zeroed(8);
+        Marshal.WriteInt64(luid, 0x00DEAD0000000001L);
+        IntPtr condition = Zeroed(40);
+        PutGuid(condition, 0, ConditionLocalInterface);
+        Marshal.WriteInt32(condition, 16, 0);  // FWP_MATCH_EQUAL
+        Marshal.WriteInt32(condition, 24, 4);  // FWP_UINT64
+        Marshal.WriteIntPtr(condition, 32, luid);
+
+        IntPtr filter = Zeroed(200);
+        PutGuid(filter, 0, Guid.NewGuid());
+        Marshal.WriteIntPtr(filter, 16, name);
+        Marshal.WriteIntPtr(filter, 40, providerKeyPtr);
+        PutGuid(filter, 64, LayerConnectV4);
+        PutGuid(filter, 80, sublayerKey);
+        Marshal.WriteInt32(filter, 112, 1);
+        Marshal.WriteIntPtr(filter, 120, condition);
+        Marshal.WriteInt32(filter, 128, 0x1001); // FWP_ACTION_BLOCK
+        ulong id;
+        Check("FwpmFilterAdd0", FwpmFilterAdd0(engine, filter, IntPtr.Zero, out id));
+
+        File.WriteAllText(ready, "filter " + id);
+        System.Threading.Thread.Sleep(System.Threading.Timeout.Infinite);
+        return 0;
+    }
+
+    // ---- a second TUN ---------------------------------------------------
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern IntPtr LoadLibraryW(string path);
+    [DllImport("wintun.dll", CharSet = CharSet.Unicode)] static extern IntPtr WintunCreateAdapter(string name, string tunnelType, IntPtr guid);
+    [DllImport("wintun.dll")] static extern IntPtr WintunStartSession(IntPtr adapter, uint capacity);
+
+    static int Tun(string dll, string ready)
+    {
+        if (LoadLibraryW(dll) == IntPtr.Zero) throw new Exception("load " + dll + " error " + Marshal.GetLastWin32Error());
+        IntPtr adapter = WintunCreateAdapter("MatrixTun", "MatrixFake", IntPtr.Zero);
+        if (adapter == IntPtr.Zero) throw new Exception("WintunCreateAdapter error " + Marshal.GetLastWin32Error());
+        if (WintunStartSession(adapter, 0x400000) == IntPtr.Zero) throw new Exception("WintunStartSession error " + Marshal.GetLastWin32Error());
+        File.WriteAllText(ready, "MatrixTun");
+        System.Threading.Thread.Sleep(System.Threading.Timeout.Infinite);
+        return 0;
     }
 
     class IdleService : ServiceBase

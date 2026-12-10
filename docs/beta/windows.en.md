@@ -73,6 +73,8 @@ Common cases:
 
 If the system proxy points at a local port nothing listens on, web pages stop loading. This happens when a proxy app quits without undoing its settings. The window names the address and offers **关闭失效代理** (Turn off broken proxy). You decide whether to press it. Segue never touches the settings of a proxy app that is running, such as Clash Verge.
 
+If another VPN or proxy app is taking over the network (for example Clash Verge in TUN or system-proxy mode), the window names the program and what it holds in red, such as "Clash Verge 正在接管网络" (Clash Verge is taking over the network), and says what to do: quit or pause it, or turn off its TUN or system-proxy mode, then connect Segue again.
+
 ## 5. Update Segue
 
 Segue checks for a new version when it starts and every 6 hours after that. When there is one, a notice appears near the top of the window. Segue **never installs it on its own**; it updates only when you click:
