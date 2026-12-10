@@ -145,9 +145,31 @@ if [[ -n "$KERNEL_BIN" && ! -x "$KERNEL_BIN" ]]; then
   echo "missing segue-kernel executable: $KERNEL_BIN" >&2
   exit 1
 fi
+# A release build without these is not a tester build: the app would have
+# no trusted keys or endpoints, and admission no built-in AI list.
+if [[ "$RELEASE" -eq 1 || "$SIGN_ID" != "-" ]]; then
+  [[ -n "$AI_LOCK" ]] || { echo "error: a release build needs --ai-lock (or --core-repo)" >&2; exit 2; }
+  [[ -n "$CLOUD_JSON" ]] || { echo "error: a release build needs --cloud-json" >&2; exit 2; }
+fi
 if [[ -n "$AI_LOCK" && ! -f "$AI_LOCK" ]]; then
   echo "missing ai-lock file: $AI_LOCK" >&2
   exit 1
+fi
+# A valid but empty or truncated list must not ship: it has to carry
+# every entry of ai-lock.floor.txt (AILockList.productFloor* in SegueAILayer).
+# Whole-line fixed-string match, so a dot is a dot.
+if [[ -n "$AI_LOCK" ]]; then
+  FLOOR_FILE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/ai-lock.floor.txt"
+  [[ -f "$FLOOR_FILE" ]] || { echo "error: missing $FLOOR_FILE" >&2; exit 1; }
+  # Normalized copy of the list: comments and surrounding blanks removed.
+  NORMALIZED_LOCK=$(sed -e 's/#.*//' -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e 's/[[:space:]][[:space:]]*/ /g' "$AI_LOCK")
+  while IFS= read -r entry; do
+    [[ -z "$entry" || "$entry" == \#* ]] && continue
+    if ! printf '%s\n' "$NORMALIZED_LOCK" | grep -Fxq -- "$entry"; then
+      echo "error: $AI_LOCK lacks '$entry'; refusing to package a truncated AI list" >&2
+      exit 1
+    fi
+  done < "$FLOOR_FILE"
 fi
 if [[ -n "$CLOUD_JSON" ]]; then
   python3 -m json.tool "$CLOUD_JSON" >/dev/null

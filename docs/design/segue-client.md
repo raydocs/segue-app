@@ -1,7 +1,13 @@
 # `segue-client`: the portable crate every Segue app links
 
 Status: design. Owner: apps. Written 2026-11-17.
-Related: [`docs/research/apps/tono-and-segue-app-suite.md`](../../research/apps/tono-and-segue-app-suite.md),
+Revised decisions (2026-12-08): this repository is clean-room and copies **no**
+Tono source code (superseding the "reuse Tono's working code" note below and
+§7's lift tables; see `docs/design/macos.md` and `docs/design/windows.md`).
+On Windows, `SegueService` (not the Tauri UI) links `segue-client` and owns
+the kernel plan (superseding §4.2's Windows row), and app CI runs on
+GitHub-hosted runners (superseding §9 item 9).
+Related: [`docs/research/tono-and-segue-app-suite.md`](../research/tono-and-segue-app-suite.md),
 [`docs/design/ffi-kernel-embedding.md`](../ffi-kernel-embedding.md),
 [`docs/design/ai-lock.md`](../ai-lock.md), [`docs/ffi.md`](../../ffi.md),
 `crates/segue-kernel/src/`, `crates/segue-ffi/`.

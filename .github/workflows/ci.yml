@@ -129,6 +129,7 @@ jobs:
       - name: Check macOS scripts syntax and Swift 6.3 compat
         run: |
           bash -n apps/macos/scripts/*.sh
+          xcrun swiftc -typecheck apps/macos/scripts/vm/segue_ui.swift
           python3 apps/macos/scripts/check-swift-compat.py --self-test
           python3 apps/macos/scripts/check-swift-compat.py
           python3 scripts/check-repo-hygiene.py --self-test
@@ -151,6 +152,7 @@ jobs:
       - name: Check macOS scripts syntax and Swift 6.3 compat
         run: |
           bash -n apps/macos/scripts/*.sh
+          xcrun swiftc -typecheck apps/macos/scripts/vm/segue_ui.swift
           python3 apps/macos/scripts/check-swift-compat.py --self-test
           python3 apps/macos/scripts/check-swift-compat.py
           python3 scripts/check-repo-hygiene.py --self-test

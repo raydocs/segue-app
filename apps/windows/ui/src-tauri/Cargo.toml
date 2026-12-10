@@ -41,6 +41,8 @@ features = [
 ]
 
 [dev-dependencies]
+segue-helper = { path = "../../../../crates/segue-helper" }
+segue-service = { path = "../../service" }
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "sync", "time", "test-util"] }
 
 [target."cfg(windows)".dependencies]

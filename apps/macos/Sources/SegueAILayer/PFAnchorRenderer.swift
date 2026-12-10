@@ -13,20 +13,34 @@ public enum PFAnchorError: Error, Equatable {
     case invalidInterface(String)
 }
 
-/// Renders the body of PF anchor `segue.ailock` (design
-/// `docs/design/macos.md` §2). Rule order is fixed:
+/// Renders the body of PF anchor `com.apple/segue.ailock` (design
+/// `docs/design/macos.md` §2): one
+/// `block drop out quick [on ! <utun>] <family> to <cidr> label "segue-ai-<n>"`
+/// per armed CIDR, in list order, each with its own label so pfctl cannot
+/// collapse them. While a tunnel interface exists the block skips it, so
+/// the kernel's own AI traffic leaves through the utun.
 ///
-/// 1. `pass quick on lo0`
-/// 2. `pass quick on <utun>` — only while a tunnel interface exists
-/// 3. one `block drop out quick <family> to <cidr> label "segue-ai-<n>"` per
-///    armed CIDR, in list order, each with its own label so pfctl cannot
-///    collapse them
-///
-/// and nothing else: no `user` clause (the kernel reaches the AI exit by IP,
-/// never by dialling an AI address), no `block drop all`. An empty CIDR list
-/// arms the name guard only, and the anchor passes everything.
+/// Before each block, `pass out quick on lo0 <family> to <cidr> no state`:
+/// loopback delivery to an AI prefix never leaves the machine. Stateless,
+/// because a lo0 flow whose source is also in the prefix sends its SYN-ACK
+/// out on lo0 to the prefix; a stateful pass only matches the SYN (`flags
+/// S/SA`), so the reply would hit the block. Nothing broader: a
+/// `quick` pass in a child of `com.apple/*` ends evaluation for the whole
+/// ruleset, so an unscoped `pass quick on lo0` or `on <utun>` would
+/// override a VPN's or host firewall's later rules for all traffic. No
+/// `user` clause, no `block drop all`. An empty CIDR list renders no rules
+/// and arms the name guard only.
 public enum PFAnchorRenderer {
-    public static let anchorName = "segue.ailock"
+    /// A child of `com.apple`, so the stock `anchor "com.apple/*"` line in
+    /// `/etc/pf.conf` already evaluates it. Segue never edits or reloads
+    /// pf.conf: a reload drops every anchor call another product loaded at
+    /// runtime (for example a VPN's top-level anchor).
+    public static let anchorName = "com.apple/segue.ailock"
+    /// The top-level anchor builds before this one loaded. Retired on
+    /// upgrade and flushed by Restore.
+    public static let legacyAnchorName = "segue.ailock"
+    /// The stock pf.conf wildcard that calls `anchorName`.
+    public static let parentWildcard = "com.apple/*"
     static let headerComment = "# segue.ailock — managed by Segue; do not edit"
 
     public static func render(intent: AILockIntent, utun: String?, list: AILockList) throws
@@ -39,14 +53,14 @@ public enum PFAnchorRenderer {
             return headerComment + "\n"
         }
 
-        var lines = [headerComment, "pass quick on lo0"]
-        if let utun {
-            lines.append("pass quick on \(utun)")
-        }
+        var lines = [headerComment]
+        let on = utun.map { "on ! \($0) " } ?? ""
         for (index, cidr) in list.cidrs.enumerated() {
             let family = cidr.version == .ipv4 ? "inet" : "inet6"
             lines.append(
-                "block drop out quick \(family) to \(cidr.text) label \"segue-ai-\(index)\"")
+                "pass out quick on lo0 \(family) to \(cidr.text) no state label \"segue-ai-lo-\(index)\"")
+            lines.append(
+                "block drop out quick \(on)\(family) to \(cidr.text) label \"segue-ai-\(index)\"")
         }
         return lines.joined(separator: "\n") + "\n"
     }
@@ -60,117 +74,5 @@ public enum PFAnchorRenderer {
             return false
         }
         return true
-    }
-}
-
-public enum PFConfHookError: Error, Equatable {
-    /// More than one `anchor "segue.ailock"` declaration is present.
-    case duplicatedHook
-    /// An anchor-family line names something else in Segue's namespace; this
-    /// helper did not write it and must not paper over it.
-    case foreignAnchor(name: String)
-    /// A `load anchor "…" from` line names this anchor. Apple's pfctl loads
-    /// pf.conf at boot (including Safe Mode, where the helper does not run),
-    /// so the hook is the declaration only (decision 034).
-    case bootLoadDirective(name: String)
-}
-
-public struct PFConfHookResult: Equatable, Sendable {
-    /// The pf.conf text with the hook in place.
-    public let text: String
-    /// false when the hook was already present: nothing to write.
-    public let inserted: Bool
-}
-
-/// Owns the one line Segue adds to `/etc/pf.conf`: the `segue.ailock` anchor
-/// declaration. Everything already in the file survives byte-for-byte; the
-/// child rules are loaded into the anchor by the helper's own `pfctl -f`
-/// transaction, never from this file.
-public enum PFConfHook {
-    public static let anchorName = PFAnchorRenderer.anchorName
-    public static let hookLine = "anchor \"segue.ailock\""
-
-    private static let declarationDirectives: Set<String> = [
-        "anchor", "scrub-anchor", "nat-anchor", "rdr-anchor", "dummynet-anchor",
-    ]
-
-    /// Returns the text with the hook in place, or the input unchanged when
-    /// the hook is already there. Throws on anything in Segue's anchor
-    /// namespace this code would not have written.
-    public static func ensure(_ text: String) throws -> PFConfHookResult {
-        let declarations = try scan(text)
-        switch declarations {
-        case 0:
-            return PFConfHookResult(text: insertHookLine(into: text), inserted: true)
-        case 1:
-            return PFConfHookResult(text: text, inserted: false)
-        default:
-            throw PFConfHookError.duplicatedHook
-        }
-    }
-
-    /// true when the hook is present exactly once and nothing foreign holds
-    /// Segue's anchor namespace.
-    public static func verify(_ text: String) throws -> Bool {
-        try ensure(text).inserted == false
-    }
-
-    /// Counts this hook's declarations and rejects anything else in the
-    /// `segue.` anchor namespace: other anchor names, scrub/nat/rdr/dummynet
-    /// anchors (this helper writes none), and every `load anchor … from`.
-    private static func scan(_ text: String) throws -> Int {
-        var declarations = 0
-        var violation: PFConfHookError?
-        text.enumerateLines { rawLine, _ in
-            guard violation == nil else { return }
-            let line = rawLine.trimmingCharacters(in: .whitespaces)
-            guard !line.isEmpty, !line.hasPrefix("#") else { return }
-            var tokens = line.split(
-                whereSeparator: { $0 == " " || $0 == "\t" }).map(String.init)
-            guard !tokens.isEmpty else { return }
-
-            var isLoadAnchor = false
-            if tokens[0] == "load" {
-                guard tokens.count > 1, tokens[1] == "anchor" else { return }
-                isLoadAnchor = true
-                tokens.removeFirst()
-            }
-            let directive = tokens[0]
-            let isAnchorFamily = isLoadAnchor
-                || Self.declarationDirectives.contains(directive)
-            guard isAnchorFamily else { return }
-
-            guard let name = Self.firstQuotedToken(in: line) else { return }
-            guard name.hasPrefix("segue.") else { return }
-
-            if isLoadAnchor {
-                violation = name == Self.anchorName
-                    ? PFConfHookError.bootLoadDirective(name: name)
-                    : PFConfHookError.foreignAnchor(name: name)
-                return
-            }
-            if directive == "anchor" && name == Self.anchorName {
-                declarations += 1
-                return
-            }
-            violation = PFConfHookError.foreignAnchor(name: name)
-        }
-        if let violation { throw violation }
-        return declarations
-    }
-
-    private static func firstQuotedToken(in line: String) -> String? {
-        guard let start = line.firstIndex(of: "\"") else { return nil }
-        let afterStart = line.index(after: start)
-        guard let end = line[afterStart...].firstIndex(of: "\"") else { return nil }
-        return String(line[afterStart..<end])
-    }
-
-    /// Appends the hook line, adding a line terminator only when the file did
-    /// not end with one. Existing bytes are never rewritten.
-    static func insertHookLine(into text: String) -> String {
-        if text.isEmpty { return hookLine + "\n" }
-        if text.hasSuffix("\n") { return text + hookLine + "\n" }
-        return text + "\n" + hookLine + "\n"
     }
 }

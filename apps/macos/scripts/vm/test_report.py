@@ -4,6 +4,7 @@
 import io
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -105,6 +106,71 @@ class ReportFailsTest(unittest.TestCase):
             self.assertNotIn("blocked_by", rows["restore-via-release-daemon"])
             # Blocked rows count in SUMMARY like any other FAIL.
             self.assertEqual(report.count_fails(document), 2)
+
+
+class VerdictTest(unittest.TestCase):
+    """`report.py verdict` decides the run's exit status from the JSON."""
+
+    ROWS = ["connect", "disconnect"]
+
+    def _verdict(self, path, rows):
+        old_out = sys.stdout
+        sys.stdout = io.StringIO()
+        try:
+            return report.main(["report.py", "verdict", path] + rows)
+        finally:
+            sys.stdout = old_out
+
+    def _init(self, tmp):
+        path = os.path.join(tmp, "app-e2e.json")
+        report.main(["report.py", "init", path, "0", "app-e2e", "1", "", "", "vm"])
+        return path
+
+    def test_every_row_passed_is_success(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = self._init(tmp)
+            _add(path, "connect", "PASS")
+            _add(path, "disconnect", "PASS")
+            self.assertEqual(self._verdict(path, self.ROWS), 0)
+
+    def test_a_row_that_never_recorded_fails_the_run(self):
+        # A row that exits before `record` leaves no row and no FAIL.
+        with tempfile.TemporaryDirectory() as tmp:
+            path = self._init(tmp)
+            _add(path, "disconnect", "PASS")
+            self.assertEqual(report.count_fails(report.load(path)), 0)
+            self.assertEqual(self._verdict(path, self.ROWS), 1)
+
+    def test_an_unreadable_json_fails_the_run(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertEqual(self._verdict(os.path.join(tmp, "missing.json"), self.ROWS), 1)
+            bad = os.path.join(tmp, "bad.json")
+            with open(bad, "w", encoding="utf-8") as handle:
+                handle.write("{not json")
+            self.assertEqual(self._verdict(bad, self.ROWS), 1)
+
+    def test_a_fail_row_fails_the_run(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = self._init(tmp)
+            _add(path, "connect", "FAIL")
+            _add(path, "disconnect", "PASS")
+            self.assertEqual(self._verdict(path, self.ROWS), 1)
+
+
+class ResolveFakeOnlyTest(unittest.TestCase):
+    """lib.sh's Connect check: a fake-IP and no real address."""
+
+    def _fake_only(self, probe_output):
+        vm_dir = os.path.dirname(os.path.abspath(__file__))
+        script = 'source "$VM_DIR/lib.sh"; resolve_fake_only "$1"'
+        env = dict(os.environ, DRY_RUN="1", WORK=tempfile.gettempdir(), VM_DIR=vm_dir)
+        return subprocess.run(["bash", "-c", script, "bash", probe_output], env=env).returncode == 0
+
+    def test_mixed_fake_and_real_answers_are_not_fake_only(self):
+        self.assertTrue(self._fake_only("resolved=yes\nfake=yes\nreal=no"))
+        self.assertFalse(self._fake_only("resolved=yes\nfake=yes\nreal=yes"))
+        self.assertFalse(self._fake_only("resolved=yes\nfake=no\nreal=yes"))
+        self.assertFalse(self._fake_only("resolved=no"))
 
 
 if __name__ == "__main__":

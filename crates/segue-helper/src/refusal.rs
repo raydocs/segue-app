@@ -1,5 +1,5 @@
 //! Refusal codes (rule 6). Each is a wire string the app maps to exactly one
-//! action, so renaming one is a protocol break. The first fifteen are the
+//! action, so renaming one is a protocol break. The first seventeen are the
 //! macOS helper's `HelperErrorCode` table, unchanged; a test reads that table
 //! from the Swift source and fails on drift. The rest are new for Windows.
 
@@ -63,11 +63,13 @@ codes!(RefusalCode {
     ExitInvalid => "exit_invalid",
     ExitSelectFailed => "exit_select_failed",
     DisarmReasonRefused => "disarm_reason_refused",
-    // Windows.
     /// An arm or disarm older than the stored generation, or a different
     /// request reusing it. Nothing changed; the app reads status and retries
     /// with the stored generation plus one.
     StaleGeneration => "stale_generation",
+    /// Intent is clear; the layer release failed and is being retried.
+    ReleaseFailed => "release_failed",
+    // Windows.
     /// Another program's NRPT rule names an armed suffix; that name is not held.
     NrptRuleForeign => "nrpt_rule_foreign",
     /// A Group Policy NRPT table exists, so Windows ignores local rules.
@@ -82,7 +84,7 @@ codes!(RefusalCode {
 
 impl RefusalCode {
     /// The codes shared with the macOS helper (`HelperErrorCode.all`).
-    pub const SHARED_WITH_MACOS: usize = 15;
+    pub const SHARED_WITH_MACOS: usize = 17;
 }
 
 /// `last_error` values in a status read-back that are not refusals. Same

@@ -14,6 +14,9 @@ public enum ReleaseClientError: Error, Equatable {
 /// What `ConnectionModel` asks the release daemon. `ReleaseClient` is the
 /// socket implementation; tests substitute a fake.
 public protocol ReleaseControlling: Sendable {
+    /// Whether the release daemon's socket exists, so Restore network can
+    /// reach it. Read before offering Restore without the helper (rule 6).
+    var isInstalled: Bool { get }
     func restore() async throws -> ReleaseReport
 }
 
@@ -23,15 +26,32 @@ public protocol ReleaseControlling: Sendable {
 /// never retries.
 public final class ReleaseClient: ReleaseControlling, @unchecked Sendable {
     private let lane: Lane
+    private let socketPath: String?
 
-    public init(socket: any HelperSocket) {
+    /// `socketPath` is the file `isInstalled` looks for; nil (a socketpair
+    /// in tests) counts as installed.
+    public init(socket: any HelperSocket, socketPath: String? = nil) {
         lane = Lane(socket: socket)
+        self.socketPath = socketPath
     }
 
     public static func connectedToReleaseSocket(
         path: String = SeguePaths.releaseSocketPath
     ) -> ReleaseClient {
-        ReleaseClient(socket: UnixHelperSocket(path: path))
+        ReleaseClient(socket: UnixHelperSocket(path: path), socketPath: path)
+    }
+
+    /// Only a missing path counts as not installed; a path this user may not
+    /// stat is left to the request to report.
+    public var isInstalled: Bool {
+        guard let socketPath else {
+            return true
+        }
+        var info = stat()
+        if socketPath.withCString({ lstat($0, &info) }) == 0 {
+            return true
+        }
+        return errno != ENOENT && errno != ENOTDIR
     }
 
     public func restore() async throws -> ReleaseReport {

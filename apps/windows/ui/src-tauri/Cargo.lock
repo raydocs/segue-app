@@ -2915,6 +2915,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "segue-helper"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+]
+
+[[package]]
+name = "segue-service"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "segue-client",
+ "segue-helper",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "windows-sys 0.101.0",
+]
+
+[[package]]
 name = "segue-windows-ui"
 version = "0.1.0"
 dependencies = [
@@ -2922,6 +2944,8 @@ dependencies = [
  "keyring",
  "reqwest",
  "segue-client",
+ "segue-helper",
+ "segue-service",
  "serde",
  "serde_json",
  "tauri",

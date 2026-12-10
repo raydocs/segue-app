@@ -137,7 +137,7 @@ pub struct ProcessReport {
 pub struct KernelReport {
     pub state: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pid: Option<i32>,
+    pub pid: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_exit: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -255,6 +255,16 @@ pub struct HelperStatus {
     /// never reads the kernel's control token.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kernel_status_json: Option<String>,
+    /// Windows: enumerated WFP filters under Segue's provider match expected.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filters_exact: Option<bool>,
+    /// Windows: every armed suffix is held by a Segue NRPT rule.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub names_held: Option<bool>,
+    /// Windows: the `NET_LUID` named by the WFP tunnel permit while it exists
+    /// (`SegueService` sends this in place of macOS `tun_interface`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tun_luid: Option<u64>,
     /// Tono migration and loopback proxy survey when notable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tono: Option<TonoStatus>,
@@ -628,5 +638,76 @@ mod tests {
         let kernel: KernelStatus = serde_json::from_str(fixtures::KERNEL_CONNECTED).unwrap();
         assert_eq!(kernel.current_exit.as_deref(), Some("ny"));
         assert_eq!(kernel.policy.unwrap().version, Some(7));
+    }
+
+    #[test]
+    fn real_service_status_and_release_replies_decode() {
+        use segue_helper::{AiLayer, DnsMode};
+        use segue_service::protocol::{
+            report_reply, status_reply, KernelReport as SvcKernel, ProcessReport as SvcProcess,
+            StatusBody, StatusEvidence as SvcEvidence,
+        };
+        use segue_service::release::ReleaseReport;
+
+        let line = status_reply(&StatusBody {
+            armed: true,
+            generation: 9,
+            held: true,
+            rules_digest: "deadbeef".into(),
+            evidence: SvcEvidence {
+                tcp_proof_ms: None,
+                dns_readback: true,
+            },
+            last_error: None,
+            ai_layer: AiLayer::Tunnel,
+            helper: SvcProcess {
+                state: "running".into(),
+            },
+            kernel: SvcKernel {
+                state: "running".into(),
+                pid: Some(u32::MAX - 3),
+                last_exit: None,
+            },
+            guard_listening: true,
+            dns_mode: DnsMode::Kernel,
+            ai_list_error: None,
+            kernel_status_json: Some(fixtures::KERNEL_CONNECTED.into()),
+            filters_exact: true,
+            names_held: true,
+            tun_luid: Some(0x0006_0000_0100_0000),
+            tono: None,
+        });
+        let status = Envelope::decode(line.strip_suffix(b"\n").unwrap())
+            .unwrap()
+            .status
+            .unwrap();
+        assert!(status.armed && status.held);
+        assert_eq!(status.tun_interface, None);
+        assert_eq!(status.tun_luid, Some(0x0006_0000_0100_0000));
+        assert_eq!(status.filters_exact, Some(true));
+        assert_eq!(status.names_held, Some(true));
+        assert_eq!(status.ai_layer.as_deref(), Some("tunnel"));
+        assert_eq!(status.dns_mode.as_deref(), Some("kernel"));
+        assert_eq!(status.kernel.unwrap().pid, Some(u32::MAX - 3));
+
+        let release_line = report_reply(&ReleaseReport {
+            anchor_loaded: false,
+            resolver_files_removed: vec!["{segue}".into()],
+            resolver_files_remaining: Vec::new(),
+            dns_restored_services: Vec::new(),
+            dns_missing_services: Vec::new(),
+            dns_mode: DnsMode::System,
+            intent_cleared: true,
+            snapshot_cleared: true,
+            failures: Vec::new(),
+            outcome: "restored",
+            filters_remaining: 0,
+        });
+        let report = release::Envelope::decode(release_line.strip_suffix(b"\n").unwrap())
+            .unwrap()
+            .report
+            .unwrap();
+        assert_eq!(report.outcome, release::RESTORED);
+        assert!(report.failures.is_empty());
     }
 }

@@ -241,7 +241,6 @@ final class HelperHarness {
                 cidrs: [try CIDR(parsing: "192.0.2.0/24")]
             ),
             paths: AILayerPaths(
-                pfConfPath: "/etc/pf.conf",
                 resolverDirectory: "/etc/resolver",
                 guardAddress: "127.0.0.1",
                 guardPort: AILayerPaths.defaultGuardPort

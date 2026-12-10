@@ -14,7 +14,7 @@ public enum SeguePaths {
     }
 
     /// Helper unix socket from the macOS design. The menu connects; it does
-    /// not create the socket and it does not install the helper.
+    /// not create the socket; `BundledHelperInstaller` installs the helper.
     public static let helperSocketPath = "/var/run/segue/service.sock"
 
     /// Release daemon socket (`docs/design/macos.md` §3), the escape hatch a

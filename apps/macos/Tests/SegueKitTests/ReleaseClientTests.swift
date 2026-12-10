@@ -21,6 +21,17 @@ final class ReleaseClientTests: XCTestCase {
         XCTAssertEqual(server.received.map(\.kind), [.restore])
     }
 
+    func testIsInstalledFollowsTheSocketPath() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("release-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let path = dir.appendingPathComponent("r.sock").path
+        XCTAssertFalse(ReleaseClient.connectedToReleaseSocket(path: path).isInstalled)
+        XCTAssertTrue(FileManager.default.createFile(atPath: path, contents: nil))
+        XCTAssertTrue(ReleaseClient.connectedToReleaseSocket(path: path).isInstalled)
+    }
+
     func testUnauthorizedAndVersionMismatch() async throws {
         let (clientFD, serverFD) = try releaseSocketPair()
         defer {

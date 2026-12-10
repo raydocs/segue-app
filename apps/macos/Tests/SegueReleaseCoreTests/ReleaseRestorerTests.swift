@@ -38,11 +38,11 @@ final class ReleaseRestorerTests: XCTestCase {
         let stored = try IntentStore(fileURL: URL(fileURLWithPath: harness.intentPath)).load()
         XCTAssertEqual(stored?.armed, false)
         XCTAssertTrue(harness.commands.invocations.contains {
-            $0.contains("-a segue.ailock -F all")
+            $0.contains("-a com.apple/segue.ailock -F all")
         })
         // The hook stays in `pfctl -s Anchors`. Clean means `-sr` has no rules.
         XCTAssertTrue(harness.commands.invocations.contains {
-            $0.contains("-a segue.ailock -sr")
+            $0.contains("-a com.apple/segue.ailock -sr")
         })
     }
 
@@ -86,6 +86,70 @@ final class ReleaseRestorerTests: XCTestCase {
         XCTAssertTrue(report.snapshotCleared)
         XCTAssertFalse(harness.commands.invocations.contains { $0.hasPrefix("remove ") })
         XCTAssertFalse(harness.commands.invocations.contains { $0.contains("-setdnsservers") })
+        // No intent file becomes an explicit disarmed record, so a paused
+        // helper with armed intent in memory gives it up when it resumes.
+        let stored = try IntentStore(fileURL: URL(fileURLWithPath: harness.intentPath)).load()
+        XCTAssertEqual(stored?.armed, false)
+    }
+
+    /// Restore releases the helper's `pfctl -E` token and drops the record
+    /// only once the token is gone.
+    func testRestoreReleasesThePFReference() throws {
+        let harness = try ReleaseHarness()
+        defer { harness.stop() }
+        try ArmedState.install(harness.commands, paths: harness.paths)
+        let record = harness.directory.appendingPathComponent("pf.reference").path
+        harness.commands.seedFile(record, contents: "4242\n")
+        harness.commands.pfTokens = ["4242", "9001"]
+
+        let report = harness.restorer.restore()
+        XCTAssertEqual(report.outcome, ReleaseOutcome.restored)
+        XCTAssertEqual(harness.commands.pfTokens, ["9001"], "only Segue's token is released")
+        XCTAssertNil(harness.commands.files[record])
+    }
+
+    func testFailedPFReferenceReleaseKeepsTheRecordAndIsPartial() throws {
+        let harness = try ReleaseHarness()
+        defer { harness.stop() }
+        try ArmedState.install(harness.commands, paths: harness.paths)
+        let record = harness.directory.appendingPathComponent("pf.reference").path
+        harness.commands.seedFile(record, contents: "4242\n")
+        harness.commands.pfTokens = ["4242"]
+        harness.commands.failNext = "-X 4242"
+
+        let report = harness.restorer.restore()
+        XCTAssertEqual(report.outcome, ReleaseOutcome.partial)
+        XCTAssertTrue(report.failures.contains("pf_reference_release_failed"))
+        XCTAssertEqual(harness.commands.files[record], "4242\n")
+
+        // A token already gone (a reboot) is not a failure.
+        harness.commands.pfTokens = []
+        let again = harness.restorer.restore()
+        XCTAssertEqual(again.outcome, ReleaseOutcome.restored)
+        XCTAssertNil(harness.commands.files[record])
+    }
+
+    /// A record that does not name a token is not deleted: it may be the
+    /// only handle on a token that keeps PF on.
+    func testMalformedPFReferenceIsKeptAndPartial() throws {
+        let harness = try ReleaseHarness()
+        defer { harness.stop() }
+        let record = harness.directory.appendingPathComponent("pf.reference").path
+        harness.commands.seedFile(record, contents: "garbage\n")
+        let report = harness.restorer.restore()
+        XCTAssertEqual(report.outcome, ReleaseOutcome.partial)
+        XCTAssertEqual(harness.commands.files[record], "garbage\n")
+    }
+
+    func testUnreadableIntentIsReplacedWithADisarmedRecord() throws {
+        let harness = try ReleaseHarness()
+        defer { harness.stop() }
+        try Data("not json".utf8).write(to: URL(fileURLWithPath: harness.intentPath))
+
+        let report = harness.restorer.restore()
+        XCTAssertTrue(report.intentCleared)
+        let stored = try IntentStore(fileURL: URL(fileURLWithPath: harness.intentPath)).load()
+        XCTAssertEqual(stored?.armed, false)
     }
 
     /// Rule 5: a step that did not prove itself is on disk as a stage and an
@@ -261,6 +325,41 @@ final class ReleaseRestorerTests: XCTestCase {
         )
         XCTAssertTrue(stopped)
         XCTAssertEqual(signaled, [4245])
+    }
+
+    /// A process table that could not be read proves nothing: the stop is
+    /// not clean, and the PID file stays for the next restore.
+    func testUnreadableProcessTableIsAFailedStop() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("k-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let pidPath = directory.appendingPathComponent("kernel.pid").path
+        try "4246\n".write(toFile: pidPath, atomically: true, encoding: .utf8)
+        let stopped = ReleaseKernelStop.stop(
+            pidPath: pidPath,
+            probe: { _, _ in false },
+            signal: { _, _ in 0 },
+            sleep: { _ in },
+            scan: { nil }
+        )
+        XCTAssertFalse(stopped)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: pidPath))
+    }
+
+    /// The scan only selects processes running from Segue's install
+    /// directory. This test process is not under it, so even its own name
+    /// does not match.
+    func testScanIgnoresAProcessOutsideTheInstallDirectory() throws {
+        let me = getpid()
+        let name = try XCTUnwrap(KernelSupervisor.executablePath(pid: me)).split(separator: "/").last.map(String.init)
+        let comm = String(try XCTUnwrap(name).prefix(16))
+        let anywhere = try XCTUnwrap(KernelSupervisor.livePIDs(named: comm, pathPrefix: "/"))
+        XCTAssertTrue(anywhere.contains(me))
+        let installed = try XCTUnwrap(
+            KernelSupervisor.livePIDs(named: comm, pathPrefix: KernelSupervisor.installedBinPrefix)
+        )
+        XCTAssertFalse(installed.contains(me))
     }
 
     func testKernelStopEscalatesToSIGKILL() throws {

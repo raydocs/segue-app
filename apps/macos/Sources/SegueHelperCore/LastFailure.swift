@@ -25,6 +25,8 @@ public enum FailureReason: String, Codable, CaseIterable, Sendable {
     case pfHookRejected = "pf_hook_rejected"
     case invalidInterface = "invalid_interface"
     case dnsReadbackMismatch = "dns_readback_mismatch"
+    case resolverFileForeign = "resolver_file_foreign"
+    case guardPortTaken = "guard_port_taken"
     case ioFailed = "io_failed"
     case aiListInvalid = "ai_list_invalid"
     // Helper: kernel, intent, startup.
@@ -44,6 +46,7 @@ public enum FailureReason: String, Codable, CaseIterable, Sendable {
     case dnsCaptureFailed = "dns_capture_failed"
     case dnsRestoreFailed = "dns_restore_failed"
     case dnsSnapshotRemoveFailed = "dns_snapshot_remove_failed"
+    case pfReferenceReleaseFailed = "pf_reference_release_failed"
     case unexpected
 
     /// The code the AI layer put in `last_error` (`io_failed errno 13: …`

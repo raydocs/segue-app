@@ -135,6 +135,86 @@ final class RebuildRulesTests: XCTestCase {
         XCTAssertEqual(status.held, true)
     }
 
+    /// Drift is repaired by the helper's own timer, not only when a client
+    /// reads status: a flushed anchor and a deleted resolver file come back
+    /// on the next drift pass once the anchor cache expires.
+    func testRule2DriftIsRepairedWithoutAStatusRead() throws {
+        let clock = ManualClock(Date(timeIntervalSince1970: 1_000))
+        let rig = try KernelRig(now: clock.now)
+        connected(rig)
+        _ = try rig.session.handle(rig.armEnvelope())
+        rig.session.repairDriftTick()
+
+        rig.commands.seedAnchor(nil)
+        try rig.commands.removeFile(rig.directory.appendingPathComponent("resolver/example.com").path)
+        clock.advance(AILayerController.anchorCacheTTL + 1)
+        rig.session.repairDriftTick()
+
+        XCTAssertTrue(try XCTUnwrap(rig.commands.anchorRules).contains("block drop out quick"))
+        XCTAssertTrue(rig.resolverFilePresent())
+    }
+
+    /// A Restore by the release daemon cleared the intent file. The helper
+    /// adopts it even when its own release fails, never re-arms from
+    /// memory, and finishes the release on a later drift pass.
+    func testAdoptedRestoreIsRetriedNotUndone() throws {
+        let clock = ManualClock(Date(timeIntervalSince1970: 1_000))
+        let rig = try KernelRig(now: clock.now)
+        connected(rig)
+        _ = try rig.session.handle(rig.armEnvelope())
+        try IntentStore(fileURL: rig.intentURL).save(.disarmed)
+
+        rig.commands.failEveryCall = true
+        rig.launcher.latest.finish(.code(0))
+        rig.commands.failEveryCall = false
+        XCTAssertEqual(try statusRead(rig).armed, false)
+        XCTAssertNotNil(rig.commands.anchorRules, "the failed release left the anchor")
+
+        clock.advance(HelperSession.driftRepairInterval + 1)
+        rig.session.repairDriftTick()
+        XCTAssertNil(rig.commands.anchorRules)
+        XCTAssertFalse(rig.resolverFilePresent())
+        XCTAssertEqual(try IntentStore(fileURL: rig.intentURL).load()?.armed, false)
+    }
+
+    /// A disarm computed before a newer arm landed (the app reconnected
+    /// meanwhile) is refused instead of clearing the newer intent.
+    func testStaleDisarmDoesNotUndoANewerArm() throws {
+        let rig = try KernelRig()
+        connected(rig)
+        _ = try rig.session.handle(rig.armEnvelope(generation: 4))
+        _ = try rig.session.handle(rig.armEnvelope(generation: 4))
+        XCTAssertEqual(try IntentStore(fileURL: rig.intentURL).load()?.generation, 5)
+
+        let stale = try rig.session.handle(rig.disarmEnvelope(generation: 4))
+        XCTAssertEqual(stale.error?.code, HelperErrorCode.staleGeneration)
+        XCTAssertEqual(try IntentStore(fileURL: rig.intentURL).load()?.armed, true)
+        XCTAssertNotNil(rig.commands.anchorRules)
+
+        let fresh = try rig.session.handle(rig.disarmEnvelope(generation: 5))
+        XCTAssertEqual(fresh.status?.armed, false)
+    }
+
+    /// A disarm whose release fails clears intent, answers with an error
+    /// (so Restore falls back to the release daemon), and the drift timer
+    /// finishes the release later.
+    func testFailedReleaseIsAnErrorAndIsRetried() throws {
+        let clock = ManualClock(Date(timeIntervalSince1970: 1_000))
+        let rig = try KernelRig(now: clock.now)
+        connected(rig)
+        _ = try rig.session.handle(rig.armEnvelope())
+        rig.commands.failEveryCall = true
+        let reply = try rig.session.handle(rig.disarmEnvelope())
+        rig.commands.failEveryCall = false
+        XCTAssertEqual(reply.error?.code, HelperErrorCode.releaseFailed)
+        XCTAssertEqual(try IntentStore(fileURL: rig.intentURL).load()?.armed, false)
+
+        clock.advance(HelperSession.driftRepairInterval + 1)
+        rig.session.repairDriftTick()
+        XCTAssertNil(rig.commands.anchorRules)
+        XCTAssertFalse(rig.resolverFilePresent())
+    }
+
     // MARK: rule 4
 
     /// The status is read from the machine each time it is asked. Resolver
@@ -195,9 +275,46 @@ final class RebuildRulesTests: XCTestCase {
 
         // Free text collapses to `unexpected`; step labels keep only their code.
         XCTAssertEqual(FailureReason(layerCode: "io_failed errno 13: Permission denied /x"), .ioFailed)
+        XCTAssertEqual(FailureReason(layerCode: "resolver_file_foreign"), .resolverFileForeign)
+        XCTAssertEqual(FailureReason(layerCode: "guard_port_taken"), .guardPortTaken)
         XCTAssertEqual(FailureReason(layerCode: "token=secret"), .unexpected)
         XCTAssertEqual(FailureReason(releaseFailure: "resolver_remove_failed:example.com"), .resolverRemoveFailed)
         XCTAssertEqual(FailureReason(startupError: HelperSocketError.failed("path")), .socketBindFailed)
+    }
+
+    func testRule5ForeignResolverAndGuardPortTakenPersistDistinctReasons() throws {
+        let dir = try temporaryDirectory("rule5-layer-reasons")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let file = dir.appendingPathComponent("helper.last-failure.json")
+        let failures = LastFailureStore(
+            fileURL: file,
+            daemon: LastFailureStore.helperDaemon,
+            now: { Date(timeIntervalSince1970: 1_700_000_123) }
+        )
+        let rig = try KernelRig(failures: failures)
+        rig.commands.seedFile(
+            rig.directory.appendingPathComponent("resolver/example.com").path,
+            contents: "nameserver 192.0.2.53\n"
+        )
+
+        let foreignReply = try rig.session.handle(rig.armEnvelope(generation: 1))
+        XCTAssertEqual(foreignReply.status?.lastError, "resolver_file_foreign")
+        XCTAssertEqual(
+            failures.read(),
+            LastFailure(daemon: "helper", stage: .converge, reason: .resolverFileForeign, at: 1_700_000_123)
+        )
+        let rawForeign = try String(contentsOf: file, encoding: .utf8)
+        XCTAssertFalse(rawForeign.contains("example.com"), rawForeign)
+        XCTAssertFalse(rawForeign.contains("192.0.2.53"), rawForeign)
+
+        let guardRig = try KernelRig(failures: failures)
+        guardRig.commands.guardPortTaken = true
+        let guardReply = try guardRig.session.handle(guardRig.armEnvelope(generation: 2))
+        XCTAssertEqual(guardReply.status?.lastError, "guard_port_taken")
+        XCTAssertEqual(
+            failures.read(),
+            LastFailure(daemon: "helper", stage: .converge, reason: .guardPortTaken, at: 1_700_000_123)
+        )
     }
 
     // MARK: rule 8
@@ -236,8 +353,16 @@ final class RebuildRulesTests: XCTestCase {
             "bundle_kernel_config_invalid", "bundle_policy_invalid",
             "bundle_ticket_invalid", "bundle_ai_list_invalid", "bundle_write_failed",
             "exit_invalid", "exit_select_failed", "disarm_reason_refused",
+            "stale_generation", "release_failed",
         ])
         XCTAssertEqual(Set(HelperErrorCode.all).count, HelperErrorCode.all.count)
+    }
+
+    /// Every code the helper can send is in the inventory a client maps.
+    func testInventoryListsEveryRefusalTheHelperSends() {
+        for code in [HelperErrorCode.staleGeneration, HelperErrorCode.releaseFailed] {
+            XCTAssertTrue(HelperErrorCode.all.contains(code), code)
+        }
     }
 
     func testRefusalsCarryTheirOwnCode() throws {

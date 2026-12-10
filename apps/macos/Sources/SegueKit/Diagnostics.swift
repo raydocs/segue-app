@@ -11,11 +11,34 @@ public enum DiagnosticsError: Error, Equatable {
     case unwritable
 }
 
+public struct DiagnosticsVersions: Codable, Equatable, Sendable {
+    public var appVersion: String?
+    public var appBuild: String?
+    public var installedHelperBuild: String?
+    public var helperProtocolVersion: Int
+    public var osVersion: String
+
+    public init(
+        appVersion: String?,
+        appBuild: String?,
+        installedHelperBuild: String?,
+        helperProtocolVersion: Int,
+        osVersion: String
+    ) {
+        self.appVersion = appVersion
+        self.appBuild = appBuild
+        self.installedHelperBuild = installedHelperBuild
+        self.helperProtocolVersion = helperProtocolVersion
+        self.osVersion = osVersion
+    }
+}
+
 public struct DiagnosticsDocument: Codable, Equatable, Sendable {
     public static let currentSchema = 1
 
     public var schemaVersion: Int
     public var exportedAt: String
+    public var versions: DiagnosticsVersions?
     public var statusLine: String
     public var showsConnected: Bool
     public var configFolder: String
@@ -31,10 +54,12 @@ public struct DiagnosticsDocument: Codable, Equatable, Sendable {
         configFolder: String,
         kernel: KernelStatus?,
         helper: HelperStatus?,
-        lastError: String?
+        lastError: String?,
+        versions: DiagnosticsVersions? = nil
     ) {
         self.schemaVersion = schemaVersion
         self.exportedAt = exportedAt
+        self.versions = versions
         self.statusLine = statusLine
         self.showsConnected = showsConnected
         self.configFolder = configFolder

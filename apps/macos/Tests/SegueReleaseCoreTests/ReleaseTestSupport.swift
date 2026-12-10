@@ -16,6 +16,8 @@ final class RecordingReleaseCommands: SystemCommands {
     private(set) var invocations: [String] = []
     /// A label that the next matching invocation fails with, e.g. "setdnsservers".
     var failNext: String?
+    /// `pfctl -E` tokens PF still lists under References.
+    var pfTokens: [String] = []
 
     init(anchorLoaded: Bool = false) {
         self.anchorLoaded = anchorLoaded
@@ -111,6 +113,17 @@ final class RecordingReleaseCommands: SystemCommands {
         }
         if arguments == ["-a", PFAnchorRenderer.anchorName, "-F", "all"] {
             anchorLoaded = false
+            return SystemCommandOutput(status: 0, stdout: "", stderr: "")
+        }
+        if arguments == ["-s", "References"] {
+            let rows = pfTokens.map { "1  pfctl  \($0)  0 days" }
+            return SystemCommandOutput(status: 0, stdout: (["TOKENS:"] + rows).joined(separator: "\n"), stderr: "")
+        }
+        if arguments.count == 2, arguments[0] == "-X" {
+            guard pfTokens.contains(arguments[1]) else {
+                return SystemCommandOutput(status: 1, stdout: "", stderr: "pfctl: no such token")
+            }
+            pfTokens.removeAll { $0 == arguments[1] }
             return SystemCommandOutput(status: 0, stdout: "", stderr: "")
         }
         return SystemCommandOutput(status: 1, stdout: "", stderr: "unexpected pfctl \(arguments)")

@@ -1,7 +1,7 @@
 # AI-lock matrix on a throwaway macOS VM
 
 This is the privileged self-test for `docs/design/macos.md` §5. It installs
-LaunchDaemons, loads PF anchor `segue.ailock`, and writes one resolver file.
+LaunchDaemons, loads PF anchor `com.apple/segue.ailock`, and writes one resolver file.
 Run it only on a throwaway volume. An Amp Satellite is one command and no
 reboots (the volume is deleted, not restarted). Reboot cycles run only on a
 persistent VM such as Tart.
@@ -48,10 +48,12 @@ must be root.
   The probe address is TEST-NET `198.51.100.10`, not a host you own.
 - Rust and Swift on `PATH`. If `/Volumes/dev/ci/cargo` exists, the script uses
   that cargo home and target dir.
-- The matrix does not enable PF or reload `/etc/pf.conf`. The helper's arm
-  must do both, as on a clean Mac: the arm step waits for the live main
-  ruleset to call `segue.ailock` and for PF to be enabled. The image's
-  `pf.conf` must not block the orchestrator's SSH.
+- The matrix does not enable PF or reload `/etc/pf.conf`, and neither does
+  the helper: stock `pf.conf` already calls `com.apple/*`, which includes
+  Segue's anchor. The arm step waits for the live main ruleset to call
+  `com.apple/*` and for PF to be enabled, and fails if `/etc/pf.conf`
+  differs from the snapshot taken before install. The image's `pf.conf`
+  must not block the orchestrator's SSH.
 
 ## Commands
 
@@ -160,8 +162,8 @@ plus the reboot the orchestrator performs. Armed and clear are two reboots.
 | `kill-kernel` | SIGTERM the kernel (SIGKILL only if that pid is still alive). The killed pid is gone. During the gap the system resolver returns no real address (nothing, or a fake-IP) and the fixture CIDR is not reachable on the physical NIC. A clean SIGTERM is exit 0 (`SIGTERM, stopped` in the kernel log) and the supervisor does **not** restart it: the utun stays gone, the resolver file is the guard port, `getaddrinfo` returns nothing, `dig @127.0.0.1 -p 5354` is empty NOERROR, example.com is a real address, and the CIDR is a PF drop because the tunnel is down. A crash restart (any other exit) is the other pass: a **new** pid, posture `connected`, fake-IP again, and the CIDR route is a utun rather than a PF drop |
 | `armed-kernel-not-running` | Sends `kernel_pause` (dev verb, accepted only when the helper was started with `--requirement` or `--paths-root` — the matrix plist passes `--requirement`). That stops the kernel the way disarm does, but does **not** release the layer. Then: no `segue-kernel` process; the resolver file is the guard port; `getaddrinfo` of the armed name returns nothing (never a real address) and `dig @127.0.0.1 -p 5354` is empty NOERROR; example.com is a real address; the tunnel is down so TCP to `198.51.100.10` is a PF drop; TCP to `127.0.0.1` works. The row pauses the kernel itself. It does not depend on `kill-kernel` leaving it down, and it does not disarm |
 | `kill-helper` | SIGKILL the helper; launchd brings it back and it starts the kernel again. During the gap the armed name does not resolve to a real address, and example.com still does. After the new kernel is `connected`, the system resolver and `dig @127.0.0.1 -p 15353` are a fake-IP. example.com is not required once the tunnel is up (split-default routes capture port 53, and the lab domestic resolver is TEST-NET) |
-| `restore-via-release-daemon` | With the helper in `SIGSTOP`, `segue-release-ctl restore` returns `outcome=restored` and `anchor_loaded=false`, removes resolver files whose first line is `# managed by segue.ailock`, puts DNS back, and clears intent. Then the helper is resumed and, 6 s later, the anchor, the marked resolver files and the intent must still be clear. `partial` is FAIL. `SKIP` if `segue-release` or `segue-release-ctl` was not built |
-| `expected-leak-doh-quic` | The anchor blocks the fixture `198.51.100.0/24` (and the product list's CIDRs), and no block covers `203.0.113.10`. TCP connect to `203.0.113.10:443` succeeds and UDP round-trips. That address is a second lo0 alias, not in the fixture CIDR — the expected leak to an unlisted IP. Do not "fix" this leak. A broader block is `FAIL` |
+| `restore-via-release-daemon` | With the helper in `SIGSTOP`, `segue-release-ctl restore` returns `outcome=restored` and `anchor_loaded=false`, removes resolver files whose first line is `# managed by segue.ailock`, puts DNS back, and clears intent. Then the helper is resumed and, 6 s later, the anchor, the marked resolver files and the intent must still be clear, no `segue-kernel` may run, and `pf.reference` must be gone. A `pfctl` read error is FAIL, not an empty anchor. `partial` is FAIL. `SKIP` if `segue-release` or `segue-release-ctl` was not built |
+| `expected-leak-doh-quic` | The anchor blocks the fixture `198.51.100.0/24` and every `cidr` in the installed product `ai-lock.txt` (a missing one is FAIL), and no block covers `203.0.113.10`. TCP connect to `203.0.113.10:443` succeeds and UDP round-trips. That address is a second lo0 alias, not in the fixture CIDR — the expected leak to an unlisted IP. Do not "fix" this leak. A broader block is `FAIL` |
 | `reboot-armed` / `reboot-clear` | On `--host-kind satellite`, `SKIP` (a Satellite is destroyed on reboot). On a persistent VM, post-reboot only. Armed: resolver file and fixture anchor are back, and the rules are not `block drop all`. Clear: resolver file absent, no fixture block |
 
 The fixture suffix `ailock-fixture.example.com` and CIDR `198.51.100.0/24` are not written
@@ -243,12 +245,68 @@ resolver files on the guard port until `state` is `connected`, then points
 them at the kernel DNS port. `--kernel-by-script` is the debug fallback
 that execs the kernel itself.
 
+## App end to end
+
+`vm-app-e2e.sh` tests the installed `Segue.app` against the installed
+helper and release daemon. The matrix above drives the helper socket with a
+python probe; this script never opens a daemon socket. Every Connect,
+Disconnect, Quit and Restore is a press in the app's menu-bar popover,
+made through the Accessibility API by `segue_ui.swift`, which the script
+compiles and runs as the console user. Each result is read back from the
+system (intent file, `/etc/resolver`, the `com.apple/segue.ailock` anchor,
+`segue-kernel`) and from the popover's own text.
+
+It needs a logged-in console user, root, `SEGUE_VM_MATRIX=throwaway`, and
+Accessibility trust for the shell that runs it (a Satellite's `bash` and
+`osascript` already have it). Package an ad-hoc DMG and build the fixture
+exit from segue-core, then:
+
+```bash
+bash apps/macos/scripts/package-macos.sh --kernel-bin <segue-kernel> \
+  --ai-lock <segue-core>/crates/segue-kernel/data/ai-lock.txt \
+  --build <n> --dmg /var/tmp/Segue.dmg
+(cd <segue-core> && cargo build --release -p segue-cli -p segue-relay)
+sudo SEGUE_VM_MATRIX=throwaway bash apps/macos/scripts/vm-app-e2e.sh \
+  --dmg /var/tmp/Segue.dmg --fixture-bin <segue-core>/target/release
+```
+
+It copies the app out of the DMG into `/Applications`, installs with the
+app's own `install-helper.sh`, writes `<work-dir>/app-e2e.json` (default
+`/var/tmp/segue-app-e2e`), prints the same `ROW`, `SUMMARY` and
+`BEGIN-MATRIX-JSON` lines as the matrix, and uninstalls on exit. It exits 0
+only when the JSON reads back, every row below is in it, and none is
+`FAIL` (`report.py verdict`): a row that ends before recording fails the run. A run
+takes about five minutes.
+
+A VM has no Developer ID identity, so an ad-hoc app can never pass
+`SegueCodeSigning.requirement`. The first row installs with that
+requirement unchanged and checks that it refuses the app. The other rows
+install with `--dev-requirement 'identifier "com.raydocs.segue" and
+entitlement["com.apple.security.get-task-allow"] absent'`: the production
+string without its Apple anchor and team. The rest of the peer check runs
+as in production: the allowed uid is the console user, the audit token is
+read, and the code identity is checked. The release daemon gets the same
+requirement. A notarized build passing the unmodified requirement stays
+a manual check (docs/design/macos.md §5).
+
+| Row | Pass |
+| --- | --- |
+| `production-requirement-refuses-app` | Daemons run with no `--requirement`. The popover says 保护服务拒绝连接, the power switch is disabled, no Restore is offered (both daemons would refuse it), and nothing is armed |
+| `app-admitted` | Reinstalled with the relaxed requirement. The popover reaches 保护已关闭; the same python probe, run as the console user, is refused with `peer denied: code_signing` |
+| `connect` | Pressing 开启保护 arms intent, points the fixture resolver file at the kernel DNS port, loads the fixture CIDR into the anchor, starts `segue-kernel`, and `getaddrinfo` of the fixture name is a fake-IP with no real address beside it. The popover says 已保护连接 |
+| `disconnect` | Pressing 断开保护 clears intent, removes every marked resolver file, empties the anchor and stops the kernel. The popover says 保护已关闭 |
+| `quit-keeps-lock` | 退出图标 then 确认退出 quits the app; intent, resolver files and anchor stay. A relaunched app reads back 已保护连接 |
+| `restore-helper-paused` | With the helper in `SIGSTOP`, 保护自检与故障工具 → 网络急救 → 确认恢复网络 shows the release daemon's notice, and intent, resolver files, anchor and kernel are cleared. 6 s after `SIGCONT` all of it is still clear, `pf.reference` is gone, and the popover says 保护已关闭 |
+
+The row checks name the popover's Chinese copy in `SeguePopoverView.swift`.
+Change both together.
+
 ## Archive the thread right after
 
 Copy the JSON out, then archive the Amp Satellite thread. Do not leave the
 VM sitting, and do not start another thread on the same volume until you have
-read the cleanup. Exit runs cleanup (bootout, flush `segue.ailock`, delete
-`/etc/resolver/ai-fixture.test`, restore DNS and `pf.conf`). A successful
+read the cleanup. Exit runs cleanup (bootout, flush `com.apple/segue.ailock`, delete
+`/etc/resolver/ai-fixture.test`, restore DNS, and restore `pf.conf` only if it changed). A successful
 pre-reboot does not clean up, on purpose, so the reboot can see the intent.
 `SIGKILL` skips the trap and can leave the anchor and the resolver file in
 place. Archiving the thread is what stops that volume from being reused with

@@ -350,7 +350,7 @@ final class HelperStartupTests: XCTestCase {
                 && status["tun_interface"] as? String == "utun9"
                 && file.contains("port 15353")
                 && file.contains("nameserver 127.0.0.1")
-                && rules.contains("block drop out quick inet to 198.51.100.0/24")
+                && rules.contains("block drop out quick on ! utun9 inet to 198.51.100.0/24")
             if ready { tunnelLine = line }
             return ready
         }
@@ -530,35 +530,23 @@ final class HelperStartupTests: XCTestCase {
             if not data.endswith("\\n"):
                 fh.write("\\n")
             fh.write("---\\n")
-    if args == ["-a", "segue.ailock", "-f", "-"]:
+    if args == ["-a", "com.apple/segue.ailock", "-f", "-"]:
         with open(rules, "w") as fh:
             fh.write(data)
         sys.exit(0)
-    if args == ["-a", "segue.ailock", "-sr"]:
+    if args == ["-a", "com.apple/segue.ailock", "-sr"]:
         if os.path.exists(rules):
             sys.stdout.write(open(rules).read())
         sys.exit(0)
-    if args == ["-a", "segue.ailock", "-F", "all"]:
+    if args == ["-a", "com.apple/segue.ailock", "-F", "all"]:
         try:
             os.remove(rules)
         except OSError:
             pass
         sys.exit(0)
-    hooked = os.path.join(logdir, "main.hooked")
     enabled = os.path.join(logdir, "pf.enabled")
     if args == ["-sr"]:
         sys.stdout.write('anchor "com.apple/*" all\\n')
-        if os.path.exists(hooked):
-            sys.stdout.write('anchor "segue.ailock" all\\n')
-        sys.exit(0)
-    if len(args) == 2 and args[0] == "-f":
-        text = open(args[1]).read() if os.path.exists(args[1]) else ""
-        if 'anchor "segue.ailock"' in text:
-            open(hooked, "w").close()
-        try:
-            os.remove(rules)
-        except OSError:
-            pass
         sys.exit(0)
     if args == ["-s", "info"]:
         sys.stdout.write("Status: Enabled for 0 days\\n" if os.path.exists(enabled) else "Status: Disabled\\n")

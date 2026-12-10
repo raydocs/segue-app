@@ -7,6 +7,7 @@ import SwiftUI
 struct SeguePopoverView: View {
     @ObservedObject var model: ConnectionModel
     @ObservedObject var account: AccountSessionModel
+    @ObservedObject var installer: HelperInstallModel
     @AppStorage("segue.materialTheme") private var materialThemeRaw: String = MantaMaterialTheme.pearl.rawValue
     @AppStorage("segue.calmMotion") private var calmMotion: Bool = false
 
@@ -576,6 +577,22 @@ struct SeguePopoverView: View {
                         tone: model.tunInterface != nil ? .ok : .muted
                     )
 
+                    if installCanHelp || installer.isInstalling {
+                        HStack {
+                            Text("重装保护服务")
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(mutedText)
+                            Spacer()
+                            Button(installer.isInstalling ? "修复中…" : "修复") {
+                                Task { await installer.install(helper: model.helperAvailability) }
+                            }
+                            .buttonStyle(SegueSecondaryButtonStyle(fill: surfaceFill, hairline: hairlineColor))
+                            .fixedSize()
+                            .disabled(!installCanHelp || model.isBusy)
+                            .help("需要管理员密码；同一版本已完整安装时不做任何改动")
+                        }
+                    }
+
                     HStack(spacing: 6) {
                         Button("配置目录") {
                             openConfigFolder()
@@ -597,7 +614,7 @@ struct SeguePopoverView: View {
                                 foreground: dangerColor
                             )
                         )
-                        .disabled(model.isBusy || model.restoreNeedsConfirmation)
+                        .disabled(model.isBusy || model.restoreNeedsConfirmation || !model.canRestoreNetwork)
                     }
                     .padding(.top, 2)
                 }
@@ -616,7 +633,7 @@ struct SeguePopoverView: View {
     }
 
     private var aiLayerHealthTone: HealthTone {
-        if model.aiLayerMode == AILayerState.degraded || model.aiListError != nil {
+        if model.aiLayerMode == AILayerState.degraded || model.aiListError != nil || model.holdUnproved {
             return .danger
         }
         if model.aiLayerMode == AILayerState.tunnel {
@@ -685,6 +702,43 @@ struct SeguePopoverView: View {
         return nil
     }
 
+    private var installButtonTitle: String {
+        if installer.isInstalling {
+            return "正在安装…"
+        }
+        return model.helperAvailability == .notInstalled ? "安装保护服务" : "修复保护服务"
+    }
+
+    /// Rule 6, one answer for the banner and the diagnostics row.
+    private var installCanHelp: Bool {
+        installer.canInstall(helper: model.helperAvailability)
+    }
+
+    /// The last install attempt, until a read-back shows the helper ready.
+    private var installMessage: (text: String, isError: Bool)? {
+        switch installer.lastOutcome {
+        case nil:
+            return nil
+        case .installed:
+            // A helper that is not answering yet shows as not installed
+            // until the next poll; no message for that.
+            switch model.helperAvailability {
+            case .unauthorized:
+                return ("已安装，但保护服务不接受此 App 的签名。请使用 Segue 正式签名版。", true)
+            case .versionMismatch:
+                return ("已安装，但保护服务与此 App 版本不一致。请安装最新版 Segue。", true)
+            case .notInstalled, .ready, .unknown:
+                return nil
+            }
+        case .cancelled:
+            return model.helperAvailability == .ready ? nil : ("已取消，系统未做任何修改。", false)
+        case .newerInstalled:
+            return ("这台 Mac 已装有更新版本的保护服务，请安装最新版 Segue。", true)
+        case let .failed(detail):
+            return ("安装失败：\(String(detail.prefix(160)))", true)
+        }
+    }
+
     private var canOfferDirectReconnect: Bool {
         guard !model.restoreNeedsConfirmation, !helperUnavailable, !model.isRevoked else {
             return false
@@ -694,7 +748,7 @@ struct SeguePopoverView: View {
     }
 
     private var canOfferDirectEmergencyRestore: Bool {
-        guard !model.restoreNeedsConfirmation else { return false }
+        guard !model.restoreNeedsConfirmation, model.canRestoreNetwork else { return false }
         return helperUnavailable
             || model.helperKernelState == "kernel_failed"
             || model.aiLayerMode == AILayerState.degraded
@@ -705,6 +759,7 @@ struct SeguePopoverView: View {
 
     private var shouldShowAlertBanner: Bool {
         helperUnavailable
+            || installMessage != nil
             || visibleError != nil
             || model.notice != nil
             || !model.reasonText.isEmpty
@@ -753,8 +808,27 @@ struct SeguePopoverView: View {
                     .foregroundStyle(dangerColor)
                     .fixedSize(horizontal: false, vertical: true)
             }
+            if let message = installMessage {
+                Text(message.text)
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(message.isError ? dangerColor : material.accent)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             if canOfferDirectReconnect || (helperUnavailable && !model.restoreNeedsConfirmation) || canOfferDirectEmergencyRestore {
                 HStack(spacing: 6) {
+                    if helperUnavailable && !model.restoreNeedsConfirmation && (installCanHelp || installer.isInstalling) {
+                        Button(installButtonTitle) {
+                            Task { await installer.install(helper: model.helperAvailability) }
+                        }
+                        .buttonStyle(
+                            SegueSecondaryButtonStyle(
+                                fill: material.selectedBackground,
+                                hairline: material.selectedBorder,
+                                foreground: material.chipForeground
+                            )
+                        )
+                        .disabled(!installCanHelp || model.isBusy)
+                    }
                     if canOfferDirectReconnect {
                         Button("重新连接") {
                             motion.triggerSwoop(toast: "正在尝试重新连接…")
@@ -1121,7 +1195,7 @@ struct SeguePopoverView: View {
             if model.isRevoked {
                 return "设备已吊销"
             }
-            if model.aiLayerMode == AILayerState.degraded || model.aiListError != nil {
+            if model.aiLayerMode == AILayerState.degraded || model.aiListError != nil || model.holdUnproved {
                 return "AI 护盾降级"
             }
             if model.helperKernelState == "kernel_failed" {
@@ -1157,7 +1231,7 @@ struct SeguePopoverView: View {
             if model.isRevoked {
                 return "此设备访问权限已被撤销，请解除保护或重新配置"
             }
-            if model.aiLayerMode == AILayerState.degraded || model.aiListError != nil {
+            if model.aiLayerMode == AILayerState.degraded || model.aiListError != nil || model.holdUnproved {
                 return "规则未能完整写入系统，请查看下方详情或恢复网络"
             }
             if model.helperKernelState == "kernel_failed" {
@@ -1165,7 +1239,9 @@ struct SeguePopoverView: View {
             }
             switch model.helperAvailability {
             case .notInstalled:
-                return "请先通过 Segue 安装镜像安装系统保护服务"
+                return installer.hasInstaller
+                    ? "点击下方「安装保护服务」，按系统提示输入管理员密码"
+                    : "请在终端用 sudo 运行 App 内的 install-helper.sh --apply"
             case .versionMismatch:
                 return "App 与后台保护服务协议版本不一致，请同步更新"
             case .unauthorized:
@@ -1187,7 +1263,7 @@ struct SeguePopoverView: View {
         case .guarding:
             return "Guard 拦截"
         case .error:
-            if model.aiLayerMode == AILayerState.degraded || model.aiListError != nil {
+            if model.aiLayerMode == AILayerState.degraded || model.aiListError != nil || model.holdUnproved {
                 return "护盾降级"
             }
             return model.helperArmed ? "内核级保持" : "未就绪"
@@ -1212,7 +1288,7 @@ struct SeguePopoverView: View {
         case .guarding:
             return "空 NOERROR · 绝不直连"
         case .error:
-            if model.aiLayerMode == AILayerState.degraded || model.aiListError != nil {
+            if model.aiLayerMode == AILayerState.degraded || model.aiListError != nil || model.holdUnproved {
                 return "规则未完整生效"
             }
             return model.helperArmed ? "规则仍在保护中" : "等待保护服务就绪"

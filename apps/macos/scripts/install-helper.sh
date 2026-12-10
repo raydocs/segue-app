@@ -33,6 +33,11 @@ usage:
   sudo install-helper.sh --apply [--app <Segue.app>] [--uid <uid>] [--build <n>] [--dev-requirement <req>]
     Not in release builds: [--allow-root-uid] [--helper-arg <arg>]... [--release-arg <arg>]...
   sudo install-helper.sh --uninstall
+
+Run it as root only from a copy you trust that no other user can write:
+the script inside /Applications/Segue.app (installed from a verified DMG),
+or one you checked out and own. Its signature checks happen after sudo
+and cannot vouch for the script itself.
 EOF
 }
 
@@ -111,6 +116,9 @@ LOG_DIR="$SANDBOX/Library/Logs/Segue"
 DAEMON_DIR="$SANDBOX/Library/LaunchDaemons"
 KERNEL_PID_DST="$SUPPORT_DIR/kernel/kernel.pid"
 PF_REFERENCE="$SUPPORT_DIR/pf.reference"
+# Policy-added AI names and CIDRs. Older builds kept it inside
+# bin/<build>/; it now sits beside the intent so a build swap keeps it.
+EXTRA_LIST="$SUPPORT_DIR/ai-lock.extra.txt"
 RESOLVER_DIR="$SANDBOX/etc/resolver"
 HELPER_LABEL="com.segue.core-helper"
 RELEASE_LABEL="com.segue.release"
@@ -176,48 +184,77 @@ fail() {
   exit 1
 }
 
-# Release builds: the app must carry a valid Developer ID signature, and every
-# binary installed as root must be signed by the same team. Integrity alone
-# (any valid signature, ad-hoc included) is not publisher identity.
+# Release builds install only what Segue's own publisher signed. The team,
+# the bundle ID and the Developer ID Application certificate are pinned here
+# (the same team as SegueCodeSigning.requirement), never read from the app
+# being installed. The app is first copied into a root-owned directory and
+# that copy is verified and installed from, so the user-writable original
+# cannot change between the check and the copy: every staged file, the
+# plists and ai-lock.txt included, comes from the verified seal.
+SEGUE_TEAM_ID="YY57758GS7"
+SEGUE_BUNDLE_ID="com.raydocs.segue"
+# 1.2.840.113635.100.6.1.13: Developer ID Application leaf.
+DEVELOPER_ID_LEAF='certificate leaf[field.1.2.840.113635.100.6.1.13] exists'
 TEAM_REQUIREMENT=""
 verify_publisher() {
   [[ "$DEV_FLAGS" != "1" ]] || return 0
-  local app team
+  local app copy
   [[ -n "${CONTENTS_DIR:-}" ]] || fail "a release installer runs from inside Segue.app"
   app="$(cd "$CONTENTS_DIR/.." && pwd)"
-  team="$(codesign -dv "$app" 2>&1 | sed -n 's/^TeamIdentifier=//p')"
-  if [[ -z "$team" || "$team" == "not set" ]]; then
-    fail "$app has no Developer ID team; refusing to install it"
-  fi
-  TEAM_REQUIREMENT="anchor apple generic and certificate leaf[subject.OU] = \"$team\""
-  codesign --verify --deep --strict -R="$TEAM_REQUIREMENT" "$app" 2>/dev/null \
-    || fail "$app failed codesign --verify against team $team; refusing to install it"
+  copy="$WORK/Segue.app"
+  /usr/bin/ditto "$app" "$copy" || fail "could not copy $app for verification"
+  TEAM_REQUIREMENT="anchor apple generic and certificate leaf[subject.OU] = \"$SEGUE_TEAM_ID\" and $DEVELOPER_ID_LEAF"
+  codesign --verify --deep --strict \
+      -R="$TEAM_REQUIREMENT and identifier \"$SEGUE_BUNDLE_ID\"" "$copy" 2>/dev/null \
+    || fail "$app is not Segue signed by team $SEGUE_TEAM_ID with Developer ID; refusing to install it"
+  CONTENTS_DIR="$copy/Contents"
+  INFO_PLIST="$CONTENTS_DIR/Info.plist"
+  HELPER_SRC="$CONTENTS_DIR/Helpers/segue-core-helper"
+  RELEASE_SRC="$CONTENTS_DIR/Helpers/segue-release"
+  KERNEL_SRC="$CONTENTS_DIR/Helpers/segue-kernel"
+  PLIST_SRC="$CONTENTS_DIR/Resources/com.segue.core-helper.plist"
+  RELEASE_PLIST_SRC="$CONTENTS_DIR/Resources/com.segue.release.plist"
+  AILOCK_SRC="$CONTENTS_DIR/Resources/ai-lock.txt"
+  for f in "$HELPER_SRC" "$RELEASE_SRC" "$KERNEL_SRC" "$PLIST_SRC" "$RELEASE_PLIST_SRC" "$AILOCK_SRC"; do
+    [[ -f "$f" ]] || fail "the signed app has no $(basename "$f"); refusing to install it"
+  done
 }
 
 # One installer at a time. The check of the installed build, the swap and the
 # prune all read `current`; two of them interleaved could undo a newer
 # install or delete its directory.
-LOCK_DIR=""
+# flock(2) on fd 9: the kernel drops the lock when the holder exits or dies,
+# so there is no stale lock to reclaim and no window between taking it and
+# recording who holds it. bash has no flock builtin; perl takes the lock on
+# the shell's own fd, and it stays held while this shell keeps fd 9 open.
+LOCK_FILE=""
 take_lock() {
-  LOCK_DIR="$SUPPORT_DIR/.install.lock"
+  LOCK_FILE="$SUPPORT_DIR/.install.lock"
   local holder
+  # Earlier builds locked with a directory of this name. Wait for a live
+  # holder; a dead one's directory is removed so the file lock can open.
   for _ in $(seq 1 60); do
-    if mkdir "$LOCK_DIR" 2>/dev/null; then
-      echo $$ > "$LOCK_DIR/pid"
-      return 0
-    fi
-    holder="$(cat "$LOCK_DIR/pid" 2>/dev/null || true)"
-    if [[ -n "$holder" ]] && ! kill -0 "$holder" 2>/dev/null; then
-      rm -rf "$LOCK_DIR"
+    [[ -d "$LOCK_FILE" ]] || break
+    holder="$(cat "$LOCK_FILE/pid" 2>/dev/null || true)"
+    if [[ -n "$holder" ]] && kill -0 "$holder" 2>/dev/null; then
+      sleep 1
       continue
+    fi
+    rm -rf "$LOCK_FILE"
+  done
+  [[ ! -d "$LOCK_FILE" ]] || fail "an older install-helper.sh is running (lock $LOCK_FILE)"
+  exec 9>>"$LOCK_FILE"
+  for _ in $(seq 1 60); do
+    if /usr/bin/perl -e 'use Fcntl qw(:flock); open(my $fh, ">&=", 9) or die; flock($fh, LOCK_EX | LOCK_NB) or exit 1'; then
+      return 0
     fi
     sleep 1
   done
-  LOCK_DIR=""
-  fail "another install-helper.sh is running (lock $SUPPORT_DIR/.install.lock)"
+  exec 9>&-
+  fail "another install-helper.sh is running (lock $LOCK_FILE)"
 }
 release_lock() {
-  [[ -z "$LOCK_DIR" ]] || rm -rf "$LOCK_DIR"
+  [[ -z "$LOCK_FILE" ]] || exec 9>&-
 }
 
 # install(1) as root:wheel; the sandbox cannot chown.
@@ -255,14 +292,20 @@ valid_build() {
 }
 
 # Prints the build `bin/current` points at, or nothing (no install, a target
-# that is not a build number, or a build directory that is gone).
+# that is not a build number, or a build directory that is gone). A repair
+# interrupted mid-swap leaves `current` on `.stage.<build>.<pid>`; that is
+# still <build>, so the downgrade floor holds across the interruption.
 installed_build() {
-  local target
+  local target build
   [[ -L "$CURRENT_LINK" ]] || return 0
   target="$(readlink "$CURRENT_LINK")"
-  valid_build "$target" || return 0
+  build="$target"
+  if [[ "$target" =~ ^\.stage\.([0-9]+)\.[0-9]+$ ]]; then
+    build="${BASH_REMATCH[1]}"
+  fi
+  valid_build "$build" || return 0
   [[ -d "$BIN_DIR/$target" ]] || return 0
-  printf '%s' "$target"
+  printf '%s' "$build"
 }
 
 resolve_build() {
@@ -276,26 +319,76 @@ resolve_build() {
 }
 
 # Stops a kernel the helper left running; it still owns the utun default
-# routes, and a new build must not find its ports taken. Only a PID verified
-# as segue-kernel is signalled; a bare `pkill -x` is the last resort when no
-# PID file exists.
+# routes, and a new build must not find its ports taken. Only a process whose
+# executable runs from Segue's own bin directory is signalled: a stale PID or
+# a developer's segue-kernel elsewhere is left alone.
+INSTALLED_BIN_PREFIX="/Library/Application Support/Segue/bin/"
+is_segue_kernel() {
+  local path
+  path="$(ps -p "$1" -o comm= 2>/dev/null || true)"
+  [[ "$path" == "$INSTALLED_BIN_PREFIX"*"/segue-kernel" ]]
+}
+stop_one_kernel() {
+  local pid="$1"
+  is_segue_kernel "$pid" || return 0
+  kill -TERM "$pid" 2>/dev/null || true
+  for _ in 1 2 3 4 5 6 7 8 9 10; do
+    kill -0 "$pid" 2>/dev/null || return 0
+    sleep 0.1
+  done
+  kill -KILL "$pid" 2>/dev/null || true
+}
 stop_kernel() {
   [[ -z "$SANDBOX" ]] || return 0
-  local pid=""
+  local pid
   if [[ -f "$KERNEL_PID_DST" ]]; then
     pid="$(tr -dc '0-9' < "$KERNEL_PID_DST" || true)"
-    if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null \
-        && [[ "$(ps -p "$pid" -o comm= 2>/dev/null)" == *segue-kernel* ]]; then
-      kill -TERM "$pid" 2>/dev/null || true
-      for _ in 1 2 3 4 5 6 7 8 9 10; do
-        kill -0 "$pid" 2>/dev/null || break
-        sleep 0.1
-      done
-      kill -KILL "$pid" 2>/dev/null || true
-    fi
+    [[ -z "$pid" ]] || stop_one_kernel "$pid"
     rm -f "$KERNEL_PID_DST"
   fi
-  pkill -x segue-kernel 2>/dev/null || true
+  for pid in $(pgrep -x segue-kernel 2>/dev/null || true); do
+    stop_one_kernel "$pid"
+  done
+}
+
+# Releases every `pfctl -E` token in pf.reference (one per line). The record
+# is removed only when each token is released or no longer listed; it may be
+# the only handle on a token that keeps PF enabled.
+release_pf_reference() {
+  [[ -f "$PF_REFERENCE" ]] || return 0
+  [[ -z "$SANDBOX" ]] || { rm -f "$PF_REFERENCE"; return 0; }
+  local token kept=()
+  while IFS= read -r token; do
+    token="$(printf '%s' "$token" | tr -d '[:space:]')"
+    [[ -n "$token" ]] || continue
+    if [[ ! "$token" =~ ^[0-9]+$ ]]; then
+      kept+=("$token")
+      continue
+    fi
+    if pfctl -X "$token" >/dev/null 2>&1; then
+      continue
+    fi
+    # Dropped only when References was read and no longer lists it; a
+    # failed query proves nothing.
+    local refs
+    if ! refs=$(pfctl -s References 2>/dev/null) || printf '%s\n' "$refs" | grep -qw -- "$token"; then
+      kept+=("$token")
+    fi
+  done < "$PF_REFERENCE"
+  if [[ ${#kept[@]} -eq 0 ]]; then
+    rm -f "$PF_REFERENCE"
+  else
+    printf '%s\n' "${kept[@]}" > "$PF_REFERENCE"
+    echo "warning: could not release PF reference(s) ${kept[*]}; kept $PF_REFERENCE" >&2
+  fi
+}
+
+# An older layout kept the policy-added AI list in bin/<build>/.
+migrate_extra_list() {
+  local old="$BIN_DIR/current/ai-lock.extra.txt"
+  if [[ -f "$old" && ! -e "$EXTRA_LIST" ]]; then
+    inst -m 644 "$old" "$EXTRA_LIST"
+  fi
 }
 
 bootstrap_daemon() {
@@ -335,6 +428,9 @@ render_plist() {
 install_complete() {
   local name
   [[ "$INSTALLED" == "$BUILD" ]] || return 1
+  # An interrupted repair leaves `current` on `.stage.<build>.<pid>`; that is
+  # the right build but not a finished install.
+  [[ "$(readlink "$CURRENT_LINK" 2>/dev/null || true)" == "$BUILD" ]] || return 1
   # Same bytes as the build being installed, not just present: a damaged
   # payload takes the full path and is replaced.
   cmp -s "$HELPER_SRC" "$BIN_DIR/$BUILD/segue-core-helper" || return 1
@@ -356,8 +452,10 @@ if [[ "$MODE" == "dry-run" ]]; then
   if [[ "$UNINSTALL" == "1" ]]; then
     echo "launchctl bootout system/$HELPER_LABEL || true"
     echo "launchctl bootout system/$RELEASE_LABEL || true"
-    echo "stop segue-kernel if $KERNEL_PID_DST verifies as segue-kernel (SIGTERM, then SIGKILL); else pkill -x segue-kernel"
-    echo "pfctl -a segue.ailock -F all 2>/dev/null || true"
+    echo "stop each segue-kernel whose executable is under $INSTALLED_BIN_PREFIX (SIGTERM, then SIGKILL)"
+    echo "pfctl -a segue.ailock -F all (retire the older top-level anchor)"
+    echo "pfctl -X each token in $PF_REFERENCE; keep the record if one does not release"
+    echo "pfctl -a com.apple/segue.ailock -F all 2>/dev/null || true"
     echo "remove /etc/resolver/* whose first line is '# managed by segue.ailock' (foreign files kept)"
     echo "rm -f $PLIST_DST $RELEASE_PLIST_DST $UID_DST"
     echo "rm -rf $BIN_DIR (every build and the current symlink; $LOG_DIR is kept)"
@@ -413,14 +511,22 @@ if [[ "$MODE" == "uninstall" ]]; then
   # them behind would keep DNS and AI names pointed at a listener that no
   # longer exists. Remove only files Segue wrote.
   if [[ -z "$SANDBOX" ]]; then
+    pfctl -a com.apple/segue.ailock -F all 2>/dev/null || true
+    # Older builds used a top-level anchor of this name.
     pfctl -a segue.ailock -F all 2>/dev/null || true
-    # The helper's `pfctl -E` reference; PF goes back off if nothing else
-    # holds one.
-    if [[ -f "$PF_REFERENCE" ]]; then
-      pfctl -X "$(tr -dc '0-9' < "$PF_REFERENCE")" 2>/dev/null || true
-    fi
   fi
-  rm -f "$PF_REFERENCE" "$SUPPORT_DIR/ai-lock.extra.txt"
+  # The helper's `pfctl -E` reference; PF goes back off if nothing else
+  # holds one.
+  release_pf_reference
+  # The policy-added AI list belongs with the signed policy and the intent,
+  # which uninstall keeps. Dropping it alone would let a reinstall re-arm
+  # the same policy with a narrower list. An older layout kept it inside
+  # bin/<build>/, which is removed below, so it is carried out first.
+  if [[ ! -e "$SUPPORT_DIR/ai-lock.intent" && ! -e "$SUPPORT_DIR/policy.bundle" ]]; then
+    rm -f "$EXTRA_LIST"
+  else
+    migrate_extra_list
+  fi
   if [[ -d "$RESOLVER_DIR" ]]; then
     for f in "$RESOLVER_DIR"/*; do
       [[ -f "$f" ]] || continue
@@ -432,7 +538,7 @@ if [[ "$MODE" == "uninstall" ]]; then
 
   rm -f "$PLIST_DST" "$RELEASE_PLIST_DST" "$UID_DST" "${LEGACY_FILES[@]}"
   rm -rf "$BIN_DIR"
-  echo "Uninstalled Segue launchd helpers and every installed build, stopped segue-kernel, flushed segue.ailock, removed Segue resolver files."
+  echo "Uninstalled Segue launchd helpers and every installed build, stopped segue-kernel, flushed com.apple/segue.ailock, removed Segue resolver files."
   exit 0
 fi
 
@@ -448,6 +554,24 @@ for f in "$HELPER_SRC" "$RELEASE_SRC" "$KERNEL_SRC" "$PLIST_SRC" "$RELEASE_PLIST
   fi
 done
 
+WORK="$(mktemp -d /private/tmp/segue-install.XXXXXX)"
+# `sudo` keeps the caller's $TMPDIR, a directory the desktop user owns; they
+# could swap the verified copy after the check. /private/tmp is sticky and
+# root-owned, so only root can rename or remove this root-owned 0700 entry.
+if [[ -z "$SANDBOX" ]]; then
+  [[ "$(stat -f '%u %Lp' "$WORK")" == "0 700" ]] || fail "work directory $WORK is not root-owned 0700"
+fi
+STAGE=""
+cleanup() {
+  rm -rf "$WORK"
+  [[ -n "$STAGE" ]] || { release_lock; return; }
+  # Never the directory `current` points at (a same-build repair moves it
+  # there for a moment).
+  [[ "$(readlink "$CURRENT_LINK" 2>/dev/null || true)" == "$(basename "$STAGE")" ]] || rm -rf "$STAGE"
+  release_lock
+}
+trap cleanup EXIT
+
 verify_publisher
 resolve_build
 INSTALLED="$(installed_build)"
@@ -455,17 +579,7 @@ if [[ -n "$INSTALLED" ]] && (( BUILD < INSTALLED )); then
   echo "error: build $BUILD is lower than installed build $INSTALLED; refusing to downgrade" >&2
   exit 3
 fi
-
-WORK="$(mktemp -d "${TMPDIR:-/tmp}/segue-install.XXXXXX")"
 STAGE="$BIN_DIR/.stage.$BUILD.$$"
-cleanup() {
-  rm -rf "$WORK"
-  # Never the directory `current` points at (a same-build repair moves it
-  # there for a moment).
-  [[ "$(readlink "$CURRENT_LINK" 2>/dev/null || true)" == "$(basename "$STAGE")" ]] || rm -rf "$STAGE"
-  release_lock
-}
-trap cleanup EXIT
 
 render_plist "$PLIST_SRC" "$WORK/$HELPER_LABEL.plist" ${HELPER_ARGS[@]+"${HELPER_ARGS[@]}"}
 render_plist "$RELEASE_PLIST_SRC" "$WORK/$RELEASE_LABEL.plist" ${RELEASE_ARGS[@]+"${RELEASE_ARGS[@]}"}
@@ -498,7 +612,7 @@ xattr -cr "$STAGE" 2>/dev/null || true
 for name in "${BIN_NAMES[@]}"; do
   if [[ -n "$TEAM_REQUIREMENT" ]]; then
     codesign --verify --strict -R="$TEAM_REQUIREMENT" "$STAGE/$name" 2>/dev/null \
-      || fail "$name is not signed by the app's team; refusing to install it"
+      || fail "$name is not signed by team $SEGUE_TEAM_ID with Developer ID; refusing to install it"
   else
     codesign --verify --strict "$STAGE/$name" 2>/dev/null \
       || fail "$name failed codesign --verify --strict; refusing to install it"
@@ -508,6 +622,14 @@ done
 lc bootout "system/$HELPER_LABEL" 2>/dev/null || true
 lc bootout "system/$RELEASE_LABEL" 2>/dev/null || true
 stop_kernel
+# Older builds loaded a top-level `segue.ailock` anchor. Nothing calls it
+# from the new layout and Restore no longer reads it, so it is retired here
+# rather than left filtering behind the new child.
+[[ -n "$SANDBOX" ]] || pfctl -a segue.ailock -F all 2>/dev/null || true
+# Carry an extra list from an older layout over now that its writer is
+# stopped, before the new helper starts; otherwise it would load a narrower
+# anchor under the same policy.
+migrate_extra_list
 
 # The one switch: a single rename(2) of a fresh symlink over `current`.
 # mv(1) is not used; `mv -fh` on macOS leaves a moment with no `current`.
@@ -528,6 +650,10 @@ if [[ -e "$BIN_DIR/$BUILD" ]]; then
 else
   mv "$STAGE" "$BIN_DIR/$BUILD"
   point_current "$BUILD"
+fi
+# The staged copy an interrupted repair left `current` on is no longer live.
+if [[ "$live_target" == .stage.* ]]; then
+  rm -rf "${BIN_DIR:?}/$live_target"
 fi
 
 printf '%s\n' "$TARGET_UID" > "$WORK/allowed-uid"

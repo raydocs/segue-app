@@ -27,11 +27,16 @@ pub enum PipeError {
     Failed,
 }
 
+#[cfg(test)]
+type DuplexOpener = dyn Fn(&str) -> Result<tokio::io::DuplexStream, PipeError> + Send + Sync;
+
 pub enum Transport {
     #[cfg(windows)]
     NamedPipe,
     /// The fixture-backed service in `fake.rs`, on an in-process pipe.
     Fake(Arc<FakeService>),
+    #[cfg(test)]
+    Duplex(Arc<DuplexOpener>),
 }
 
 impl Transport {
@@ -55,6 +60,8 @@ impl Transport {
                 #[cfg(windows)]
                 Transport::NamedPipe => exchange(named::open(pipe).await?, request).await,
                 Transport::Fake(service) => exchange(service.open(pipe)?, request).await,
+                #[cfg(test)]
+                Transport::Duplex(open) => exchange(open(pipe)?, request).await,
             }
         };
         tokio::time::timeout(TRANSACT_TIMEOUT, round_trip)
