@@ -32,11 +32,13 @@ use segue_helper::{
 };
 
 use crate::bundle;
+use crate::diagnostics;
 use crate::kernel::{KernelControl, KernelLauncher, KernelStatus, LaunchRequest};
 use crate::machine::Machine;
 use crate::paths::Paths;
 use crate::protocol::{
-    error_reply, status_reply, ProcessReport, Request, StatusBody, StatusEvidence,
+    diagnostics_reply, error_reply, status_reply, ProcessReport, Request, StatusBody,
+    StatusEvidence,
 };
 use crate::supervisor::{Supervisor, TickEvent};
 
@@ -151,6 +153,9 @@ impl<M: Machine> Service<M> {
                 }
             }
             Request::StatusRead => {}
+            Request::DiagnosticsRead => {
+                return diagnostics_reply(&diagnostics::collect(&self.paths));
+            }
             Request::KernelPause => {
                 if !self.allow_dev_verbs {
                     return error_reply(RefusalCode::DevVerbRefused, "kernel_pause is dev only");

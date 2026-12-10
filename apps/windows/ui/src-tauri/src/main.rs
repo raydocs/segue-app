@@ -7,6 +7,7 @@
 mod account;
 mod app;
 mod cloud;
+mod diagnostics;
 mod fake;
 mod icon;
 mod model;
@@ -60,6 +61,11 @@ fn cancel_restore(app: Shared<'_>) -> Screen {
 #[tauri::command]
 async fn confirm_restore(app: Shared<'_>) -> Result<Screen, ()> {
     Ok(app.screen(app.confirm_restore().await))
+}
+
+#[tauri::command]
+async fn export_diagnostics(app: Shared<'_>) -> Result<Screen, ()> {
+    Ok(app.screen(app.export_diagnostics().await))
 }
 
 #[tauri::command]
@@ -183,6 +189,7 @@ fn main() {
             request_restore,
             cancel_restore,
             confirm_restore,
+            export_diagnostics,
             select_exit,
             sign_in_start,
             sign_in_verify,

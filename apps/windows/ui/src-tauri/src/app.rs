@@ -3,17 +3,22 @@
 //! one envelope and applies the read-back; the model lock is never held
 //! across a pipe round trip, and cloud calls run on the blocking pool.
 
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use serde::Serialize;
 
 use crate::account::{Account, AccountView, SignOut};
+use crate::diagnostics::{
+    current_home, default_export_dir, default_state_dir, fallback_collect_from_state_dir, redact,
+    unix_now_secs, write_diagnostics_zip,
+};
 use crate::model::{refusal_copy, ClientError, Model, View};
 use crate::pipe::{PipeError, Transport, RELEASE_PIPE, SERVICE_PIPE};
 use crate::protocol::{
-    release, ArmIntent, DisarmIntent, DisarmReason, Envelope, ErrorBody, HelperStatus, Kind,
-    ProtocolError,
+    release, ArmIntent, DiagnosticsPayload, DisarmIntent, DisarmReason, Envelope, ErrorBody,
+    HelperStatus, Kind, ProtocolError,
 };
 #[cfg(test)]
 use crate::tono::FakeUserEnv;
@@ -232,6 +237,83 @@ impl App {
         m.view()
     }
 
+    /// Exports a redacted diagnostics zip to the user's Downloads folder (or
+    /// fallback profile/temp folder), collecting logs and last-failure records
+    /// through `SegueService` (`diagnostics_read`) with a read-only local
+    /// fallback when the service is unreachable.
+    pub async fn export_diagnostics(&self) -> View {
+        let home = current_home();
+        let dir = default_export_dir(home.as_deref());
+        let state_dir = default_state_dir();
+        let _ = self
+            .export_diagnostics_with(&dir, Some(&state_dir), home.as_deref(), unix_now_secs())
+            .await;
+        self.view()
+    }
+
+    pub async fn export_diagnostics_with(
+        &self,
+        directory: &Path,
+        fallback_state_dir: Option<&Path>,
+        home: Option<&str>,
+        now_secs: u64,
+    ) -> Option<PathBuf> {
+        let snapshot = {
+            let mut m = self.model();
+            if m.busy {
+                return None;
+            }
+            m.busy = true;
+            m.snapshot()
+        };
+
+        let (payload, collection_note) =
+            match tokio::time::timeout(RESTORE_SERVICE_TIMEOUT, self.service_diagnostics())
+                .await
+                .unwrap_or(Err(ClientError::TimedOut))
+            {
+                Ok(payload) => (payload, None),
+                Err(error) => {
+                    let fallback = fallback_state_dir
+                        .map(fallback_collect_from_state_dir)
+                        .unwrap_or_else(|| DiagnosticsPayload {
+                            service_version: String::new(),
+                            installed_build: None,
+                            last_failures: Vec::new(),
+                            logs: Vec::new(),
+                        });
+                    (
+                        fallback,
+                        Some(format!("service_diagnostics_unavailable:{error:?}")),
+                    )
+                }
+            };
+
+        let written = write_diagnostics_zip(
+            directory,
+            snapshot,
+            payload,
+            collection_note,
+            now_secs,
+            home,
+            &[],
+        );
+
+        let mut m = self.model();
+        m.busy = false;
+        match written {
+            Ok(path) => {
+                let display = redact(&path.to_string_lossy(), home, &[], &[]);
+                m.exported(display);
+                Some(path)
+            }
+            Err(_) => {
+                m.export_failed();
+                None
+            }
+        }
+    }
+
     /// Sends an `arm` or `disarm` built from a generation. When the service
     /// refuses it with `stale_generation` (for instance right after
     /// `SegueRelease` advanced the stored generation, or before the first
@@ -369,6 +451,23 @@ impl App {
         let reply = Envelope::decode(&reply).map_err(protocol_error)?;
         match reply.kind {
             Kind::Status => reply.status.ok_or(ClientError::Malformed),
+            Kind::Error => Err(refusal(reply.error.unwrap_or(ErrorBody {
+                code: String::new(),
+                message: String::new(),
+            }))),
+            _ => Err(ClientError::Malformed),
+        }
+    }
+
+    async fn service_diagnostics(&self) -> Result<DiagnosticsPayload, ClientError> {
+        let reply = self
+            .transport
+            .transact(SERVICE_PIPE, &Envelope::diagnostics_read().encode())
+            .await
+            .map_err(pipe_error)?;
+        let reply = Envelope::decode(&reply).map_err(protocol_error)?;
+        match reply.kind {
+            Kind::Diagnostics => reply.diagnostics.ok_or(ClientError::Malformed),
             Kind::Error => Err(refusal(reply.error.unwrap_or(ErrorBody {
                 code: String::new(),
                 message: String::new(),
@@ -522,7 +621,92 @@ mod tests {
         assert_eq!(view.ai_badge, "内核级保持");
         let alert = view.alert.unwrap();
         assert!(alert.detail.unwrap().contains("create adapter failed"));
-        assert!(alert.offer_reconnect && alert.offer_restore);
+        assert!(alert.offer_reconnect && alert.offer_export && alert.offer_restore);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn export_diagnostics_collects_from_service_and_falls_back_when_offline() {
+        use crate::diagnostics::{DiagnosticsDocument, ZipStore};
+
+        let root = std::env::temp_dir().join(format!("segue-app-export-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let export_dir = root.join("Users").join("alice").join("Downloads");
+        let fallback_state = root.join("ProgramData").join("Segue");
+        std::fs::create_dir_all(&export_dir).unwrap();
+        std::fs::create_dir_all(fallback_state.join("config")).unwrap();
+
+        let failing = app("kernel_failed");
+        let initial = failing.refresh().await;
+        assert!(initial.alert.unwrap().offer_export);
+        let home_str = root
+            .join("Users")
+            .join("alice")
+            .to_string_lossy()
+            .into_owned();
+        let zip_path = failing
+            .export_diagnostics_with(&export_dir, None, Some(&home_str), 1_700_000_500)
+            .await
+            .unwrap();
+        let after = failing.view();
+        let notice = after.alert.unwrap().notice.unwrap();
+        assert!(notice.starts_with("已导出诊断包：<home>"), "{notice}");
+        assert!(!notice.contains("alice"), "{notice}");
+
+        let entries = ZipStore::read(&std::fs::read(&zip_path).unwrap()).unwrap();
+        let doc: DiagnosticsDocument = serde_json::from_slice(&entries["status.json"]).unwrap();
+        assert_eq!(doc.versions.service_version.as_deref(), Some("0.1.0"));
+        assert_eq!(doc.versions.installed_build.as_deref(), Some("dev"));
+        assert_eq!(doc.versions.helper_protocol_version, 1);
+        assert!(doc.collection_note.is_none());
+        assert!(entries.contains_key("readbacks.json"));
+        assert!(entries.contains_key("last-failures/service.last-failure.json"));
+        assert!(entries.contains_key("logs/service.stderr.log"));
+        assert!(entries.contains_key("logs/kernel.stderr.log"));
+
+        std::fs::write(fallback_state.join("current"), "2026.12.10-2\n").unwrap();
+        std::fs::write(
+            fallback_state.join("release.last-failure.json"),
+            r#"{"daemon":"release","stage":"restore","reason":"wfp_remove_failed","at":1700000333}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            fallback_state.join("config").join("kernel.json"),
+            r#"{"outbounds":{"ny":{"password":"must-not-be-collected"}}}"#,
+        )
+        .unwrap();
+
+        let offline = app("not_installed");
+        offline.refresh().await;
+        let offline_zip = offline
+            .export_diagnostics_with(
+                &export_dir,
+                Some(&fallback_state),
+                Some(&home_str),
+                1_700_000_600,
+            )
+            .await
+            .unwrap();
+        let offline_entries = ZipStore::read(&std::fs::read(&offline_zip).unwrap()).unwrap();
+        let offline_doc: DiagnosticsDocument =
+            serde_json::from_slice(&offline_entries["status.json"]).unwrap();
+        assert_eq!(offline_doc.availability, "not_installed");
+        assert_eq!(
+            offline_doc.versions.installed_build.as_deref(),
+            Some("2026.12.10-2")
+        );
+        assert!(offline_doc
+            .collection_note
+            .unwrap()
+            .contains("service_diagnostics_unavailable"));
+        assert!(offline_entries.contains_key("last-failures/release.last-failure.json"));
+        for (name, bytes) in &offline_entries {
+            assert!(!name.contains("kernel.json"), "{name}");
+            assert!(!std::str::from_utf8(bytes)
+                .unwrap()
+                .contains("must-not-be-collected"));
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     mod real_service {

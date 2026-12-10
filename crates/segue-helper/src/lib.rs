@@ -26,6 +26,7 @@ pub mod helper;
 pub mod intent;
 pub mod last_failure;
 pub mod nrpt;
+pub mod redact;
 pub mod refusal;
 pub mod wfp;
 
@@ -41,6 +42,7 @@ pub use intent::{
 };
 pub use last_failure::{FailureReason, FailureStage, LastFailure, LastFailureStore};
 pub use nrpt::{DnsTarget, NrptCheck, NrptPlan, NrptRule, ObservedNrptRule, RegValue};
+pub use redact::redact;
 pub use refusal::{RefusalCode, StatusError};
 pub use wfp::{
     Action, Condition, FilterSpec, Layer, Lifetime, TunnelIdentity, WfpMismatch, WfpPlan,

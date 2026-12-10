@@ -22,6 +22,7 @@
 
 pub mod bundle;
 pub mod caller;
+pub mod diagnostics;
 pub mod guard_dns;
 pub mod kernel;
 pub mod machine;
