@@ -1,0 +1,288 @@
+name: Release Windows
+
+# Cut a Segue for Windows beta from feat/segue-windows (never main):
+#   gh workflow run release-windows.yml --ref feat/segue-windows \
+#     -f version=0.1.0 -f build=7 -f dry_run=false
+# dry_run=true (the default, and every PR into feat/segue-windows that touches
+# the release path) builds and packages with the dev test certificate and a dev
+# cloud.json, then rehearses the feed publish against a throwaway local origin:
+# no Azure signing, upload or publish.
+# Secrets and variables: services/cloud/deploy/production/RELEASE.md on main.
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version, e.g. 0.1.0"
+        required: true
+      build:
+        description: "Build number; must be above the live Windows feed's build"
+        required: true
+      minimum_build:
+        description: "Builds below this get the stronger update notice"
+        default: "1"
+      dry_run:
+        description: "Build and rehearse only (no Azure signing, upload or publish)"
+        type: boolean
+        default: true
+      core_ref:
+        description: "raydocs/segue-core ref for segue-kernel and ai-lock.txt"
+        default: main
+  pull_request:
+    branches: ["feat/segue-windows"]
+    paths:
+      - .github/workflows/release-windows.yml
+      - apps/windows/installer/**
+      - scripts/release/**
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-windows-${{ github.event_name == 'pull_request' && github.head_ref || 'dispatch' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  DRY_RUN: ${{ github.event_name == 'pull_request' || inputs.dry_run }}
+  VERSION: ${{ inputs.version || '0.0.0' }}
+  BUILD: ${{ inputs.build || github.run_number }}
+  MINIMUM_BUILD: ${{ inputs.minimum_build || '1' }}
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    # Azure's federated credential trusts this environment, not a branch.
+    environment: ${{ (github.event_name == 'pull_request' || inputs.dry_run) && 'windows-dry-run' || 'windows-release' }}
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      TAG: windows-v${{ inputs.version || '0.0.0' }}-${{ inputs.build || github.run_number }}
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: raydocs/segue-core
+          ref: ${{ inputs.core_ref || 'main' }}
+          path: .segue-core
+      - name: Check the release inputs
+        run: |
+          if ($env:VERSION -notmatch '^[0-9]+\.[0-9]+\.[0-9]+$') { throw "version must be MAJOR.MINOR.PATCH, got '$env:VERSION'" }
+          if ($env:BUILD -notmatch '^[1-9][0-9]{0,17}$') { throw "build must be a positive integer, got '$env:BUILD'" }
+          if ([int64]$env:MINIMUM_BUILD -lt 1 -or [int64]$env:MINIMUM_BUILD -gt [int64]$env:BUILD) { throw "minimum_build must be between 1 and build" }
+          if ($env:DRY_RUN -ne "true") {
+            if ("${{ github.ref }}" -ne "refs/heads/feat/segue-windows") { throw "Windows releases ship from feat/segue-windows, not ${{ github.ref }}" }
+            if ("${{ vars.WINDOWS_ARTIFACT_SIGNING_ENABLED }}" -ne "true") { throw "vars.WINDOWS_ARTIFACT_SIGNING_ENABLED is not true; Azure Artifact Signing is not set up (see RELEASE.md)" }
+          }
+          "core=$(git -C .segue-core rev-parse HEAD)"
+      - name: Install the pinned toolchain
+        run: rustup show active-toolchain; if ($LASTEXITCODE -ne 0) { rustup toolchain install }
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+            apps/windows/ui/src-tauri
+            .segue-core
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - name: Ensure NSIS is installed
+        run: |
+          if (-not (Get-Command makensis -ErrorAction SilentlyContinue) -and -not (Test-Path "C:\Program Files (x86)\NSIS\makensis.exe")) {
+            choco install nsis -y --no-progress
+          }
+      - name: Build services, updater, tray UI, and segue-kernel
+        run: |
+          cargo build --release --locked -p segue-service
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo build --release --locked --manifest-path apps/windows/ui/src-tauri/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Push-Location .segue-core
+          cargo build --release --locked -p segue-kernel
+          $code = $LASTEXITCODE
+          Pop-Location
+          if ($code -ne 0) { exit $code }
+      - name: Prepare cloud.json and paths
+        id: paths
+        env:
+          CLOUD_JSON_VAR: ${{ vars.SEGUE_CLOUD_JSON || vars.WINDOWS_CLOUD_JSON }}
+        run: |
+          $work = Join-Path $env:RUNNER_TEMP "segue-win-release"
+          New-Item -ItemType Directory -Path $work -Force | Out-Null
+          $cloud = Join-Path $work "cloud.json"
+          if ($env:DRY_RUN -eq "true") {
+            # Test-only public keys and a placeholder host: a dry-run build cannot sign in.
+            $keys = Get-Content -LiteralPath "crates/segue-client/vectors/cloud/keys.json" -Raw | ConvertFrom-Json
+            $dev = [ordered]@{
+              api_urls = @("https://cloud.example.test")
+              catalog_public_keys = $keys.catalog_public_keys
+              policy_public_keys = $keys.policy_public_keys
+              ticket_public_keys = $keys.ticket_public_keys
+            } | ConvertTo-Json -Depth 5
+            [IO.File]::WriteAllText($cloud, $dev)
+            node scripts/release/feed.mjs check-cloud-json --file $cloud --dev true
+          } else {
+            if ([string]::IsNullOrWhiteSpace($env:CLOUD_JSON_VAR)) { throw "vars.SEGUE_CLOUD_JSON is not set (see RELEASE.md)" }
+            [IO.File]::WriteAllText($cloud, $env:CLOUD_JSON_VAR)
+            node scripts/release/feed.mjs check-cloud-json --file $cloud
+          }
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $dist = Join-Path $work "dist"
+          New-Item -ItemType Directory -Path $dist -Force | Out-Null
+          "work=$work" >> $env:GITHUB_OUTPUT
+          "cloud=$cloud" >> $env:GITHUB_OUTPUT
+          "stage=$(Join-Path $work 'stage')" >> $env:GITHUB_OUTPUT
+          "dist=$dist" >> $env:GITHUB_OUTPUT
+          "setup=$(Join-Path $dist "SegueSetup-$env:VERSION-$env:BUILD.exe")" >> $env:GITHUB_OUTPUT
+          "pfx=$(Join-Path $work 'dev-test.pfx')" >> $env:GITHUB_OUTPUT
+      - name: Stage payload and compile uninstaller
+        id: stage
+        run: |
+          $stageArgs = @(
+            "apps/windows/installer/package.py", "stage",
+            "--stage-dir", "${{ steps.paths.outputs.stage }}",
+            "--build", $env:BUILD,
+            "--version", $env:VERSION,
+            "--service-bin-dir", "target/release",
+            "--app-exe", "apps/windows/ui/src-tauri/target/release/Segue.exe",
+            "--kernel-exe", ".segue-core/target/release/segue-kernel.exe",
+            "--ai-lock", ".segue-core/crates/segue-kernel/data/ai-lock.txt",
+            "--cloud-json", "${{ steps.paths.outputs.cloud }}"
+          )
+          if ($env:DRY_RUN -ne "true") { $stageArgs += "--release" }
+          python @stageArgs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $files = (Get-Content -LiteralPath "${{ steps.paths.outputs.stage }}\sign-inner.txt") -join ","
+          "inner_files=$files" >> $env:GITHUB_OUTPUT
+
+      - name: Azure login for Artifact Signing
+        if: env.DRY_RUN != 'true'
+        uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      - name: Sign inner binaries with Azure Artifact Signing
+        if: env.DRY_RUN != 'true'
+        uses: azure/artifact-signing-action@v2
+        with:
+          endpoint: ${{ vars.AZURE_SIGNING_ENDPOINT }}
+          signing-account-name: ${{ vars.AZURE_SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ vars.AZURE_SIGNING_CERT_PROFILE }}
+          files: ${{ steps.stage.outputs.inner_files }}
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+      - name: Sign inner binaries with the dev test certificate (dry run)
+        if: env.DRY_RUN == 'true'
+        run: |
+          $files = Get-Content -LiteralPath "${{ steps.paths.outputs.stage }}\sign-inner.txt"
+          ./apps/windows/installer/sign-dev.ps1 -Files $files -PfxPath "${{ steps.paths.outputs.pfx }}" -TrustMachine
+      - name: Compile SegueSetup
+        run: |
+          $packArgs = @(
+            "apps/windows/installer/package.py", "pack",
+            "--stage-dir", "${{ steps.paths.outputs.stage }}",
+            "--build", $env:BUILD,
+            "--version", $env:VERSION,
+            "--out", "${{ steps.paths.outputs.setup }}"
+          )
+          if ($env:DRY_RUN -eq "true") { $packArgs += "--allow-dev" }
+          python @packArgs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Sign SegueSetup with Azure Artifact Signing
+        if: env.DRY_RUN != 'true'
+        uses: azure/artifact-signing-action@v2
+        with:
+          endpoint: ${{ vars.AZURE_SIGNING_ENDPOINT }}
+          signing-account-name: ${{ vars.AZURE_SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ vars.AZURE_SIGNING_CERT_PROFILE }}
+          files: ${{ steps.paths.outputs.setup }}
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+      - name: Sign SegueSetup with the dev test certificate (dry run)
+        if: env.DRY_RUN == 'true'
+        run: ./apps/windows/installer/sign-dev.ps1 -Files @("${{ steps.paths.outputs.setup }}") -PfxPath "${{ steps.paths.outputs.pfx }}"
+      - name: Verify signatures and write release.json
+        run: |
+          ./apps/windows/installer/verify-signatures.ps1 -StageDir "${{ steps.paths.outputs.stage }}" -SetupExe "${{ steps.paths.outputs.setup }}"
+          $name = Split-Path -Leaf "${{ steps.paths.outputs.setup }}"
+          python apps/windows/installer/package.py manifest `
+            --setup-exe "${{ steps.paths.outputs.setup }}" `
+            --build $env:BUILD `
+            --minimum-build $env:MINIMUM_BUILD `
+            --version $env:VERSION `
+            --url "https://github.com/${{ github.repository }}/releases/download/$env:TAG/$name" `
+            --out "${{ steps.paths.outputs.dist }}\release.json"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Get-Content "${{ steps.paths.outputs.dist }}\release.json"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: segue-windows-release
+          path: ${{ steps.paths.outputs.dist }}
+          if-no-files-found: error
+          retention-days: 14
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    env:
+      TAG: windows-v${{ inputs.version || '0.0.0' }}-${{ inputs.build || github.run_number }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: "10"
+          run_install: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: pnpm
+          cache-dependency-path: services/cloud/pnpm-lock.yaml
+      - name: Install cloud dependencies (ops CLI and rehearsal origin)
+        working-directory: services/cloud
+        run: pnpm install --frozen-lockfile
+      - uses: actions/download-artifact@v4
+        with:
+          name: segue-windows-release
+          path: dist
+      - name: Rehearse the publish against a throwaway local origin (dry run)
+        if: env.DRY_RUN == 'true'
+        run: node scripts/release/feed.mjs rehearse --platform windows --release-json dist/release.json --artifact dist/SegueSetup-*.exe
+      - name: Upload to a GitHub prerelease
+        if: env.DRY_RUN != 'true'
+        env:
+          SEGUE_CLOUD_URL: ${{ vars.SEGUE_CLOUD_URL }}
+        run: |
+          [[ -n "$SEGUE_CLOUD_URL" ]] || { echo "::error::vars.SEGUE_CLOUD_URL is not set (see RELEASE.md)"; exit 1; }
+          live="$(node scripts/release/feed.mjs current --platform windows --cloud-url "$SEGUE_CLOUD_URL")"
+          (( BUILD > live )) || { echo "::error::the Windows feed already serves build $live; pick a higher build"; exit 1; }
+          (cd dist && sha256sum SegueSetup-*.exe > SHA256SUMS)
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease \
+            --title "Segue for Windows $VERSION ($BUILD)" \
+            --notes "Segue for Windows beta $VERSION, build $BUILD. Testers: run SegueSetup and accept the UAC prompt." \
+            dist/SegueSetup-*.exe dist/release.json dist/SHA256SUMS
+      - name: Publish to /api/v1/release/windows
+        if: env.DRY_RUN != 'true'
+        env:
+          SEGUE_CLOUD_URL: ${{ vars.SEGUE_CLOUD_URL }}
+          SEGUE_OPS_TOKEN: ${{ secrets.SEGUE_OPS_TOKEN }}
+          SEGUE_OPS_KEY_PKCS8: ${{ secrets.SEGUE_RELEASE_KEY_PKCS8 }}
+        run: |
+          cmd=(node scripts/release/feed.mjs publish --platform windows --cloud-url "$SEGUE_CLOUD_URL"
+               --release-json dist/release.json --artifact "$(ls dist/SegueSetup-*.exe)")
+          if [[ -z "$SEGUE_OPS_TOKEN" || -z "$SEGUE_OPS_KEY_PKCS8" ]]; then
+            echo "::notice::SEGUE_OPS_TOKEN or SEGUE_RELEASE_KEY_PKCS8 is not set: uploaded $TAG without publishing."
+            echo "Publish from a machine with the offline key: download release.json and SegueSetup from $TAG, then run"
+            echo "  ${cmd[*]}  (with SEGUE_RELEASE_KEY_FILE and SEGUE_OPS_TOKEN_FILE set)"
+            exit 0
+          fi
+          "${cmd[@]}"
