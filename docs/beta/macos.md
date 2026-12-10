@@ -59,7 +59,7 @@ sudo "/Applications/Segue.app/Contents/Resources/install-helper.sh" --apply
 
 ## 3. 连接和选择出口
 
-1. 点状态文字右边的 **总开关** 打开保护。第一次连接时 Segue 会自动下载你的配置。没登录时打开开关，会提示 “Sign in before connecting.”，请先完成第 2 步。
+1. 点状态文字右边的 **总开关** 打开保护。第一次连接时 Segue 会自动下载你的配置。没登录时打开开关，会提示 “请先登录再连接。”，请先完成第 2 步。
 2. 标题依次显示 **正在跃动建连…**，然后是 **已保护连接**。下方两张卡片：
    - **AI 专属锁** 显示 **隧道锁定**：AI 流量只走 Segue 出口。
    - **普通流量** 显示 **智能分流**：国内直连，海外加速。
@@ -137,7 +137,7 @@ Segue 在每次启动时、以及之后每 6 小时，自动检查有没有新�
    sudo "/Applications/Segue.app/Contents/Resources/install-helper.sh" --uninstall
    ```
 
-   它会停止 Segue 的后台服务，删掉 Segue 写入的全部网络规则，只删 Segue 自己写的，其他软件的设置不受影响。之后网络应立即恢复，不需要重启。想继续测试时，按第 1 节重新安装保护服务。
+   它会停止 Segue 的后台服务，删掉 Segue 写入的全部网络规则，只删 Segue 自己写的，其他软件的设置不受影响。之后网络应立即恢复，不需要重启。它也会清除 AI 锁的开关记录。想继续测试时，按第 1 节重新安装保护服务，再打开总开关。
 
 请记住：Segue 开着但隧道没连上时，**AI 网站打不开、其他网站正常**，这是设计好的保护，不是故障。只有普通网站也打不开时，才需要上面这些步骤。
 
@@ -157,4 +157,4 @@ Segue 在每次启动时、以及之后每 6 小时，自动检查有没有新�
    - `~/Library/Application Support/Segue`（你的配置）
    - `/Library/Application Support/Segue` 和 `/Library/Logs/Segue`（后台服务状态和日志，需要管理员权限）
 
-第 3 步会保留 `/Library/Application Support/Segue` 里的保护开关记录。如果卸载前没关总开关，下次重装后 AI 锁会自动重新生效，打开 Segue 再关掉总开关即可。
+第 3 步会清除 AI 锁的开关记录，所以重新安装后 AI 锁默认关闭，需要时打开总开关即可。
