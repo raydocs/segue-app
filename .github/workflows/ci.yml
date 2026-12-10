@@ -368,6 +368,32 @@ jobs:
             -Build "${{ github.run_number }}" `
             -WorkDir "${{ steps.kernel.outputs.work }}\matrix"
           exit $LASTEXITCODE
+      # A failed row is often timing on the runner. Keep what explains it: the
+      # Segue logs and update result, and the SCM's start, stop, crash and
+      # automatic-restart events for the Segue services.
+      - name: Collect matrix evidence
+        if: failure() && env.USE_AZURE_SIGNING != 'true'
+        shell: powershell
+        run: |
+          $out = "${{ steps.kernel.outputs.work }}\matrix-evidence"
+          New-Item -ItemType Directory -Force -Path $out | Out-Null
+          foreach ($d in @("logs", "update")) {
+            $src = Join-Path $env:ProgramData "Segue\$d"
+            if (Test-Path -LiteralPath $src) { Copy-Item -Recurse -Force -LiteralPath $src -Destination (Join-Path $out $d) }
+          }
+          Get-WinEvent -FilterHashtable @{ LogName = "System"; ProviderName = "Service Control Manager"; StartTime = (Get-Date).AddHours(-2) } -ErrorAction SilentlyContinue |
+            Where-Object { $_.Message -match "Segue" } |
+            Select-Object TimeCreated, Id, ProcessId, Message |
+            Format-List | Out-File -Encoding utf8 (Join-Path $out "scm-events.txt")
+      - uses: actions/upload-artifact@v4
+        if: failure() && env.USE_AZURE_SIGNING != 'true'
+        with:
+          name: windows-matrix-evidence-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ steps.kernel.outputs.work }}\matrix-evidence
+            ${{ steps.kernel.outputs.work }}\matrix\*.json
+          if-no-files-found: ignore
+          retention-days: 14
 
   # Production deploys the cloud from main, so services/cloud lands on main
   # first and this branch carries a byte-identical copy (AGENTS.md). Red here
