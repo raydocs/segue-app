@@ -26,7 +26,6 @@ pub mod diagnostics;
 pub mod guard_dns;
 pub mod kernel;
 pub mod machine;
-pub mod migration;
 pub mod paths;
 pub mod protocol;
 pub mod release;

@@ -10,11 +10,11 @@ mod cloud;
 mod diagnostics;
 mod fake;
 mod icon;
+mod loopback_proxy;
 mod model;
 mod pipe;
 mod protocol;
 mod telemetry;
-mod tono;
 mod update;
 
 use std::sync::Arc;
@@ -154,11 +154,6 @@ async fn clear_dead_proxy(app: Shared<'_>) -> Result<Screen, ()> {
     Ok(app.screen(app.clear_dead_proxy().await))
 }
 
-#[tauri::command]
-async fn uninstall_tono(app: Shared<'_>) -> Result<Screen, ()> {
-    Ok(app.screen(app.uninstall_tono().await))
-}
-
 /// 更新并重启: on success the new build is already running, so this one
 /// quits.
 #[tauri::command]
@@ -222,9 +217,13 @@ fn toggle_window(handle: &AppHandle) {
 fn main() {
     tauri::Builder::default()
         .manage(Arc::new(
-            App::with_env(pipe::Transport::from_env(), tono::from_env(), account())
-                .with_updater(updater())
-                .with_telemetry(telemetry::Telemetry::new(telemetry::default_dir())),
+            App::with_env(
+                pipe::Transport::from_env(),
+                loopback_proxy::from_env(),
+                account(),
+            )
+            .with_updater(updater())
+            .with_telemetry(telemetry::Telemetry::new(telemetry::default_dir())),
         ))
         .invoke_handler(tauri::generate_handler![
             view,
@@ -244,7 +243,6 @@ fn main() {
             devices_load,
             device_remove,
             clear_dead_proxy,
-            uninstall_tono,
             install_update,
             telemetry_enabled,
             set_telemetry,
