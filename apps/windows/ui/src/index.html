@@ -53,6 +53,18 @@
         </div>
       </section>
 
+      <section class="migration" id="migration" hidden>
+        <p class="mig-warning" id="mig-update" hidden></p>
+        <div class="mig-item" id="mig-proxy-row" hidden>
+          <p id="mig-proxy"></p>
+          <button class="btn accent" id="clear-proxy">关闭失效代理</button>
+        </div>
+        <div class="mig-item" id="mig-tono-row" hidden>
+          <p id="mig-tono"></p>
+          <button class="btn" id="uninstall-tono" hidden>卸载 Tono</button>
+        </div>
+      </section>
+
       <section class="confirm" id="confirm" hidden>
         <p>
           恢复系统网络将立即断开隧道并解除 AI 锁（保护服务无响应时，由独立的 SegueRelease 服务清理 WFP 过滤器与 NRPT 规则）。确认前不会修改系统状态。
@@ -75,10 +87,37 @@
           </div>
         </div>
 
-        <div class="card exit">
-          <div class="label">出口路线</div>
-          <div class="exit-name"><span class="dot small" id="exit-dot"></span><span id="exit"></span></div>
-        </div>
+        <details class="card exit" id="exit-card">
+          <summary>
+            <span class="label">出口路线</span>
+            <span class="exit-name"><span class="dot small" id="exit-dot"></span><span id="exit"></span></span>
+          </summary>
+          <div class="exit-list" id="exit-list" role="radiogroup" aria-label="出口路线"></div>
+          <p class="hint" id="exit-hint"></p>
+        </details>
+
+        <section class="card account" id="account" hidden>
+          <div class="card-head"><span>账号</span><b id="account-plan"></b></div>
+          <div id="account-signed-in" hidden>
+            <div class="card-detail" id="account-email"></div>
+            <div class="hint" id="account-sync"></div>
+            <div class="actions">
+              <button class="btn" id="account-sync-now">同步配置</button>
+              <button class="btn" id="account-sign-out">退出登录</button>
+            </div>
+          </div>
+          <form class="account-form" id="account-email-form" hidden>
+            <input type="email" id="account-email-input" placeholder="邮箱地址" autocomplete="email" />
+            <button class="btn accent" type="submit">发送验证码</button>
+          </form>
+          <form class="account-form" id="account-code-form" hidden>
+            <input inputmode="numeric" maxlength="6" id="account-code-input" placeholder="6 位验证码" autocomplete="one-time-code" />
+            <button class="btn accent" type="submit">验证登录</button>
+            <button class="btn" type="button" id="account-cancel">取消</button>
+          </form>
+          <p class="hint" id="account-status" hidden></p>
+          <p class="error-text" id="account-error" hidden></p>
+        </section>
 
         <details class="card diag" id="diag">
           <summary>保护自检与故障工具</summary>

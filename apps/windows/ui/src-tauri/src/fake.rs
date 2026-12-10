@@ -6,7 +6,9 @@
 //! Scenarios (`SEGUE_FAKE_PIPE=<name>`): `off`, `connected`, `guard`,
 //! `kernel_failed`, `degraded`, `not_installed`, `unauthorized`, `version`,
 //! `wedged` (the service never answers, so Restore goes to the release pipe),
-//! and `refuse:<code>` (the service refuses `arm` with that code).
+//! and `refuse:<code>` (the service refuses the verb that code belongs to:
+//! `bundle_*` refuses `install_bundle`, `exit_*` refuses `select_exit`, any
+//! other code refuses `arm`).
 
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
@@ -18,7 +20,8 @@ use tokio::time::Instant;
 use crate::pipe::{PipeError, RELEASE_PIPE};
 use crate::protocol::{
     ai_layer, fixtures, release, DisarmReason, Envelope, HelperStatus, KernelReport, Kind,
-    ProcessReport, ProtocolError, StatusEvidence, KERNEL_FAILED,
+    ProcessReport, ProtocolError, StatusEvidence, TonoProxyStatus, TonoStatus, TonoUpdateStatus,
+    KERNEL_FAILED,
 };
 
 /// How long an arm stays in the reconnecting fixture before it connects.
@@ -26,6 +29,8 @@ pub const CONNECT_DELAY: Duration = Duration::from_millis(1500);
 /// The adapter name the Windows kernel will create, in place of `utun4`.
 const WINTUN: &str = "Segue";
 const WINTUN_LUID: u64 = 0x0006_0000_0100_0000;
+/// `exits` in `status-connected.json`.
+const FIXTURE_EXITS: [&str; 2] = ["la", "ny"];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Scenario {
@@ -38,12 +43,15 @@ enum Scenario {
     Unauthorized,
     VersionMismatch,
     Wedged,
+    TonoUpdating,
+    TonoRefused(String),
     Refuse(String),
 }
 
 impl Scenario {
     fn parse(name: &str) -> Self {
-        match name {
+        let base = name.split(',').next().unwrap_or(name).trim();
+        match base {
             "connected" => Self::Connected,
             "guard" => Self::Guard,
             "kernel_failed" => Self::KernelFailed,
@@ -52,17 +60,28 @@ impl Scenario {
             "unauthorized" => Self::Unauthorized,
             "version" => Self::VersionMismatch,
             "wedged" => Self::Wedged,
-            other => other
-                .strip_prefix("refuse:")
-                .map_or(Self::Off, |code| Self::Refuse(code.to_owned())),
+            "tono_updating" => Self::TonoUpdating,
+            other => {
+                if let Some(reason) = other.strip_prefix("tono_refused:") {
+                    Self::TonoRefused(reason.to_owned())
+                } else {
+                    other
+                        .strip_prefix("refuse:")
+                        .map_or(Self::Off, |code| Self::Refuse(code.to_owned()))
+                }
+            }
         }
     }
 }
 
 struct State {
     scenario: Scenario,
+    tono: Option<TonoStatus>,
     generation: u64,
     connecting_until: Option<Instant>,
+    /// Set by `select_exit`; `None` keeps the fixture's choice.
+    exit_choice: Option<String>,
+    bundles: u32,
 }
 
 pub struct FakeService {
@@ -71,13 +90,58 @@ pub struct FakeService {
 
 impl FakeService {
     pub fn new(scenario: &str) -> Self {
+        let parsed = Scenario::parse(scenario);
+        let mut tono = TonoStatus::default();
+        let mut has_tono = false;
+        if parsed == Scenario::TonoUpdating {
+            has_tono = true;
+            tono.tono_service = "running".into();
+            tono.update = TonoUpdateStatus {
+                state: "in_flight".into(),
+                phase: Some("installationAuthorized".into()),
+                execution: Some("Consumed".into()),
+            };
+            tono.app_uninstallable = true;
+            tono.state_dir_present = true;
+        }
+        for token in scenario.split(',') {
+            match token.trim() {
+                "tono_installed" => {
+                    has_tono = true;
+                    tono.app_uninstallable = true;
+                    tono.state_dir_present = true;
+                }
+                "tono_dns_leftover" => {
+                    has_tono = true;
+                    tono.state_dir_present = true;
+                    tono.captured_dns_files = vec!["protected-dns.json".into()];
+                }
+                "dead_proxy" => {
+                    has_tono = true;
+                    tono.proxy = TonoProxyStatus {
+                        state: "dead".into(),
+                        server: Some("127.0.0.1:7890".into()),
+                    };
+                }
+                _ => {}
+            }
+        }
         Self {
             state: Mutex::new(State {
-                scenario: Scenario::parse(scenario),
+                scenario: parsed,
+                tono: has_tono.then_some(tono),
                 generation: 4,
                 connecting_until: None,
+                exit_choice: None,
+                bundles: 0,
             }),
         }
+    }
+
+    /// How many `install_bundle` requests were accepted.
+    #[cfg(test)]
+    pub fn bundles(&self) -> u32 {
+        self.state().bundles
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
@@ -138,24 +202,53 @@ impl FakeService {
                 return Envelope::failure("malformed", "malformed").encode()
             }
         };
-        match (request.kind, request.arm, request.disarm) {
-            (Kind::StatusRead, _, _) => {}
-            (Kind::Arm, Some(arm), _) => {
-                if let Scenario::Refuse(code) = &state.scenario {
+        let refusal = match &state.scenario {
+            Scenario::Refuse(code) => Some(code.clone()),
+            _ => None,
+        };
+        let refuses = |prefix: Option<&str>| {
+            refusal.as_deref().filter(|code| match prefix {
+                Some(prefix) => code.starts_with(prefix),
+                None => !code.starts_with("bundle_") && !code.starts_with("exit_"),
+            })
+        };
+        match request.kind {
+            Kind::StatusRead => {}
+            Kind::Arm if request.arm.is_some() => {
+                match &state.scenario {
+                    Scenario::TonoUpdating => {
+                        return Envelope::failure(
+                            "tono_active",
+                            "tono_update_in_flight: Tono update in flight (Consumed)",
+                        )
+                        .encode();
+                    }
+                    Scenario::TonoRefused(reason) => {
+                        return Envelope::failure(
+                            "tono_active",
+                            &format!("tono_refused: {reason}"),
+                        )
+                        .encode();
+                    }
+                    _ => {}
+                }
+                if let Some(code) = refuses(None) {
                     return Envelope::failure(code, "refused by the fake service").encode();
                 }
-                if arm.generation < state.generation
-                    || (arm.generation == state.generation && !state.is_armed())
+                let generation = request.arm.map_or(0, |a| a.generation);
+                if generation < state.generation
+                    || (generation == state.generation && !state.is_armed())
                 {
                     return Envelope::failure("stale_generation", "stale generation").encode();
                 }
-                if arm.generation > state.generation {
-                    state.generation = arm.generation;
+                if generation > state.generation {
+                    state.generation = generation;
                     state.scenario = Scenario::Connected;
                     state.connecting_until = Some(Instant::now() + CONNECT_DELAY);
                 }
             }
-            (Kind::Disarm, _, Some(disarm)) => {
+            Kind::Disarm if request.disarm.is_some() => {
+                let disarm = request.disarm.unwrap();
                 if disarm.intent == DisarmReason::Quit {
                     return Envelope::failure(
                         "disarm_reason_refused",
@@ -169,10 +262,39 @@ impl FakeService {
                     return Envelope::failure("stale_generation", "stale generation").encode();
                 }
                 state.generation = disarm.generation;
-                if !matches!(state.scenario, Scenario::Refuse(_)) {
+                if refusal.is_none()
+                    && !matches!(
+                        state.scenario,
+                        Scenario::TonoUpdating | Scenario::TonoRefused(_)
+                    )
+                {
                     state.scenario = Scenario::Off;
                 }
                 state.connecting_until = None;
+            }
+            Kind::InstallBundle => {
+                if let Some(code) = refuses(Some("bundle_")) {
+                    return Envelope::failure(code, "refused by the fake service").encode();
+                }
+                state.bundles += 1;
+            }
+            Kind::SelectExit => {
+                let exit = request
+                    .select_exit
+                    .as_ref()
+                    .and_then(|body| body["exit"].as_str())
+                    .unwrap_or_default()
+                    .to_owned();
+                if let Some(code) = refuses(Some("exit_")) {
+                    return Envelope::failure(code, "refused by the fake service").encode();
+                }
+                if exit != "auto" && !FIXTURE_EXITS.contains(&exit.as_str()) {
+                    return Envelope::failure("exit_invalid", "invalid exit name").encode();
+                }
+                if state.scenario != Scenario::Connected {
+                    return Envelope::failure("exit_select_failed", "no kernel").encode();
+                }
+                state.exit_choice = Some(exit);
             }
             _ => return Envelope::failure("malformed", "unexpected verb").encode(),
         }
@@ -231,7 +353,8 @@ impl State {
             Scenario::Connected => {
                 status.ai_layer = Some(ai_layer::TUNNEL.into());
                 status.dns_mode = Some(ai_layer::KERNEL.into());
-                status.kernel_status_json = Some(connected_kernel_json());
+                status.kernel_status_json =
+                    Some(connected_kernel_json(self.exit_choice.as_deref()));
             }
             Scenario::Guard => {
                 held_on_guard(&mut status);
@@ -268,6 +391,7 @@ impl State {
                 status.kernel = Some(kernel("stopped", None, None, None));
             }
         }
+        status.tono = self.tono.clone();
         status
     }
 }
@@ -287,11 +411,18 @@ fn kernel(
 }
 
 /// `status-connected.json` on the WinTun adapter. Its `control_refused`
-/// entry is cleared so the default connected state has no relay warning.
-fn connected_kernel_json() -> String {
+/// entry is cleared so the default connected state has no relay warning. A
+/// chosen exit becomes the current one; `auto` keeps the fixture's `ny`.
+fn connected_kernel_json(choice: Option<&str>) -> String {
     let mut kernel: Value =
         serde_json::from_str(fixtures::KERNEL_CONNECTED).expect("status-connected.json");
     kernel["control_refused"] = Value::Array(Vec::new());
     kernel["tun"]["interface"] = Value::String(WINTUN.into());
+    if let Some(choice) = choice {
+        kernel["exit_choice"] = Value::String(choice.into());
+        if choice != "auto" {
+            kernel["current_exit"] = Value::String(choice.into());
+        }
+    }
     kernel.to_string()
 }

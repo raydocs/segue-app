@@ -18,6 +18,8 @@ name = "SegueRelease"
 path = "src/bin/segue_release.rs"
 
 [dependencies]
+base64 = "0.22"
+segue-client = { path = "../../../crates/segue-client" }
 segue-helper = { path = "../../../crates/segue-helper" }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
@@ -37,6 +39,7 @@ features = [
     "Win32_Security_Cryptography_Sip",
     "Win32_Security_WinTrust",
     "Win32_Storage_FileSystem",
+    "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_IO",
     "Win32_System_JobObjects",
     "Win32_System_Pipes",

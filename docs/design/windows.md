@@ -242,10 +242,16 @@ SegueRelease.exe   second LocalSystem service; Restore without the main service
 | `/Library/Logs/Segue/*.log` | `%ProgramData%\Segue\logs\*.log` |
 | utun, `PF_ROUTE`, `IP_BOUND_IF` | WinTun (fixed GUID), `CreateIpForwardEntry2`, `IP_UNICAST_IF` |
 
-The service, not the UI, links `segue-client` and owns the kernel plan, as
-the Mac helper does with `install_bundle`. The UI links `segue-client` only
-for status types and user copy. Before every spawn the service checks that
-`segue-kernel.exe` carries its own Authenticode publisher.
+Both link `segue-client`. The UI signs in as the user (refresh token in
+Credential Manager), admits `/bootstrap` (catalog, policy, ticket, rule 9),
+prepares the kernel plan and sends it as `install_bundle`, as the Mac app
+does. The service trusts none of it: before writing anything it checks the
+policy and ticket again with the keys in the `cloud.json` shipped beside it
+(signature, expiry, rollback floor, rule 9), requires the extra AI list to
+name everything the signed policy adds, and sets the kernel config's DNS
+address, policy keys and policy and ticket files itself. Before every spawn
+the service checks that `segue-kernel.exe` carries its own Authenticode
+publisher.
 
 The pipe envelopes and verbs are the Mac's, read in place from
 `apps/macos/Tests/SegueKitTests/Fixtures/helper-*.json`, so a protocol
@@ -369,10 +375,11 @@ Settled by the owner, 2026-12-08:
 2. **Start now.** W0, W1, W2 and W5 start now. W4's cloud change waits for
    the Mac release feed to merge.
 3. **Tauri UI**, written fresh.
-4. **Mac Tono decisions apply to Windows users** (`macos.md` §7): separate
-   app, Tono uninstalled on the user's click, accounts imported into
-   `segue-cloud`, users told by email. Tono's Windows update feed stays up
-   until the last Windows user has moved.
+4. **Mac Tono decisions apply to Windows users, without account import**
+   (`macos.md` §7, revised 2026-12-10): separate app, Tono uninstalled on the
+   user's click, Tono accounts are not imported (Tono users sign up for a new
+   Segue account, and the app's Tono prompts say so), users told by email.
+   Tono's Windows update feed stays up until the last Windows user has moved.
 5. **Signing.** The publisher is in the US, so Segue for Windows signs with
    Azure Artifact Signing ($9.99/month plus a paid Azure subscription),
    from GitHub Actions (§5).
@@ -417,7 +424,8 @@ writes into Tono's folder.
    listening gets a button the user presses to turn it off; one with a
    listener, such as Clash Verge, is left alone.
 7. **Offer to uninstall Tono** through its registered uninstaller, on the
-   user's click. `%ProgramData%\Tono` stays.
+   user's click, and tell Tono users to sign up for a new Segue account (Tono
+   accounts are not imported). `%ProgramData%\Tono` stays.
 
 The user is online at every step: Tono releases before Segue arms, and if
 Tono cannot release, Segue does not arm.

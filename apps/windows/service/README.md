@@ -12,6 +12,7 @@ Written fresh in Rust on `crates/segue-helper`; no Tono code.
 | Kernel supervisor (restart budget 10 in 10 min) and 12 s reconnect watchdog | `src/supervisor.rs`, `src/service.rs` | `tests/scenarios.rs` with a fake kernel |
 | Converge: WFP → NRPT → guard → kernel; disarm names before CIDRs | `src/service.rs` | `tests/scenarios.rs` with a fake machine |
 | Restore network without the main service | `src/release.rs`, `src/win/scm.rs` | `tests/scenarios.rs` |
+| Tono survey, handoff (`tono-service-uninstall.exe` / `--emergency-disarm`), observation gate, binary-gone key cleanup | `src/migration/`, `src/win/tono.rs` | `tests/migration.rs` and unit tests |
 | `Fwpm*` engine, NRPT registry, job object, SCM | `src/win/` | `cargo check --target x86_64-pc-windows-msvc` only |
 
 ## Contract with lane W1 (WinTun kernel)
@@ -21,7 +22,15 @@ Written fresh in Rust on `crates/segue-helper`; no Tono code.
 - `GET /v1/status` adds `tun_luid`, the adapter's `NET_LUID` value while it is
   open. The tunnel permit exists only while that equals the live adapter's.
 - Kernel DNS listens on `127.83.0.2:53`: `install_bundle` sets `dns.listen` to that
-  in the `kernel.json` it writes, replacing any value from the app.
+  in the `kernel.json` it writes, replacing any value from the app. It also
+  sets `policy.public_keys` from `cloud.json` beside `SegueService.exe`,
+  `policy.bundle`/`installed`, and every route's `ticket_file`.
+- `install_bundle` is refused unless the policy and ticket pass
+  `segue-client`'s `admit_policy` and `admit_ticket` with those keys
+  (signature, expiry, rollback against `config\policy.floor`, rule 9's
+  `direct_rule_covers_ai`). The refusal codes stay the Mac's
+  `bundle_policy_invalid` and `bundle_ticket_invalid`; the message names the
+  check. No `cloud.json` gives `bundle_not_configured`.
 - Exit code 4 covers WinTun adapter, address and route failures.
 - The service ends the kernel with `TerminateProcess` (and the job's
   kill-on-close when the service dies). If W1 needs a graceful stop to remove

@@ -41,6 +41,8 @@ use crate::service::{Service, TICK_MS};
 use crate::spec::{SEGUE_RELEASE, SEGUE_SERVICE};
 
 static STOP: AtomicBool = AtomicBool::new(false);
+/// The thread that waits for `STOP`; the control handler unparks it.
+static MAIN: std::sync::OnceLock<std::thread::Thread> = std::sync::OnceLock::new();
 static STATUS: AtomicPtr<core::ffi::c_void> = AtomicPtr::new(std::ptr::null_mut());
 
 fn report(state: u32, exit_code: u32) {
@@ -72,6 +74,9 @@ unsafe extern "system" fn control(
     match code {
         SERVICE_CONTROL_STOP | SERVICE_CONTROL_SHUTDOWN => {
             STOP.store(true, Ordering::SeqCst);
+            if let Some(main) = MAIN.get() {
+                main.unpark();
+            }
             report(SERVICE_STOP_PENDING, NO_ERROR);
             NO_ERROR
         }
@@ -206,7 +211,7 @@ fn service_body() -> std::io::Result<()> {
     let failures = Arc::new(paths.failures(LastFailureStore::SERVICE_DAEMON));
     std::fs::create_dir_all(paths.logs_dir())?;
     let dev = std::env::args().any(|a| a == "--dev");
-    let machine = WinMachine::open().inspect_err(|_| {
+    let machine = WinMachine::open_with_sid(paths.allowed_sid()).inspect_err(|_| {
         failures.record(FailureStage::Startup, FailureReason::WfpInstallFailed);
     })?;
     let launcher = JobLauncher::create(own_publisher())?;
@@ -233,8 +238,12 @@ fn service_body() -> std::io::Result<()> {
     // Converge from intent once the pipe listens (rule 2), then every tick.
     let started = Instant::now();
     service.lock().unwrap_or_else(|p| p.into_inner()).converge();
+    let _ = MAIN.set(std::thread::current());
     while !STOP.load(Ordering::SeqCst) {
-        std::thread::sleep(Duration::from_millis(TICK_MS));
+        std::thread::park_timeout(Duration::from_millis(TICK_MS));
+        if STOP.load(Ordering::SeqCst) {
+            break;
+        }
         let now = started.elapsed().as_millis() as u64;
         service.lock().unwrap_or_else(|p| p.into_inner()).tick(now);
     }
@@ -256,8 +265,10 @@ fn release_body() -> std::io::Result<()> {
     });
     listen(PIPE_RELEASE, paths, failures, handler);
     report(SERVICE_RUNNING, NO_ERROR);
+    // Nothing to do until the SCM stops it: sleep until the handler wakes us.
+    let _ = MAIN.set(std::thread::current());
     while !STOP.load(Ordering::SeqCst) {
-        std::thread::sleep(Duration::from_millis(500));
+        std::thread::park();
     }
     Ok(())
 }
@@ -288,6 +299,17 @@ fn install(args: &[String]) -> std::io::Result<()> {
     scm::install_both(paths.bin_dir(), if dev { &["--dev"] } else { &[] })
 }
 
+fn tono_survey() -> std::io::Result<()> {
+    let paths = paths()?;
+    let wfp = super::wfp::Wfp::open()?;
+    let sid = paths.allowed_sid();
+    let mut host = super::tono::WinTonoHost::new(&wfp, sid.exists().then_some(sid.as_path()));
+    let survey = crate::migration::survey(&mut host)?;
+    let json = serde_json::to_string_pretty(&survey).map_err(std::io::Error::other)?;
+    println!("{json}");
+    Ok(())
+}
+
 pub fn service_main_entry() -> i32 {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let result = match args.first().map(String::as_str) {
@@ -295,6 +317,7 @@ pub fn service_main_entry() -> i32 {
         Some("uninstall") => {
             scm::uninstall(&SEGUE_RELEASE).and_then(|()| scm::uninstall(&SEGUE_SERVICE))
         }
+        Some("tono-survey") => tono_survey(),
         _ => return dispatch(SEGUE_SERVICE.name, service_main),
     };
     match result {

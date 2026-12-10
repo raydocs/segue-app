@@ -1,9 +1,11 @@
 //! `SegueService`'s state: the intent (through `segue-helper`'s
 //! [`HelperCore`]), the kernel supervisor, and the machine it converges.
 //!
-//! Every request and every watchdog tick ends in [`Service::converge`], which
-//! reads the machine, applies what the intent asks for, reads the machine
-//! again, and answers with that read-back (rule 4). Order:
+//! Every request ends in [`Service::converge`], which reads the machine,
+//! applies what the intent asks for, reads the machine again, and answers
+//! with that read-back (rule 4). A watchdog tick converges when something it
+//! can see without enumerating WFP or NRPT has moved, and otherwise every
+//! [`DRIFT_REPAIR_MS`]. Order:
 //!
 //! - Armed: WFP, then NRPT, then the guard, then the kernel. The tunnel
 //!   permit and the kernel DNS target appear only after the kernel has
@@ -25,8 +27,8 @@ use segue_helper::last_failure::{FailureReason, FailureStage};
 use segue_helper::nrpt::is_segue_key;
 use segue_helper::wfp;
 use segue_helper::{
-    AiLayer, AiLockList, ArmRequest, Desired, DisarmRequest, HelperCore, KernelState, KernelWant,
-    LastFailureStore, Observation, RefusalCode, TunnelIdentity,
+    fence, AiLayer, AiLockList, ArmRequest, Desired, DisarmRequest, HelperCore, KernelState,
+    KernelWant, LastFailureStore, Observation, RefusalCode, StoredIntent, TunnelIdentity,
 };
 
 use crate::bundle;
@@ -41,6 +43,10 @@ use crate::supervisor::{Supervisor, TickEvent};
 /// How often the service host calls [`Service::tick`].
 pub const TICK_MS: u64 = 1_000;
 
+/// How often a tick converges when nothing it watches has moved: the repair
+/// of foreign WFP or NRPT edits, as the macOS helper's drift repair.
+pub const DRIFT_REPAIR_MS: u64 = 5_000;
+
 pub struct Service<M: Machine> {
     paths: Paths,
     core: HelperCore,
@@ -48,6 +54,19 @@ pub struct Service<M: Machine> {
     supervisor: Supervisor,
     control: Box<dyn KernelControl>,
     allow_dev_verbs: bool,
+    last_tono_refusal: Option<String>,
+    /// What the last converging tick saw, when, and its read-back.
+    last_tick: Option<(TickSeen, u64, StatusBody)>,
+}
+
+/// What a tick reads without touching WFP or NRPT. A change converges now.
+#[derive(PartialEq, Eq)]
+struct TickSeen {
+    kernel_alive: bool,
+    kernel: Option<(KernelState, Option<u64>)>,
+    live_luid: Option<u64>,
+    armed: bool,
+    generation: u64,
 }
 
 /// What one converge saw before it wrote anything.
@@ -80,6 +99,8 @@ impl<M: Machine> Service<M> {
             supervisor,
             control,
             allow_dev_verbs,
+            last_tono_refusal: None,
+            last_tick: None,
         }
     }
 
@@ -93,6 +114,22 @@ impl<M: Machine> Service<M> {
         let disarmed = matches!(request, Request::Disarm(_));
         match request {
             Request::Arm(body) => {
+                let candidate = StoredIntent {
+                    armed: true,
+                    generation: body.generation,
+                    name: body.intent.as_str().to_owned(),
+                };
+                if let Err(code) = fence(self.core.intent(), &candidate) {
+                    return error_reply(code, "arm refused");
+                }
+                if let Err(refusal) = self.machine.tono_prepare_arm() {
+                    self.core
+                        .failures()
+                        .record(FailureStage::Converge, FailureReason::TonoActive);
+                    self.last_tono_refusal = Some(refusal.reason.clone());
+                    return error_reply(refusal.code(), &refusal.wire_message());
+                }
+                self.last_tono_refusal = None;
                 let arm = ArmRequest {
                     generation: body.generation,
                     intent: body.intent,
@@ -121,13 +158,13 @@ impl<M: Machine> Service<M> {
                 self.supervisor.pause();
             }
             Request::InstallBundle(body) => {
-                if let Err(code) = bundle::install(&self.paths, &body) {
-                    if code == RefusalCode::BundleWriteFailed {
+                if let Err(refusal) = bundle::install(&self.paths, &body, unix_now()) {
+                    if refusal.code == RefusalCode::BundleWriteFailed {
                         self.core
                             .failures()
                             .record(FailureStage::BundleInstall, FailureReason::IoFailed);
                     }
-                    return error_reply(code, "bundle refused");
+                    return error_reply(refusal.code, &refusal.message);
                 }
                 // Never a disarm: the layer stays and converges to the new
                 // list; the kernel restarts on the new files.
@@ -160,15 +197,25 @@ impl<M: Machine> Service<M> {
         status_reply(&status)
     }
 
-    /// The supervisor and the 12 s reconnect watchdog, then a converge.
+    /// The supervisor and the 12 s reconnect watchdog on every tick, then a
+    /// converge when the kernel, the tunnel adapter or the intent moved, the
+    /// supervisor or watchdog acted, or [`DRIFT_REPAIR_MS`] passed. Otherwise
+    /// it answers with the last converge's read-back.
     pub fn tick(&mut self, now_ms: u64) -> StatusBody {
-        if self.supervisor.tick(now_ms) == TickEvent::BudgetSpent {
-            self.core.kernel_failed();
-        }
-        if self.supervisor.is_alive() {
-            let state = self
-                .control
-                .status()
+        let mut moved = match self.supervisor.tick(now_ms) {
+            TickEvent::Nothing => false,
+            TickEvent::BudgetSpent => {
+                self.core.kernel_failed();
+                true
+            }
+            TickEvent::Restarted | TickEvent::Settled => true,
+        };
+        let kernel_alive = self.supervisor.is_alive();
+        let mut kernel = None;
+        if kernel_alive {
+            let status = self.control.status();
+            let state = status
+                .as_ref()
                 .map_or(KernelState::Other, |status| status.state);
             if state != KernelState::Connected {
                 // As the macOS helper: ask on every tick until connected,
@@ -177,9 +224,29 @@ impl<M: Machine> Service<M> {
             }
             // A timeout makes the desired kernel `Stop`; the converge below
             // stops it. Intent is untouched.
-            self.core.kernel_tick(state, now_ms);
+            moved |= self.core.kernel_tick(state, now_ms);
+            kernel = status.map(|status| (status.state, status.luid));
         }
-        self.converge()
+        let intent = self.core.intent();
+        let seen = TickSeen {
+            kernel_alive,
+            kernel,
+            live_luid: if kernel_alive {
+                self.machine.tunnel_luid()
+            } else {
+                None
+            },
+            armed: intent.armed,
+            generation: intent.generation,
+        };
+        if let Some((last, at, status)) = &self.last_tick {
+            if !moved && *last == seen && now_ms.saturating_sub(*at) < DRIFT_REPAIR_MS {
+                return status.clone();
+            }
+        }
+        let status = self.converge();
+        self.last_tick = Some((seen, now_ms, status.clone()));
+        status
     }
 
     /// Service stop: the kernel ends with the service; WFP and NRPT stay
@@ -379,14 +446,21 @@ impl<M: Machine> Service<M> {
             }
         }
         let list_ok = inputs.list.is_ok();
+        let mut tono = self.machine.tono_survey();
+        if self.last_tono_refusal.is_some() {
+            tono.last_refusal = self.last_tono_refusal.clone();
+        }
+        let tono_clear = tono.can_arm_observed();
         let mut held = layer.held;
         let mut ai_layer = layer.ai_layer;
-        if layer.armed && !(list_ok && guard_ok) {
+        if layer.armed && !(list_ok && guard_ok && tono_clear) {
             held = false;
             ai_layer = AiLayer::Degraded;
         }
         let last_error = if layer.armed && !list_ok {
             Some(FailureReason::AiListInvalid.as_str().to_owned())
+        } else if layer.armed && !tono_clear {
+            Some(RefusalCode::TonoActive.as_str().to_owned())
         } else if layer.last_error.is_some() {
             layer.last_error
         } else if !guard_ok {
@@ -419,6 +493,7 @@ impl<M: Machine> Service<M> {
             filters_exact: layer.filters_exact,
             names_held: layer.names_held,
             tun_luid: inputs.tunnel.permitted_luid(),
+            tono: tono.is_notable().then_some(tono),
         }
     }
 }
@@ -440,6 +515,12 @@ pub fn kernel_launch(paths: &Paths) -> LaunchRequest {
         stdout: logs.join("kernel.stdout.log"),
         stderr: logs.join("kernel.stderr.log"),
     }
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
 }
 
 /// `auto`, or 1 to 32 of `a-z0-9-`.
