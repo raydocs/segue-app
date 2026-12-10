@@ -171,6 +171,28 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo build --release --locked --manifest-path apps/windows/ui/src-tauri/Cargo.toml
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      # Unit tests never launch the tray app, so a crash on every launch
+      # would pass CI. Run the release Segue.exe for 10 s and fail if it exits
+      # or Windows logs an application crash for it.
+      - name: Launch the release tray app and check it stays up
+        shell: pwsh
+        run: |
+          $started = Get-Date
+          $out = Join-Path $env:RUNNER_TEMP "segue-launch"
+          $app = Start-Process -FilePath apps/windows/ui/src-tauri/target/release/Segue.exe -PassThru `
+            -RedirectStandardOutput "$out.out.log" -RedirectStandardError "$out.err.log"
+          Start-Sleep 10
+          $crashes = @(Get-WinEvent -FilterHashtable @{ LogName = "Application"; Id = 1000; StartTime = $started } -ErrorAction SilentlyContinue |
+            Where-Object { $_.Message -match "Segue\.exe" })
+          $exited = $app.HasExited
+          if ($exited) { $code = $app.ExitCode } else { Stop-Process -Id $app.Id -Force }
+          if ($exited -or $crashes.Count -gt 0) {
+            Get-Content "$out.out.log", "$out.err.log" -ErrorAction SilentlyContinue
+            $crashes | ForEach-Object { $_.Message }
+            if ($exited) { throw "Segue.exe exited within 10 s (exit $code)" }
+            throw "Windows logged an application crash for Segue.exe"
+          }
+          "Segue.exe stayed running for 10 s with no crash event"
       - name: Prepare kernel binary and cloud.json for packaging check
         id: kernel
         shell: pwsh
