@@ -290,6 +290,18 @@ swapped atomically the way `rename(2)` swaps a symlink. The Mac's property
    five-field body, the same signing key and context, published with
    `publish-release --platform windows`. The Mac route is untouched.
 
+6. **In the tray app.** `Segue.exe` reads the Windows feed at launch and
+   every 6 hours and admits it with `admit_release` under the policy keys in
+   its `cloud.json`. A newer build shows 更新并重启, with a stronger notice
+   below `minimumBuild`. On click, unless a Tono update is in flight, it
+   downloads the setup into `%LOCALAPPDATA%\Segue\updates\<build>\`,
+   reopens it shared for reading only, checks the sha256 and that its
+   Authenticode publisher equals the running `Segue.exe`'s, and runs it
+   elevated. Setup does the swap, health check and rollback above. The app
+   starts `app\<build>\Segue.exe` and quits only when `current` names the
+   new build. A copy outside `%ProgramFiles%\Segue\app\<build>\` or an
+   unsigned one never offers an update.
+
 Updates install on click; automatic after a month (Mac decision 7).
 
 ## 5. Signing

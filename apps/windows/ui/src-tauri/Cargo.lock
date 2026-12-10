@@ -2948,6 +2948,7 @@ dependencies = [
  "segue-service",
  "serde",
  "serde_json",
+ "sha2 0.11.3",
  "tauri",
  "tauri-build",
  "tokio",
