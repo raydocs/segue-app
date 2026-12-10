@@ -12,7 +12,6 @@ The app's screens are in Chinese. This guide quotes each button in Chinese with 
 
 - A Mac on macOS 13 or later, and its administrator password.
 - An email address enabled for the beta. The beta is invite-only, so send your email to the Segue team first.
-- If you used Tono: **Tono accounts are not imported.** Sign up for a new Segue account with your email (see "Sign in").
 
 ## 1. Install
 
@@ -83,17 +82,9 @@ Common cases:
 
 **退出图标** (Quit icon), at the bottom right of the panel, only removes the menu bar icon. **It does not release the AI lock**: AI sites stay blocked and everything else works. To switch Segue off completely, turn off the main switch first, then quit.
 
-## 4. Moving off Tono
+## 4. A broken local proxy or DNS
 
-You don't need to uninstall Tono first. Segue takes over using Tono's own recovery tools.
-
-- **During install**: while Segue installs its protection service, it asks Tono to release its network protection and switches off Tono's background services. You stay online the whole time: Tono lets go before Segue takes over, and if Tono can't let go, Segue does not turn on.
-- **Before the takeover**: while Tono is still running, the panel says it found Tono and that Segue takes over Tono's network settings when you install the protection service, repair, or turn protection on.
-- **Tono is updating**: the panel says Tono is finishing an update. Wait for it to finish, then turn on the switch.
-- **Tono couldn't release**: the panel says Tono could not release its network protection and gives Tono's reason. Segue stays off and your Mac stays as it was. Export diagnostics and report it.
-- **A dead local proxy**: if a local proxy or DNS setting points at a port nothing listens on, which breaks every app, the panel names it and offers **关闭失效代理/DNS** (Turn off broken proxy/DNS). You decide whether to press it. Segue never touches a proxy app that is running, such as Clash Verge.
-- **After the takeover**: the panel says Segue has taken over Tono's network settings and offers **移到废纸篓** (Move to Trash) for Tono.app, or **暂不处理** (Not now). Tono's data and update records in `/Library/Application Support/Tono` are kept.
-- **Your account**: Tono accounts are not imported. When the panel notes that this Mac used Tono and asks you to sign up for a new Segue account, sign in with your email as in step 2. Click **知道了** (Got it) to dismiss it.
+If a local proxy or DNS setting points at a port nothing listens on, every app goes offline. This happens when a proxy app quits without undoing its settings. The panel names the port and offers **关闭失效代理/DNS** (Turn off broken proxy/DNS). You decide whether to press it. Segue never touches the settings of a proxy app that is running, such as Clash Verge.
 
 ## 5. Update Segue
 
@@ -107,7 +98,6 @@ If the notice changes to the warning-colored "当前版本已停止支持，请�
 
 If an update fails, the notice says why, and the version you have keeps working:
 
-- **Tono 正在完成更新，完成后再更新 Segue。** (Tono is finishing an update): wait for Tono to finish, then click again.
 - **没有权限替换 Segue.app，请从 DMG 手动安装新版本。** (No permission to replace Segue.app; install the new version from the DMG): your account can't change the Applications folder. Download the latest DMG from the download page in section 1 and drag Segue into Applications over the old one, as in section 1.
 - **下载的更新未通过校验，已丢弃，当前版本未改动。** (The download failed verification and was discarded) or **下载更新失败，请稍后重试。** (Download failed, try again later): try again later. If it keeps failing, export diagnostics and report it.
 
@@ -125,8 +115,7 @@ Send the zip to **[PENDING: feedback channel]** with:
 
 - what happened and what you were doing;
 - roughly when;
-- the panel's title and any red message (a screenshot is best);
-- whether this Mac used Tono before.
+- the panel's title and any red message (a screenshot is best).
 
 ### Automatic error reports
 
@@ -135,7 +124,7 @@ Segue sends error reports to us automatically, so we can find and fix problems w
 What it sends:
 
 - error and refusal codes (such as `intent_write_failed`), the codes of kernel and background-service failures, and for a crash the process name and exception type;
-- the result of updates, installs, repairs, uninstalls and the Tono migration, and the step that failed;
+- the result of updates, installs, repairs and uninstalls, and the step that failed;
 - reconnects, watchdog events and how long connecting took;
 - every 30 minutes: whether you are protected, whether the AI lock holds, the app, protection service and kernel builds, and the macOS version.
 

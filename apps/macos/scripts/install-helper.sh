@@ -136,7 +136,7 @@ LEGACY_TOOLS_DIR="$SANDBOX/Library/PrivilegedHelperTools"
 LEGACY_FILES=(
   "$LEGACY_TOOLS_DIR/segue-core-helper" "$LEGACY_TOOLS_DIR/segue-release"
   "$LEGACY_TOOLS_DIR/segue-kernel" "$LEGACY_TOOLS_DIR/segue.allowed-uid"
-  "$SUPPORT_DIR/ai-lock.txt"
+  "$SUPPORT_DIR/ai-lock.txt" "$SUPPORT_DIR/tono-handoff.json"
 )
 # Binaries every build directory must hold, plus the AI lock list.
 BIN_NAMES=(segue-core-helper segue-release segue-kernel)
@@ -280,18 +280,11 @@ lc() {
     return
   fi
   local verb="$1" target="${2:-}" label
-  mkdir -p "$SANDBOX/.launchd" "$SANDBOX/.launchd/disabled"
+  mkdir -p "$SANDBOX/.launchd"
   echo "launchctl $*" >> "$SANDBOX/.launchd/log"
   case "$verb" in
     bootstrap) label="$(basename "${3:-}" .plist)"; : > "$SANDBOX/.launchd/$label" ;;
     bootout) rm -f "$SANDBOX/.launchd/${target#system/}" ;;
-    disable) : > "$SANDBOX/.launchd/disabled/${target#system/}" ;;
-    print-disabled)
-      for d in "$SANDBOX/.launchd/disabled"/*; do
-        [[ -e "$d" ]] || continue
-        printf '\t\t"%s" => disabled\n' "$(basename "$d")"
-      done
-      ;;
     print) [[ -e "$SANDBOX/.launchd/${target#system/}" ]] ;;
     *) ;;
   esac
@@ -527,7 +520,6 @@ if [[ "$MODE" == "dry-run" ]]; then
   echo "copy allowed-uid -> $UID_DST (644)"
   echo "copy $PLIST_SRC -> $PLIST_DST (644)"
   echo "copy $RELEASE_PLIST_SRC -> $RELEASE_PLIST_DST (644)"
-  echo "$CURRENT_LINK/segue-core-helper --migrate-tono (settle any prior Tono install; wait if a Tono update is running)"
   echo "launchctl bootstrap system $PLIST_DST"
   echo "launchctl bootstrap system $RELEASE_PLIST_DST"
   echo "prune $BIN_DIR to the new build and the one it replaced; remove legacy files: ${LEGACY_FILES[*]}"
@@ -633,19 +625,7 @@ STAGE="$BIN_DIR/.stage.$BUILD.$$"
 render_plist "$PLIST_SRC" "$WORK/$HELPER_LABEL.plist" ${HELPER_ARGS[@]+"${HELPER_ARGS[@]}"}
 render_plist "$RELEASE_PLIST_SRC" "$WORK/$RELEASE_LABEL.plist" ${RELEASE_ARGS[@]+"${RELEASE_ARGS[@]}"}
 
-run_tono_migration() {
-  local helper_bin="$CURRENT_LINK/segue-core-helper"
-  [[ -x "$helper_bin" ]] || return 0
-  if [[ -n "$SANDBOX" ]]; then
-    "$helper_bin" --migrate-tono --paths-root "$SUPPORT_DIR" --resolver-dir "$RESOLVER_DIR" \
-      ${HELPER_ARGS[@]+"${HELPER_ARGS[@]}"} || true
-  else
-    "$helper_bin" --migrate-tono ${HELPER_ARGS[@]+"${HELPER_ARGS[@]}"} || true
-  fi
-}
-
 if install_complete; then
-  run_tono_migration
   echo "Segue build $BUILD is already installed; nothing to do."
   exit 0
 fi
@@ -721,10 +701,6 @@ printf '%s\n' "$TARGET_UID" > "$WORK/allowed-uid"
 inst -m 644 "$WORK/allowed-uid" "$UID_DST"
 inst -m 644 "$WORK/$HELPER_LABEL.plist" "$PLIST_DST"
 inst -m 644 "$WORK/$RELEASE_LABEL.plist" "$RELEASE_PLIST_DST"
-
-# Settle any prior Tono install before the Segue daemon starts (§8). An
-# in-flight Tono update is left alone and gated on `tono_active` at arm time.
-run_tono_migration
 
 if ! bootstrap_daemon "$PLIST_DST" || ! bootstrap_daemon "$RELEASE_PLIST_DST"; then
   fail "launchctl bootstrap failed; build $BUILD is in place, rerun the installer to retry"

@@ -49,7 +49,7 @@ enum AILayerError: Error, Equatable {
     case invalidInterface
     case dnsReadbackMismatch(service: String)
     /// `/etc/resolver/<suffix>` exists without Segue's marker. Another
-    /// service (Tono, a VPN, MDM) owns that name; it is neither overwritten
+    /// owner (another app, a VPN, MDM) holds that name; it is neither overwritten
     /// nor removed, and the name is not held.
     case foreignResolverFile(suffix: String)
     /// The guard port is taken by a listener that is not this helper's.

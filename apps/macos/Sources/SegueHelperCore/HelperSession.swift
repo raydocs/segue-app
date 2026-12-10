@@ -77,7 +77,7 @@ public final class HelperSession {
     private let allowDevVerbs: Bool
     private let bundlePaths: HelperBundlePaths?
     private let failures: LastFailureStore?
-    private let tonoMigrator: TonoMigrator?
+    private let loopback: LoopbackSettings?
     private let reconnectDeadline: TimeInterval
     private let now: () -> Date
     private let lock = NSLock()
@@ -123,7 +123,7 @@ public final class HelperSession {
         allowDevVerbs: Bool = false,
         bundlePaths: HelperBundlePaths? = nil,
         failures: LastFailureStore? = nil,
-        tonoMigrator: TonoMigrator? = nil,
+        loopback: LoopbackSettings? = nil,
         reconnectDeadline: TimeInterval = HelperSession.defaultReconnectDeadline,
         now: @escaping () -> Date = Date.init
     ) {
@@ -136,7 +136,7 @@ public final class HelperSession {
         self.allowDevVerbs = allowDevVerbs
         self.bundlePaths = bundlePaths
         self.failures = failures
-        self.tonoMigrator = tonoMigrator
+        self.loopback = loopback
         self.reconnectDeadline = reconnectDeadline
         self.now = now
         // An unreadable file is a clear bit in memory only. Nothing here
@@ -154,17 +154,11 @@ public final class HelperSession {
     }
 
     /// Armed intent re-installs the narrow layer and starts the kernel
-    /// again. A clear intent does nothing. If Tono is mid-update or could not
-    /// release, leave Tono untouched and record `tono_active`.
+    /// again. A clear intent does nothing.
     public func reconcileArmedIntent() {
         transitionLock.lock()
         defer { transitionLock.unlock() }
         guard isArmed() else { return }
-        if tonoMigrator?.prepareForArm() != nil {
-            setLayerError(HelperErrorCode.tonoActive)
-            failures?.record(.tonoMigration, .tonoActive)
-            return
-        }
         converge { try layer.reconcileOnLaunch() }
         startKernel()
     }
@@ -340,10 +334,6 @@ public final class HelperSession {
             guard let arm = envelope.arm else { throw HelperProtocolError.malformed }
             transitionLock.lock()
             defer { transitionLock.unlock() }
-            if let refusal = tonoMigrator?.prepareForArm() {
-                failures?.record(.tonoMigration, .tonoActive)
-                return refusal
-            }
             // An arm always moves the generation forward, so a disarm that
             // was computed before it carries a lower generation and is stale.
             lock.lock()
@@ -466,7 +456,7 @@ public final class HelperSession {
             }
             return HelperEnvelope.status(currentStatus(overrideKernelStatusJSON: updatedJSON))
         case .clearBrokenLoopback:
-            _ = tonoMigrator?.clearBrokenLoopbackSettings()
+            _ = loopback?.clearBroken()
         case .status, .error:
             throw HelperProtocolError.malformed
         }
@@ -734,11 +724,6 @@ public final class HelperSession {
         } catch {
             return
         }
-        if tonoMigrator?.prepareForArm() != nil {
-            setLayerError(HelperErrorCode.tonoActive)
-            failures?.record(.tonoMigration, .tonoActive)
-            return
-        }
         converge { try layer.arm() }
         startKernel()
     }
@@ -913,7 +898,7 @@ public final class HelperSession {
             dnsMode: dnsMode,
             aiListError: intent.armed ? layer.listError() : nil,
             kernelStatusJSON: kernelJSON,
-            tono: tonoMigrator?.currentStatus()
+            loopback: loopback?.currentStatus()
         )
     }
 }
