@@ -1110,6 +1110,53 @@ describe('segue-cloud Worker e2e', () => {
       400,
       'RELEASE_BUILD',
     ]);
+
+    // The Windows feed is independent and leaves the macOS feed untouched.
+    const macBeforeWin = await (await h.req('GET', '/api/v1/release')).json();
+    const emptyWindows = await h.req('GET', '/api/v1/release/windows');
+    expect(emptyWindows.status).toBe(404);
+
+    const winRelease = {
+      build: 1,
+      minimumBuild: 1,
+      sha256: 'cd'.repeat(32),
+      url: 'https://downloads.example.test/SegueSetup-0.1.0-1.exe',
+      version: '0.1.0',
+    };
+    const putWindows = async (doc: unknown) => {
+      const res = await h.req('PUT', '/api/v1/ops/release/windows', { token: ops, body: doc });
+      const body = (await res.json()) as { error?: { code: string }; idempotent?: boolean };
+      return [res.status, body.error?.code ?? body.idempotent];
+    };
+    const winEnv1 = await sign(winRelease);
+    expect(await putWindows(winEnv1)).toEqual([200, false]);
+    expect(await putWindows(winEnv1)).toEqual([200, true]);
+
+    const servedWin1 = await h.req('GET', '/api/v1/release/windows');
+    expect(servedWin1.status).toBe(200);
+    expect(await servedWin1.json()).toEqual(winEnv1);
+
+    // macOS still serves its latest published build unchanged.
+    const macStill = await h.req('GET', '/api/v1/release');
+    expect(macStill.status).toBe(200);
+    expect(await macStill.json()).toEqual(macBeforeWin);
+
+    const winEnv3 = await sign({ ...winRelease, build: 3, minimumBuild: 2 });
+    expect(await putWindows(winEnv3)).toEqual([200, false]);
+    expect(await putWindows(await sign({ ...winRelease, build: 2, minimumBuild: 1 }))).toEqual([
+      409,
+      'RELEASE_ROLLBACK',
+    ]);
+    expect(
+      await putWindows(
+        await sign({
+          ...winRelease,
+          build: 3,
+          minimumBuild: 2,
+          url: 'https://downloads.example.test/other.exe',
+        }),
+      ),
+    ).toEqual([409, 'RELEASE_DIGEST_CONFLICT']);
   });
 
   it('reads the client address from CF-Connecting-IP or the rightmost forwarded hop', () => {

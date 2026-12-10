@@ -657,7 +657,7 @@ A failed check leaves the installed app untouched. The app cannot roll
 itself back after a swap; reinstalling from the DMG always works. Publish a
 build with `package-macos.sh --zip Segue-<build>.zip`, upload the zip,
 `shasum -a 256` it, and `pnpm ops publish-release --file release.json`.
-The Windows feed (`/api/v1/release/windows`, on `feat/segue-windows`) uses
+The Windows feed (`/api/v1/release/windows`) uses
 the same envelope, context and keys, so one ops key publishes both.
 
 **Later (stage 5).** A root `segue-update` replaces steps 3 and 4 with

@@ -11,10 +11,12 @@ import {
   opsListHomeLines,
   opsPublishCatalog,
   opsPublishPolicyTwoPhase,
+  opsPublishRelease,
   opsPutAiList,
   opsPutHomeLines,
   opsRevokeDevice,
   opsUpsertUser,
+  parseReleasePlatform,
   verifyPreviewMatchesRequest,
   type FetchLike,
   type PolicyPreviewInput,
@@ -196,6 +198,104 @@ describe('ops-cli offline key and Worker control-plane flow', () => {
     expect(polRes.preview.version).toBe(1);
     expect(polRes.published.version).toBe(1);
     expect(polRes.published.idempotent).toBe(false);
+
+    // Publish independent macOS and Windows releases and reject bad platform names.
+    expect(() => parseReleasePlatform('win')).toThrow(/Invalid release platform/);
+    const macRel = await opsPublishRelease({
+      baseUrl,
+      opsToken,
+      fetchFn,
+      pkcs8Base64: policyKey.pkcs8Base64,
+      keyId: 1,
+      release: {
+        build: 10,
+        minimumBuild: 8,
+        sha256: '11'.repeat(32),
+        url: 'https://downloads.example.test/Segue-10.zip',
+        version: '0.2.0',
+      },
+    });
+    expect(macRel).toEqual({ build: 10, version: '0.2.0', idempotent: false });
+
+    const winRel = await opsPublishRelease({
+      baseUrl,
+      opsToken,
+      fetchFn,
+      pkcs8Base64: policyKey.pkcs8Base64,
+      keyId: 1,
+      platform: 'windows',
+      release: {
+        build: 2,
+        minimumBuild: 1,
+        sha256: '22'.repeat(32),
+        url: 'https://downloads.example.test/SegueSetup-0.1.0-2.exe',
+        version: '0.1.0',
+      },
+    });
+    expect(winRel).toEqual({ build: 2, version: '0.1.0', idempotent: false });
+
+    const macFeed = await fetchFn(`${baseUrl}/api/v1/release`, { method: 'GET', headers: {} });
+    const winFeed = await fetchFn(`${baseUrl}/api/v1/release/windows`, {
+      method: 'GET',
+      headers: {},
+    });
+    expect(macFeed.status).toBe(200);
+    expect(winFeed.status).toBe(200);
+    expect(await macFeed.text()).not.toEqual(await winFeed.text());
+
+    // CLI flag parsing for publish-release --platform windows and invalid platform rejection.
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'segue-ops-rel-'));
+    cleanups.push(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+    const relPath = path.join(tmpDir, 'win-rel.json');
+    const keyPath = path.join(tmpDir, 'policy.key');
+    const tokPath = path.join(tmpDir, 'ops.tok');
+    fs.writeFileSync(
+      relPath,
+      JSON.stringify({
+        build: 3,
+        minimumBuild: 2,
+        sha256: '33'.repeat(32),
+        url: 'https://downloads.example.test/SegueSetup-0.1.0-3.exe',
+        version: '0.1.1',
+      }),
+    );
+    fs.writeFileSync(keyPath, policyKey.pkcs8Base64);
+    fs.writeFileSync(tokPath, opsToken);
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = fetchFn as unknown as typeof globalThis.fetch;
+    try {
+      const cliOut = await runOpsCli([
+        'publish-release',
+        '--url',
+        baseUrl,
+        '--file',
+        relPath,
+        '--key-file',
+        keyPath,
+        '--token-file',
+        tokPath,
+        '--platform',
+        'windows',
+      ]);
+      expect(JSON.parse(cliOut)).toEqual({ build: 3, version: '0.1.1', idempotent: false });
+      await expect(
+        runOpsCli([
+          'publish-release',
+          '--url',
+          baseUrl,
+          '--file',
+          relPath,
+          '--key-file',
+          keyPath,
+          '--token-file',
+          tokPath,
+          '--platform',
+          'bad',
+        ]),
+      ).rejects.toThrow(/Invalid release platform/);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
 
     // Enroll a device and revoke it via opsRevokeDevice.
     const startRes = await fetchFn(`${baseUrl}/api/v1/auth/email/start`, {

@@ -81,4 +81,3 @@ Xcode、Rust（`rustup`）、Node 22 以上和 pnpm（先在 `services/cloud` �
 - **下载目录 `/var/lib/segue-cloud/downloads` 不在每 6 小时的备份里。** 这是有意的：源站坏了或者目录丢了，重新跑一次这个版本的发版上传（上面的 `feed.mjs upload` 命令，用 GitHub 预发布里的同一批文件）就恢复了。
 - 入口 B 的 Cloudflare 会缓存 `/downloads/` 下的安装包（规则见 README 第 4 步）。因为文件上传后不能改，缓存不会过期出错；下载页本身不缓存。
 - 已经上传的文件不能改：同一个版本号和 build 重新上传不同内容会被拒绝，要换一个 build。
-- Windows 应用现在还不会自己读 `/api/v1/release/windows` 去更新，测试者要手动下载新的 `SegueSetup`。

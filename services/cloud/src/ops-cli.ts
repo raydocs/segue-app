@@ -15,6 +15,9 @@ import {
   generateEd25519Keypair as generateKeypairInternal,
   utf8Encode,
 } from './crypto.js';
+import type { ReleasePlatform } from './release.js';
+
+export type { ReleasePlatform };
 
 export type FetchLike = (
   input: string,
@@ -252,15 +255,28 @@ export async function opsPublishCatalog(
   return opsRequestJson(opts, 'PUT', '/api/v1/ops/catalog', envelope);
 }
 
+export function parseReleasePlatform(raw: string | undefined): ReleasePlatform {
+  if (raw === undefined || raw === 'macos') {
+    return 'macos';
+  }
+  if (raw === 'windows') {
+    return 'windows';
+  }
+  throw new Error(`Invalid release platform: ${raw} (expected macos or windows)`);
+}
+
 export async function opsPublishRelease(
   opts: OpsClientOptions & {
     pkcs8Base64: string;
     keyId: number;
     release: Record<string, unknown>;
+    platform?: ReleasePlatform;
   },
 ): Promise<{ build: number; version?: string; idempotent: boolean }> {
+  const platform = parseReleasePlatform(opts.platform);
+  const path = platform === 'windows' ? '/api/v1/ops/release/windows' : '/api/v1/ops/release';
   const envelope = await signReleaseEnvelope(opts.pkcs8Base64, opts.keyId, opts.release);
-  return opsRequestJson(opts, 'PUT', '/api/v1/ops/release', envelope);
+  return opsRequestJson(opts, 'PUT', path, envelope);
 }
 
 /** What the signer accepts beyond what the operator typed. */
