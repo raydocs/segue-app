@@ -82,6 +82,182 @@ jobs:
       - name: Test
         run: cargo test --locked
 
+  # Builds SegueSetup.exe (NSIS + wintun.dll 0.14.1 + segue-update), signs
+  # inner binaries and the setup executable, and verifies every signature.
+  # Uses Azure Artifact Signing when vars.WINDOWS_ARTIFACT_SIGNING_ENABLED is
+  # 'true' on non-fork runs, and the dev test certificate otherwise.
+  windows-installer:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      USE_AZURE_SIGNING: ${{ vars.WINDOWS_ARTIFACT_SIGNING_ENABLED == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Packaging script self-test
+        run: python apps/windows/installer/package.py --self-test
+      - name: Install the pinned toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+          workspaces: |
+            .
+            apps/windows/ui/src-tauri
+      - name: Ensure NSIS is installed
+        shell: pwsh
+        run: |
+          if (-not (Get-Command makensis -ErrorAction SilentlyContinue) -and -not (Test-Path "C:\Program Files (x86)\NSIS\makensis.exe")) {
+            choco install nsis -y --no-progress
+          }
+      - name: Build Windows services, updater, and tray UI
+        shell: pwsh
+        run: |
+          cargo build --release --locked -p segue-service
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo build --release --locked --manifest-path apps/windows/ui/src-tauri/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Prepare kernel binary and cloud.json for packaging check
+        id: kernel
+        shell: pwsh
+        env:
+          WINDOWS_CLOUD_JSON_VAR: ${{ vars.WINDOWS_CLOUD_JSON }}
+        run: |
+          $work = Join-Path $env:RUNNER_TEMP "segue-win-pkg"
+          New-Item -ItemType Directory -Path $work -Force | Out-Null
+          if ($env:SEGUE_KERNEL_EXE -and (Test-Path -LiteralPath $env:SEGUE_KERNEL_EXE)) {
+            $kernelPath = (Resolve-Path -LiteralPath $env:SEGUE_KERNEL_EXE).Path
+          } elseif ($env:USE_AZURE_SIGNING -eq "true") {
+            throw "Production Azure Artifact Signing requires SEGUE_KERNEL_EXE from segue-core."
+          } else {
+            $stubSrc = Join-Path $work "kernel_stub.rs"
+            $kernelPath = Join-Path $work "segue-kernel.exe"
+            Set-Content -LiteralPath $stubSrc -Value 'fn main() { std::process::exit(0); }'
+            rustc $stubSrc --edition 2021 -C opt-level=s -o $kernelPath
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+          $cloudPath = Join-Path $work "cloud.json"
+          if ($env:SEGUE_CLOUD_JSON -and (Test-Path -LiteralPath $env:SEGUE_CLOUD_JSON)) {
+            $cloudPath = (Resolve-Path -LiteralPath $env:SEGUE_CLOUD_JSON).Path
+          } elseif (-not [string]::IsNullOrWhiteSpace($env:WINDOWS_CLOUD_JSON_VAR)) {
+            [IO.File]::WriteAllText($cloudPath, $env:WINDOWS_CLOUD_JSON_VAR)
+          } elseif ($env:USE_AZURE_SIGNING -eq "true") {
+            throw "Production Azure Artifact Signing requires vars.WINDOWS_CLOUD_JSON (or SEGUE_CLOUD_JSON) from deploy.sh cloud-json."
+          } else {
+            $keys = Get-Content -LiteralPath "crates/segue-client/vectors/cloud/keys.json" -Raw | ConvertFrom-Json
+            $devCloud = [ordered]@{
+              api_urls = @("https://cloud.example.test")
+              catalog_public_keys = $keys.catalog_public_keys
+              policy_public_keys = $keys.policy_public_keys
+              ticket_public_keys = $keys.ticket_public_keys
+            } | ConvertTo-Json -Depth 5
+            [IO.File]::WriteAllText($cloudPath, $devCloud)
+          }
+
+          "work=$work" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "kernel=$kernelPath" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "cloud=$cloudPath" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "stage=$(Join-Path $work 'stage')" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "setup=$(Join-Path $work 'SegueSetup-0.1.0-1.exe')" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "pfx=$(Join-Path $work 'dev-test.pfx')" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+      - name: Stage payload and compile uninstaller
+        id: stage
+        shell: pwsh
+        run: |
+          $stageArgs = @(
+            "apps/windows/installer/package.py", "stage",
+            "--stage-dir", "${{ steps.kernel.outputs.stage }}",
+            "--build", "${{ github.run_number }}",
+            "--version", "0.1.0",
+            "--service-bin-dir", "target/release",
+            "--app-exe", "apps/windows/ui/src-tauri/target/release/Segue.exe",
+            "--kernel-exe", "${{ steps.kernel.outputs.kernel }}",
+            "--cloud-json", "${{ steps.kernel.outputs.cloud }}"
+          )
+          if ($env:USE_AZURE_SIGNING -eq "true") {
+            $stageArgs += "--release"
+          }
+          python @stageArgs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $files = (Get-Content -LiteralPath "${{ steps.kernel.outputs.stage }}\sign-inner.txt") -join ","
+          "inner_files=$files" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+      - name: Azure login for Artifact Signing
+        if: env.USE_AZURE_SIGNING == 'true'
+        uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      - name: Sign inner binaries with Azure Artifact Signing
+        if: env.USE_AZURE_SIGNING == 'true'
+        uses: azure/artifact-signing-action@v2
+        with:
+          endpoint: ${{ vars.AZURE_SIGNING_ENDPOINT }}
+          signing-account-name: ${{ vars.AZURE_SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ vars.AZURE_SIGNING_CERT_PROFILE }}
+          files: ${{ steps.stage.outputs.inner_files }}
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+      - name: Sign inner binaries with dev test certificate
+        if: env.USE_AZURE_SIGNING != 'true'
+        shell: pwsh
+        run: |
+          $files = Get-Content -LiteralPath "${{ steps.kernel.outputs.stage }}\sign-inner.txt"
+          ./apps/windows/installer/sign-dev.ps1 `
+            -Files $files `
+            -PfxPath "${{ steps.kernel.outputs.pfx }}" `
+            -TrustMachine
+      - name: Compile NSIS setup executable
+        shell: pwsh
+        run: |
+          $packArgs = @(
+            "apps/windows/installer/package.py", "pack",
+            "--stage-dir", "${{ steps.kernel.outputs.stage }}",
+            "--build", "${{ github.run_number }}",
+            "--version", "0.1.0",
+            "--out", "${{ steps.kernel.outputs.setup }}"
+          )
+          if ($env:USE_AZURE_SIGNING -ne "true") {
+            $packArgs += "--allow-dev"
+          }
+          python @packArgs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Sign setup executable with Azure Artifact Signing
+        if: env.USE_AZURE_SIGNING == 'true'
+        uses: azure/artifact-signing-action@v2
+        with:
+          endpoint: ${{ vars.AZURE_SIGNING_ENDPOINT }}
+          signing-account-name: ${{ vars.AZURE_SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ vars.AZURE_SIGNING_CERT_PROFILE }}
+          files: ${{ steps.kernel.outputs.setup }}
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+      - name: Sign setup executable with dev test certificate
+        if: env.USE_AZURE_SIGNING != 'true'
+        shell: pwsh
+        run: |
+          ./apps/windows/installer/sign-dev.ps1 `
+            -Files @("${{ steps.kernel.outputs.setup }}") `
+            -PfxPath "${{ steps.kernel.outputs.pfx }}"
+      - name: Verify Authenticode signatures and wintun.dll 0.14.1
+        shell: pwsh
+        run: |
+          ./apps/windows/installer/verify-signatures.ps1 `
+            -StageDir "${{ steps.kernel.outputs.stage }}" `
+            -SetupExe "${{ steps.kernel.outputs.setup }}"
+          python apps/windows/installer/package.py manifest `
+            --setup-exe "${{ steps.kernel.outputs.setup }}" `
+            --build "${{ github.run_number }}" `
+            --version 0.1.0 `
+            --url "https://downloads.example.test/SegueSetup-0.1.0-${{ github.run_number }}.exe" `
+            --out "${{ steps.kernel.outputs.work }}\release.json"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
   cloud:
     runs-on: ubuntu-latest
     timeout-minutes: 15

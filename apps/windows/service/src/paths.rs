@@ -48,7 +48,10 @@ impl Paths {
     }
 
     pub fn failures(&self, daemon: &str) -> LastFailureStore {
-        LastFailureStore::in_dir(&self.state_dir, daemon)
+        let store = LastFailureStore::in_dir(&self.state_dir, daemon);
+        #[cfg(windows)]
+        let store = store.with_make_readable(crate::win::scm::allow_users_read);
+        store
     }
 
     pub fn logs_dir(&self) -> PathBuf {
@@ -105,20 +108,36 @@ impl Paths {
         self.bin_dir.join("segue-kernel.exe")
     }
 
+    /// The build folder name when `bin_dir` is `<root>\bin\<build>`. Reported
+    /// in `status_read` so `segue-update` verifies the live process's build
+    /// rather than reading `current` back to itself.
+    pub fn build_name(&self) -> Option<String> {
+        let parent = self.bin_dir.parent()?.file_name()?.to_str()?;
+        if !parent.eq_ignore_ascii_case("bin") {
+            return None;
+        }
+        let build = self.bin_dir.file_name()?.to_str()?;
+        valid_build_name(build).then(|| build.to_owned())
+    }
+
     /// The installed `Segue.exe` for the build `current` names, under
     /// `program_files` (`%ProgramFiles%\Segue`). `None` when the pointer is
     /// missing or not one plain folder name, which denies every caller.
     pub fn app_image(&self, program_files: &Path) -> Option<PathBuf> {
         let text = std::fs::read_to_string(self.current_pointer()).ok()?;
         let build = text.trim();
-        let plain = !build.is_empty()
-            && build
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
-            && build != "."
-            && build != "..";
-        plain.then(|| program_files.join("app").join(build).join("Segue.exe"))
+        valid_build_name(build).then(|| program_files.join("app").join(build).join("Segue.exe"))
     }
+}
+
+/// One plain build folder name (`[A-Za-z0-9._-]+`, never `.` or `..`).
+pub fn valid_build_name(build: &str) -> bool {
+    !build.is_empty()
+        && build
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+        && build != "."
+        && build != ".."
 }
 
 #[cfg(test)]
@@ -141,6 +160,9 @@ mod tests {
             paths.app_image(pf),
             Some(pf.join("app").join("2026.12.8-1").join("Segue.exe"))
         );
+        assert_eq!(paths.build_name(), None, "not under bin/<build>");
+        let versioned = Paths::new(&dir, pf.join("bin").join("42"));
+        assert_eq!(versioned.build_name().as_deref(), Some("42"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

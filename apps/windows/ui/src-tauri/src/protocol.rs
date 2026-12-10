@@ -676,6 +676,7 @@ mod tests {
             names_held: true,
             tun_luid: Some(0x0006_0000_0100_0000),
             tono: None,
+            build: Some("42".into()),
         });
         let status = Envelope::decode(line.strip_suffix(b"\n").unwrap())
             .unwrap()

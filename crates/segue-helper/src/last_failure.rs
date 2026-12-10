@@ -75,6 +75,9 @@ codes!(FailureReason {
     TonoActive => "tono_active",
     /// Restore network could not stop `SegueService`, gracefully or by force.
     ServiceStopFailed => "service_stop_failed",
+    SignatureInvalid => "signature_invalid",
+    HealthCheckFailed => "health_check_failed",
+    ImagePathMismatch => "image_path_mismatch",
 });
 
 impl FailureReason {
@@ -113,6 +116,7 @@ pub struct LastFailureStore {
     path: PathBuf,
     daemon: String,
     last_written: Mutex<Option<(FailureStage, FailureReason)>>,
+    make_readable: fn(&Path) -> io::Result<()>,
 }
 
 impl LastFailureStore {
@@ -129,7 +133,16 @@ impl LastFailureStore {
                 .join(format!("{daemon}.last-failure.json")),
             daemon: daemon.to_owned(),
             last_written: Mutex::new(None),
+            make_readable: set_readable,
         }
+    }
+
+    /// Sets the OS permission hook run on the temporary file before atomic
+    /// rename, such as granting `Users` read on Windows while the state
+    /// directory stays `SYSTEM` and `Administrators` only.
+    pub fn with_make_readable(mut self, make_readable: fn(&Path) -> io::Result<()>) -> Self {
+        self.make_readable = make_readable;
+        self
     }
 
     pub fn path(&self) -> &Path {
@@ -183,15 +196,18 @@ impl LastFailureStore {
         tmp.push(".tmp");
         let tmp = PathBuf::from(tmp);
         fs::write(&tmp, bytes)?;
-        set_readable(&tmp)?;
+        (self.make_readable)(&tmp).inspect_err(|_| {
+            let _ = fs::remove_file(&tmp);
+        })?;
         fs::rename(&tmp, &self.path).inspect_err(|_| {
             let _ = fs::remove_file(&tmp);
         })
     }
 }
 
-/// 0644 on Unix: the content is the closed set above. On Windows the state
-/// directory's DACL gives Users read.
+/// 0644 on Unix: the content is the closed set above. On Windows the service
+/// crate attaches a DACL hook (`with_make_readable`) so only
+/// `*.last-failure.json` grants `Users` read inside `%ProgramData%\Segue`.
 #[cfg(unix)]
 fn set_readable(path: &Path) -> io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
@@ -201,4 +217,44 @@ fn set_readable(path: &Path) -> io::Result<()> {
 #[cfg(not(unix))]
 fn set_readable(_path: &Path) -> io::Result<()> {
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static HOOK_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+    fn count_hook(path: &Path) -> io::Result<()> {
+        assert!(path.exists(), "hook runs on the written temp file");
+        HOOK_CALLS.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn fail_hook(_path: &Path) -> io::Result<()> {
+        Err(io::Error::new(io::ErrorKind::PermissionDenied, "dacl"))
+    }
+
+    #[test]
+    fn make_readable_hook_runs_before_rename_and_aborts_on_error() {
+        let dir = std::env::temp_dir().join(format!("segue-lf-hook-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+
+        HOOK_CALLS.store(0, Ordering::SeqCst);
+        let store = LastFailureStore::in_dir(&dir, "service").with_make_readable(count_hook);
+        store.record_at(FailureStage::Startup, FailureReason::IoFailed, 100);
+        assert_eq!(HOOK_CALLS.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            store.read().map(|r| r.reason),
+            Some(FailureReason::IoFailed)
+        );
+
+        let failing = LastFailureStore::in_dir(&dir, "release").with_make_readable(fail_hook);
+        failing.record_at(FailureStage::Restore, FailureReason::IoFailed, 200);
+        assert_eq!(failing.read(), None, "never renames an un-ACL'd temp file");
+        assert!(!dir.join("release.last-failure.json.tmp").exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

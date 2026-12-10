@@ -23,6 +23,17 @@ pub struct CallerFacts {
     /// Subject of the image's verified signer, `None` when unsigned or the
     /// signature does not verify.
     pub publisher: Option<String>,
+    /// Process token holds an elevated security context (`TokenElevation`).
+    pub elevated: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CallerRole {
+    /// Installed `Segue.exe` of an allowed user: full pipe access.
+    App,
+    /// Elevated or `LocalSystem` `segue-update.exe` carrying the service's own
+    /// publisher: read-only `status_read` health check during install/update.
+    StatusReader,
 }
 
 /// What a caller must match.
@@ -64,10 +75,41 @@ pub fn authorize(facts: &CallerFacts, policy: &CallerPolicy) -> Result<(), Deny>
         Some(app) if same_image(app, &facts.image) => {}
         _ => return Err(Deny::Image),
     }
-    match (&policy.publisher, &facts.publisher) {
-        (Some(ours), Some(theirs)) if !ours.trim().is_empty() && ours == theirs => Ok(()),
-        _ => Err(Deny::Publisher),
+    if !same_publisher(&policy.publisher, &facts.publisher) {
+        return Err(Deny::Publisher);
     }
+    Ok(())
+}
+
+/// Authorizes a caller on `\\.\pipe\segue-service`: either the installed UI
+/// ([`CallerRole::App`]) or an elevated / `LocalSystem` `segue-update.exe`
+/// signed by the same publisher ([`CallerRole::StatusReader`], restricted to
+/// `status_read`).
+pub fn authorize_role(facts: &CallerFacts, policy: &CallerPolicy) -> Result<CallerRole, Deny> {
+    match authorize(facts, policy) {
+        Ok(()) => Ok(CallerRole::App),
+        Err(app_deny) => {
+            if is_privileged_updater(facts, policy) {
+                Ok(CallerRole::StatusReader)
+            } else {
+                Err(app_deny)
+            }
+        }
+    }
+}
+
+fn same_publisher(ours: &Option<String>, theirs: &Option<String>) -> bool {
+    matches!((ours, theirs), (Some(a), Some(b)) if !a.trim().is_empty() && a == b)
+}
+
+fn is_privileged_updater(facts: &CallerFacts, policy: &CallerPolicy) -> bool {
+    let privileged = facts.sid.eq_ignore_ascii_case("S-1-5-18") || facts.elevated;
+    let norm = normalize(&facts.image);
+    let is_updater_exe = norm
+        .rsplit('\\')
+        .next()
+        .is_some_and(|name| name == "segue-update.exe");
+    privileged && is_updater_exe && same_publisher(&policy.publisher, &facts.publisher)
 }
 
 /// Lines of string SIDs; blank lines and `#` comments are skipped, and so is
@@ -124,12 +166,58 @@ mod tests {
             sid: USER.to_owned(),
             image: r"\\?\c:\program files\segue\APP\7\segue.exe".to_owned(),
             publisher: Some(PUB.to_owned()),
+            elevated: false,
         }
     }
 
     #[test]
     fn the_installed_signed_app_of_the_installing_user_is_allowed() {
         assert_eq!(authorize(&facts(), &policy()), Ok(()));
+        assert_eq!(authorize_role(&facts(), &policy()), Ok(CallerRole::App));
+    }
+
+    #[test]
+    fn only_an_elevated_or_system_signed_updater_gets_status_reader() {
+        let system_updater = CallerFacts {
+            sid: "S-1-5-18".into(),
+            image: r"C:\Program Files\Segue\bin\6\segue-update.exe".into(),
+            publisher: Some(PUB.into()),
+            elevated: false,
+        };
+        assert_eq!(
+            authorize_role(&system_updater, &policy()),
+            Ok(CallerRole::StatusReader)
+        );
+        assert_eq!(
+            authorize(&system_updater, &policy()),
+            Err(Deny::Sid),
+            "release pipe still rejects the updater"
+        );
+
+        let elevated_installer_updater = CallerFacts {
+            sid: USER.into(),
+            image: r"C:\Windows\Temp\nsd123.tmp\payload\bin\segue-update.exe".into(),
+            publisher: Some(PUB.into()),
+            elevated: true,
+        };
+        assert_eq!(
+            authorize_role(&elevated_installer_updater, &policy()),
+            Ok(CallerRole::StatusReader)
+        );
+
+        // Medium-integrity user running segue-update.exe is denied.
+        let mut unprivileged = elevated_installer_updater.clone();
+        unprivileged.elevated = false;
+        assert_eq!(authorize_role(&unprivileged, &policy()), Err(Deny::Image));
+
+        // Elevated binary with a different executable name or publisher is denied.
+        let mut wrong_exe = elevated_installer_updater.clone();
+        wrong_exe.image = r"C:\Users\x\Downloads\Segue.exe".into();
+        assert_eq!(authorize_role(&wrong_exe, &policy()), Err(Deny::Image));
+
+        let mut unsigned = system_updater;
+        unsigned.publisher = None;
+        assert_eq!(authorize_role(&unsigned, &policy()), Err(Deny::Sid));
     }
 
     #[test]

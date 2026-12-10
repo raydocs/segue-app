@@ -17,6 +17,10 @@ path = "src/bin/segue_service.rs"
 name = "SegueRelease"
 path = "src/bin/segue_release.rs"
 
+[[bin]]
+name = "segue-update"
+path = "src/bin/segue_update.rs"
+
 [dependencies]
 base64 = "0.22"
 segue-client = { path = "../../../crates/segue-client" }
@@ -39,6 +43,7 @@ features = [
     "Win32_Security_Cryptography_Sip",
     "Win32_Security_WinTrust",
     "Win32_Storage_FileSystem",
+    "Win32_System_Com",
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_IO",
     "Win32_System_JobObjects",

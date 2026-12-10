@@ -7,7 +7,8 @@ use std::ptr::{null, null_mut};
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{
-    GetLastError, ERROR_SERVICE_DOES_NOT_EXIST, ERROR_SERVICE_EXISTS,
+    GetLastError, ERROR_INSUFFICIENT_BUFFER, ERROR_SERVICE_ALREADY_RUNNING,
+    ERROR_SERVICE_DOES_NOT_EXIST, ERROR_SERVICE_EXISTS,
 };
 use windows_sys::Win32::Security::Authorization::{SetNamedSecurityInfoW, SE_FILE_OBJECT};
 use windows_sys::Win32::Security::{
@@ -154,11 +155,18 @@ pub fn install_both(bin_dir: &Path, extra: &[&str]) -> io::Result<()> {
     install(&SEGUE_RELEASE, bin_dir, &[])
 }
 
-/// `%ProgramData%\Segue`: SYSTEM and Administrators only, inherited by
-/// everything inside.
-pub fn protect_state_dir(path: &Path) -> io::Result<()> {
-    std::fs::create_dir_all(path)?;
-    let sd = SecurityDescriptor::from_sddl("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)")?;
+/// `%ProgramData%\Segue` DACL: SYSTEM and Administrators full access inherited
+/// by everything inside; Built-in Users get traverse-only (`FX`, not inherited,
+/// no `FILE_LIST_DIRECTORY`) on the folder itself so they can open
+/// `*.last-failure.json` by path without listing or reading other files.
+pub const STATE_DIR_SDDL: &str = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;FX;;;BU)";
+
+/// Explicit protected DACL for `*.last-failure.json`: SYSTEM and Administrators
+/// full access, Built-in Users read-only (`FR`).
+pub const LAST_FAILURE_FILE_SDDL: &str = "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FR;;;BU)";
+
+fn apply_sddl(path: &Path, sddl: &str) -> io::Result<()> {
+    let sd = SecurityDescriptor::from_sddl(sddl)?;
     let mut present = 0;
     let mut defaulted = 0;
     let mut dacl: *mut ACL = null_mut();
@@ -177,6 +185,109 @@ pub fn protect_state_dir(path: &Path) -> io::Result<()> {
             null(),
         )
     })
+}
+
+/// Grants Built-in Users read-only access to one file (`*.last-failure.json`),
+/// keeping write/delete restricted to SYSTEM and Administrators.
+pub fn allow_users_read(path: &Path) -> io::Result<()> {
+    apply_sddl(path, LAST_FAILURE_FILE_SDDL)
+}
+
+/// `%ProgramData%\Segue`: SYSTEM and Administrators only (inherited by
+/// everything inside), while keeping `*.last-failure.json` readable by Users.
+pub fn protect_state_dir(path: &Path) -> io::Result<()> {
+    std::fs::create_dir_all(path)?;
+    apply_sddl(path, STATE_DIR_SDDL)?;
+    if let Ok(entries) = std::fs::read_dir(path) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_file()
+                && p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|name| name.ends_with(".last-failure.json"))
+            {
+                allow_users_read(&p)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Reads back the registered `ImagePath` (`lpBinaryPathName`) from the SCM;
+/// `Ok(None)` when the service does not exist.
+pub fn read_image_path(spec: &ServiceSpec) -> io::Result<Option<String>> {
+    let scm = manager(SC_MANAGER_CONNECT)?;
+    let Some(service) = open(&scm, spec.name, SERVICE_QUERY_CONFIG)? else {
+        return Ok(None);
+    };
+    let mut needed = 0u32;
+    let ok = unsafe { QueryServiceConfigW(service.0, null_mut(), 0, &mut needed) };
+    if ok == 0 && unsafe { GetLastError() } != ERROR_INSUFFICIENT_BUFFER {
+        return Err(io::Error::last_os_error());
+    }
+    let words = (needed as usize).div_ceil(size_of::<u64>()).max(16);
+    let mut buf = vec![0u64; words];
+    let cfg_ptr: *mut QUERY_SERVICE_CONFIGW = buf.as_mut_ptr().cast();
+    if unsafe {
+        QueryServiceConfigW(
+            service.0,
+            cfg_ptr,
+            (buf.len() * size_of::<u64>()) as u32,
+            &mut needed,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    let raw = unsafe { (*cfg_ptr).lpBinaryPathName };
+    if raw.is_null() {
+        return Ok(Some(String::new()));
+    }
+    let mut len = 0usize;
+    while unsafe { *raw.add(len) } != 0 {
+        len += 1;
+    }
+    let slice = unsafe { std::slice::from_raw_parts(raw, len) };
+    Ok(Some(String::from_utf16_lossy(slice)))
+}
+
+pub fn is_running(spec: &ServiceSpec) -> bool {
+    let Ok(scm) = manager(SC_MANAGER_CONNECT) else {
+        return false;
+    };
+    let Ok(Some(service)) = open(&scm, spec.name, SERVICE_QUERY_STATUS) else {
+        return false;
+    };
+    query(&service).is_some_and(|s| s.dwCurrentState == SERVICE_RUNNING)
+}
+
+pub fn stop_spec(spec: &ServiceSpec, grace: Duration) -> bool {
+    let Ok(scm) = manager(SC_MANAGER_CONNECT) else {
+        return false;
+    };
+    match open(&scm, spec.name, SERVICE_STOP | SERVICE_QUERY_STATUS) {
+        Ok(Some(service)) => stop(&service, spec.name, grace),
+        Ok(None) => true,
+        Err(_) => false,
+    }
+}
+
+pub fn start_spec(spec: &ServiceSpec) -> io::Result<()> {
+    let scm = manager(SC_MANAGER_CONNECT)?;
+    let service = open(&scm, spec.name, SERVICE_START | SERVICE_QUERY_STATUS)?
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, spec.name))?;
+    if query(&service).is_some_and(|s| s.dwCurrentState == SERVICE_RUNNING) {
+        return Ok(());
+    }
+    if unsafe { StartServiceW(service.0, 0, null()) } != 0 {
+        return Ok(());
+    }
+    let err = unsafe { GetLastError() };
+    if err == ERROR_SERVICE_ALREADY_RUNNING {
+        Ok(())
+    } else {
+        Err(io::Error::from_raw_os_error(err as i32))
+    }
 }
 
 fn query(service: &Sc) -> Option<SERVICE_STATUS_PROCESS> {
