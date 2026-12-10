@@ -349,6 +349,24 @@ final class HelperSessionKernelTests: XCTestCase {
         XCTAssertEqual(rig.launcher.procs.count, 2)
     }
 
+    /// A wake reaches the kernel directly, and still restarts a kernel the
+    /// watchdog stopped.
+    func testWakeTellsTheKernelAndRecovers() throws {
+        let clock = ManualClock(Date(timeIntervalSince1970: 1_000))
+        let rig = try KernelRig(reconnectDeadline: 12, now: clock.now)
+        rig.control.status = KernelControlStatus(state: "reconnecting", tunInterface: "utun4")
+        _ = try rig.session.handle(rig.armEnvelope())
+        rig.session.watchdogTick()
+        clock.advance(13)
+        rig.session.watchdogTick()
+        XCTAssertEqual(rig.supervisor.snapshot().state, "stopped")
+
+        rig.session.systemDidWake()
+        XCTAssertEqual(rig.control.wakeCalls, 1)
+        XCTAssertEqual(rig.launcher.procs.count, 2)
+        XCTAssertEqual(rig.supervisor.snapshot().state, "running")
+    }
+
     /// After a wake the reconnect window starts over: the wall clock ran
     /// through the sleep and must not count against the kernel.
     func testNetworkRecoveryGivesAReconnectingKernelAFreshDeadline() throws {

@@ -133,7 +133,7 @@ final class KernelControlClientTests: XCTestCase {
     }
 
     func testRoundTripAgainstALoopbackServer() throws {
-        let stub = try ControlStub(reply: Self.statusBody, expectedRequests: 4)
+        let stub = try ControlStub(reply: Self.statusBody, expectedRequests: 5)
         stub.start()
         defer { stub.stop() }
         let root = try temporaryDirectory("segue-control")
@@ -151,7 +151,8 @@ final class KernelControlClientTests: XCTestCase {
         client.connect()
         let selectedJSON = try XCTUnwrap(client.selectExit("sjc-cs-hy2"))
         XCTAssertEqual(selectedJSON, Self.statusBody)
-        XCTAssertEqual(stub.requests.count, 4, "readStatus + readStatusJSON + connect + selectExit")
+        client.wake()
+        XCTAssertEqual(stub.requests.count, 5, "readStatus + readStatusJSON + connect + selectExit + wake")
         XCTAssertTrue(
             stub.requests.allSatisfy { $0.contains("Authorization: Bearer cafebabe") },
             "\(stub.requests)"
@@ -161,6 +162,7 @@ final class KernelControlClientTests: XCTestCase {
         XCTAssertTrue(stub.requests[2].contains("POST /v1/connect"))
         XCTAssertTrue(stub.requests[3].contains("POST /v1/exit"))
         XCTAssertTrue(stub.requests[3].contains(#""sjc-cs-hy2""#))
+        XCTAssertTrue(stub.requests[4].contains("POST /v1/wake"))
         // The kernel refuses non-loopback Host headers and browser Origin
         // headers; the client must send neither reason to reject it.
         XCTAssertTrue(stub.requests.allSatisfy { $0.contains("Host: localhost") })
