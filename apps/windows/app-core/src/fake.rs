@@ -363,6 +363,7 @@ impl State {
             installed_build: Some("dev".into()),
             last_failures,
             logs,
+            dumps: Vec::new(),
         }
     }
 }

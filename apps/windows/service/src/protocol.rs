@@ -144,7 +144,11 @@ pub enum Request {
     /// `status_read` that answers only once the status changed or the wait
     /// ran out; the service host serves it from its status feed.
     StatusWait(StatusWait),
-    DiagnosticsRead,
+    /// `include_dumps: true` (top level, beside `kind`) also sends the newest
+    /// crash dumps' bytes; without it only their names and exception codes.
+    DiagnosticsRead {
+        dumps: bool,
+    },
     /// Dev only: stop the kernel without releasing the layer.
     KernelPause,
     InstallBundle(InstallBundle),
@@ -229,7 +233,9 @@ pub fn decode_request(line: &[u8]) -> Result<Request, RefusalCode> {
         "update_run" => {
             body(&object, "update_run", |b: &UpdateRun| b.schema_version).map(Request::UpdateRun)
         }
-        "diagnostics_read" => only_body(&object, None).map(|()| Request::DiagnosticsRead),
+        "diagnostics_read" => only_body(&object, None).map(|()| Request::DiagnosticsRead {
+            dumps: object.get("include_dumps").and_then(Value::as_bool) == Some(true),
+        }),
         "kernel_pause" => only_body(&object, None).map(|()| Request::KernelPause),
         _ => Err(RefusalCode::Malformed),
     }
@@ -277,6 +283,26 @@ pub struct DiagnosticsBody {
     pub installed_build: Option<String>,
     pub last_failures: Vec<DiagnosticsFile>,
     pub logs: Vec<DiagnosticsFile>,
+    /// Windows Error Reporting minidumps in `%ProgramData%\Segue\dumps`,
+    /// newest first.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub dumps: Vec<DiagnosticsDump>,
+}
+
+/// One crash dump. `process` is a closed set (`SegueService`,
+/// `segue-kernel`, `Segue`) and `exception` the exception code from the
+/// dump's exception stream, such as `0xc0000005`. `data` (base64) only
+/// when the request asked for it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DiagnosticsDump {
+    pub name: String,
+    pub process: String,
+    pub at: u64,
+    pub size: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exception: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub data: Option<String>,
 }
 
 /// The status read-back. The keys the macOS `HelperStatus` requires are

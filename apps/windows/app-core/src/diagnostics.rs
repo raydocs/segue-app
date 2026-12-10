@@ -17,8 +17,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use segue_client::Phase;
 use serde::{Deserialize, Serialize};
 
+use base64::engine::general_purpose::STANDARD as BASE64;
+use base64::Engine;
+
 use crate::protocol::{
-    DiagnosticsFile, DiagnosticsPayload, HelperStatus, KernelStatus, PROTOCOL_VERSION,
+    DiagnosticsDump, DiagnosticsFile, DiagnosticsPayload, HelperStatus, KernelStatus,
+    PROTOCOL_VERSION,
 };
 
 const MAX_FALLBACK_LOG_BYTES: usize = 64 * 1024;
@@ -140,6 +144,7 @@ pub fn fallback_collect_from_state_dir(state_dir: &Path) -> DiagnosticsPayload {
         installed_build,
         last_failures,
         logs,
+        dumps: Vec::new(),
     }
 }
 
@@ -270,10 +275,36 @@ pub fn write_diagnostics_zip(
         entries.push((path, item.body));
     }
 
-    let redacted_files: Vec<(String, Vec<u8>)> = entries
+    let mut redacted_files: Vec<(String, Vec<u8>)> = entries
         .into_iter()
         .map(|(name, text)| (name, redact(&text, home, secrets, &[]).into_bytes()))
         .collect();
+
+    // Crash dumps are binary and cannot be redacted: the user chose to
+    // export them. `dumps.json` lists every dump, including any whose bytes
+    // did not fit the service's budget.
+    if !payload.dumps.is_empty() {
+        let listing: Vec<DiagnosticsDump> = payload
+            .dumps
+            .iter()
+            .map(|d| DiagnosticsDump {
+                data: None,
+                ..d.clone()
+            })
+            .collect();
+        let mut text = serde_json::to_string_pretty(&listing).map_err(io::Error::other)?;
+        text.push('\n');
+        redacted_files.push(("dumps.json".to_owned(), text.into_bytes()));
+    }
+    for dump in payload.dumps {
+        let Some(bytes) = dump.data.and_then(|d| BASE64.decode(d).ok()) else {
+            continue;
+        };
+        let name = format!("dumps/{}", ZipStore::safe_file_name(&dump.name));
+        if !redacted_files.iter().any(|(n, _)| *n == name) {
+            redacted_files.push((name, bytes));
+        }
+    }
 
     let archive = ZipStore::archive(&redacted_files, now_secs);
     let filename = format!("segue-diagnostics-{}.zip", file_stamp(now_secs));
@@ -1079,6 +1110,24 @@ mod tests {
                     r#"{{"private_key":"secret-key","token":"secret-tok"}} api_key=sk_secret_123 SGT1.eyJ2IjoxfQ.sig_secret {pem}"#
                 ),
             }],
+            dumps: vec![
+                DiagnosticsDump {
+                    name: "SegueService.exe.900.dmp".to_owned(),
+                    process: "SegueService".to_owned(),
+                    at: 1_700_000_300,
+                    size: 6,
+                    exception: Some("0xc0000409".to_owned()),
+                    data: Some(BASE64.encode(b"MDMP\xff\x00")),
+                },
+                DiagnosticsDump {
+                    name: "segue-kernel.exe.4242.dmp".to_owned(),
+                    process: "segue-kernel".to_owned(),
+                    at: 1_700_000_100,
+                    size: 9 << 20,
+                    exception: Some("0xc0000005".to_owned()),
+                    data: None,
+                },
+            ],
         };
 
         let path = write_diagnostics_zip(
@@ -1110,7 +1159,19 @@ mod tests {
         assert!(entries.contains_key("readbacks.json"));
         assert!(entries.contains_key("last-failures/service.last-failure.json"));
 
+        assert_eq!(
+            entries["dumps/SegueService.exe.900.dmp"], b"MDMP\xff\x00",
+            "dump bytes are copied unchanged"
+        );
+        assert!(!entries.contains_key("dumps/segue-kernel.exe.4242.dmp"));
+        let listing: Vec<DiagnosticsDump> = serde_json::from_slice(&entries["dumps.json"]).unwrap();
+        assert_eq!(listing.len(), 2);
+        assert!(listing.iter().all(|d| d.data.is_none()));
+
         for (name, bytes) in &entries {
+            if name.starts_with("dumps/") {
+                continue;
+            }
             let body = std::str::from_utf8(bytes).unwrap();
             for secret in [
                 "0123456789abcdef",

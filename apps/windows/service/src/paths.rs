@@ -58,6 +58,12 @@ impl Paths {
         self.state_dir.join("logs")
     }
 
+    /// Where Windows Error Reporting writes minidumps of `SegueService.exe`,
+    /// `segue-kernel.exe` and `Segue.exe` (the installer's `LocalDumps` keys).
+    pub fn dumps_dir(&self) -> PathBuf {
+        self.state_dir.join("dumps")
+    }
+
     pub fn daemon_stdout_log(&self, daemon: &str) -> PathBuf {
         self.logs_dir().join(format!("{daemon}.stdout.log"))
     }

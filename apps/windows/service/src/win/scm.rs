@@ -165,6 +165,15 @@ pub const STATE_DIR_SDDL: &str = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;FX;;;BU
 /// full access, Built-in Users read-only (`FR`).
 pub const LAST_FAILURE_FILE_SDDL: &str = "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FR;;;BU)";
 
+/// `%ProgramData%\Segue\dumps`, where Windows Error Reporting writes
+/// minidumps as the crashing process's own account. `Segue.exe` runs as the
+/// user, so Built-in Users may list the folder and add files to it
+/// (`0x1200ab`: list, add file, read EA and attributes, traverse, read
+/// control, synchronize; not inherited). Each file belongs to whoever wrote
+/// it (`CREATOR OWNER`), so a user never reads a service or kernel dump.
+pub const DUMPS_DIR_SDDL: &str =
+    "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x1200ab;;;BU)(A;OICIIO;FA;;;CO)";
+
 fn apply_sddl(path: &Path, sddl: &str) -> io::Result<()> {
     let sd = SecurityDescriptor::from_sddl(sddl)?;
     let mut present = 0;
@@ -194,10 +203,14 @@ pub fn allow_users_read(path: &Path) -> io::Result<()> {
 }
 
 /// `%ProgramData%\Segue`: SYSTEM and Administrators only (inherited by
-/// everything inside), while keeping `*.last-failure.json` readable by Users.
+/// everything inside), while keeping `*.last-failure.json` readable by Users
+/// and `dumps\` writable by them.
 pub fn protect_state_dir(path: &Path) -> io::Result<()> {
     std::fs::create_dir_all(path)?;
     apply_sddl(path, STATE_DIR_SDDL)?;
+    let dumps = path.join("dumps");
+    std::fs::create_dir_all(&dumps)?;
+    apply_sddl(&dumps, DUMPS_DIR_SDDL)?;
     if let Ok(entries) = std::fs::read_dir(path) {
         for entry in entries.flatten() {
             let p = entry.path();

@@ -50,6 +50,16 @@ VIAddVersionKey "FileVersion" "${SEGUE_VERSION}"
 VIAddVersionKey "ProductVersion" "${SEGUE_VERSION} (${SEGUE_BUILD})"
 VIAddVersionKey "LegalCopyright" "Segue"
 
+; Windows Error Reporting LocalDumps: a minidump of each crashing Segue
+; process lands in %ProgramData%\Segue\dumps (folder and its DACL made by
+; segue-update), at most DumpCount per process. uninstall.nsi removes the keys.
+!define WER_LOCAL_DUMPS "Software\Microsoft\Windows\Windows Error Reporting\LocalDumps"
+!macro SegueLocalDumps EXE
+  WriteRegExpandStr HKLM "${WER_LOCAL_DUMPS}\${EXE}" "DumpFolder" "%ProgramData%\Segue\dumps"
+  WriteRegDWORD HKLM "${WER_LOCAL_DUMPS}\${EXE}" "DumpCount" 3
+  WriteRegDWORD HKLM "${WER_LOCAL_DUMPS}\${EXE}" "DumpType" 1
+!macroend
+
 !define MUI_ABORTWARNING
 !insertmacro MUI_PAGE_INSTFILES
 !insertmacro MUI_LANGUAGE "English"
@@ -106,6 +116,10 @@ Section "Install" SecInstall
     SetErrorLevel $0
     Abort "Segue installation failed (exit code $0)."
   ${EndIf}
+
+  !insertmacro SegueLocalDumps "SegueService.exe"
+  !insertmacro SegueLocalDumps "segue-kernel.exe"
+  !insertmacro SegueLocalDumps "Segue.exe"
 
   ; Place pre-signed uninstaller and write 64-bit Add/Remove Programs metadata.
   SetOutPath "$INSTDIR"

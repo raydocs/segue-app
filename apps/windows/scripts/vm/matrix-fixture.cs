@@ -15,6 +15,10 @@
 //                                     and writes setup_exit=<code> to stderr.
 //   SegueService.exe                  an unhealthy build: a service that runs
 //                                     and never opens the pipe (rollback row).
+//   segue-kernel.exe                  crashes at once through
+//                                     RaiseFailFastException, as a Rust panic
+//                                     abort does, so Windows Error Reporting
+//                                     writes a LocalDumps minidump (crash-dump row).
 //   matrix-fixture.exe                never signed; the matrix's unsigned exe.
 //   matrix-fixture.exe wfp-block <ready-file>
 //                                     another VPN's kill switch: a provider,
@@ -42,6 +46,11 @@ static class Fixture
     static int Main(string[] args)
     {
         string self = Path.GetFileName(Process.GetCurrentProcess().MainModule.FileName).ToLowerInvariant();
+        if (self == "segue-kernel.exe")
+        {
+            RaiseFailFastException(IntPtr.Zero, IntPtr.Zero, 0);
+            return 1;
+        }
         try
         {
             switch (self)
@@ -64,6 +73,7 @@ static class Fixture
         }
     }
 
+    [DllImport("kernel32.dll")] static extern void RaiseFailFastException(IntPtr record, IntPtr context, uint flags);
     [DllImport("kernel32.dll")] static extern uint WaitForSingleObject(IntPtr h, uint ms);
     [DllImport("kernel32.dll")] static extern bool GetExitCodeProcess(IntPtr h, out uint code);
     [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);

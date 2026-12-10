@@ -16,7 +16,7 @@ no free-text field anywhere in the wire format.
 | `error`, `refusal` | Any helper, service, kernel, release-daemon or cloud error the app hits; a refusal carries the helper's error code | the error or refusal code |
 | `kernel_failure` | The helper/service reports the kernel as `kernel_failed` | the exit text such as `exit_1` (never the stderr tail) |
 | `last_failure`, `watchdog` | A new `<daemon>.last-failure` record (watchdog stage gets its own kind) | reason / stage |
-| `crash` | The app did not quit cleanly, or the OS wrote a crash report for a Segue process | exception type; `process`, `signal` |
+| `crash` | The app did not quit cleanly, or the OS wrote a crash report for a Segue process (Windows: a Windows Error Reporting minidump, `source` `wer`) | exception type, such as `0xc0000005` on Windows; `process`, `signal` |
 | `update` | Update gate, download, verify, swap, relaunch; Windows also rollback | step and `success` / `failure` / `rollback` |
 | `install`, `repair`, `uninstall` | Protection service install or repair, uninstall; `repair` step `clear_dead_loopback` (Mac) or `clear_dead_proxy` (Windows) when the user clears a dead loopback proxy or DNS | outcome and failing step |
 | `reconnect` | The kernel leaves and regains `connected` | outcome and `duration_ms` |
@@ -62,7 +62,11 @@ queue in `%LOCALAPPDATA%\Segue`, adds the health sample, and sends through
 `Account::post_telemetry`, which shares the account's one-at-a-time refresh.
 The user cannot read `%ProgramData%\Segue`, so new `service.last-failure.json`
 records and `update\result.json` (install, update, rollback and repair steps)
-arrive through the service's `diagnostics_read`. The switch sits in the
+arrive through the service's `diagnostics_read`. So do the Windows Error
+Reporting minidumps of `SegueService`, `segue-kernel` and `Segue` in
+`%ProgramData%\Segue\dumps`: each new one becomes one `crash` event with the
+process and the exception code from the dump, never the dump itself, which
+only goes into a diagnostics zip the user exports. The switch sits in the
 self-check card. Uninstall runs elevated from Programs and Features after the
 app is gone, so it is not reported.
 
