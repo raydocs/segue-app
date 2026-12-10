@@ -1,8 +1,13 @@
 #!/bin/bash
 # Cut a Segue macOS beta: build, Developer ID sign (team YY57758GS7), notarize
-# and staple the app and DMG, attach the DMG and update zip to a GitHub
-# prerelease, upload both to the cloud's download page (served by every
-# entry in cloud.json), then publish the zip to the signed release feed.
+# and staple the app and DMG, attach the DMG and update zip and LZMA archive
+# to a GitHub prerelease, upload them to the cloud's download page (served by
+# every entry in cloud.json), then publish the zip to the signed release feed
+# and the archive to release-lzma.json beside it, signed with the same key.
+#
+# Builds that read LZMA fetch release-lzma.json and the .aar (about a third
+# smaller); older builds only know the feed and the zip. Once --minimum-build
+# reaches LZMA_READER_BUILD below, the feed itself names the .aar.
 #
 #   apps/macos/scripts/release-macos.sh --version 0.1.0 --build 7
 #   apps/macos/scripts/release-macos.sh --version 0.1.0 --build 7 --dry-run
@@ -84,10 +89,15 @@ TAG="macos-v$VERSION-$BUILD"
 OUT="${OUT:-$MACOS_DIR/.build/release/$VERSION-$BUILD}"
 ZIP="$OUT/Segue-$VERSION-$BUILD.zip"
 DMG="$OUT/Segue-$VERSION-$BUILD.dmg"
+AAR="$OUT/Segue-$VERSION-$BUILD.aar"
 RELEASE_JSON="$OUT/release.json"
+LZMA_JSON="$OUT/release-lzma.json"
+# The first published build whose updater reads .aar. Empty until it ships:
+# until then every release publishes both formats.
+LZMA_READER_BUILD=""
 export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-4}"
 
-for tool in xcrun swift cargo node ditto hdiutil shasum git; do
+for tool in xcrun swift cargo node ditto aa hdiutil shasum git; do
   command -v "$tool" >/dev/null || die "$tool is not installed"
 done
 [[ -d "$ROOT/services/cloud/node_modules" ]] ||
@@ -191,6 +201,7 @@ PACKAGE_ARGS=(
   --ai-lock "$CORE_REPO/crates/segue-kernel/data/ai-lock.txt"
   --sign-identity "$SIGN_ID"
   --zip "$ZIP"
+  --aar "$AAR"
   --dmg "$DMG"
   --release
 )
@@ -216,24 +227,43 @@ if [[ "$DRY_RUN" -eq 0 ]]; then
   spctl --assess --type open --context context:primary-signature --verbose=2 "$DMG"
 fi
 
-SHA256="$(shasum -a 256 "$ZIP" | cut -d' ' -f1)"
-cat >"$RELEASE_JSON" <<EOF
+AAR_CHECK="$CHECK_DIR/aar"
+mkdir -p "$AAR_CHECK"
+aa extract -i "$AAR" -d "$AAR_CHECK"
+codesign --verify --deep --strict "$AAR_CHECK/Segue.app"
+[[ "$DRY_RUN" -eq 1 ]] || xcrun stapler validate "$AAR_CHECK/Segue.app"
+
+write_release() { # <file> <artifact> <url>
+  cat >"$1" <<EOF
 {
   "build": $BUILD,
   "minimumBuild": $MINIMUM_BUILD,
-  "sha256": "$SHA256",
-  "url": "$URL",
+  "sha256": "$(shasum -a 256 "$2" | cut -d' ' -f1)",
+  "url": "$3",
   "version": "$VERSION"
 }
 EOF
-(cd "$OUT" && shasum -a 256 "$(basename "$DMG")" "$(basename "$ZIP")" >SHA256SUMS)
+}
+AAR_URL="${URL%/*}/$(basename "$AAR")"
+FEED_ARTIFACT="$ZIP"
+LZMA_ARGS=(--lzma-json "$LZMA_JSON" --lzma-artifact "$AAR")
+if [[ -n "$LZMA_READER_BUILD" && "$MINIMUM_BUILD" -ge "$LZMA_READER_BUILD" ]]; then
+  # Every build the feed still serves reads LZMA: the feed names the .aar.
+  FEED_ARTIFACT="$AAR"
+  URL="$AAR_URL"
+  LZMA_ARGS=()
+fi
+write_release "$RELEASE_JSON" "$FEED_ARTIFACT" "$URL"
+write_release "$LZMA_JSON" "$AAR" "$AAR_URL"
+(cd "$OUT" && shasum -a 256 "$(basename "$DMG")" "$(basename "$ZIP")" "$(basename "$AAR")" >SHA256SUMS)
 cat "$RELEASE_JSON"
 
 if [[ "$DRY_RUN" -eq 1 ]]; then
   step "Rehearsing the publish against a throwaway local origin"
-  node "$FEED" rehearse --platform macos --release-json "$RELEASE_JSON" --artifact "$ZIP" --files "$DMG"
+  node "$FEED" rehearse --platform macos --release-json "$RELEASE_JSON" --artifact "$FEED_ARTIFACT" \
+    --files "$DMG,$ZIP,$AAR" ${LZMA_ARGS[@]+"${LZMA_ARGS[@]}"}
   echo
-  echo "Dry run OK: $DMG, $ZIP (ad-hoc signed, dev cloud.json). Nothing was signed, uploaded or published."
+  echo "Dry run OK: $DMG, $ZIP, $AAR (ad-hoc signed, dev cloud.json). Nothing was signed, uploaded or published."
   exit 0
 fi
 
@@ -241,10 +271,10 @@ step "Uploading to GitHub release $TAG"
 gh release create "$TAG" --repo "$REPO" --target "$COMMIT" --prerelease \
   --title "Segue for Mac $VERSION ($BUILD)" \
   --notes "Segue for Mac beta $VERSION, build $BUILD. Testers: open the DMG and drag Segue to Applications; installed copies update from the app menu." \
-  "$DMG" "$ZIP" "$RELEASE_JSON" "$OUT/SHA256SUMS"
+  "$DMG" "$ZIP" "$AAR" "$RELEASE_JSON" "$LZMA_JSON" "$OUT/SHA256SUMS"
 
 UPLOAD_CMD=(node "$FEED" upload --platform macos --cloud-url "$SEGUE_CLOUD_URL" --release-json "$RELEASE_JSON"
-  --files "$DMG,$ZIP" --check-urls "$ENTRIES")
+  --files "$DMG,$ZIP,$AAR" --check-urls "$ENTRIES")
 if [[ -n "${SEGUE_OPS_TOKEN:-}" || -n "${SEGUE_OPS_TOKEN_FILE:-}" ]]; then
   step "Uploading to the download page on $SEGUE_CLOUD_URL (checked through $ENTRIES)"
   "${UPLOAD_CMD[@]}"
@@ -254,7 +284,8 @@ else
   printf '  %q' "${UPLOAD_CMD[@]}"; echo
 fi
 
-PUBLISH_CMD=(node "$FEED" publish --platform macos --cloud-url "$SEGUE_CLOUD_URL" --release-json "$RELEASE_JSON" --artifact "$ZIP")
+PUBLISH_CMD=(node "$FEED" publish --platform macos --cloud-url "$SEGUE_CLOUD_URL" --release-json "$RELEASE_JSON"
+  --artifact "$FEED_ARTIFACT" ${LZMA_ARGS[@]+"${LZMA_ARGS[@]}"})
 if [[ "$PUBLISH" -eq 0 ]]; then
   echo
   echo "Uploaded $TAG. To publish it to the feed with the offline release key:"

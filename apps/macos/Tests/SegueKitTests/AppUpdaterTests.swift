@@ -266,6 +266,67 @@ final class AppUpdaterTests: XCTestCase {
         XCTAssertEqual(applied?.toBuild, 2)
     }
 
+    func testModelPrefersTheSignedLZMAArchiveAndFallsBackToTheZip() async throws {
+        let app = try makeApp(build: 1, in: root.appendingPathComponent("Applications"))
+        let key = Curve25519.Signing.PrivateKey()
+        let hosts = HostLog()
+        let served = ServedFiles()
+        StubURLProtocol.setHandler { request in
+            let name = request.url?.lastPathComponent ?? ""
+            hosts.append(name)
+            return served[name].map { (200, $0) } ?? (404, Data())
+        }
+        func publish(build: Int, aarBytes: Data? = nil, sidecarBuild: Int? = nil) async throws -> AppUpdateModel {
+            let zip = try zipApp(build: build)
+            let aar = try aarApp(build: build)
+            let zipData = try Data(contentsOf: zip)
+            let aarData = try aarBytes ?? Data(contentsOf: aar)
+            func body(_ build: Int, _ data: Data, _ name: String) -> String {
+                let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+                return #"{"build":\#(build),"minimumBuild":1,"sha256":"\#(digest)","url":"https://downloads.example.test/\#(name)","version":"0.\#(build).0"}"#
+            }
+            let sidecar = try sign(
+                body(sidecarBuild ?? build, try Data(contentsOf: aar), "Segue-\(build).aar"),
+                context: "segue-release-v1\0", key: key
+            )
+            served.set([
+                "Segue-\(build).zip": zipData,
+                "Segue-\(build).aar": aarData,
+                AppUpdater.lzmaEnvelopeFile: try JSONEncoder().encode(sidecar),
+            ])
+            let feed = FixedFeed(envelope: try sign(body(build, zipData, "Segue-\(build).zip"), context: "segue-release-v1\0", key: key))
+            return await AppUpdateModel(
+                updater: makeUpdater(app: app, requirement: #"identifier "com.raydocs.segue""#, installedBuild: UInt64(build - 1)),
+                feed: feed,
+                keys: [trusted(key)],
+                relaunch: { _ in }
+            )
+        }
+
+        // A signed sidecar for the same build: only the archive is fetched.
+        var model = try await publish(build: 2)
+        await model.check()
+        await model.install(tonoUpdateRunning: false)
+        XCTAssertEqual(bundleBuild(app), "2")
+        XCTAssertEqual(hosts.items, [AppUpdater.lzmaEnvelopeFile, "Segue-2.aar"])
+
+        // The archive's bytes do not match its signed digest: the zip installs.
+        hosts.clear()
+        model = try await publish(build: 3, aarBytes: Data("tampered".utf8))
+        await model.check()
+        await model.install(tonoUpdateRunning: false)
+        XCTAssertEqual(bundleBuild(app), "3")
+        XCTAssertEqual(hosts.items, [AppUpdater.lzmaEnvelopeFile, "Segue-3.aar", "Segue-3.zip"])
+
+        // A sidecar signed for another build is ignored.
+        hosts.clear()
+        model = try await publish(build: 4, sidecarBuild: 5)
+        await model.check()
+        await model.install(tonoUpdateRunning: false)
+        XCTAssertEqual(bundleBuild(app), "4")
+        XCTAssertEqual(hosts.items, [AppUpdater.lzmaEnvelopeFile, "Segue-4.zip"])
+    }
+
     // MARK: - helpers
 
     private func makeUpdater(app: URL, requirement: String, installedBuild: UInt64 = 1) -> AppUpdater {
@@ -331,6 +392,16 @@ final class AppUpdaterTests: XCTestCase {
         return zip
     }
 
+    private func aarApp(build: Int) throws -> URL {
+        let source = root.appendingPathComponent("build-\(build)", isDirectory: true)
+        let aar = root.appendingPathComponent("Segue-\(build).aar")
+        XCTAssertEqual(try run("/usr/bin/aa", [
+            "archive", "-a", "lzma", "-include-field", "xat", "-exclude-field", "uid,gid",
+            "-d", source.path, "-subdir", "Segue.app", "-o", aar.path,
+        ]), 0)
+        return aar
+    }
+
     private func bundleBuild(_ app: URL) -> String? {
         NSDictionary(contentsOf: app.appendingPathComponent("Contents/Info.plist"))?["CFBundleVersion"] as? String
     }
@@ -358,6 +429,28 @@ private final class HostLog: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return list
+    }
+
+    func clear() {
+        lock.lock()
+        list.removeAll()
+        lock.unlock()
+    }
+}
+
+private final class ServedFiles: @unchecked Sendable {
+    private let lock = NSLock()
+    private var files: [String: Data] = [:]
+    func set(_ files: [String: Data]) {
+        lock.lock()
+        self.files = files
+        lock.unlock()
+    }
+
+    subscript(name: String) -> Data? {
+        lock.lock()
+        defer { lock.unlock() }
+        return files[name]
     }
 }
 

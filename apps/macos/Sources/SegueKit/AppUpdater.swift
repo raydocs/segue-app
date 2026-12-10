@@ -62,6 +62,8 @@ public struct AppUpdater: Sendable {
     public static let maxDownloadBytes = 512 << 20
     public static let pendingHelperInstallFile = "pending-helper-install"
     public static let lastAttemptFile = "last-attempt.json"
+    /// The signed LZMA release beside the feed's zip (`scripts/release/feed.mjs`).
+    public static let lzmaEnvelopeFile = "release-lzma.json"
 
     public let appURL: URL
     public let workDirectory: URL
@@ -178,12 +180,12 @@ public struct AppUpdater: Sendable {
 
         let data = try await download(release)
 
-        let zip = buildDir.appendingPathComponent("Segue.zip")
-        try Self.cacheWrite { try data.write(to: zip) }
+        let file = buildDir.appendingPathComponent(
+            release.url.pathExtension == "aar" ? "Segue.aar" : "Segue.zip"
+        )
+        try Self.cacheWrite { try data.write(to: file) }
         let unpacked = buildDir.appendingPathComponent("unpacked", isDirectory: true)
-        guard Self.run("/usr/bin/ditto", ["-x", "-k", zip.path, unpacked.path]) == 0 else {
-            throw AppUpdateError.unpack
-        }
+        try Self.unpack(archive: file, to: unpacked)
         let newApp = try singleApp(in: unpacked)
         try checkBundle(newApp, build: release.build)
 
@@ -263,6 +265,35 @@ public struct AppUpdater: Sendable {
         throw failure
     }
 
+    /// The LZMA copy of `release`, when the release folder holds a
+    /// `release-lzma.json` signed by the release key for the same build,
+    /// version and floor, naming an `.aar` in the same folder. `nil` sends
+    /// the update down the zip path, the one older builds use.
+    public func lzmaRelease(for release: ReleaseInfo, keys: [CloudTrustedKey]) async -> ReleaseInfo? {
+        guard release.url.pathExtension == "zip" else { return nil }
+        var sidecar = release
+        sidecar.url = release.url.deletingLastPathComponent().appendingPathComponent(Self.lzmaEnvelopeFile)
+        for url in downloadURLs(for: sidecar) {
+            var request = URLRequest(url: url)
+            request.cachePolicy = .reloadIgnoringLocalCacheData
+            guard let (body, response) = try? await session.data(for: request),
+                  (response as? HTTPURLResponse)?.statusCode == 200, body.count <= 64 * 1024,
+                  let envelope = try? JSONDecoder().decode(SignedEnvelopeDTO.self, from: body),
+                  let lzma = try? ReleaseFeedAdmission.admit(envelope, keys: keys)
+            else {
+                continue
+            }
+            guard lzma.build == release.build, lzma.version == release.version,
+                  lzma.minimumBuild == release.minimumBuild, lzma.url.pathExtension == "aar",
+                  lzma.url.deletingLastPathComponent() == release.url.deletingLastPathComponent()
+            else {
+                return nil
+            }
+            return lzma
+        }
+        return nil
+    }
+
     /// True once, in the first run of the build an update just installed:
     /// the relaunched app then moves the daemons to its build.
     public func takePendingHelperInstall() -> Bool {
@@ -315,6 +346,16 @@ public struct AppUpdater: Sendable {
             kSecCSCheckAllArchitectures | kSecCSCheckNestedCode | kSecCSStrictValidate
         ))
         return SecStaticCodeCheckValidityWithErrors(code, flags, requirement, nil)
+    }
+
+    /// Extracts a downloaded update into `directory`: an `.aar` is an LZMA
+    /// Apple Archive, anything else the ditto zip.
+    static func unpack(archive: URL, to directory: URL) throws {
+        try cacheWrite { try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true) }
+        let status = archive.pathExtension == "aar"
+            ? run("/usr/bin/aa", ["extract", "-i", archive.path, "-d", directory.path])
+            : run("/usr/bin/ditto", ["-x", "-k", archive.path, directory.path])
+        guard status == 0 else { throw AppUpdateError.unpack }
     }
 
     /// A write into the update cache, with a full disk told apart.
@@ -482,7 +523,7 @@ public final class AppUpdateModel: ObservableObject {
         phase = .installing
         let started = Date()
         do {
-            try await updater.apply(release)
+            try await apply(release, with: updater)
             // Success is reported by the new build once it runs
             // (`recordUpdateFinished`); this marks the swap.
             telemetry?.record(TelemetryEvent(
@@ -506,6 +547,27 @@ public final class AppUpdateModel: ObservableObject {
                 code: Self.attemptCode(error), message: message
             )
             phase = .failed(message)
+        }
+    }
+
+    /// The LZMA archive when the release offers one, else the zip. A failed
+    /// LZMA attempt that could be the archive's fault (missing, bad bytes,
+    /// unpacking, verification) retries the zip; the zip's error stands.
+    private func apply(_ release: ReleaseInfo, with updater: AppUpdater) async throws {
+        guard let lzma = await updater.lzmaRelease(for: release, keys: keys) else {
+            try await updater.apply(release)
+            return
+        }
+        do {
+            try await updater.apply(lzma)
+        } catch let error as AppUpdateError {
+            switch error {
+            case .notNewer, .notWritable, .replace, .diskFull, .cacheUnwritable,
+                 .download(.offline), .download(.timedOut):
+                throw error
+            default:
+                try await updater.apply(release)
+            }
         }
     }
 

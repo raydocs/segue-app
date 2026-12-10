@@ -4,9 +4,11 @@
 //   feed.mjs current  --platform macos|windows --cloud-url https://A
 //   feed.mjs publish  --platform macos|windows --cloud-url https://A --release-json release.json
 //                     [--artifact <file>] [--key-file policy-1.pkcs8] [--token-file ops_token]
+//                     [--lzma-json release-lzma.json --lzma-artifact Segue.aar]
 //   feed.mjs upload   --platform macos|windows --cloud-url https://A --release-json release.json
 //                     --files a.dmg,b.zip [--check-urls https://A,https://B,https://C] [--token-file ops_token]
 //   feed.mjs rehearse --platform macos|windows --release-json release.json --artifact <file> [--files a,b]
+//                     [--lzma-json release-lzma.json --lzma-artifact Segue.aar]
 //   feed.mjs check-cloud-json --file cloud.json [--dev true]
 //   feed.mjs entries  --file cloud.json
 //
@@ -19,6 +21,10 @@
 // publish refuses unless the build is newer than the live feed and release.url
 // serves a file whose sha256 matches release.json (and --artifact, if given).
 // It signs and uploads with `ops publish-release`, then re-reads the feed.
+// With --lzma-json (macOS), it first signs that release the same way and
+// uploads the envelope as release-lzma.json beside the release's files:
+// builds that read LZMA fetch it and the smaller .aar, older builds never
+// look. It must match the feed's build, version and minimumBuild.
 // rehearse runs the same publish against a throwaway local origin with
 // throwaway keys and checks the served signature: nothing leaves the machine.
 //
@@ -39,6 +45,7 @@ const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../
 const cloudDir = path.join(repoRoot, 'services/cloud');
 const RELEASE_CONTEXT = Buffer.from('segue-release-v1\0', 'utf8');
 const RELEASE_KEYS = ['build', 'minimumBuild', 'sha256', 'url', 'version'];
+export const LZMA_ENVELOPE = 'release-lzma.json';
 
 function die(msg) {
   throw new Error(msg);
@@ -203,6 +210,56 @@ function runOps(args, env) {
   return out.toString('utf8').trim();
 }
 
+/** The LZMA release from --lzma-json, checked against the feed's release and --lzma-artifact. */
+function readLzma(flags, release) {
+  if (!flags['lzma-json']) return null;
+  const lzma = readRelease(flags['lzma-json']);
+  for (const k of ['build', 'version', 'minimumBuild']) {
+    if (lzma[k] !== release[k]) die(`${flags['lzma-json']}: ${k} ${lzma[k]} differs from the feed's ${release[k]}`);
+  }
+  const folder = (url) => url.slice(0, url.lastIndexOf('/') + 1);
+  if (folder(lzma.url) !== folder(release.url) || !lzma.url.endsWith('.aar')) {
+    die(`${flags['lzma-json']}: url must name an .aar beside ${release.url}`);
+  }
+  const artifact = flags['lzma-artifact'] ?? die('--lzma-json needs --lzma-artifact');
+  const digest = sha256File(artifact);
+  if (digest !== lzma.sha256) die(`${artifact} has sha256 ${digest}, ${flags['lzma-json']} says ${lzma.sha256}`);
+  return lzma;
+}
+
+/** A release envelope as `ops publish-release` signs it: key 1, canonical body. */
+function signRelease(release, keyPkcs8) {
+  const key = crypto.createPrivateKey({ key: Buffer.from(keyPkcs8, 'base64'), format: 'der', type: 'pkcs8' });
+  const body = Buffer.from(JSON.stringify(Object.fromEntries(RELEASE_KEYS.map((k) => [k, release[k]]))), 'utf8');
+  const sig = crypto.sign(null, Buffer.concat([RELEASE_CONTEXT, body]), key);
+  return { envelope: { key_id: 1, body: body.toString('base64'), sig: sig.toString('base64') }, publicKey: crypto.createPublicKey(key) };
+}
+
+/**
+ * Uploads the signed LZMA release as release-lzma.json beside the release's
+ * files (not listed on the download page), then reads it back from `entry`.
+ */
+async function publishLzma({ cloudUrl, entry, platform, release, lzma, keyPkcs8, opsToken }) {
+  cloudUrl = cloudUrl.replace(/\/+$/, '');
+  entry = entry.replace(/\/+$/, '');
+  const { envelope, publicKey } = signRelease(lzma, keyPkcs8);
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'segue-lzma-'));
+  try {
+    const file = path.join(dir, LZMA_ENVELOPE);
+    fs.writeFileSync(file, `${JSON.stringify(envelope)}\n`);
+    await uploadFile(cloudUrl, platform, release, file, opsToken);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+  const res = await fetch(`${entry}${downloadPath(platform, release, LZMA_ENVELOPE)}`);
+  if (!res.ok) die(`GET ${LZMA_ENVELOPE}: HTTP ${res.status}`);
+  const served = await res.json();
+  const body = Buffer.from(served.body, 'base64');
+  const ok = crypto.verify(null, Buffer.concat([RELEASE_CONTEXT, body]), publicKey, Buffer.from(served.sig, 'base64'));
+  if (!ok || JSON.parse(body.toString('utf8')).sha256 !== lzma.sha256) die(`${LZMA_ENVELOPE} does not verify as served`);
+  console.error(`${LZMA_ENVELOPE}: ok (${lzma.url})`);
+}
+
 /** Signs and uploads with `ops publish-release`, then checks what the feed serves. */
 async function publishTo({ cloudUrl, platform, releaseFile, release, keyPkcs8, opsToken, policyPublicKey }) {
   const before = await currentBuild(cloudUrl, platform);
@@ -262,7 +319,8 @@ async function rehearse(flags) {
   if (!flags.artifact) die('rehearse needs --artifact');
   checkArtifact(flags, release);
   checkReleaseUrl(release, platform, flags.artifact);
-  const files = [...new Set([...listFlag(flags.files), flags.artifact])];
+  const lzma = readLzma(flags, release);
+  const files = [...new Set([...listFlag(flags.files), flags.artifact, ...(lzma ? [flags['lzma-artifact']] : [])])];
 
   const work = fs.mkdtempSync(path.join(os.tmpdir(), 'segue-feed-rehearsal-'));
   const policy = ed25519();
@@ -307,6 +365,9 @@ async function rehearse(flags) {
     if (fetched !== release.sha256) die(`the rehearsal origin serves sha256 ${fetched} at release.url's path`);
     const page = await (await fetch(`${cloudUrl}/downloads/`)).text();
     if (!page.includes(path.basename(flags.artifact))) die('the download page does not list the artifact');
+    if (lzma) {
+      await publishLzma({ cloudUrl, entry: cloudUrl, platform, release, lzma, keyPkcs8: policy.pkcs8, opsToken });
+    }
     const served = await publishTo({
       cloudUrl,
       platform,
@@ -323,6 +384,7 @@ async function rehearse(flags) {
         feed: feedPath(platform),
         downloads: files.map((f) => path.basename(f)),
         served,
+        lzma: lzma ? lzma.url : null,
         note: 'local throwaway origin and keys',
       }),
     );
@@ -340,12 +402,19 @@ async function publish(flags) {
   const releaseFile = flags['release-json'] ?? die('--release-json is required');
   const release = readRelease(releaseFile);
   checkArtifact(flags, release);
+  const lzma = readLzma(flags, release);
   const keyPkcs8 = readSecret(flags, 'key-file', 'SEGUE_RELEASE_KEY_FILE', 'SEGUE_OPS_KEY_PKCS8');
   const opsToken = readSecret(flags, 'token-file', 'SEGUE_OPS_TOKEN_FILE', 'SEGUE_OPS_TOKEN');
 
   console.error(`checking ${release.url}`);
   const remote = await downloadSha256(release.url);
   if (remote !== release.sha256) die(`${release.url} serves sha256 ${remote}, release.json says ${release.sha256}`);
+  if (lzma) {
+    const aar = await downloadSha256(lzma.url);
+    if (aar !== lzma.sha256) die(`${lzma.url} serves sha256 ${aar}, ${flags['lzma-json']} says ${lzma.sha256}`);
+    // Before the feed moves, so a client that sees the new build finds it.
+    await publishLzma({ cloudUrl, entry: cloudUrl, platform, release, lzma, keyPkcs8, opsToken });
+  }
 
   const served = await publishTo({ cloudUrl, platform, releaseFile, release, keyPkcs8, opsToken });
   console.log(JSON.stringify({ published: 'ok', platform, feed: `${cloudUrl}${feedPath(platform)}`, served }));

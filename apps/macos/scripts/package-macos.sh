@@ -12,6 +12,7 @@ AI_LOCK=""
 SIGN_ID="-"
 BUNDLE_ID="com.raydocs.segue"
 ZIP_PATH=""
+AAR_PATH=""
 DMG_PATH=""
 NOTARY_PROFILE=""
 VERSION="0.1.0"
@@ -34,6 +35,8 @@ usage: package-macos.sh [options]
   --build <n>              CFBundleVersion, a positive integer (default: 1). The installer
                            uses it as the bin/<build> directory and refuses a lower one.
   --zip <path>             Write zipped bundle via ditto and verify with unzip -t
+  --aar <path>             Write the bundle as an LZMA Apple Archive (the smaller
+                           update format) and verify its signature after extracting
   --dmg <path>             Write a DMG holding Segue.app and an Applications link
                            (signed with --sign-identity when it is not "-")
   --notarize <profile>     Notarize and staple the app (and the DMG with --dmg) with
@@ -60,6 +63,7 @@ while [[ $# -gt 0 ]]; do
     --version) VERSION="${2:?}"; shift 2 ;;
     --build) BUILD="${2:?}"; shift 2 ;;
     --zip) ZIP_PATH="${2:?}"; shift 2 ;;
+    --aar) AAR_PATH="${2:?}"; shift 2 ;;
     --dmg) DMG_PATH="${2:?}"; shift 2 ;;
     --notarize) NOTARY_PROFILE="${2:?}"; shift 2 ;;
     --release) RELEASE=1; shift ;;
@@ -320,6 +324,20 @@ if [[ -n "$ZIP_PATH" ]]; then
   echo "Zipped: $ZIP_PATH ($(stat -f%z "$ZIP_PATH" 2>/dev/null || wc -c < "$ZIP_PATH") bytes)"
 fi
 
+if [[ -n "$AAR_PATH" ]]; then
+  # Read by AppUpdater with `aa extract`. Extended attributes ride along as
+  # they do in the ditto zip; owners do not, so the user extracting owns it.
+  mkdir -p "$(dirname "$AAR_PATH")"
+  rm -f "$AAR_PATH"
+  aa archive -a lzma -include-field xat -exclude-field uid,gid \
+    -d "$(dirname "$APP_PATH")" -subdir "$(basename "$APP_PATH")" -o "$AAR_PATH"
+  AAR_CHECK="$(mktemp -d "${TMPDIR:-/tmp}/segue-aar.XXXXXX")"
+  aa extract -i "$AAR_PATH" -d "$AAR_CHECK"
+  codesign --verify --deep --strict "$AAR_CHECK/$(basename "$APP_PATH")"
+  rm -rf "$AAR_CHECK"
+  echo "Archived: $AAR_PATH ($(stat -f%z "$AAR_PATH" 2>/dev/null || wc -c < "$AAR_PATH") bytes)"
+fi
+
 if [[ -n "$DMG_PATH" ]]; then
   # The DMG holds the stapled app. The helper is installed from inside the app
   # (Contents/Resources/install-helper.sh --apply), which lays down
@@ -330,7 +348,7 @@ if [[ -n "$DMG_PATH" ]]; then
   ln -s /Applications "$DMG_STAGE/Applications"
   mkdir -p "$(dirname "$DMG_PATH")"
   rm -f "$DMG_PATH"
-  hdiutil create -volname Segue -srcfolder "$DMG_STAGE" -ov -format UDZO "$DMG_PATH" >/dev/null
+  hdiutil create -volname Segue -srcfolder "$DMG_STAGE" -ov -format ULMO "$DMG_PATH" >/dev/null
   if [[ "$SIGN_ID" != "-" ]]; then
     codesign --force --timestamp --sign "$SIGN_ID" "$DMG_PATH"
     codesign --verify --strict --verbose=2 "$DMG_PATH"
