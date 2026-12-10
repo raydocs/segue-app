@@ -88,7 +88,7 @@ jobs:
   # 'true' on non-fork runs, and the dev test certificate otherwise.
   windows-installer:
     runs-on: windows-latest
-    timeout-minutes: 25
+    timeout-minutes: 60
     permissions:
       contents: read
       id-token: write
@@ -257,6 +257,18 @@ jobs:
             --url "https://downloads.example.test/SegueSetup-0.1.0-${{ github.run_number }}.exe" `
             --out "${{ steps.kernel.outputs.work }}\release.json"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Windows test matrix (W7) on the dev-signed setup
+        if: env.USE_AZURE_SIGNING != 'true'
+        shell: powershell
+        env:
+          SEGUE_WIN_MATRIX: throwaway
+        run: |
+          ./apps/windows/scripts/vm/segue-matrix.ps1 `
+            -SetupExe "${{ steps.kernel.outputs.setup }}" `
+            -StageDir "${{ steps.kernel.outputs.stage }}" `
+            -PfxPath "${{ steps.kernel.outputs.pfx }}" `
+            -WorkDir "${{ steps.kernel.outputs.work }}\matrix"
+          exit $LASTEXITCODE
 
   cloud:
     runs-on: ubuntu-latest
