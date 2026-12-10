@@ -627,15 +627,15 @@ reinstalling the current build always works (rule 7); the app compares
 `Release::update_available` and `Release::forced`. Updates install when the
 user clicks; automatic install waits until the updater has run for a month.
 
-## 5. Tests on the Mac mini
+## 5. Tests on macOS CI and throwaway VMs
 
-The runner is non-root, macOS 27, Xcode 27.2. It does not install a
-LaunchDaemon, does not load a system extension, and does not call `pfctl`.
-Rust tests stay on the existing Linux CI. The `apple:` job already runs on
-this mini (`segue-macos` in `.github/workflows/ci.yml`, the XCFramework and
-Swift package tests). App tests are another step on that job, not a new
-runner. The job is not ephemeral and its work dir is on the external disk;
-a test that touches `/etc`, `pfctl` or launchd does not belong there.
+Automated PR checks run on GitHub-hosted `macos-26` (the `macos` job in
+`.github/workflows/ci.yml`), with `macos-xcode27` on the owner's Mac mini
+available on demand (`workflow_dispatch` with `run_xcode27=true`). Neither CI
+runner installs a LaunchDaemon, loads a system extension, or calls `pfctl`.
+Rust and cloud tests run on Linux/hosted CI. The self-hosted Mac mini is not
+ephemeral and its work dir is on the external disk; a test that touches `/etc`,
+`pfctl` or launchd does not belong there.
 
 **On the mini, every PR:**
 
@@ -688,9 +688,8 @@ before a beta is handed out. They are not CI.
 
 ## 6. Stages
 
-Each stage is one PR into `feat/segue-rebuild`. Stages 1 to 3 run in
-parallel lanes and do not touch each other's files. Stages 4 to 6 wait for
-them. Sizes are one person, estimated.
+Stages 1 to 3 landed via `feat/segue-rebuild` into `main`; follow-up stages
+land as PRs into `main`. Sizes are one person, estimated.
 
 | | What | Done when | Size |
 | --- | --- | --- | --- |

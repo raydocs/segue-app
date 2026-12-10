@@ -1,664 +1,423 @@
 # Segue Windows app
 
-Status: design, 2026-11-17. Second platform, after macOS. Windows ships after the
-macOS beta, and it is not a port of the macOS app: the process split is the same,
-the enforcement primitive is different.
+Status: design, revised 2026-12-08. Second platform, built alongside the
+macOS beta on the same Rust core. The product is the owner's.
 
-Read with `docs/design/app/macos.md` (the process model this mirrors and the
-reasoning for the root helper), `docs/design/app/segue-client.md` §8 stage 11 and
-§4.2, `docs/design/ai-lock.md` (the kernel matrix; this document is the OS half),
-and `docs/research/apps/kill-switch-survey.md` §1/§5/§8 (the Windows WFP
-comparison). Reference code is read-only:
-`/Volumes/dev/ref/apps/tono` at `006984ae` (Windows service in Rust, WFP rule
-model, DNS/NRPT engine), `/Volumes/dev/ref/apps/mullvadvpn-app` at `7e0e4413`
-(`talpid-winfw`), `/Volumes/dev/ref/apps/wireguard-windows` at `6ece77bc`
-(`tunnel/firewall/blocker.go`), `/Volumes/dev/ref/apps/desktop-app` at
-`98b99f55` (IVPN, boot-time filters, Go), and `/Volumes/dev/ref/sing-tun`
-(`tun_windows.go`, `internal/wintun/`). Paths below are relative to the clone
-named in the same paragraph unless they start with `crates/`, `docs/` or `apps/`
-(this repository).
+Windows is a second front-end on the portable crates, not a port of the
+macOS app. A LocalSystem service written fresh in Rust links `segue-client`,
+runs `segue-kernel` with a new WinTun mode, and holds the AI lock in
+persistent WFP filters and NRPT rules. The headline is the Mac's: AI traffic
+leaves only through the connected IDC exit, other traffic keeps working, and
+that holds when Segue is dead. This is not a block-everything kill switch
+(segue-core's `docs/design/ai-lock.md`).
 
-The headline is the same as macOS: AI traffic leaves only through the connected
-IDC exit, other traffic keeps working, and that holds when Segue is dead. On
-Windows the OS has a facility macOS does not — persistent and boot-time WFP
-filters — so the AI layer can hold from before the service starts (`§2.5`),
-which macOS cannot do at all (`macos.md` §2, "Reboot").
+Read with `docs/design/macos.md` (rules 1–9, the process model this mirrors,
+the Tono decisions), `docs/design/segue-client.md` (the portable client) and
+`docs/research/kill-switch-survey.md` (the Windows WFP comparison).
 
-## What is copied
+Tono for Windows (Tauri + React app, `TonoService` and `TonoRelease`, WFP +
+NRPT, NSIS installer) is shipping, and Segue replaces it (§9). Its service is
+GPL-licensed and itself a fork of Clash Verge Rev's service, so it cannot be
+relicensed into Segue's crates even by its owner. Segue takes Tono's lessons
+(its decision log, its WFP weight-ladder bug) and never its code, exactly as
+on the Mac. The same holds for every other clone named here: `sing-tun` and
+WireGuard's Windows client are cited for behaviour, not copied.
 
-| | |
+## What exists today
+
+| Piece | State | Source |
+| --- | --- | --- |
+| `segue-client` (catalog, policy, rule 9, release admission, connect FSM) | Ready. Pure Rust, `#![forbid(unsafe_code)]`, no OS calls; a Windows service links it unchanged | `crates/segue-client/src/lib.rs` |
+| `services/cloud` | Login already accepts `client_platform: "windows"`. The release feed has one record and no platform | `services/cloud/src/login.ts`, `release.ts` |
+| `segue-kernel` tun mode | macOS only; tun routes are `cfg(target_os = "macos")` | segue-core |
+| Windows TUN | None. `tun_fd.rs` returns `Unsupported` off Unix; Windows interface binding in `socket_options.rs` is a stub | segue-core |
+| macOS helper, release daemon, AI layer | Swift. Reused as contract (JSON fixtures, refusal codes, rules), not as code | `apps/macos/Sources` |
+
+## Rules
+
+Rules 1–9 are `macos.md`'s, unchanged. Each has a Windows test.
+
+| Rule | Windows form |
 | --- | --- |
-| **Lift, rename only** | `service/src/core/wfp_model.rs` (3313 lines, no `windows-sys`: the provider/sublayer GUIDs, weight ladder, `Condition`/`FilterSpec`, `expected_filters`, the tag-keyed diff) — `segue-client.md` §7.1 already names this as `crates/segue-helper/src/wfp_model.rs`. `service/src/core/wfp/mod.rs` engine shape (transaction, install-before-remove, verify-by-key, `FwpmGetAppIdFromFileName`) minus Tono's session/`Locked` modes. `service/src/core/dns/{snapshot,restore,restore_proof,status_cache,native_apply}.rs` (registry capture/restore discipline, lost-original markers). `service/src/release_wire.rs` (the second service's wire). `service/src/bin/install_service.rs` SCM install shape: staged copy verified by SHA-256 then renamed (`:44-100`, `:171-190`), BFE as a hard SCM dependency (`:2537`), recovery actions 5/10/30 s (`:2780-2805`). |
-| **Lift, then change behaviour** | `ai_home_filters` (`wfp_model.rs:1100-1246`) becomes the whole steady state: today it is a mode under a block-all family; for Segue it is the only rule set. Its CIDR loop reads `three_tier::ai_home_held_ipv4_cidrs` (`crates/tono-core/src/three_tier.rs:163-190`); Segue reads `crates/segue-kernel/data/ai-lock.txt`. `selective_fail_open.rs` (suffix list, NRPT GUIDs) becomes the AI suffix table with no hard-coded Anthropic prefixes beyond what the kernel list carries. `TonoService`'s supervision/watchdog becomes "exit the kernel on a deadline, never release the layer" (`§2.6`). |
-| **New** | WinTun backend and Windows tun mode in `segue-kernel` (`crates/segue-engine/src/tun_fd.rs:3466-3484` is `Unsupported` off Unix today). Windows outbound interface binding (`crates/segue-transport/src/socket_options.rs:597-616` is a no-op stub). Named-pipe IPC with an image-path + session check. A Tauri shell written fresh (Tono's is GPL-3.0-only, `apps/windows/app/package.json:4`, per `segue-client.md` §7.3). An MSI/NSIS installer, Authenticode signing. |
-| **Not in the first beta** | Tono's `Locked`/`Blocked`/`Bootstrap` full-block modes, its LAN/RDP/DIRECT permit families (`wfp_model.rs:699-788`, `:935-1035`), its three-tier router, mihomo/sing-box, its account/catalog client, config import from other VPN products. Per-app filters. IPv6 dual-stack exit traffic beyond the AI CIDR drop. Linux. |
+| 1 Only a user action clears intent | Same intent file and generation fence. SCM recovery, service start, update and watchdog never write `armed=false`. |
+| 2 No process owns protection | Persistent WFP objects live in BFE and NRPT lives in the registry. A starting service converges from `ai-lock.intent`. |
+| 3 Never write proxy or per-adapter DNS | Segue writes only its own WFP provider and its own NRPT keys: no adapter DNS, no WinINet proxy, no DoH flags. |
+| 4 No stored "verified" flag | Status reads WFP enumeration, NRPT keys, the adapter LUID and kernel control on each request. |
+| 5 Last-failure files, logs never discarded | `%ProgramData%\Segue\<service>.last-failure.json`; stdout and stderr to `%ProgramData%\Segue\logs\`; both in the diagnostics zip. |
+| 6 One refusal code, one action | Same `HelperErrorCode` table, plus `nrpt_rule_foreign`, `nrpt_overridden_by_policy`, `guard_port_taken`, `wintun_failed`, `tono_active`. |
+| 7 An update consumes nothing | Same `admit_release` with no floor; the same build reinstalls. |
+| 8 An update never gates IPC | The pipe handler never reads update files. |
+| 9 No direct rule covers AI | Already in `segue-client` and the cloud compiler. The service calls the same admission; nothing is Windows-specific. |
 
-Two things are deliberately **not** copied as behaviour even though the code is
-lifted: Tono's non-strict watchdog releases protection after three ticks
-(`service/src/core/windows_kill_switch/policy.rs:40-56`), and its persistent
-floor is a block-all with permits on top. Segue's shape is the opposite —
-`ai_home_filters`' "block only AI prefixes, permit everything else by omission"
-— because `docs/design/ai-lock.md` defines the product as narrower than a kill
-switch.
-
-## 1. Data plane
+## 1. Tunnel host
 
 ### 1.1 Where it lives
 
 ```
-crates/segue-wintun/        wintun.dll bindings + safe Session (ring I/O)
-crates/segue-kernel/src/tun_windows.rs
-                            adapter lifecycle, addresses, routes, exit exclusion,
-                            impl PacketIo for the wintun session
-crates/segue-helper/        WFP rule model, engine, NRPT/DNS guard, intent,
-                            release/update wire (the portable half)
-apps/windows/service/       SegueService.exe: SCM entry, pipe, supervision,
-                            arm/disarm latch, update executor
-apps/windows/ui/            Tauri shell, unprivileged
+crates/segue-wintun/         (segue-core) wintun.dll bindings + ring I/O
+crates/segue-kernel/         (segue-core) Windows tun mode: adapter, addresses, routes
+crates/segue-helper/         intent, generations, WFP rule model, NRPT renderer,
+                             last-failure; portable, tested on Linux
+apps/windows/service/        SegueService, SegueRelease, segue-update
+apps/windows/ui/             Tauri shell, unprivileged
+apps/windows/installer/      setup .exe
+apps/windows/scripts/vm/     VM matrix
 ```
 
-`crates/segue-wintun` is a new workspace member: FFI (`WintunCreateAdapter`,
-`WintunStartSession`, `WintunReceivePacket`/`ReleaseReceivePacket`,
-`WintunAllocateSendPacket`/`SendPacket`, `WintunGetReadWaitEvent`, LUID and
-driver-version queries) plus the ring bookkeeping. It has no policy and no
-config. The reference for the call set is `internal/wintun/{wintun,session}_windows.go`
-in `sing-tun`, which is WireGuard's own binding (both files carry
-`SPDX-License-Identifier: MIT` and a WireGuard LLC copyright line); the ring
-contract it encodes is: a packet is at most 65535 bytes
-(`session_windows.go:20`), the driver buffer is valid only until
-`ReleaseReceivePacket`, and send packets must be allocated at the exact length
-(the binding's API shape, `WintunAllocateSendPacket(packetSize)`). wintun.dll
-is shipped next to the binary and loaded by explicit path (0.14.1 is what
-`internal/wintun/README.md` records), not from `PATH`;
-`vendor/gotatun/src/tun/tun_async_device.rs:68-101` shows the same concern from
-the Rust side.
+`segue-wintun` is a new crate: the WinTun call set (create/open adapter,
+start session, receive/release, allocate/send, read-wait event, LUID and
+driver-version queries) and the ring bookkeeping, with no policy and no
+config. A packet is at most 65535 bytes, the driver buffer is valid only
+until release, and send packets are allocated at their exact length.
+`wintun.dll` 0.14.1 ships next to the binary and is loaded by full path,
+never from `PATH`. It is a separate crate rather than another `tun_fd`
+backend because `tun_fd` attaches a descriptor someone else opened, while on
+Windows the kernel opens the adapter itself and receives from a
+shared-memory ring with a wait event. The ring arithmetic (size bounds,
+wrap, shutdown) is tested on Linux against a fake ring.
 
-Why a separate crate rather than another `tun_fd` backend: `TunFdRuntime` exists
-to attach a descriptor *someone else* opened (`crates/segue-cli/src/lib.rs:356-369`,
-`crates/segue-ffi/src/lib.rs:2611-2620`). On Windows the kernel process opens the
-adapter itself, so there is no fd, and the receive side is a shared-memory ring
-with a wait event rather than a socket. Keeping the ring code in its own crate
-also keeps the arithmetic (packet size bounds, wrap handling, session shutdown)
-testable on the Linux runner with a fake ring.
+WinTun's driver is WireGuard LLC's signed driver, so Segue needs no
+kernel-mode signing.
 
 ### 1.2 Adapter lifecycle
 
-`segue-kernel run <config.json>` grows a mode: `tun` in the config, present only
-on Windows. Sequence, in `tun_windows.rs`:
+`segue-kernel` gains a `tun` config section, honoured on Windows:
 
-1. `WintunCreateAdapter("Segue", "Segue", <fixed GUID>)`; if it exists, open it
-   (`sing-tun` `tun_windows.go:55-70` does create-then-open on `ERROR_ALREADY_EXISTS`).
-   The fixed GUID gives the interface a stable NLA identity; a random GUID
-   creates a new "network" on every launch and re-prompts the user about network
-   discovery.
-2. `WintunStartSession(0x800000)` (8 MiB ring, `sing-tun` `tun_windows.go:70`;
-   the allowed range is 128 KiB–64 MiB, `internal/wintun/session_windows.go:18-21`).
-3. Assign addresses: `172.19.0.1/32` and `fd00:5e9e::1/128` on the adapter —
-   the same values `NetstackConfig::default` uses (`crates/segue-kernel/src/tun.rs:472-476`),
-   and outside the fake-IP range `198.18.0.0/15` as `v4_addr` requires
-   (`tun.rs:432-438`).
-4. Set the interface options `sing-tun` sets and Windows needs for a route to
-   win: `NLMTU = 1500`, `DadTransmits = 0`, `RouterDiscoveryDisabled`,
-   `DisableDefaultRoutes = false`, `UseAutomaticMetric = false`, `Metric = 0`
-   (`tun_windows.go:133-178`), and `DisableDNSRegistration()`.
+1. Create the adapter "Segue" with a fixed GUID, or open it if it exists. A
+   fixed GUID keeps one network identity; a random one makes Windows ask
+   about network discovery on every launch.
+2. Start a session with an 8 MiB ring.
+3. Assign `172.19.0.1/32` and `fd00:5e9e::1/128`, the netstack defaults,
+   outside the fake-IP range `198.18.0.0/15`.
+4. Set MTU 1500, no DAD transmits, router discovery off, automatic metric
+   off with metric 0, DNS registration off.
 5. Install routes (§1.4).
-6. Publish the adapter's LUID and interface alias on the control API, so the
-   helper can render the tunnel permit without guessing (`§2.3`).
+6. Publish the adapter LUID and alias on the control API, so the service
+   renders the tunnel permit without guessing (§2.1).
 
-Teardown on `SIGTERM`/service stop: delete the routes, `EndSession`,
-`CloseAdapter`. A crashed kernel leaves no adapter behind — the adapter
-disappears when its last handle closes, and the driver stays installed — so
-"kernel dead" is observable as "LUID gone" rather than as a stale permit, which
-is the property `§2.3` depends on.
+On stop: delete the routes, end the session, close the adapter. A crashed
+kernel leaves no adapter behind (it disappears with its last handle; the
+driver stays installed), so "kernel dead" is observable as "LUID gone",
+never as a stale permit.
 
-The kernel is a normal child process of LocalSystem, not a driver, exactly as on
-macOS (`macos.md` §1). It owns the adapter, routes and DNS ordering; the helper
-owns WFP and the arm latch.
+### 1.3 Ring I/O
 
-### 1.3 Ring I/O and the kernel stack
-
-The receive path: one task awaits `WaitForSingleObjectEx` on
-`WintunGetReadWaitEvent` (registered with the tokio runtime via
-`windows-sys`'s handle API, or a dedicated blocking thread), and for each
-`WintunReceivePacket` copies into a `Bytes` and feeds `Netstack::input` through
-the same `PacketIo`-shaped adapter `TunKernel::run` takes. The copy is
-mandatory: the driver's buffer is released at
-`ReleaseReceivePacket` (`internal/wintun/session_windows.go:73-75`), so a zero-copy
-handoff into the netstack would need a reference-counted release callback. The
-copy costs the same one `read(2)` copy the Unix paths make.
-
-The send path mirrors `tun_fd`'s writer (`crates/segue-engine/src/tun_fd.rs:961-1035`):
-`poll_outbound_batch_into(max_packets, &mut batch)` (`segue-tun` `lib.rs:440-444`),
-then per packet `AllocateSendPacket(len)` → copy → `SendPacket`. An allocation
-failure (`ERROR_NO_MORE_ITEMS`/`ERROR_BUFFER_OVERFLOW`, i.e. the ring is full)
-is `Retry` with the same backoff classification the fd writer uses
-(`tun_fd.rs:777-808`); it is never fatal unless the session was closed.
-`AllocateSendPacket` must not be retried in a busy loop: the driver signals the
-next slot only after the consumer drains, so the writer waits on the batch queue.
-
-Nothing above `PacketIo` changes. `TunKernel::run(io)` (`crates/segue-kernel/src/tun.rs:2333-2334`)
-is the consumer, so the rule table, fake-IP DNS hijack (`tun.rs:2086`, `:2122`),
-QUIC refusal, sniffing and the kill-switch verdicts are the same code on both
-desktop platforms. `TunEndpoint` is *not* used on Windows: it is the same-process
-queue that `TunFdRuntime` and the FFI hosts hand packets through, and there is no
-host here.
+One task waits on the read event and copies each received packet into
+`Bytes` for the netstack; the copy is required because the driver buffer is
+released right after. The send path drains `poll_outbound_batch_into` and
+allocates, copies and sends each packet. A full ring is a retry with the
+same backoff the fd writer uses, never a busy loop and never fatal unless the
+session closed. Nothing above `PacketIo` changes: the rule table, fake-IP DNS
+hijack, QUIC refusal, sniffing and AI tier are the same code as on macOS.
 
 ### 1.4 Routing
 
-**Full default into the tunnel, exit endpoints excluded.** This is the macOS
-decision (`macos.md` §1) and it matters more on Windows: a split default would
-leave hard-coded DoH and QUIC-to-a-real-IP outside the kernel for the whole time
-the user is connected.
+Full tunnel while connected, exit endpoints excluded, as on macOS.
 
-- IPv4: `0.0.0.0/1` and `128.0.0.0/1` via the adapter, next hop `172.19.0.1`,
-  metric 0. Two half-routes, not `0.0.0.0/0`: the half-routes are the shape
-  WireGuard's Windows UI writes when the user asks for a full tunnel
-  (`ui/editdialog.go:188-196` builds exactly `0.0.0.0/1` + `128.0.0.0/1` and
-  `::/1` + `8000::/1`), and they win against a coexisting `/0` on another
-  interface by longest-prefix match. `sing-tun` instead writes a single `/0` on
-  non-Darwin (`tun_rules.go:124-136`); we do not, because a `/0` competes with
-  the physical adapter's own `/0` on metric rather than on prefix length.
-- IPv6: `::/1` and `8000::/1` via the adapter when the config enables IPv6 (a
-  new kernel-config field, `tun.routes_v6`, default on). The netstack already
-  has a v6 interface address and default route (`tun.rs:1088-1096`), and AI
-  IPv6 literals (`2607:6bc0::/48`) must reach the kernel's AI tier rather than
-  leave direct. A v6-less exit just refuses what it cannot carry.
-- Exclusion: for every outbound server address and every `exits[].relay`
-  (`crates/segue-kernel/src/session/mod.rs:100-113`) whose IP is not in the fake
-  range, add a `/32` (or `/128`) on the **physical** interface with the physical
-  gateway, before the half-routes. Longest-prefix match then keeps the carrier
-  out of its own tunnel. This is `sing-tun`'s `Inet4RouteExcludeAddress`
-  (`tun_rules.go:144-153`) reduced to the set we have.
-- Fake-IP: `198.18.0.0/15` is inside the tunnel by construction (it is inside
-  both half-routes), and the netstack answers it without a route of its own
-  because it is the destination of a flow the client initiated.
-- The adapter's own DNS: NRPT target `172.19.0.1` (§2.4). For that to bind,
-  `crates/segue-kernel/src/config.rs:614-620` ("`dns.listen` must be a loopback
-  address") must accept the TUN address on Windows. The listener is mostly a
-  formality — `hijack_dns` answers port 53 arriving on the TUN before any socket
-  sees it — but the config check is what makes the address real.
+- IPv4 `0.0.0.0/1` and `128.0.0.0/1`, IPv6 `::/1` and `8000::/1` via the
+  adapter (`CreateIpForwardEntry2`). Half-routes win against the physical
+  adapter's `/0` on prefix length rather than competing on metric.
+- Every exit and relay address gets a `/32` or `/128` host route on the
+  physical interface and gateway, installed before the half-routes.
+- Fake-IP `198.18.0.0/15` is inside both half-routes by construction.
+- Direct dials bind to the physical interface with `IP_UNICAST_IF` /
+  `IPV6_UNICAST_IF` (the Windows branch of `socket_options.rs`). Binding is
+  unreliable with weak-host send, so the kernel turns weak-host send off on
+  the physical interface while the tunnel is up and restores it on teardown.
+  The direct outbound's interface comes from `segue-client`'s plan.
+- `SocketProtector` stays `None`; Windows has no `protect()` equivalent. The
+  loop is broken by host routes and binding, and the WFP tunnel permit is
+  keyed on the adapter LUID, so an unbound direct dial still cannot carry AI
+  traffic off the tunnel.
+- Kernel DNS listens on its own loopback address (`127.83.0.2:53`), which
+  the existing "`dns.listen` must be loopback" check already accepts.
 
-**Interface binding of direct dials.** With the default route inside the tunnel,
-every direct socket loops. On Linux the answer is `SO_BINDTODEVICE`
-(`crates/segue-transport/src/socket_options.rs:411-445`). On Windows the
-primitive is `IP_UNICAST_IF`/`IPV6_UNICAST_IF` with the physical interface
-index, and it is unreliable when that interface has weak-host-send or forwarding
-enabled — `sing-tun` documents this and disables weak host send on candidate
-interfaces while its TUN is up (`tun_interface_windows.go:71-107`). The plan:
+Kernel exit code 4 (`macos.md` appendix: utun, address, MTU or route
+install failed) also covers WinTun adapter, address and route failures on
+Windows; the service reports it as `wintun_failed`.
 
-1. Implement `apply_outbound` for `cfg(windows)` in
-   `crates/segue-transport/src/socket_options.rs` (replace the stub at
-   `:597-616`): `setsockopt(IPPROTO_IP, IP_UNICAST_IF, ifindex)` for v4 and
-   `IPV6_UNICAST_IF` for v6, from `options.interface` resolved to an index.
-2. While the tunnel is up, the kernel clears weak host send on the physical
-   interface (lift the `setWeakHostSend` call at `tun_interface_windows.go:94-107`)
-   and restores it on teardown.
-3. Direct outbounds are generated with `bind_interface` set to the physical
-   alias, the way Tono does it (`crates/tono-core/src/config.rs:602-615`,
-   `direct_outbound` sets `interface-name`) — but the *value* comes from
-   `segue-client`'s plan, not from server config.
-4. Belt and braces: the AI lock's WFP tunnel permit is matched on the adapter
-   LUID (§2.3), so even a direct dial that escaped binding could not carry AI
-   traffic off-tunnel.
+## 2. AI lock outside the process
 
-`SocketProtector` stays `None` on Windows. Its `protect()` call is the
-`VpnService.protect` analog (`crates/segue-transport/src/lib.rs:452-460`) and
-Windows has no equivalent; the loop is broken by host routes and interface
-binding instead. `SocketHandle::from_*` already compiles for Windows
-(`lib.rs:430-449`), so nothing else in the transport changes.
+### 2.1 CIDR layer: WFP replaces the PF anchor
 
-## 2. The AI lock on Windows
+One Segue WFP provider and one sublayer with new GUIDs (never Tono's).
+Filters at `ALE_AUTH_CONNECT_V4` and `_V6`:
 
-Everything in this chapter is one WFP provider and **one** sublayer, plus NRPT
-and one registry-value guard. It is not a block-all: ordinary traffic is never
-matched, so it passes by omission.
+| Filter | Weight | Lifetime |
+| --- | --- | --- |
+| Loopback permit, hard (`CLEAR_ACTION_RIGHT`) | 8 | persistent + boot-time |
+| Tunnel permit, `IP_LOCAL_INTERFACE` = WinTun LUID | 8 | session only; rendered only while the supervised kernel is alive and its published LUID matches the live adapter |
+| DHCP and NDP permits | 7 | persistent + boot-time |
+| Block, one per AI CIDR (built-in plus bundle `ai_cidrs`) | 1 | persistent + boot-time |
 
-### 2.1 Why one sublayer
+There is no block-all, so everything else passes by omission. This is the
+Mac anchor ("pass on lo0, pass on utun, block each AI CIDR with its own
+label") in WFP form. Install is one `FwpmTransaction`, install before
+remove; then the service enumerates every filter under its provider key and
+requires set equality with the rendered set before reporting `held`.
 
-WFP arbitrates sublayer-by-sublayer, highest weight first, and within a sublayer
-by descending filter weight, first terminating match wins
-(`wfp_model.rs:9-24`). Two sublayers would therefore mean "one of them decides
-everything", which is how a higher block-all silently voids every permit.
-Tono's single-sublayer decision (weight 1000, `wfp_model.rs:47-54`) is lifted
-unchanged. So are the GUIDs' *shape* — fixed, generated once, never reused —
-but the values are new (§6 question 6). Everything carries `SEGUE_WFP_PROVIDER_KEY`, so
-enumeration, verification and emergency deletion are provider-scoped and cannot
-touch Windows Defender Firewall policy or another VPN's rules
-(`apps/windows/SECURITY.md` invariant 6, Tono clone).
+### 2.2 Name layer: NRPT replaces `/etc/resolver`
 
-### 2.2 The rule set
+One NRPT rule per armed suffix (apex and dotted form) under
+`Dnscache\Parameters\DnsPolicyConfig`. Segue's GUID-prefixed key name is the
+ownership marker, the counterpart of `# managed by segue.ailock`. NRPT
+servers are IP-only with no port, so the guard and the kernel each get their
+own loopback address on port 53. Windows answers on all of `127.0.0.0/8`,
+which avoids most port-53 conflicts.
 
-| Rule | Layer | Weight | Lifetime | Matches |
-| --- | --- | --- | --- | --- |
-| loopback v4/v6, inbound and outbound | `ALE_AUTH_CONNECT_V4/V6`, `ALE_AUTH_RECV_ACCEPT_V4/V6` | 8 (hard permit) | persistent + boot-time copy | `127.0.0.0/8`, `::1/128`, and ALE loopback (`wfp_model.rs:1100-1189`) |
-| tunnel permit | `ALE_AUTH_CONNECT_V4/V6`, `ALE_AUTH_RECV_ACCEPT_V4/V6` | 8 | session only | `IP_LOCAL_INTERFACE == <adapter LUID>` |
-| AI CIDR block, one per prefix | `ALE_AUTH_CONNECT_V4/V6` | 1 | persistent + boot-time copy | `RemoteAddress` = the prefix |
-| DHCP / NDP permits | as in `wfp_model.rs:280-300` | 7 | persistent + boot-time copy | ports 67/68, 546/547, ICMPv6 133–137 |
+| State | NRPT server for armed suffixes | Answer |
+| --- | --- | --- |
+| Tunnel up, kernel reports connected | Kernel address `127.83.0.2` | Fake-IP |
+| Armed, tunnel down | Guard address `127.83.0.1`, served by the service | Empty NOERROR with RA set (Windows reads RA clear as a server failure); never forwards |
+| Service dead, or boot before the service | Whichever Segue loopback address was last written, usually the kernel's `127.83.0.2` after shutdown or power loss; both are closed at boot | Fails fast (port unreachable), never leaks |
+| Intent clear | No Segue rules | Normal |
 
-Notes on each:
+Switching between kernel and guard rewrites each rule's server value in
+place; Segue never deletes a rule to change it.
 
-- **Loopback** is the floor. It is a *hard* permit
-  (`FWPM_FILTER_FLAG_CLEAR_ACTION_RIGHT`, `wfp_model.rs:254-258`) so that a later
-  filtering provider cannot veto the pipe between kernel and helper. Address and
-  ALE form are both kept: `127.0.0.0/8` alone is not equivalent on the real ALE
-  layers, which is the comment `wfp_model.rs:164-169` records.
-- **The tunnel permit is what makes the lock usable**, and it is the least
-  obvious part. The client's `connect()` to an AI address is authorized at
-  `ALE_AUTH_CONNECT` *after* route selection, so `IP_LOCAL_INTERFACE` is the
-  WinTun adapter for exactly the flows the route put inside Segue. Weight 8 beats
-  the weight-1 CIDR block. The kernel reaches the IDC exit by dialling the exit
-  IP on the physical NIC, never by dialling an AI address, so it never needs the
-  permit (`wfp_model.rs:1094-1099`).
-- **The permit must not outlive the adapter.** A `NET_LUID` is
-  `{index, iftype}` and the index is reused; an unconditional permit bound to a
-  recycled LUID would permit everything on whatever device got it. Tono keeps
-  the permit tied to a `(pid, generation)` core instance and lets it disappear
-  whenever that instance is not the current one
-  (`windows_kill_switch/state.rs:199-225`). Segue keeps the same rule with the
-  kernel's own identity: the permit is rendered only while the helper's
-  supervised kernel process is alive **and** the LUID it published matches the
-  live adapter. The permit is never persistent.
-- **The CIDR blocks** come from `crates/segue-kernel/data/ai-lock.txt` plus the
-  signed bundle's `ai_cidrs`, parsed by the same list the kernel uses (one
-  parser, one list — the macOS rule in `macos.md` §2). Today that is
-  `160.79.104.0/23`, `153.61.224.0/22`, `2607:6bc0::/48`. IPv6 is included;
-  unlike macOS PF, there is no reason not to.
-- **Inbound AI blocks are omitted.** Tono's full-block floor needs
-  `ALE_AUTH_RECV_ACCEPT` because a listener on the physical adapter could accept
-  a whole flow off-tunnel. With no block-all there is no flow to divert: an
-  inbound connection to an AI address is the *server* dialling the machine, not
-  AI traffic leaving it. The tunnel and loopback permits are still rendered on
-  inbound layers so the two directions agree.
+- **No NRPT catch-all.** Other names keep system DNS, as on the Mac. With
+  the tunnel up, packets to the system resolver already enter the TUN and
+  `hijack_dns` sees them.
+- **No DoH flag capture or restore.** Windows auto-upgrades only known public
+  resolvers, and Segue's NRPT servers are loopback addresses, so armed names
+  cannot be upgraded. That removes Tono's snapshot and restore subsystem and
+  its "lost original" bugs.
+- A foreign NRPT rule for an armed suffix gives `nrpt_rule_foreign`; that
+  name is not held. A Group Policy NRPT table (under
+  `SOFTWARE\Policies\…\DnsPolicyConfig`, where Windows ignores local rules)
+  gives `nrpt_overridden_by_policy`.
+- If something else holds port 53 on a Segue loopback address, the service
+  reports `guard_port_taken`.
 
-### 2.3 Install, verify, and the arm protocol
+The catch-all removal, the DoH behaviour and the Group Policy behaviour are
+confirmed on the VM in stage W3 before the beta.
 
-Installation is lifted with its bug fixes:
+### 2.3 Boot: Windows holds from the first packet
 
-- One `FwpmTransactionBegin0` … `Commit` for provider, sublayer and all filters;
-  abort on any error (`wfp/mod.rs:176-200`).
-- **Install before remove.** A rule whose conditions changed keeps its tag but
-  also has a new key when the namespace version is bumped, so the plan is
-  `install` then `remove` inside the one transaction, never a window with
-  neither (`wfp/mod.rs:836-858`, `:909-931`).
-- **Verify by key, then by exact set.** Presence of every expected key is not
-  enough: one stale permit beside the new set keeps an escape path live, so the
-  engine enumerates every filter under the provider key and requires set equality
-  (`wfp/mod.rs:860-907`, `:706-720`). Only after that does the helper publish `held: true`.
-- The same discipline covers the boot-time/persistent split (§2.5): the same
-  filter, two objects, two GUIDs, one key each.
+Persistent and boot-time WFP filters drop AI CIDRs before BFE and the
+service start. The NRPT rules survive reboot pointing at whichever Segue
+loopback address was last written; both are closed at boot, so armed names
+fail fast until the service starts and re-arms. Where the Mac holds "after launchd starts the helper", Windows holds
+from the first packet. Re-arm comes from `ai-lock.intent` exactly as on the
+Mac. A block-all is never persisted.
 
-Arm and disarm are the two-signal contract in `segue-client.md` §3.3, unchanged:
-the app proposes, the helper decides, a generation fences late requests, and only
-`user_disconnect` / `sign_out` / `quit` release. A lost arm reply keeps intent; a
-lost disarm reply is not a release — the app shows the helper's read-back.
+### 2.4 Arm, disarm, watchdog
 
-Order on arm: persist intent → install WFP → install NRPT → start the kernel →
-wait for `GET /v1/status` to report a carrier → publish `held`. Order on disarm
-(the macOS order, `macos.md` §2 and `kill-switch-survey.md` §8): DNS restored and
-read back → then WFP withdrawn. A restore that cannot be read back is a failure,
-not a success.
+- **Arm:** persist intent → WFP → NRPT → start the kernel.
+- **Disarm** (user action only): clear intent → delete Segue NRPT rules and
+  read back → delete Segue WFP objects by provider key → flush the resolver
+  cache. Names are released before CIDRs.
+- **Watchdog:** stops the kernel 12 s after it loses its exit
+  (`WAIT_DEADLINE`) and never touches intent.
 
-### 2.4 DNS guard
+### 2.5 Stated leaks
 
-Two mechanisms, one visible to the Windows resolver and one not.
+The Mac's stated leaks carry over word for word: CDN-fronted vendors, app
+DoH to a resolver that is not armed, literal IPs outside the AI CIDRs, and
+QUIC to unlisted IPs. The VM matrix asserts each as an expected leak, so it
+turns red only on a leak this design does not admit.
 
-**(a) NRPT, per suffix.** Windows resolves through the DNS Client, which honours
-Policy Table rules in the registry. A rule names suffixes and, with
-`ConfigOptions = DA_NRPT_CONFIG_DNS` (`0x8`), a list of servers
-(`dns/engine.rs:1556-1570`). Segue writes one rule per armed suffix, with two
-names each — `openai.com` and `.openai.com` — because the bare apex and the
-dotted form match different query shapes (`selective_fail_open.rs:97-106`).
-Names off the list never see the rule, so ordinary DNS is untouched.
-
-| State | NRPT rule | Server | Effect |
-| --- | --- | --- | --- |
-| tunnel up | **catch-all** (`"."`, one rule) | `172.19.0.1` (TUN) | every lookup enters the netstack; `hijack_dns` answers (`tun.rs:2086`, `:2122`); AI names get fake-IP or empty NOERROR, the rest go to the kernel's resolver |
-| armed, tunnel down, helper up | per-suffix rules | `127.0.0.1` (helper) | helper answers empty NOERROR for A and AAAA, and does not recurse. Everything else uses the restored resolver |
-| armed, tunnel down, helper dead | per-suffix rules | `127.0.0.1`, nothing listening | the query fails (RST) instead of leaking. It does not fall through to the physical DNS servers |
-| boot, before the service | per-suffix rules (persisted) | `192.0.2.1` sinkhole | fails by timeout. AI names hang rather than resolve; the service rewrites to `127.0.0.1` when it starts |
-| intent clear | none | — | normal |
-
-The helper listener binds `127.0.0.1:53` only while the tunnel is down. That is
-the one difference from Tono's always-on catch-all to `198.18.0.2` and its
-`strict-route`/`dns-hijack` reasoning (`dns/mod.rs:1-18`): while a TUN is up,
-loopback DNS is reclassified and unreliable, which is why the tunnel-up row uses
-the TUN address. While the tunnel is down there is no reclassification, and the
-listener must fail fast — Tono's `192.0.2.1` sinkhole with no process is a
-slow timeout and `macos.md` §2 rejects it for the same reason. If port 53 is
-already taken on the machine, the helper refuses to install the NRPT hold, still
-installs the WFP CIDR blocks, and reports `dns_guard: unavailable` in the status
-snapshot — it must not point NRPT at a listener it does not own, because the
-other listener would answer with real addresses. Product copy says so (§2.7).
-
-**(b) DoH suppression, snapshot and restore.** The Windows resolver can
-silently upgrade a configured server to DoH, which would bypass (a) inside the
-OS itself. Tono captures `EnableAutoDoh` and every adapter's `DohFlags`,
-zeroes them, and restores from the durable capture, with a "lost originals"
-marker for captures that cannot be rewritten (`dns/engine.rs:1556-1562`,
-`:1759-1770`). Segue lifts that whole mechanism, because it is exactly the class
-of bug that leaves a machine's DNS settings mutated after an uninstall. The
-capture is written before the first write, atomic and fsynced
-(`dns/engine.rs:319-336`), and restore flushes the resolver cache
-(`dns/engine.rs:1308-1340`) so fake-IP answers and negative entries do not
-survive the disconnect.
-
-**What is not covered:** a browser or CLI doing DoH to its own resolver never
-asks the DNS Client, so neither NRPT nor the DoH keys see it. That is a stated
-limit, not a bug (§2.7).
-
-### 2.5 Boot, crash, and why Windows can do better than macOS
-
-WFP has two lifetimes beyond "as long as the handle": `FWPM_FILTER_FLAG_PERSISTENT`
-(filters survive process death and reboot, restored when BFE starts) and
-`FWPM_FILTER_FLAG_BOOTTIME` (filters exist *before* BFE initialises). They
-cannot be combined on one object, so the pair is written together. Mullvad does
-exactly this for its lockdown block-alls (`talpid-winfw/src/persistent.rs:37-92`:
-"Both are needed to keep traffic blocked across a reboot"); IVPN does it for its
-optional persistent mode (`firewall_windows.go:330-340`).
-
-Segue uses the same facility for a **narrow** layer, which is new: the AI CIDR
-blocks, the loopback floor and the DHCP/NDP permits are written persistent *and*
-boot-time while intent is armed. The provider and the sublayer must be
-persistent too (`FWPM_PROVIDER_FLAG_PERSISTENT`,
-`FWPM_SUBLAYER_FLAG_PERSISTENT`, `wfp/mod.rs:210-252`), or a boot-time filter
-would reference an object that does not exist yet and BFE would not load it.
-Consequences:
-
-- From the moment the driver stack initialises, an AI prefix cannot be reached
-  outside the tunnel, even if `SegueService` never starts.
-- The tunnel permit is not persistent (it cannot be — the LUID does not exist
-  yet), so before the service starts there is no permit, and traffic to an AI
-  prefix is simply dropped, which is the intended direction.
-- Boot-time filters are visible in the WFP store as their own objects with their
-  own keys, so the verify-by-set step covers both copies.
-
-This is also why the macOS "do not re-arm a leftover block across reboot" rule
-(Tono's `docs/decisions/035-2026-09-30-boot-does-not-rearm-kill-switch.md`,
-cited in `macos.md` §2) reads differently here: a persisted *AI-prefix* block is
-not an unrequested lockdown. It is the persisted intent, and it blocks only the
-prefixes on `ai-lock.txt` plus the bundle — today three. Segue still never
-persists a block-all.
-
-Crash behaviour: WFP objects live in BFE, not in the service, so the layer
-survives a service crash, a hung service and a service kill. What does not
-survive is the tunnel permit (session-only) and the kernel (a child). So a
-service crash degrades to "armed, tunnel down", which is the state the matrix
-calls acceptable: AI CIDRs dropped, AI names answered by NRPT→`127.0.0.1` (the
-helper is gone but the rule points at a closed port), ordinary traffic direct.
-SCM recovery actions (5 s/10 s/30 s, `install_service.rs:2780-2805`) bring the
-service back; the helper's own startup step re-renders the tunnel permit.
-
-### 2.6 The watchdog
-
-The kernel can be alive and not forwarding (carrier exhausted, posture
-`Reconnecting`). While that is true the default route is still inside the
-tunnel, so ordinary traffic stalls. The helper's watchdog **exits the kernel**
-once `KernelDialer::WAIT_DEADLINE` (`crates/segue-kernel/src/killswitch.rs:71`,
-12 s) has passed without `Connected`, rather than releasing the AI layer. The
-tunnel dies with the process, routes go, ordinary traffic is direct, and the AI
-layer is still installed — which is the macOS rule (`macos.md` §2, "The awkward
-row") and the opposite of Tono's non-strict release
-(`windows_kill_switch/policy.rs:40-56`). One deadline, owned by the kernel,
-not a second policy in the helper.
-
-### 2.7 State × traffic-class matrix
-
-Rows are the OS, not the kernel. The kernel's own matrix is
-`docs/design/ai-lock.md` and applies only while the kernel runs and the flow is
-inside the tunnel. "AI name" is a name on the armed suffix list asked of the
-Windows resolver; "AI CIDR" is a prefix on the armed list.
-
-| | AI name | AI CIDR | AI literal IP not in a CIDR; QUIC to it; app DoH | Other traffic |
-| --- | --- | --- | --- | --- |
-| Intent clear | normal | normal | normal | normal |
-| Armed, service up, kernel not started | empty NOERROR from the helper | WFP drop (persistent) | **not held** — the leak | direct |
-| Armed, service not yet started (boot) | sinkhole timeout | WFP drop (boot-time) | not held | direct |
-| Connecting | helper empty until the catch-all NRPT is in place, then fake-IP | drop except on the TUN interface | inside the tunnel once the half-routes are in; before that not held | direct until the half-routes move, then the kernel |
-| Connected | kernel fake-IP / empty NOERROR, IDC exit | through the tunnel, IDC exit | inside the tunnel: QUIC refused, SNI sniffed (`ai-lock.md`) | kernel policy |
-| Reconnecting, kernel alive | kernel refuses (Strict) | drop off-tunnel | kernel refuses | held by the tunnel until the watchdog exits it |
-| Reconnecting, kernel dead | helper empty NOERROR | drop | not held | direct |
-| Service crashed / killed, intent armed | NRPT→closed port, fails fast | drop (persistent) | not held | direct |
-| Reboot with intent armed | sinkhole until the service rewrites | drop (boot-time) | not held | direct |
-| Restore network / user disconnect | normal | normal | normal | normal |
-
-The two rows worth stating in product copy are "kernel dead" (AI names fail
-rather than resolve; ordinary traffic works) and "service dead" (same, without
-the fast failure). Neither takes the machine offline.
-
-**Honest limits, in the copy:**
-
-- **CDN-fronted vendors.** Setting aside Anthropic's published inbound ranges,
-  the names on the list are served by Cloudflare, AWS, Vercel, Google and Azure.
-  Blocking those ranges blocks other people's sites; no surveyed product does it,
-  and Tono explicitly rejected it (Tono's `docs/decisions/036-2026-09-30-crash-hang-releases-then-ai-layer.md`). For those vendors the
-  name guard plus the in-tunnel kernel is the whole lock.
-- **App-level DoH/DoT** bypasses NRPT. The Windows DoH keys only stop the
-  resolver's own upgrade.
-- **A literal IP with no CIDR match** is not blocked. With three prefixes, that
-  is most of the list.
-- **QUIC to an unlisted IP** is just UDP/443 and is not dropped outside the
-  tunnel. Inside, the kernel refuses AI-route UDP (`ai-lock.md`).
-- **Cached answers and live connections** keep going until they expire.
-  Installing the layer does not flush every state; it does flush the resolver
-  cache on arm and on restore (`dns/engine.rs:1308`). WFP does re-authorize
-  existing flows when an ALE filter is added or removed — that is why
-  enforcement sits at ALE rather than the packet layers
-  (`wfp_model.rs:9-24`) — but a flow already inside a permit is not re-decided.
-- **WFP does not match a code signature** in the way a user expects; an
-  `ALE_APP_ID` is a file path, and a copied binary carries it. Per-app scoping
-  is not a security boundary here, and Segue does not offer it.
-- **A local administrator** can delete the provider. The threat model is the same
-  as Tono's (`apps/windows/SECURITY.md` §"Threat model", Tono clone).
-
-## 3. Process model
+## 3. Processes
 
 ```
-Segue.exe            Tauri UI, the logged-in user, medium IL
-   |   named pipe \\.\pipe\segue-service  (HTTP/1.1 + JSON, versioned)
+Segue.exe          Tauri UI, logged-in user, medium integrity
+   |  named pipe \\.\pipe\segue-service   (same JSON envelopes as service.sock)
    v
-SegueService.exe     LocalSystem, SCM auto-start, depends on BFE
-   |   spawns, supervises, restarts, renders WFP and NRPT
+SegueService.exe   LocalSystem, SCM auto-start, depends on BFE, recovery 5/10/30 s
+   |  spawns in a job object, supervises, 12 s reconnect watchdog
    v
-segue-kernel.exe     LocalSystem child; WinTun adapter, routes, netstack, loopback control API
+segue-kernel.exe   LocalSystem child; WinTun adapter, half-routes, DNS, control API
    ^
-   |   \\.\pipe\segue-release
-SegueRelease.exe     second LocalSystem service; only "restore internet"
+   |  \\.\pipe\segue-release        (Restore network only)
+SegueRelease.exe   second LocalSystem service; Restore without the main service
 ```
 
-- **UI: Tauri.** Not WinUI. Reasons, in order: `segue-client.md` §4.2 already
-  binds Windows to "Rust → `use segue_client` directly", and a Tauri command
-  layer is Rust; the Linux shell later is the same shell; and the team already
-  has Tono's Tauri *shape* to copy. The React pages are **not** copied — Tono's
-  app is GPL-3.0-only (`apps/windows/app/package.json:4`) — so the shell is
-  written fresh against Tono's six-command webview capability model
-  (`docs/architecture.md:56-66` and `app/src-tauri/tests/webview_capabilities.rs:16-18`, both in the Tono clone),
-  which is a good pattern independent of the licence.
-- **`segue-client` lives in the service, not the app.** This corrects
-  `segue-client.md` §4.2's Windows row: the app cannot be the protection
-  authority (Tono's `apps/windows/SECURITY.md` invariant 2, and `segue-client.md` §3.3
-  "the protector decides, the app proposes"). The service links
-  `segue-client`, builds the `KernelPlan`, writes it, spawns the kernel; the UI
-  renders `GET /v1/status` and sends arm/disarm. The UI still links the
-  `segue-client` *types* (status, failure codes, `user_copy`) so the copy is
-  shared, not re-typed.
-- **IPC: one pipe, HTTP/1.1 + JSON.** Tono's transport is HTTP over a named pipe
-  with a per-capability `ProtocolVersion { epoch, revision }`
-  (`service/src/lib.rs:131-143`, `core/structure.rs:13-110`); Segue starts at
-  `1` like the macOS socket (`macos.md` §3) and degrades rather than refuses.
-  Versioned envelopes, one in-flight owner, and the version constant is checked
-  by the build (Tono's `HelperProtocolVersion` lesson, `macos.md` §3).
-- **Caller verification, three layers, none of them "the pipe is local":**
-  1. *Pipe ACL.* The pipe is created with an SDDL DACL granting only LocalSystem,
-     Builtin\Administrators and the installing user's SID, plus
-     `PIPE_REJECT_REMOTE_CLIENTS`. Tono parses the SID through
-     `ConvertStringSecurityDescriptorToSecurityDescriptorW`
-     (`core/auth.rs:1180-1200`; private-object SDDL constants at
-     `core/windows_security.rs:37-44`).
-  2. *Peer identity.* `GetNamedPipeClientProcessId` → open the process → open its
-     token → compare `TokenUser`/`TokenOwner` SID with the allowed-uid file
-     written at install. Read the peer's **session id** at the same moment and
-     keep it, because a reused PID can name another process later
-     (`core/auth.rs:20-33` is Tono's version of this reasoning).
-  3. *Image identity.* `QueryFullProcessImageNameW` must equal the installed
-     `Segue.exe` path **and** its Authenticode chain must verify against the same
-     publisher as the service. Tono binds arm-widening commands to the installed
-     app image for the same reason (`core/server/mod.rs:1241-1300`, `prove_installed_app_peer`).
-  A fourth, per-session credential (Tono's token hash) is optional: the
-  publisher check subsumes it, and one mechanism fewer is one thing fewer to get
-  wrong.
-- **State files**, under `%ProgramData%\Segue\` with an ACL that only SYSTEM and
-  Administrators can write (`windows_security.rs:37-44`), one state file per
-  concern: `ai-lock.intent`, `protected-dns.json`, `doh-capture.json`,
-  `pf`→`wfp` equivalent is the WFP store itself, `release.sock` equivalent is
-  the release pipe. `lost-capture` markers as in §2.4.
-- **Release service.** A second service on its own pipe, with the main service and
-  the update executor killed inside a job object first, an answer deadline and a
-  hard cap (Tono `release_wire.rs:1-10`, `:37-41`). Lifted as-is. "Restore
-  network" must work when the main service is wedged in a WFP call; a
-  `Fwpm*` RPC to a sick BFE blocks for a long time and a single-service design
-  makes the user wait for it.
-- **Updater, not in the first beta (§5 stage 9).** The first beta is a signed MSI
-  the owner hands out. After that, Tono's protected-update v1 shape is the
-  candidate: a signed manifest, a compiled-in minisign key, a `releaseSequence`
-  floor, a private staging copy, and adoption only by the service
-  (`docs/UPDATE_PROTOCOL_V1.md:1-80` in the Tono clone,
-  `service/src/core/update.rs:274-360`). The properties that must hold then are
-  the same as macOS's (`macos.md` §4): a failed update keeps the AI layer, the
-  release service stays outside the transaction, and a moved binary rekeys its
-  `ALE_APP_ID` permits — Tono's `app_path` folded into the key
-  (`wfp_model.rs:215-220`).
-- **Code signing.** Authenticode on every executable and on the MSI, with an EV
-  certificate if one is available (SmartScreen reputation accrues instantly for
-  EV). The service verifies its own child's signature before spawning it and
-  re-verifies the kernel before every respawn; the pipe verifies the app as in
-  §3. Nothing ships unsigned, including the beta.
-- **Wintun driver.** `wintun.dll` (0.14.1) and its signed driver are shipped in
-  the installer and loaded by explicit path; the driver is installed on first
-  adapter creation. Uninstall deletes the adapter and the driver only if no other
-  wintun user is present (`WintunDeleteDriver` semantics, `internal/wintun/wintun_windows.go:94-100`).
-
-## 4. Tests
-
-### 4.1 On the existing Linux CI
-
-- **`crates/segue-helper` unit and golden tests.** The WFP rule model compiles
-  off-Windows by construction (`wfp_model.rs:1-10`: "free of `windows-sys` ...
-  makes the rule tables unit-testable on any host"), which is the reason
-  `segue-client.md` §7.1 proposes that placement. Golden tests: the exact
-  expected filter set for each arm state; no block-all ever appears; every
-  filter carries the provider key; the tunnel permit is absent when the kernel
-  identity is stale; the weight ladder; the key-namespace bump rule
-  (`wfp_model.rs:72-94`: a changed condition without a namespace bump silently
-  adopts a stale filter).
-- **The §2.7 matrix as data**, the same way `macos.md` §5 encodes its table.
-- **NRPT renderer and guards**: one rule per suffix, apex and dotted names, the
-  catch-all only in the tunnel-up state, `nrpt_name_is_safe` refusals
-  (`selective_fail_open.rs:80-106`), and the port-53-occupied path producing
-  `dns_guard: unavailable` rather than a rule pointing at a foreign listener.
-- **Snapshot/restore**: capture-before-write, atomic write, lost-original
-  marker, restore read-back, and "restore is attempted before WFP is withdrawn"
-  as an ordering assertion.
-- **Arm/disarm contract**: generation fence, refuse-without-explicit-intent,
-  lost-reply semantics — the same vector set as macOS's.
-- **Drift test**: the suffix list the helper embeds equals
-  `crates/segue-kernel/data/ai-lock.txt` before the signed bundle is applied.
-  A drift fails the build.
-- **Type-check the Windows code on Linux**: `cargo check -p segue-wintun
-  -p segue-helper -p segue-kernel --target x86_64-pc-windows-msvc` after
-  `rustup target add`. `check` does not link, so no MSVC toolchain is needed and
-  the `cfg(windows)` halves get compiled for the first time. This is the single
-  highest-value addition to the `rust` job in `.github/workflows/ci.yml`
-  (`.github/workflows/ci.yml:269-300`) and costs a few minutes.
-- **The wintun ring arithmetic** against a fake ring (bounds, wrap, short
-  packet, full-ring allocation failure).
-
-### 4.2 A Windows runner
-
-Nothing above needs Windows. Everything below does, and it needs
-**Administrator** and a real WFP: filters, NRPT, adapters and `segue-kernel`'s
-WinTun mode cannot be faked honestly.
-
-Proposal: one self-hosted runner `segue-windows` (Windows 11, the owner's
-machine or a small VM host), plus a **VM inside it** (Hyper-V, snapshot-restored
-per run) that a nightly job drives:
-
-1. The runner only builds and signs (`cargo check --target`, MSI, Authenticode).
-2. The nightly job restores the snapshot, installs the MSI in the VM, and runs
-   packet fixtures — no live vendor networks — exactly the macOS VM matrix shape
-   (`macos.md` §5):
-
-| Case | Pass |
+| macOS | Windows |
 | --- | --- |
-| Armed, kernel not started | `Resolve-DnsName` of an armed name is empty; `example.com` resolves; TCP to a fixture CIDR is dropped; TCP elsewhere works |
-| Connected | armed name is fake-IP; a connection's egress is the fixture exit; an unlisted connection is direct |
-| Kill the kernel only | adapter gone; ordinary traffic resolves and connects; armed name still empty; fixture CIDR still dropped; tunnel permit gone from the WFP store |
-| Kill the helper/service | same, without the fast failure; SCM restarts it within 30 s |
-| Reboot with intent armed | before the service starts, fixture CIDR is already dropped (boot-time filter); after it starts, sinkhole replaced by the listener; no block-all |
-| Reboot with intent clear | no provider filters, no NRPT rules |
-| Restore network with the service paused in a WFP call | the release service clears filters, NRPT and DNS capture |
-| App DoH and QUIC to an unlisted IP | **expected leak**, asserted so nobody "fixes" the test by claiming the lock |
+| `segue-core-helper` LaunchDaemon, `KeepAlive` | `SegueService`, SCM auto-start, recovery actions |
+| `segue-release` LaunchDaemon | `SegueRelease`, own pipe; kills the main service's job first |
+| Unix socket, `getpeereid`, `LOCAL_PEERTOKEN`, code requirement | Pipe DACL (SYSTEM, Administrators, the installing user's SID) and `PIPE_REJECT_REMOTE_CLIENTS`; then `GetNamedPipeClientProcessId`, hold the process handle, token SID equals the `allowed-sid` file, image path equals the installed `Segue.exe`, `WinVerifyTrust` publisher equals the service's own |
+| `kern.bootsessionuuid` for long-lived rights | Boot ID from a volatile registry key |
+| `/Library/Application Support/Segue/`, 0700 | `%ProgramData%\Segue\`: SYSTEM and Administrators write; Users read only `*.last-failure.json` |
+| `/Library/Logs/Segue/*.log` | `%ProgramData%\Segue\logs\*.log` |
+| utun, `PF_ROUTE`, `IP_BOUND_IF` | WinTun (fixed GUID), `CreateIpForwardEntry2`, `IP_UNICAST_IF` |
 
-3. Manual, once, before a beta is handed out: UAC approval, Authenticode
-   reputation, sleep/resume, Wi-Fi to Ethernet change, and a machine with a
-   third-party VPN installed (provider coexistence).
+The service, not the UI, links `segue-client` and owns the kernel plan, as
+the Mac helper does with `install_bundle`. The UI links `segue-client` only
+for status types and user copy. Before every spawn the service checks that
+`segue-kernel.exe` carries its own Authenticode publisher.
 
-Linux servers cannot host this: WFP and NRPT are Windows-only. GitHub-hosted
-`windows-*` runners do run as Administrator, so a one-shot filter test would
-work there, but three of the rows need a **reboot** and a snapshot rollback
-("reboot with intent armed", "reboot with intent clear", and the leftover-state
-check after an uninstall), which a hosted runner cannot give. The self-hosted
-runner plus a snapshot-restored VM is the honest answer; a cloud Windows VM is
-the fallback if that machine becomes a bottleneck.
+The pipe envelopes and verbs are the Mac's, read in place from
+`apps/macos/Tests/SegueKitTests/Fixtures/helper-*.json`, so a protocol
+change shows up as a failing test on both platforms.
 
-## 5. Stages
+## 4. Installer and updater
 
-Sizes are one person. Each stage is one PR-sized branch and testable without
-the next.
+Windows cannot overwrite a running `.exe`, and a directory junction cannot be
+swapped atomically the way `rename(2)` swaps a symlink. The Mac's property
+("the installed set is entirely old or entirely new") is reached this way:
 
-| # | What | Done when | Size |
-| --- | --- | --- | --- |
-| 0 | `crates/segue-wintun`: FFI, session, rings, fake-ring tests. | `cargo test -p segue-wintun` green on Linux; `cargo check --target x86_64-pc-windows-msvc` green. | 1 week |
-| 1 | Windows tun mode in `segue-kernel`: adapter, addresses, half-routes + exclusions, `PacketIo`, LUID on the control API, `dns.listen` allowed on the TUN address, exit teardown. | On the VM, a dev machine's traffic goes through the fixture exit while the process lives, and is direct when it dies. Route arithmetic unit-tested. | 2–3 weeks |
-| 2 | Windows outbound interface binding: `IP_UNICAST_IF`/`IPV6_UNICAST_IF`, weak-host-send clear/restore, `bind_interface` from the plan. | A direct dial does not loop into the tunnel; a socket bound to a missing interface fails the dial, as the Linux path does. | 1 week |
-| 3 | `apps/windows/service` skeleton + pipe + caller verification + kernel supervision + SCM install + release service. No WFP. | The UI connects, arm is refused, status is served, killing the kernel respawns it; a non-Segue client is refused at the pipe. | 1–2 weeks |
-| 4 | `crates/segue-helper` WFP: model lift, engine lift, transactional install, verify-by-key-and-set, arm/disarm with generations, the §2.2 rule set. | §4.1 golden tests green; VM rows "armed", "kill kernel", "restore" pass. | 2 weeks |
-| 5 | AI prefix persistence: boot-time + persistent copies, key namespace, the reboot rows, the watchdog that exits a stuck kernel. | The two reboot rows of `§4.2` pass on the VM. | 1 week |
-| 6 | DNS guard: NRPT per-suffix and catch-all, helper listener, DoH capture/restore, resolver flush, port-53-occupied path. | The DNS column of §2.7 is green on the VM; restore is read back before WFP is withdrawn. | 1–2 weeks |
-| 7 | Tauri shell: connect, status from the service's read-back, restore, config folder, diagnostics zip (redacted, no upload). | The owner can connect, kill the UI, and watch ordinary traffic work while an armed name does not resolve. | 1–2 weeks |
-| 8 | Installer, Authenticode, MSI, first-run service install with UAC, uninstall that removes only Segue objects. | A clean VM installs from the MSI, prompts once, passes stage 7's check, and uninstall leaves no provider, no NRPT rule, no captured DNS. | 1 week |
-| 9 | Nightly VM matrix (§4.2), then the protected update transaction. Update only after a beta is in someone's hands. | Nightly red on a real leak, green on the expected app-DoH leak. | 1 week, then 2+ |
+1. Every privileged binary goes to `%ProgramFiles%\Segue\bin\<build>\` and
+   the UI to `%ProgramFiles%\Segue\app\<build>\`. Old folders stay until the
+   next successful update, so a running process is never replaced under
+   itself.
+2. The pointer is `%ProgramData%\Segue\current`, a one-line file written
+   with write-temp then `MoveFileEx(REPLACE_EXISTING | WRITE_THROUGH)`,
+   atomic on NTFS. Both services' SCM `ImagePath` and the Start-menu
+   shortcut follow it. `segue-update` sets them and reads them back; at boot
+   a one-shot check repairs any that disagree with `current`, the
+   counterpart of the Mac's `RunAtLoad` commit-or-rollback.
+3. `segue-update.exe` is the installed copy, run by the service as a
+   one-shot child outside the service's job. It writes `update\result.json`
+   before and after each step. It stops both services (WFP and NRPT stay),
+   places the new folder, swaps `current`, rewrites `ImagePath`, starts the
+   services, and waits 60 s for `status_read` to report the new build with
+   the AI layer matching intent; otherwise it points back.
+4. The installer is a small signed setup `.exe` (the NSIS shell Tauri
+   already builds) that ships `wintun.dll` 0.14.1 and runs the same
+   `segue-update` primitive behind one UAC prompt. A reinstall takes the same
+   path, so a manual repair always works. MSI only if an enterprise customer
+   asks; Windows Installer's component rules fight versioned folders.
+5. **Release feed.** macOS clients decode the release body with
+   `deny_unknown_fields`, so adding a `platform` field would break them.
+   Windows gets its own route, `GET /api/v1/release/windows`, with the same
+   five-field body, the same signing key and context, published with
+   `publish-release --platform windows`. The Mac route is untouched.
 
-Out of scope on purpose: per-app filters, Tono's full-block modes, Linux, mihomo
-or sing-box, account sign-in in the shell, Windows Store packaging, ARM64.
+Updates install on click; automatic after a month (Mac decision 7).
 
-## 6. Open questions
+## 5. Signing
 
-Defaults are what §5 assumes.
+Authenticode is load-bearing. The pipe's caller check and the check before
+every kernel spawn both compare publishers, so dev builds need a test
+certificate and release builds a real one. Since 2024, EV no longer grants
+instant SmartScreen reputation: every new publisher sees warnings until
+reputation builds, and Windows 11 Smart App Control blocks unsigned
+executables outright.
 
-1. **Where does the app live?** Default: `apps/windows` in this repo, matching
-   `macos.md`'s `apps/macos` and `segue-client.md` open question 1's default. A
-   separate `segue-windows` repo costs a second CI and an artifact hop before
-   there is anything to build.
-2. **Re-arm across reboot?** Default: yes, and only the narrow AI layer —
-   persisted intent is the user asking. `macos.md` §2's reading, applied to a
-   primitive that can actually do it. Never a persisted block-all.
-3. **Full tunnel while healthy?** Default: yes, with endpoint exclusions (§1.4),
-   for the same reason as macOS: a split default makes the in-kernel lock blind
-   to DoH and QUIC toward real addresses.
-4. **UI toolkit?** Default: Tauri, fresh shell, no GPL code. WinUI only if a
-   native-look requirement appears; the Rust side would not change.
-5. **Which `wintun.dll`?** Default: 0.14.1 from the official signed release,
-   shipped in the installer, loaded by explicit path. Not embedded in the exe
-   (defeats signature checking and the driver's own install path).
-6. **New WFP GUIDs.** Default: new provider, sublayer and namespace values,
-   generated once, recorded in `docs/decisions/`, and never reused from Tono's
-   (`wfp_model.rs:47-54`) — two products' filters must not be able to collide or
-   delete each other.
-7. **Do we need `segue-client` in the app at all?** Default: types only, never
-   authority. See §3.
-8. **Bundle/identity.** Default: `com.raydocs.segue` and one Authenticode
-   publisher identity used by the service-check and installer. This is a
-   purchasing decision, not an engineering one.
-9. **IPv6 exit traffic.** Default: routes in, kernel decides; no NAT66, no
-   v6 fake-IP. If the exit has no v6 carrier, AI v6 literals are refused rather
-   than leaked, which is the product's stated direction.
+| Option | Cost | Who qualifies |
+| --- | --- | --- |
+| Azure Artifact Signing (formerly Trusted Signing) | $9.99/month plus a paid Azure subscription | Organizations in the US, Canada, EU, UK; individuals only in the US and Canada. Signs from GitHub Actions, no USB token |
+| OV certificate (DigiCert, Sectigo, …) | $150–300/year | Worldwide; key on a hardware token or cloud HSM |
+| EV certificate | $400+/year | No SmartScreen advantage any more |
+
+Tono's Windows releases carry no Authenticode signature (only Tauri updater
+signatures), so there is no publisher reputation to inherit. The publisher
+is in the US, so Segue signs with Azure Artifact Signing from GitHub
+Actions (§8).
+
+## 6. Tests
+
+**On the existing Linux CI.** `crates/segue-helper` holds the rule vectors
+for rules 1, 2, 4, 5 and 8, the WFP filter golden sets (built-in CIDRs, a
+bundle that adds CIDRs, tunnel permit present and absent) and the NRPT
+golden sets (kernel, guard, clear, foreign rule). `segue-wintun`'s ring and
+the route arithmetic (half-routes, exit exclusions) are tested against
+fakes. The AI list drift test compares `ai-lock.txt` with the Mac fixture.
+The `rust` job adds `cargo check --target x86_64-pc-windows-msvc` for the
+Windows crates so `cfg(windows)` code compiles on every PR.
+
+**On the owner's Windows machine on Instabox** (§8). The reboot and
+uninstall rows need a real machine with Administrator rights, which
+GitHub-hosted runners cannot give. The reboot rows ran with a plain restart;
+whether the uninstall rows need snapshot and restore is still to confirm.
+The matrix is the Mac's table with Windows commands:
+
+- connected: ordinary traffic and AI traffic use the fixture exit;
+- kill the kernel: ordinary traffic goes direct, an armed name fails fast,
+  an AI CIDR is dropped;
+- kill the service, and wedge it then press Restore network;
+- reboot armed (held from the first packet) and reboot clear (nothing held),
+  both passed on Instabox on 2026-12-09 (segue-core `ccf7749`, segue-app
+  `30e7e60`): armed, AI CIDRs were dropped and `api.anthropic.com` failed
+  fast from the first probe, 11 s after boot, until the service re-armed from
+  intent; clear, no Segue filters or NRPT rules and every name resolved
+  normally;
+- install, reinstall the same build, and kill an update at each step;
+- Tono migration: clean, armed, pending update, Tono binary gone;
+- the stated leaks of §2.5 as expected leaks.
+
+## 7. Stages
+
+Lanes branch from `feat/segue-windows` (whose macOS rebuild base is now on
+`main`), so Windows work integrates on `feat/segue-windows` before landing on
+`main`. No lane touches `apps/macos`. Sizes are one person, estimated.
+
+| Lane | Files | Starts | Done when | Size |
+| --- | --- | --- | --- | --- |
+| W0 Design doc | `docs/design/windows.md` | now | merged | 1 day |
+| W1 Kernel on Windows | segue-core: `segue-wintun`, `segue-kernel` tun mode, `socket_options.rs` | now | On a Windows VM traffic uses the fixture exit while the kernel lives and goes direct when it dies; ring and route arithmetic tested on Linux | 3–4 weeks |
+| W2 Portable helper core | `crates/segue-helper` (new), CI `--target` check | now | Rules 1, 2, 4, 5, 8 vectors and WFP/NRPT golden sets green on Linux | 1.5 weeks |
+| W3 Windows service | `apps/windows/service` | after W2's types (about 1 week in) | VM rows: armed, kill kernel, kill service, reboot armed and clear, Restore with the service wedged | 3 weeks |
+| W4 Install, update, signing | `apps/windows/installer`, `segue-update`, CI signing job; `services/cloud/src/release.ts` route and `ops-cli.ts` | signing account now; code after the W3 skeleton; cloud change after the Mac release-feed work merges | A clean VM installs with one UAC prompt; the same build twice is a no-op; an update killed at each step ends on one whole build | 2 weeks |
+| W5 UI | `apps/windows/ui` (Tauri, fresh) | now, against the protocol fixtures | The owner connects, kills the UI, ordinary traffic works, an armed name does not resolve | 1.5 weeks |
+| W6 Tono migration | `apps/windows/service/src/migration` | after W3 | VM migration rows pass | 1.5 weeks |
+| W7 VM matrix | `apps/windows/scripts/vm` | after W3 | Nightly red on a real leak, green on the expected leaks | 1 week |
+
+W1, W2 and W5 touch disjoint files. With three or four people the critical
+path is W1 (about four weeks) plus W7; one person, about 13 weeks.
+
+Out of this list, on purpose: ARM64, Microsoft Store, per-app filtering,
+block-everything modes, MSI.
+
+## 8. Decisions
+
+Settled by the owner, 2026-12-08:
+
+1. **Fresh service.** The Windows service is written fresh in Rust; no Tono
+   code.
+2. **Start now.** W0, W1, W2 and W5 start now. W4's cloud change waits for
+   the Mac release feed to merge.
+3. **Tauri UI**, written fresh.
+4. **Mac Tono decisions apply to Windows users** (`macos.md` §7): separate
+   app, Tono uninstalled on the user's click, accounts imported into
+   `segue-cloud`, users told by email. Tono's Windows update feed stays up
+   until the last Windows user has moved.
+5. **Signing.** The publisher is in the US, so Segue for Windows signs with
+   Azure Artifact Signing ($9.99/month plus a paid Azure subscription),
+   from GitHub Actions (§5).
+
+6. **Test machine.** The VM matrix (§6) runs on the owner's own Windows
+   machine on Instabox, not an Azure VM. The reboot rows passed there with a
+   plain restart; whether the uninstall rows need snapshot and restore is
+   still to confirm.
+
+Assumed without asking: x64 only, Windows 10 22H2 and Windows 11, no
+Microsoft Store, no per-app filtering.
+
+## 9. Moving Tono users
+
+A Windows PC may still have `TonoService` and `TonoRelease`, Tono's WFP
+filters under its provider key `2f7c9d41-8b3e-4a6c-9d52-1e7f0a4b6c8d`, Tono
+NRPT rules (its catch-all and its selective fail-open rules), captured DNS
+and DoH settings, a loopback WinINet proxy, and an update `state.json` in
+`%ProgramData%\Tono`. Tono's block-all sublayer would veto Segue's tunnel
+permit, so the two can never be armed together. Segue settles this once,
+inside its install prompt, using Tono's own recovery commands, and never
+writes into Tono's folder.
+
+1. **Survey**, read-only: Tono service state, whether an update executor
+   runs, the update phase, filters under Tono's provider key, Tono NRPT
+   keys, the WinINet proxy.
+2. **Wait** if a Tono update is in flight. Segue's service installs but
+   refuses to arm with `tono_active`, and the UI says Tono is finishing an
+   update.
+3. **Hand off to Tono.** No pending update: run Tono's own service
+   uninstaller, which emergency-disarms (restores DNS, removes Tono's WFP and
+   NRPT) and deletes its services; it already exits 3 when the network would
+   stay blocked. Pending update: Tono's `--emergency-disarm`, then set both
+   Tono services to disabled, and keep its state.
+4. **Check by observation.** Arm only when no filter carries Tono's provider
+   key, no Tono NRPT key remains and no Tono service runs. If Tono refuses,
+   leave it as it was, do not arm, and show Tono's reason.
+5. **Clean up by key** only if Tono's binary is gone: delete WFP objects
+   under Tono's provider key and NRPT keys with Tono's GUIDs. Never restore
+   Tono's DNS or DoH captures from its folder; report them in diagnostics.
+6. **Leave other apps' settings to the user.** A loopback proxy with nothing
+   listening gets a button the user presses to turn it off; one with a
+   listener, such as Clash Verge, is left alone.
+7. **Offer to uninstall Tono** through its registered uninstaller, on the
+   user's click. `%ProgramData%\Tono` stays.
+
+The user is online at every step: Tono releases before Segue arms, and if
+Tono cannot release, Segue does not arm.
