@@ -6,8 +6,8 @@
 //! `FILE_FLAG_FIRST_PIPE_INSTANCE`, so if another process created the name
 //! first the service fails to start instead of sharing it.
 
-use std::fs::File;
-use std::io;
+use std::fs::{File, OpenOptions};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::windows::io::FromRawHandle;
 use std::ptr::null_mut;
 
@@ -16,8 +16,8 @@ use windows_sys::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
 };
 use windows_sys::Win32::Security::{
-    GetTokenInformation, TokenUser, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_QUERY,
-    TOKEN_USER,
+    GetTokenInformation, TokenElevation, TokenUser, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES,
+    TOKEN_ELEVATION, TOKEN_QUERY, TOKEN_USER,
 };
 use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_DUPLEX};
 use windows_sys::Win32::System::Pipes::{
@@ -144,12 +144,14 @@ impl Connection {
             Handle::new(unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) })
                 .ok_or_else(io::Error::last_os_error)?;
         let sid = token_sid(process.0)?;
+        let elevated = token_elevated(process.0);
         let image = image_path(process.0)?;
         let publisher = trust::publisher(std::path::Path::new(&image));
         Ok(CallerFacts {
             sid,
             image,
             publisher,
+            elevated,
         })
     }
 
@@ -199,6 +201,43 @@ fn token_sid(process: HANDLE) -> io::Result<String> {
 /// The SID of this process's user, for `install` to write `allowed-sid`.
 pub fn current_user_sid() -> io::Result<String> {
     token_sid(unsafe { windows_sys::Win32::System::Threading::GetCurrentProcess() })
+}
+
+fn token_elevated(process: HANDLE) -> bool {
+    let mut token: HANDLE = null_mut();
+    if unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut token) } == 0 {
+        return false;
+    }
+    let token = Handle(token);
+    let mut elev = TOKEN_ELEVATION::default();
+    let mut len = 0u32;
+    let ok = unsafe {
+        GetTokenInformation(
+            token.0,
+            TokenElevation,
+            (&mut elev as *mut TOKEN_ELEVATION).cast(),
+            size_of::<TOKEN_ELEVATION>() as u32,
+            &mut len,
+        )
+    };
+    ok != 0 && elev.TokenIsElevated != 0
+}
+
+/// Sends one `status_read` request on `pipe_name` and decodes the reply.
+pub fn query_status(pipe_name: &str) -> io::Result<crate::protocol::StatusBody> {
+    let mut file = OpenOptions::new().read(true).write(true).open(pipe_name)?;
+    file.write_all(crate::protocol::STATUS_READ_REQUEST)?;
+    file.flush()?;
+    let mut reader = BufReader::new(file);
+    let mut line = Vec::new();
+    (&mut reader)
+        .take(1024 * 1024)
+        .read_until(b'\n', &mut line)?;
+    if line.is_empty() {
+        return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "empty reply"));
+    }
+    crate::protocol::decode_status_reply(&line)
+        .map_err(|code| io::Error::other(format!("status_read refused: {}", code.as_str())))
 }
 
 fn image_path(process: HANDLE) -> io::Result<String> {

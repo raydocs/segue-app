@@ -1,0 +1,87 @@
+; Standalone pre-signed uninstaller for Segue on Windows (lane W4).
+;
+; Compiled directly with makensis so uninstall.exe is Authenticode-signed at
+; build time alongside the service and app binaries. Delegates cleanup (boot
+; task, SCM services, Segue WFP/NRPT rules, shortcut, versioned folders) to
+; the installed `segue-update.exe uninstall`.
+
+Unicode True
+SetCompressor /SOLID lzma
+
+!ifndef SEGUE_VERSION
+  !error "SEGUE_VERSION must be defined"
+!endif
+!ifndef SEGUE_OUT_FILE
+  !error "SEGUE_OUT_FILE must be defined"
+!endif
+!ifndef SEGUE_PUBLISHER
+  !define SEGUE_PUBLISHER "Segue"
+!endif
+
+!include "MUI2.nsh"
+!include "LogicLib.nsh"
+
+Name "Segue Uninstaller"
+OutFile "${SEGUE_OUT_FILE}"
+InstallDir "$PROGRAMFILES64\Segue"
+RequestExecutionLevel admin
+
+VIProductVersion "${SEGUE_VI_VERSION}"
+VIAddVersionKey "ProductName" "Segue"
+VIAddVersionKey "CompanyName" "${SEGUE_PUBLISHER}"
+VIAddVersionKey "FileDescription" "Segue Uninstaller"
+VIAddVersionKey "FileVersion" "${SEGUE_VERSION}"
+VIAddVersionKey "LegalCopyright" "Segue"
+
+!insertmacro MUI_PAGE_INSTFILES
+!insertmacro MUI_LANGUAGE "English"
+
+Var ProgramDataDir
+Var CurrentBuild
+Var UpdaterPath
+Var CurrentFile
+
+Section "Uninstall" SecUninstall
+  SetRegView 64
+
+  ReadEnvStr $ProgramDataDir "ProgramData"
+  ${If} $ProgramDataDir == ""
+    StrCpy $ProgramDataDir "C:\ProgramData"
+  ${EndIf}
+
+  StrCpy $UpdaterPath ""
+  ${If} ${FileExists} "$ProgramDataDir\Segue\boot\segue-update.exe"
+    StrCpy $UpdaterPath "$ProgramDataDir\Segue\boot\segue-update.exe"
+  ${ElseIf} ${FileExists} "$ProgramDataDir\Segue\current"
+    FileOpen $CurrentFile "$ProgramDataDir\Segue\current" r
+    FileRead $CurrentFile $CurrentBuild
+    FileClose $CurrentFile
+    ; Trim trailing CR/LF.
+    StrCpy $1 $CurrentBuild 1 -1
+    ${DoWhile} $1 == "$\n"
+    ${OrIf} $1 == "$\r"
+      StrCpy $CurrentBuild $CurrentBuild -1
+      StrCpy $1 $CurrentBuild 1 -1
+    ${Loop}
+    ${If} ${FileExists} "$PROGRAMFILES64\Segue\bin\$CurrentBuild\segue-update.exe"
+      StrCpy $UpdaterPath "$PROGRAMFILES64\Segue\bin\$CurrentBuild\segue-update.exe"
+    ${EndIf}
+  ${EndIf}
+
+  ${If} $UpdaterPath != ""
+    InitPluginsDir
+    CopyFiles /SILENT "$UpdaterPath" "$PLUGINSDIR\segue-update.exe"
+    DetailPrint "Running segue-update uninstall..."
+    nsExec::ExecToLog '"$PLUGINSDIR\segue-update.exe" uninstall'
+    Pop $0
+    ${If} $0 != 0
+      SetErrorLevel $0
+      Abort "segue-update uninstall failed (exit code $0)."
+    ${EndIf}
+  ${Else}
+    DeleteRegKey HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\Segue"
+  ${EndIf}
+
+  Delete /REBOOTOK "$PROGRAMFILES64\Segue\uninstall.exe"
+  RMDir /REBOOTOK "$PROGRAMFILES64\Segue"
+SectionEnd

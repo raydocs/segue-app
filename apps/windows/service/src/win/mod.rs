@@ -14,6 +14,7 @@ pub mod pipe;
 pub mod scm;
 pub mod tono;
 pub mod trust;
+pub mod updater;
 pub mod wfp;
 
 use std::ffi::OsStr;

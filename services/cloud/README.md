@@ -66,10 +66,12 @@ or child of, or (for prefixes) overlaps an AI name or prefix is refused with
 `POLICY_DIRECT_RULE_COVERS_AI`, on preview and on publish. `crates/segue-client`
 refuses the same bundles with `direct_rule_covers_ai`.
 
-`GET /api/v1/release` serves the newest signed `{build, version, url, sha256,
-minimumBuild}` envelope (no auth; signed under `segue-release-v1\0` with a
-policy key). `PUT /api/v1/ops/release` and `pnpm ops publish-release` publish
-it; builds only move forward.
+`GET /api/v1/release` (macOS) and `GET /api/v1/release/windows` (Windows) serve
+each platform's newest signed `{build, version, url, sha256, minimumBuild}`
+envelope (no auth; signed under `segue-release-v1\0` with a policy key).
+`PUT /api/v1/ops/release` (`pnpm ops publish-release`) and
+`PUT /api/v1/ops/release/windows` (`pnpm ops publish-release --platform windows`)
+publish them; builds only move forward on each platform.
 
 ## Contract parity
 

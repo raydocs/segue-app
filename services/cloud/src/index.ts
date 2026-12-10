@@ -73,6 +73,9 @@ export function createWorkerHandler(deps: WorkerDeps = {}): ExportedHandler<Env>
         if (method === 'GET' && path === '/api/v1/release') {
           return await handleReleaseFeed(env);
         }
+        if (method === 'GET' && path === '/api/v1/release/windows') {
+          return await handleReleaseFeed(env, 'windows');
+        }
         if (method === 'GET' && path === '/api/v1/me') {
           return await handleMe(request, env, nowSecs);
         }
@@ -108,6 +111,9 @@ export function createWorkerHandler(deps: WorkerDeps = {}): ExportedHandler<Env>
 
         if (method === 'PUT' && path === '/api/v1/ops/release') {
           return await handleOpsPutRelease(request, env, nowSecs);
+        }
+        if (method === 'PUT' && path === '/api/v1/ops/release/windows') {
+          return await handleOpsPutRelease(request, env, nowSecs, 'windows');
         }
 
         const opsDeviceMatch = /^\/api\/v1\/ops\/devices\/([^/]+)$/.exec(path);

@@ -1,19 +1,21 @@
-# Segue Windows service (lane W3)
+# Segue Windows service (lanes W3 and W4)
 
-`SegueService.exe` and `SegueRelease.exe`: the two LocalSystem services that
-hold the AI lock on Windows. Design: `docs/design/windows.md` §2 and §3.
+`SegueService.exe`, `SegueRelease.exe`, and `segue-update.exe`: the two
+LocalSystem services that hold the AI lock on Windows and the versioned
+installer/updater primitive. Design: `docs/design/windows.md` §2, §3, and §4.
 Written fresh in Rust on `crates/segue-helper`; no Tono code.
 
 | Piece | Where | Tested on Linux |
 | --- | --- | --- |
 | Pipe envelopes (macOS helper and release contract) | `src/protocol.rs` | `tests/macos_protocol.rs` reads the Swift fixtures in place |
-| Caller check: SID in `allowed-sid`, image is the installed `Segue.exe`, publisher equals the service's | `src/caller.rs`, `src/win/pipe.rs`, `src/win/trust.rs` | unit tests |
+| Caller check: SID in `allowed-sid`, image is the installed `Segue.exe`, publisher equals the service's (plus read-only `status_read` for elevated/`SYSTEM` `segue-update.exe`) | `src/caller.rs`, `src/win/pipe.rs`, `src/win/trust.rs` | unit tests |
 | Guard DNS on `127.83.0.1:53`, empty NOERROR with RA set, never forwards | `src/guard_dns.rs` | unit tests over real UDP |
 | Kernel supervisor (restart budget 10 in 10 min) and 12 s reconnect watchdog | `src/supervisor.rs`, `src/service.rs` | `tests/scenarios.rs` with a fake kernel |
 | Converge: WFP → NRPT → guard → kernel; disarm names before CIDRs | `src/service.rs` | `tests/scenarios.rs` with a fake machine |
 | Restore network without the main service | `src/release.rs`, `src/win/scm.rs` | `tests/scenarios.rs` |
 | Tono survey, handoff (`tono-service-uninstall.exe` / `--emergency-disarm`), observation gate, binary-gone key cleanup | `src/migration/`, `src/win/tono.rs` | `tests/migration.rs` and unit tests |
-| `Fwpm*` engine, NRPT registry, job object, SCM | `src/win/` | `cargo check --target x86_64-pc-windows-msvc` only |
+| Versioned `bin\<build>` & `app\<build>`, atomic `current`, SCM `ImagePath` & `Segue.lnk` read-back, 60 s `status_read` health rollback, boot repair | `src/updater.rs`, `src/win/updater.rs` | `tests/updater_scenarios.rs` + Windows CI DACL/pointer/shortcut tests |
+| `Fwpm*` engine, NRPT registry, job object, SCM, `Users`-readable `*.last-failure.json` DACLs | `src/win/` | `cargo clippy --target x86_64-pc-windows-msvc` + `windows-latest` CI |
 
 ## Contract with lane W1 (WinTun kernel)
 
