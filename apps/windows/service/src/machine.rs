@@ -45,6 +45,12 @@ pub trait Machine {
     /// Starts or stops the guard DNS responder. Starting an already running
     /// guard is a no-op; an error means something else holds the address.
     fn set_guard(&mut self, listen: bool) -> io::Result<()>;
+    /// Windows can route to the internet outside the tunnel. Right after a
+    /// default route appears it often cannot yet, and a kernel started then
+    /// fails its physical route lookup and exits.
+    fn physical_route_ready(&mut self) -> bool {
+        true
+    }
 
     /// Read-only survey of Tono services, update state, WFP/NRPT keys, and proxy.
     fn tono_survey(&mut self) -> TonoSurvey {

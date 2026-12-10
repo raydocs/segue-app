@@ -129,6 +129,8 @@ struct World {
     fail_nrpt_delete: bool,
     /// WFP enumerations plus NRPT registry walks.
     reads: usize,
+    /// No usable physical route yet (just after a default route appears).
+    route_unusable: bool,
 }
 
 #[derive(Clone)]
@@ -212,6 +214,9 @@ impl Machine for FakeMachine {
     }
     fn tunnel_luid(&mut self) -> Option<u64> {
         self.kernel.lock().unwrap().pid.map(|_| LUID)
+    }
+    fn physical_route_ready(&mut self) -> bool {
+        !self.world.borrow().route_unusable
     }
     fn set_guard(&mut self, listen: bool) -> io::Result<()> {
         let mut w = self.world.borrow_mut();
@@ -543,6 +548,52 @@ fn the_watchdog_stops_a_kernel_reconnecting_for_12_s_and_keeps_intent() {
     svc.network_may_have_recovered();
     svc.tick(60_000);
     assert_eq!(rig.kernel.lock().unwrap().launches, 2);
+}
+
+#[test]
+fn recovery_waits_for_a_usable_route_and_its_first_crash_is_free() {
+    let rig = Rig::new("recoveryroute");
+    let mut svc = rig.start();
+    arm(&mut svc, 1);
+    rig.kernel.lock().unwrap().state = Some(KernelState::Reconnecting);
+    svc.tick(1_000);
+    assert!(svc.tick(13_000).kernel.pid.is_none(), "watchdog stop");
+
+    // The link is back but Windows cannot route yet: wait.
+    rig.world.borrow_mut().route_unusable = true;
+    svc.network_may_have_recovered();
+    svc.tick(14_000);
+    svc.tick(16_000);
+    assert_eq!(rig.kernel.lock().unwrap().launches, 1, "no route, no start");
+    rig.world.borrow_mut().route_unusable = false;
+    assert!(
+        svc.tick(17_000).kernel.pid.is_some(),
+        "route usable: started"
+    );
+    assert_eq!(rig.kernel.lock().unwrap().launches, 2);
+
+    // The relaunch's first crash is free: 11 crashes restart, the 12th
+    // spends the budget (without the free one, the 11th would).
+    for i in 0..11u64 {
+        rig.kernel.lock().unwrap().crash = Some(4);
+        let s = svc.tick(18_000 + i);
+        assert_eq!(s.kernel.state, "running", "crash {i}: {s:?}");
+    }
+    assert_eq!(rig.kernel.lock().unwrap().launches, 13);
+    rig.kernel.lock().unwrap().crash = Some(4);
+    assert_eq!(svc.tick(18_100).kernel.state, "kernel_failed");
+
+    // A route that never becomes usable delays the start by at most 5 s.
+    arm(&mut svc, 2);
+    svc.tick(19_000);
+    assert!(svc.tick(31_000).kernel.pid.is_none(), "watchdog stop");
+    rig.world.borrow_mut().route_unusable = true;
+    let launches = rig.kernel.lock().unwrap().launches;
+    svc.network_may_have_recovered();
+    svc.tick(32_000);
+    assert!(svc.tick(36_999).kernel.pid.is_none());
+    assert!(svc.tick(37_000).kernel.pid.is_some(), "started after 5 s");
+    assert_eq!(rig.kernel.lock().unwrap().launches, launches + 1);
 }
 
 #[test]

@@ -45,6 +45,10 @@ use crate::supervisor::{Supervisor, TickEvent};
 /// How often the service host calls [`Service::tick`].
 pub const TICK_MS: u64 = 1_000;
 
+/// How long a network-recovery trigger waits for
+/// [`Machine::physical_route_ready`] before it restarts the kernel anyway.
+pub const ROUTE_WAIT_MS: u64 = 5_000;
+
 /// How often a tick converges when nothing it watches has moved: the repair
 /// of foreign WFP or NRPT edits, as the macOS helper's drift repair.
 pub const DRIFT_REPAIR_MS: u64 = 5_000;
@@ -59,6 +63,9 @@ pub struct Service<M: Machine> {
     last_tono_refusal: Option<String>,
     /// What the last converging tick saw, when, and its read-back.
     last_tick: Option<(TickSeen, u64, StatusBody)>,
+    /// A wake or route change is waiting for a usable route; the deadline
+    /// is set on the first tick after it.
+    recovery: Option<Option<u64>>,
 }
 
 /// What a tick reads without touching WFP or NRPT. A change converges now.
@@ -103,6 +110,7 @@ impl<M: Machine> Service<M> {
             allow_dev_verbs,
             last_tono_refusal: None,
             last_tick: None,
+            recovery: None,
         }
     }
 
@@ -214,6 +222,7 @@ impl<M: Machine> Service<M> {
     /// supervisor or watchdog acted, or [`DRIFT_REPAIR_MS`] passed. Otherwise
     /// it answers with the last converge's read-back.
     pub fn tick(&mut self, now_ms: u64) -> StatusBody {
+        let recovered = self.recover_when_routable(now_ms);
         let mut moved = match self.supervisor.tick(now_ms) {
             TickEvent::Nothing => false,
             TickEvent::BudgetSpent => {
@@ -235,7 +244,7 @@ impl<M: Machine> Service<M> {
                 ));
                 true
             }
-        };
+        } || recovered;
         let kernel_alive = self.supervisor.is_alive();
         let mut kernel = None;
         if kernel_alive {
@@ -243,7 +252,9 @@ impl<M: Machine> Service<M> {
             let state = status
                 .as_ref()
                 .map_or(KernelState::Other, |status| status.state);
-            if state != KernelState::Connected {
+            if state == KernelState::Connected {
+                self.supervisor.connected();
+            } else {
                 // As the macOS helper: ask on every tick until connected,
                 // or the kernel waits for traffic the watchdog never sees.
                 self.control.connect();
@@ -281,13 +292,37 @@ impl<M: Machine> Service<M> {
     }
 
     /// After a wake or a physical default-route change: a kernel the
-    /// watchdog stopped starts again, so nobody has to press Connect.
-    /// Call it before the next [`Service::tick`].
+    /// watchdog stopped starts again, so nobody has to press Connect. The
+    /// next ticks wait up to [`ROUTE_WAIT_MS`] for a usable physical route
+    /// first; a kernel started before that fails its own route lookup.
     pub fn network_may_have_recovered(&mut self) {
-        if self.core.network_may_have_recovered() {
-            diagnostics::event("network may have recovered: restarting the stopped kernel");
-            self.converge();
+        self.recovery.get_or_insert(None);
+    }
+
+    /// A pending recovery whose route is usable, or whose wait ran out:
+    /// a reconnecting kernel gets a fresh window, and a kernel the watchdog
+    /// stopped is wanted again. true when the kernel should start now.
+    fn recover_when_routable(&mut self, now_ms: u64) -> bool {
+        let Some(pending) = self.recovery else {
+            return false;
+        };
+        let deadline = pending.unwrap_or(now_ms + ROUTE_WAIT_MS);
+        self.recovery = Some(Some(deadline));
+        let ready = self.machine.physical_route_ready();
+        if !ready && now_ms < deadline {
+            return false;
         }
+        self.recovery = None;
+        if !self.core.network_may_have_recovered() {
+            return false;
+        }
+        diagnostics::event(if ready {
+            "network recovered: restarting the stopped kernel"
+        } else {
+            "network may have recovered (no usable route after 5 s): restarting the stopped kernel"
+        });
+        self.supervisor.forgive_next_crash();
+        true
     }
 
     /// Service stop: the kernel ends with the service; WFP and NRPT stay

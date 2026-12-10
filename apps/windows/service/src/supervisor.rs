@@ -49,6 +49,10 @@ pub struct Supervisor {
     crashes: VecDeque<u64>,
     limit: usize,
     window_ms: u64,
+    /// The next crash is restarted without counting against the budget:
+    /// set for a relaunch after network recovery, cleared once the kernel
+    /// connects or is stopped.
+    forgive_next_crash: bool,
 }
 
 impl Supervisor {
@@ -72,6 +76,7 @@ impl Supervisor {
             crashes: VecDeque::new(),
             limit,
             window_ms,
+            forgive_next_crash: false,
         }
     }
 
@@ -119,10 +124,23 @@ impl Supervisor {
     /// `kernel_failed` state for the status.
     pub fn stop(&mut self) {
         self.wanted = false;
+        self.forgive_next_crash = false;
         self.kill();
         if self.phase != Phase::Failed {
             self.phase = Phase::Stopped;
         }
+    }
+
+    /// The kernel about to start is a relaunch after network recovery: if
+    /// it crashes before it connects (the network is often still settling),
+    /// restart it without spending the budget.
+    pub fn forgive_next_crash(&mut self) {
+        self.forgive_next_crash = true;
+    }
+
+    /// The kernel reported connected; later crashes count again.
+    pub fn connected(&mut self) {
+        self.forgive_next_crash = false;
     }
 
     /// The dev verb: end the kernel but keep wanting it, so it is not started
@@ -158,6 +176,12 @@ impl Supervisor {
         if !exit.restarts() {
             self.phase = Phase::Settled(exit);
             return TickEvent::Settled;
+        }
+        if std::mem::take(&mut self.forgive_next_crash) {
+            return match self.launch() {
+                Ok(()) => TickEvent::Restarted,
+                Err(_) => TickEvent::BudgetSpent,
+            };
         }
         while self
             .crashes
