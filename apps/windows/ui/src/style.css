@@ -407,6 +407,62 @@ body[data-phase="off"] .card-head b {
 .account .actions {
   margin-top: 6px;
 }
+.devices {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--hairline);
+}
+.devices .card-head b {
+  color: var(--muted);
+}
+.devices .card-head b.full {
+  color: var(--warning);
+}
+.device-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 0;
+}
+.device-info {
+  flex: 1;
+  min-width: 0;
+}
+.device-name {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  font-weight: 500;
+}
+.device-name span:first-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.device-name .tag {
+  font-size: 10px;
+  font-weight: 400;
+  color: var(--muted);
+  padding: 0 5px;
+  border-radius: 4px;
+  background: var(--surface);
+}
+.device-detail {
+  display: block;
+  font-size: 10.5px;
+  color: var(--subtle);
+}
+.device-actions {
+  display: flex;
+  gap: 10px;
+}
+.link.danger {
+  color: var(--danger);
+}
+.link.strong {
+  font-weight: 600;
+}
 .account-form {
   display: flex;
   gap: 6px;

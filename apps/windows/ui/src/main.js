@@ -9,6 +9,8 @@ const POLL_HIDDEN_MS = 10000;
 
 let current = null;
 let quitArmed = false;
+let devicesOpen = false;
+let pendingRemoval = null;
 
 function setText(id, text) {
   const el = $(id);
@@ -141,11 +143,112 @@ function renderAccount(account) {
     account.policy_version != null
       ? `节点目录 v${account.catalog_revision} · 策略 v${account.policy_version}`
       : "尚未同步配置";
+  if (!signedIn) {
+    devicesOpen = false;
+    pendingRemoval = null;
+  }
+  renderDevices(account);
   setText("account-status", account.status);
   setText("account-error", account.error);
   for (const el of document.querySelectorAll("#account button, #account input")) {
     el.disabled = account.working || (signedIn && current.busy);
   }
+}
+
+const PLATFORM_NAMES = { windows: "Windows", macos: "Mac" };
+
+function lastUsed(seconds) {
+  const mins = Math.max(0, Math.floor((Date.now() / 1000 - seconds) / 60));
+  if (mins < 1) return "刚刚";
+  if (mins < 60) return `${mins} 分钟前`;
+  if (mins < 60 * 24) return `${Math.floor(mins / 60)} 小时前`;
+  return `${Math.floor(mins / 60 / 24)} 天前`;
+}
+
+function textSpan(className, text) {
+  const span = document.createElement("span");
+  span.className = className;
+  span.textContent = text;
+  return span;
+}
+
+function deviceRow(device) {
+  const row = document.createElement("div");
+  row.className = "device-row";
+  const info = document.createElement("div");
+  info.className = "device-info";
+  const name = document.createElement("div");
+  name.className = "device-name";
+  name.append(textSpan("", device.name));
+  if (device.current) name.append(textSpan("tag", "本机"));
+  const platform = PLATFORM_NAMES[device.platform] ?? device.platform;
+  const detail = device.current
+    ? `${platform} · 正在使用`
+    : device.last_seen_at != null
+      ? `${platform} · 最近使用 ${lastUsed(device.last_seen_at)}`
+      : platform;
+  info.append(name, textSpan("device-detail", detail));
+  row.append(info);
+  if (!device.current) {
+    const buttons = document.createElement("div");
+    buttons.className = "device-actions";
+    if (pendingRemoval === device.id) {
+      const cancel = document.createElement("button");
+      cancel.className = "link";
+      cancel.textContent = "取消";
+      cancel.addEventListener("click", () => {
+        pendingRemoval = null;
+        renderDevices(current.account);
+      });
+      const confirm = document.createElement("button");
+      confirm.className = "link danger strong";
+      confirm.textContent = "确认移除";
+      confirm.addEventListener("click", () => {
+        pendingRemoval = null;
+        invoke("device_remove", { id: device.id }).then(render);
+      });
+      buttons.append(cancel, confirm);
+    } else {
+      const remove = document.createElement("button");
+      remove.className = "link danger";
+      remove.textContent = "移除";
+      remove.addEventListener("click", () => {
+        pendingRemoval = device.id;
+        renderDevices(current.account);
+      });
+      buttons.append(remove);
+    }
+    row.append(buttons);
+  }
+  return row;
+}
+
+// The device list: shown while `devicesOpen`, filled by `devices_load`.
+function renderDevices(account) {
+  $("account-devices-toggle").textContent = devicesOpen ? "收起设备" : "我的设备";
+  $("devices").hidden = !devicesOpen;
+  if (!devicesOpen) return;
+  const devices = account.devices;
+  const limit = account.device_limit;
+  const full = devices != null && limit != null && devices.length >= limit;
+  $("devices-count").textContent = devices != null && limit != null ? `已用 ${devices.length}/${limit}` : "";
+  $("devices-count").classList.toggle("full", full);
+  // The 2-second poll re-renders; rebuild rows only when they change so a
+  // click in progress lands on the same button.
+  const key = JSON.stringify([devices, pendingRemoval, Math.floor(Date.now() / 60000)]);
+  if ($("devices-list").dataset.key !== key) {
+    $("devices-list").dataset.key = key;
+    $("devices-list").replaceChildren(...(devices ?? []).map(deviceRow));
+  }
+  $("devices-note").textContent =
+    devices == null
+      ? account.working
+        ? "正在读取设备…"
+        : ""
+      : full
+        ? "名额已满。移除一台设备，或直接在新设备登录：会自动移除最久没用的那台。"
+        : "移除后，那台设备会退出登录，再用需要重新登录。";
+  for (const el of document.querySelectorAll("#devices button")) el.disabled = account.working;
 }
 
 $("account-email-form").addEventListener("submit", (event) => {
@@ -161,6 +264,16 @@ $("account-code-form").addEventListener("submit", (event) => {
 $("account-cancel").addEventListener("click", () => run("sign_in_cancel"));
 $("account-sync-now").addEventListener("click", () => run("sync"));
 $("account-sign-out").addEventListener("click", () => run("sign_out"));
+$("account-devices-toggle").addEventListener("click", () => {
+  devicesOpen = !devicesOpen;
+  pendingRemoval = null;
+  if (devicesOpen) {
+    renderDevices(current.account);
+    run("devices_load");
+  } else {
+    renderDevices(current.account);
+  }
+});
 
 function renderQuit() {
   $("quit").textContent = quitArmed ? "确认退出" : "退出托盘图标";

@@ -101,6 +101,21 @@ struct State {
     /// In memory only.
     access_expires_at: u64,
     has_access: bool,
+    /// Filled by [`Account::load_devices`]; dropped at sign-out.
+    devices: Option<Vec<DeviceView>>,
+    device_limit: Option<u64>,
+}
+
+/// One active device on the account, from `GET /api/v1/me`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DeviceView {
+    pub id: u64,
+    pub name: String,
+    /// `windows`, `macos`, …
+    pub platform: String,
+    pub last_seen_at: Option<u64>,
+    /// This PC.
+    pub current: bool,
 }
 
 /// What the window shows about the account.
@@ -119,6 +134,9 @@ pub struct AccountView {
     pub error: Option<String>,
     pub catalog_revision: Option<u64>,
     pub policy_version: Option<u64>,
+    /// Active devices, this PC first; `None` until loaded.
+    pub devices: Option<Vec<DeviceView>>,
+    pub device_limit: Option<u64>,
 }
 
 /// A bootstrap that passed admission, waiting for the service.
@@ -241,6 +259,8 @@ impl Account {
             error: s.error.clone(),
             catalog_revision: s.saved.catalog_revision.filter(|_| s.signed_in),
             policy_version: s.saved.policy_version.filter(|_| s.signed_in),
+            devices: s.devices.clone().filter(|_| s.signed_in),
+            device_limit: s.device_limit.filter(|_| s.signed_in),
         }
     }
 
@@ -485,7 +505,9 @@ impl Account {
         Ok(())
     }
 
-    fn bootstrap(&self) -> Result<Value, Failure> {
+    /// A call with the session token, refreshing it first when it is about
+    /// to expire and once more if the cloud says it ended early.
+    fn authed(&self, method: Method, path: &str) -> Result<Value, Failure> {
         let fresh = {
             let s = self.state();
             s.has_access && (self.clock)() + 60 < s.access_expires_at
@@ -493,20 +515,79 @@ impl Account {
         if !fresh {
             self.refresh()?;
         }
-        match self.call(Method::Get, "/api/v1/bootstrap", None) {
+        match self.call(method, path, None) {
             Err(Failure::Account(AccountFailure::SessionEnded)) => {
-                // One rotation in case the access token ended early.
                 self.refresh()?;
-                self.call(Method::Get, "/api/v1/bootstrap", None)
+                self.call(method, path, None)
             }
             other => other,
         }
     }
 
+    /// `GET /api/v1/me`: the account's active devices, this PC first.
+    pub fn load_devices(&self) {
+        if let Err(failure) = self.fetch_devices() {
+            self.fail(failure);
+        }
+    }
+
+    /// `DELETE /api/v1/devices/{id}` for another device, then reload the
+    /// list. This PC leaves the account with [`Account::sign_out`].
+    pub fn remove_device(&self, id: u64) {
+        let Some(name) = self
+            .state()
+            .devices
+            .iter()
+            .flatten()
+            .find(|d| d.id == id && !d.current)
+            .map(|d| d.name.clone())
+        else {
+            return;
+        };
+        let result = self
+            .authed(Method::Delete, &format!("/api/v1/devices/{id}"))
+            .and_then(|_| self.fetch_devices());
+        match result {
+            Ok(()) => {
+                self.state().status = Some(format!("已移除设备「{name}」，空出一个设备名额。"))
+            }
+            Err(failure) => self.fail(failure),
+        }
+    }
+
+    fn fetch_devices(&self) -> Result<(), Failure> {
+        let reply = self.authed(Method::Get, "/api/v1/me")?;
+        let install = self.installation_id()?;
+        let mut devices: Vec<DeviceView> = reply["devices"]
+            .as_array()
+            .ok_or(Failure::Undecodable)?
+            .iter()
+            .filter(|d| d["status"] == "active")
+            .map(|d| {
+                Some(DeviceView {
+                    id: d["device_id"].as_u64()?,
+                    name: d["name"].as_str()?.to_owned(),
+                    platform: d["platform"].as_str()?.to_owned(),
+                    last_seen_at: d["last_seen_at"].as_u64(),
+                    current: d["install_id"].as_str()? == install,
+                })
+            })
+            .collect::<Option<_>>()
+            .ok_or(Failure::Undecodable)?;
+        devices.sort_by_key(|d| !d.current);
+        let mut s = self.state();
+        s.devices = Some(devices);
+        s.device_limit = reply["user"]["device_limit"].as_u64();
+        Ok(())
+    }
+
     /// Fetches and admits `/bootstrap`. Nothing is saved until
     /// [`Account::commit`].
     pub fn fetch(&self) -> Option<Admitted> {
-        match self.bootstrap().and_then(|reply| self.admit(&reply)) {
+        match self
+            .authed(Method::Get, "/api/v1/bootstrap")
+            .and_then(|reply| self.admit(&reply))
+        {
             Ok(admitted) => Some(admitted),
             Err(failure) => {
                 self.fail(failure);
@@ -660,6 +741,8 @@ impl Account {
         s.signed_in = false;
         s.has_access = false;
         s.access_expires_at = 0;
+        s.devices = None;
+        s.device_limit = None;
         s.entitlement = Entitlement::Active;
         s.challenge = None;
         s.pending_email = None;
@@ -890,6 +973,8 @@ pub mod test_cloud {
         pub bootstrap: Arc<Mutex<Value>>,
         pub requests: Arc<Mutex<Vec<String>>>,
         pub token: Arc<Mutex<Option<String>>>,
+        /// The `devices` array `/api/v1/me` serves; a delete marks one revoked.
+        pub devices: Arc<Mutex<Value>>,
     }
 
     impl TestCloud {
@@ -898,6 +983,7 @@ pub mod test_cloud {
                 bootstrap: Arc::new(Mutex::new(serde_json::from_str(BOOTSTRAP).unwrap())),
                 requests: Arc::default(),
                 token: Arc::default(),
+                devices: Arc::new(Mutex::new(json!([]))),
             }
         }
     }
@@ -918,6 +1004,20 @@ pub mod test_cloud {
                     self.bootstrap.lock().unwrap().clone()
                 }
                 "/api/v1/auth/logout" => json!({}),
+                "/api/v1/me" => json!({
+                    "user": {"email": "user@example.com", "plan": "beta", "device_limit": 2},
+                    "devices": self.devices.lock().unwrap().clone(),
+                }),
+                path if path.starts_with("/api/v1/devices/") => {
+                    let id: u64 = path.rsplit('/').next().unwrap().parse().unwrap();
+                    let mut devices = self.devices.lock().unwrap();
+                    for device in devices.as_array_mut().unwrap() {
+                        if device["device_id"] == id {
+                            device["status"] = json!("revoked");
+                        }
+                    }
+                    json!({"revoked": true, "device_id": id})
+                }
                 _ => {
                     return Ok(ApiResponse {
                         status: 401,
@@ -1040,6 +1140,57 @@ mod tests {
         .unwrap();
         assert!(account.fetch().is_none());
         assert!(account.view().error.unwrap().contains("bad_signature"));
+    }
+
+    #[test]
+    fn lists_this_pc_first_and_removes_only_another_device() {
+        let cloud = TestCloud::new();
+        let account = signed_in(&cloud);
+        let install = account.state().saved.installation_id.clone().unwrap();
+        *cloud.devices.lock().unwrap() = json!([
+            {"device_id": 1, "name": "Old PC", "status": "revoked", "platform": "windows", "install_id": "old", "last_seen_at": 10},
+            {"device_id": 7, "name": "MacBook", "status": "active", "platform": "macos", "install_id": "mac", "last_seen_at": 20},
+            {"device_id": 2, "name": "Test-PC", "status": "active", "platform": "windows", "install_id": install, "last_seen_at": 30},
+        ]);
+
+        account.load_devices();
+        let view = account.view();
+        assert_eq!(view.device_limit, Some(2));
+        let listed: Vec<_> = view
+            .devices
+            .unwrap()
+            .iter()
+            .map(|d| (d.id, d.current))
+            .collect();
+        assert_eq!(
+            listed,
+            [(2, true), (7, false)],
+            "revoked hidden, this PC first"
+        );
+
+        account.remove_device(2);
+        assert!(
+            !cloud
+                .requests
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|p| p.starts_with("/api/v1/devices/")),
+            "this PC is never removed from the list"
+        );
+
+        account.remove_device(7);
+        let view = account.view();
+        let listed: Vec<_> = view.devices.unwrap().iter().map(|d| d.id).collect();
+        assert_eq!(listed, [2]);
+        assert_eq!(
+            view.status.as_deref(),
+            Some("已移除设备「MacBook」，空出一个设备名额。")
+        );
+        assert!(view.signed_in);
+
+        assert_eq!(account.sign_out(), SignOut::Revoked);
+        assert_eq!(account.view().devices, None);
     }
 
     #[test]
