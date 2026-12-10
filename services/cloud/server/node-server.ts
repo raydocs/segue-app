@@ -3,6 +3,7 @@ import http, { type IncomingMessage, type ServerResponse } from 'node:http';
 import net, { type AddressInfo } from 'node:net';
 import type { Env, WorkerDeps } from '../src/env.js';
 import { createWorkerHandler } from '../src/index.js';
+import { handleDownloads, type DownloadsOptions } from './downloads.js';
 import type { SqliteD1Database } from './sqlite-d1.js';
 
 const MAX_HTTP_BODY_BYTES = 10 * 1024 * 1024;
@@ -200,6 +201,8 @@ export interface NodeCloudServerOptions {
   trustedProxyCidrs?: string[];
   deps?: WorkerDeps;
   cronIntervalMs?: number;
+  /** Serve release downloads from this folder (Node origin only). */
+  downloads?: Omit<DownloadsOptions, 'opsToken'>;
 }
 
 export interface NodeCloudServerHandle {
@@ -225,6 +228,12 @@ export function createNodeCloudServer(options: NodeCloudServerOptions): NodeClou
   const server = http.createServer((req: IncomingMessage, res: ServerResponse) => {
     void (async () => {
       try {
+        if (
+          options.downloads &&
+          (await handleDownloads(req, res, { ...options.downloads, opsToken: options.env.OPS_AUTH_TOKEN }))
+        ) {
+          return;
+        }
         const method = (req.method ?? 'GET').toUpperCase();
         const rawUrl = req.url ?? '/';
         const normalizedPath = rawUrl === '/healthz' ? '/api/v1/health' : rawUrl;

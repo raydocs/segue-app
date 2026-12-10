@@ -6,7 +6,7 @@ Segue sends AI services (Claude, ChatGPT, Cursor, Copilot, Gemini and others) on
 
 The app's screens are in Chinese. This guide quotes each button in Chinese with an English gloss, for example **网络急救** (Network rescue).
 
-> **[PENDING]** marks anything that depends on work not finished yet: Azure Artifact Signing, the production cloud address, the download link, and the feedback channel. These get filled in before the beta goes out.
+> **[PENDING]** marks anything that depends on work not finished yet: Azure Artifact Signing, the production cloud address, the download page address, and the feedback channel. These get filled in before the beta goes out.
 
 ## What you need
 
@@ -16,7 +16,7 @@ The app's screens are in Chinese. This guide quotes each button in Chinese with 
 
 ## 1. Install
 
-1. Download `SegueSetup-<version>-<build>.exe`: **[PENDING: download link]**
+1. Open the download page **[PENDING: https://production-domain/downloads/]** and download `SegueSetup-<version>-<build>.exe` under Windows. If the page is slow or won't open, use one of the other entries listed at the bottom of the page; the files are identical.
 2. Run it. Windows shows one User Account Control prompt; click **Yes**.
    - **[PENDING: Azure Artifact Signing]** Beta builds will carry Segue's code signature. Until then Windows (SmartScreen or Smart App Control) blocks the installer and the protection service refuses the app. Please don't work around that. Even after signing, a new publisher can see "Windows protected your PC" until it builds a reputation; click **More info** → **Run anyway**.
 3. The setup window shows its progress; close it when it finishes. Setup installs Segue's background protection service too, with no further approval.
@@ -97,7 +97,7 @@ What the other messages mean:
 - **已取消更新，当前版本未改动。** (Update cancelled): you clicked **No** in User Account Control. Click again when you want to update.
 - **安装程序没有完成更新，当前版本未改动。请导出诊断包并反馈。** (Setup didn't finish the update): if the new version doesn't come up properly within 60 seconds, the installer switches back to the old version on its own. Export diagnostics (section 6) and report it.
 
-You can also update by hand: download the new `SegueSetup-<version>-<build>.exe` (**[PENDING: download link]**), double-click it, and click **Yes** in User Account Control. When it finishes, right-click the tray icon, click **退出托盘图标** (Quit tray icon) → **确认退出** (Confirm quit), then open **Segue** from the **Start menu**.
+You can also update by hand: download the new `SegueSetup-<version>-<build>.exe` from the download page in section 1, double-click it, and click **Yes** in User Account Control. When it finishes, right-click the tray icon, click **退出托盘图标** (Quit tray icon) → **确认退出** (Confirm quit), then open **Segue** from the **Start menu**.
 
 ## 6. Export diagnostics and report a bug
 

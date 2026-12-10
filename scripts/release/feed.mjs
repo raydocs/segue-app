@@ -4,8 +4,17 @@
 //   feed.mjs current  --platform macos|windows --cloud-url https://A
 //   feed.mjs publish  --platform macos|windows --cloud-url https://A --release-json release.json
 //                     [--artifact <file>] [--key-file policy-1.pkcs8] [--token-file ops_token]
-//   feed.mjs rehearse --platform macos|windows --release-json release.json --artifact <file>
+//   feed.mjs upload   --platform macos|windows --cloud-url https://A --release-json release.json
+//                     --files a.dmg,b.zip [--check-urls https://A,https://B,https://C] [--token-file ops_token]
+//   feed.mjs rehearse --platform macos|windows --release-json release.json --artifact <file> [--files a,b]
 //   feed.mjs check-cloud-json --file cloud.json [--dev true]
+//   feed.mjs entries  --file cloud.json
+//
+// upload puts the files on the origin's download folder in pieces, lists them
+// on the download page (/downloads/), then fetches every file back through
+// each --check-urls entry and compares sha256. release.url must point at
+// /downloads/<platform>/<version>-<build>/ on the cloud, so the client can
+// fetch the same path from each of its entries in turn.
 //
 // publish refuses unless the build is newer than the live feed and release.url
 // serves a file whose sha256 matches release.json (and --artifact, if given).
@@ -101,6 +110,89 @@ async function downloadSha256(url) {
   return crypto.createHash('sha256').update(Buffer.from(await res.arrayBuffer())).digest('hex');
 }
 
+/** `<base>/downloads/<platform>/<version>-<build>/<name>` */
+export function downloadPath(platform, release, name) {
+  return `/downloads/${platform}/${release.version}-${release.build}/${name}`;
+}
+
+// Under every hop's request limit (Caddy 10 MB) and quick on a slow uplink.
+const PIECE_BYTES = 4 * 1024 * 1024;
+
+async function opsFetch(url, init, token) {
+  let lastErr;
+  for (let attempt = 1; attempt <= 4; attempt++) {
+    try {
+      const res = await fetch(url, { ...init, headers: { ...init.headers, Authorization: `Bearer ${token}` } });
+      if (res.status < 500) return res;
+      lastErr = new Error(`HTTP ${res.status}: ${await res.text()}`);
+    } catch (err) {
+      lastErr = err;
+    }
+    await new Promise((r) => setTimeout(r, attempt * 2000));
+  }
+  die(`${init.method} ${url}: ${lastErr instanceof Error ? lastErr.message : lastErr}`);
+}
+
+/** Uploads one file in pieces and commits it by size and sha256. */
+async function uploadFile(cloudUrl, platform, release, file, token) {
+  const name = path.basename(file);
+  const bytes = fs.readFileSync(file);
+  const digest = crypto.createHash('sha256').update(bytes).digest('hex');
+  const url = `${cloudUrl}/api/v1/ops/downloads/${platform}/${release.version}-${release.build}/${encodeURIComponent(name)}`;
+  let offset = 0;
+  do {
+    const piece = bytes.subarray(offset, offset + PIECE_BYTES);
+    const res = await opsFetch(`${url}?offset=${offset}`, { method: 'PUT', headers: {}, body: piece }, token);
+    const body = await res.json();
+    if (res.status === 409 && body.error?.code === 'OFFSET_MISMATCH') {
+      // A retried piece landed already; carry on from what the origin holds.
+      offset = body.size;
+      continue;
+    }
+    if (!res.ok) die(`upload ${name}: HTTP ${res.status} ${JSON.stringify(body)}`);
+    offset = body.size;
+  } while (offset < bytes.length);
+  const res = await opsFetch(`${url}?size=${bytes.length}&sha256=${digest}`, { method: 'POST', headers: {} }, token);
+  const body = await res.json();
+  if (!res.ok) die(`commit ${name}: HTTP ${res.status} ${JSON.stringify(body)}`);
+  console.error(`uploaded ${name} (${bytes.length} bytes, sha256 ${digest}${body.idempotent ? ', already there' : ''})`);
+  return { name, digest };
+}
+
+/** Uploads, lists on the download page, and checks each entry serves the same bytes. */
+async function uploadTo({ cloudUrl, platform, release, files, token, checkUrls }) {
+  const uploaded = [];
+  for (const file of files) uploaded.push(await uploadFile(cloudUrl, platform, release, file, token));
+  const res = await opsFetch(
+    `${cloudUrl}/api/v1/ops/downloads/${platform}/latest`,
+    {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ version: release.version, build: release.build, files: uploaded.map((f) => f.name) }),
+    },
+    token,
+  );
+  if (!res.ok) die(`download page: HTTP ${res.status} ${await res.text()}`);
+  for (const entry of checkUrls) {
+    for (const f of uploaded) {
+      const got = await downloadSha256(`${entry}${downloadPath(platform, release, encodeURIComponent(f.name))}`);
+      if (got !== f.digest) die(`${entry} serves ${f.name} with sha256 ${got}, uploaded ${f.digest}`);
+    }
+    console.error(`${entry}/downloads/: ok (${uploaded.length} files)`);
+  }
+  return uploaded;
+}
+
+function checkReleaseUrl(release, platform, artifact) {
+  const p = new URL(release.url).pathname;
+  const want = downloadPath(platform, release, path.basename(artifact));
+  if (p !== want) die(`release.url path is ${p}; the cloud serves ${path.basename(artifact)} at ${want}`);
+}
+
+function listFlag(value) {
+  return (value ?? '').split(',').map((v) => v.trim()).filter(Boolean);
+}
+
 function runOps(args, env) {
   // Node directly, not pnpm, so the same call works on every OS.
   const out = execFileSync(process.execPath, [path.join(cloudDir, 'scripts/ops-cli.mjs'), ...args], {
@@ -169,6 +261,8 @@ async function rehearse(flags) {
   const release = readRelease(releaseFile);
   if (!flags.artifact) die('rehearse needs --artifact');
   checkArtifact(flags, release);
+  checkReleaseUrl(release, platform, flags.artifact);
+  const files = [...new Set([...listFlag(flags.files), flags.artifact])];
 
   const work = fs.mkdtempSync(path.join(os.tmpdir(), 'segue-feed-rehearsal-'));
   const policy = ed25519();
@@ -184,6 +278,8 @@ async function rehearse(flags) {
       HOST: '127.0.0.1',
       PORT: String(port),
       SQLITE_DB_PATH: path.join(work, 'rehearsal.db'),
+      DOWNLOADS_DIR: path.join(work, 'downloads'),
+      DOWNLOAD_ENTRIES: cloudUrl,
       JWT_SECRET: crypto.randomBytes(32).toString('hex'),
       OPS_AUTH_TOKEN: opsToken,
       RELAY_SYNC_TOKEN: crypto.randomBytes(24).toString('hex'),
@@ -205,6 +301,12 @@ async function rehearse(flags) {
       if (Date.now() > deadline) die('local origin did not answer /api/v1/health within 120 s');
       await new Promise((r) => setTimeout(r, 500));
     }
+    await uploadTo({ cloudUrl, platform, release, files, token: opsToken, checkUrls: [cloudUrl] });
+    // What a client fetches: release.url's path on an entry, checked against the signed sha256.
+    const fetched = await downloadSha256(`${cloudUrl}${new URL(release.url).pathname}`);
+    if (fetched !== release.sha256) die(`the rehearsal origin serves sha256 ${fetched} at release.url's path`);
+    const page = await (await fetch(`${cloudUrl}/downloads/`)).text();
+    if (!page.includes(path.basename(flags.artifact))) die('the download page does not list the artifact');
     const served = await publishTo({
       cloudUrl,
       platform,
@@ -215,7 +317,14 @@ async function rehearse(flags) {
       policyPublicKey: policy.publicKey,
     });
     console.log(
-      JSON.stringify({ rehearsal: 'ok', platform, feed: feedPath(platform), served, note: 'local throwaway origin and keys' }),
+      JSON.stringify({
+        rehearsal: 'ok',
+        platform,
+        feed: feedPath(platform),
+        downloads: files.map((f) => path.basename(f)),
+        served,
+        note: 'local throwaway origin and keys',
+      }),
     );
   } finally {
     origin.kill();
@@ -240,6 +349,19 @@ async function publish(flags) {
 
   const served = await publishTo({ cloudUrl, platform, releaseFile, release, keyPkcs8, opsToken });
   console.log(JSON.stringify({ published: 'ok', platform, feed: `${cloudUrl}${feedPath(platform)}`, served }));
+}
+
+async function upload(flags) {
+  const platform = platformOf(flags);
+  const cloudUrl = (flags['cloud-url'] ?? die('--cloud-url is required')).replace(/\/+$/, '');
+  if (!cloudUrl.startsWith('https://')) die('--cloud-url must be https://');
+  const release = readRelease(flags['release-json'] ?? die('--release-json is required'));
+  const files = listFlag(flags.files);
+  if (files.length === 0) die('--files is required');
+  const token = readSecret(flags, 'token-file', 'SEGUE_OPS_TOKEN_FILE', 'SEGUE_OPS_TOKEN');
+  const checkUrls = listFlag(flags['check-urls']).map((u) => u.replace(/\/+$/, ''));
+  await uploadTo({ cloudUrl, platform, release, files, token, checkUrls: checkUrls.length ? checkUrls : [cloudUrl] });
+  console.log(JSON.stringify({ uploaded: 'ok', platform, page: `${cloudUrl}/downloads/` }));
 }
 
 /**
@@ -271,10 +393,15 @@ async function main(argv) {
     await publish(flags);
   } else if (command === 'rehearse') {
     await rehearse(flags);
+  } else if (command === 'upload') {
+    await upload(flags);
   } else if (command === 'check-cloud-json') {
     await checkCloudJson(flags);
+  } else if (command === 'entries') {
+    const doc = JSON.parse(fs.readFileSync(flags.file ?? die('--file is required'), 'utf8'));
+    console.log((doc.api_urls ?? []).join(','));
   } else {
-    die('usage: feed.mjs <current|publish|rehearse|check-cloud-json> --platform macos|windows ... (see the header of this file)');
+    die('usage: feed.mjs <current|publish|upload|rehearse|check-cloud-json|entries> --platform macos|windows ... (see the header of this file)');
   }
 }
 
