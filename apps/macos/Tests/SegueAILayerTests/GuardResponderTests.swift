@@ -136,11 +136,13 @@ final class GuardResponderTests: XCTestCase {
     func testReplyToAHandBuiltLiteralPacket() {
         // Bytes, not the builder: qname api.anthropic.com, A, IN. Each label
         // is a length byte followed by that many bytes, then the root's zero.
-        let question: [UInt8] =
-            [3] + Array("api".utf8)
-            + [9] + Array("anthropic".utf8)
-            + [3] + Array("com".utf8)
-            + [0, 0x00, 0x01, 0x00, 0x01]
+        var question: [UInt8] = [3]
+        question.append(contentsOf: "api".utf8)
+        question.append(9)
+        question.append(contentsOf: "anthropic".utf8)
+        question.append(3)
+        question.append(contentsOf: "com".utf8)
+        question.append(contentsOf: [0, 0x00, 0x01, 0x00, 0x01] as [UInt8])
         let packet = Data([0xAB, 0xCD, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0] + question)
         let reply = responder.reply(to: packet)
         assertReply(
