@@ -8,6 +8,8 @@
 
 use std::path::Path;
 use std::ptr::null_mut;
+use std::sync::Mutex;
+use std::time::SystemTime;
 
 use windows_sys::Win32::Security::Cryptography::{
     CertNameToStrW, CERT_X500_NAME_STR, X509_ASN_ENCODING,
@@ -15,6 +17,41 @@ use windows_sys::Win32::Security::Cryptography::{
 use windows_sys::Win32::Security::WinTrust::*;
 
 use super::{from_wide, wide};
+use crate::caller::same_image;
+
+/// The installed `Segue.exe`'s publisher, verified once per file version.
+/// The tray app opens a pipe connection for every request, and each one
+/// would otherwise hash and verify the whole executable again. Only the
+/// installed app image is cached: it lives under Program Files, which only
+/// administrators can write, and a changed size or write time verifies it
+/// again. Every other image is verified on every call.
+#[derive(Default)]
+pub struct AppPublisher {
+    verified: Mutex<Option<(String, u64, SystemTime, String)>>,
+}
+
+impl AppPublisher {
+    pub fn publisher(&self, image: &str, app_image: Option<&str>) -> Option<String> {
+        let is_app = app_image.is_some_and(|app| same_image(app, image));
+        let stamp = std::fs::metadata(image)
+            .ok()
+            .and_then(|m| Some((m.len(), m.modified().ok()?)));
+        let (true, Some((len, modified))) = (is_app, stamp) else {
+            return publisher(Path::new(image));
+        };
+        let mut verified = self.verified.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some((path, l, m, subject)) = verified.as_ref() {
+            if same_image(path, image) && *l == len && *m == modified {
+                return Some(subject.clone());
+            }
+        }
+        let subject = publisher(Path::new(image));
+        *verified = subject
+            .clone()
+            .map(|s| (image.to_owned(), len, modified, s));
+        subject
+    }
+}
 
 /// `None` when the file is unsigned or its signature does not verify.
 pub fn publisher(path: &Path) -> Option<String> {

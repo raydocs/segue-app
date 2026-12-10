@@ -29,7 +29,7 @@ use windows_sys::Win32::System::Threading::{
     PROCESS_QUERY_LIMITED_INFORMATION,
 };
 
-use super::{from_wide, trust, wide, Handle};
+use super::{from_wide, wide, Handle};
 use crate::caller::{parse_allowed_sids, CallerFacts};
 
 /// SDDL for the pipe: SYSTEM and Administrators full, each allowed SID
@@ -135,7 +135,8 @@ pub struct Connection {
 impl Connection {
     /// What the caller check needs, read while holding a handle to the
     /// client process so its PID cannot be reused under the check.
-    pub fn caller(&self) -> io::Result<CallerFacts> {
+    /// `publisher` verifies the image's Authenticode signature.
+    pub fn caller(&self, publisher: impl Fn(&str) -> Option<String>) -> io::Result<CallerFacts> {
         let mut pid = 0u32;
         if unsafe { GetNamedPipeClientProcessId(self.pipe.0, &mut pid) } == 0 {
             return Err(io::Error::last_os_error());
@@ -146,7 +147,7 @@ impl Connection {
         let sid = token_sid(process.0)?;
         let elevated = token_elevated(process.0);
         let image = image_path(process.0)?;
-        let publisher = trust::publisher(std::path::Path::new(&image));
+        let publisher = publisher(&image);
         Ok(CallerFacts {
             sid,
             image,

@@ -211,6 +211,7 @@ fn listen(
     handle: Arc<LineHandler>,
 ) {
     let publisher = own_publisher();
+    let app_publisher = Arc::new(trust::AppPublisher::default());
     std::thread::spawn(move || {
         let mut server = PipeServer::new(pipe, paths.allowed_sid());
         loop {
@@ -230,9 +231,10 @@ fn listen(
                 publisher: publisher.clone(),
             };
             let handle = handle.clone();
+            let app_publisher = app_publisher.clone();
             std::thread::spawn(move || {
                 let verdict = connection
-                    .caller()
+                    .caller(|image| app_publisher.publisher(image, policy.app_image.as_deref()))
                     .map_err(|_| "caller unreadable")
                     .and_then(|facts| {
                         if allow_status_reader {
