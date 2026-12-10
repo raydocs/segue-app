@@ -291,8 +291,8 @@ a manual check (docs/design/macos.md §5).
 
 | Row | Pass |
 | --- | --- |
-| `production-requirement-refuses-app` | Daemons run with no `--requirement`. The popover says 保护服务拒绝连接, the power switch is disabled, no Restore is offered (both daemons would refuse it), and nothing is armed |
-| `app-admitted` | Reinstalled with the relaxed requirement. The popover reaches 保护已关闭; the same python probe, run as the console user, is refused with `peer denied: code_signing` |
+| `production-requirement-refuses-app` | Daemons and `segue-installer` run with no `--requirement`, and `/Applications/Segue.app` is owned by the console user. The popover says 保护服务拒绝连接 and offers 修复保护服务; clicking it is refused by `segue-installer`'s team pin, the power switch stays disabled, no Restore is offered, and nothing is armed |
+| `app-admitted` | `segue-installer` restarted with the relaxed requirement. Pressing 修复保护服务 in the popover installs `bin/<build>` + `bin/current` and reaches 保护已关闭; the same python probe, run as the console user, is refused with `peer denied: code_signing` |
 | `connect` | Pressing 开启保护 arms intent, points the fixture resolver file at the kernel DNS port, loads the fixture CIDR into the anchor, starts `segue-kernel`, and `getaddrinfo` of the fixture name is a fake-IP with no real address beside it. The popover says 已保护连接 |
 | `disconnect` | Pressing 断开保护 clears intent, removes every marked resolver file, empties the anchor and stops the kernel. The popover says 保护已关闭 |
 | `quit-keeps-lock` | 退出图标 then 确认退出 quits the app; intent, resolver files and anchor stay. A relaunched app reads back 已保护连接 |

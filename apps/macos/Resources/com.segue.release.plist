@@ -4,6 +4,10 @@
 <dict>
 	<key>Label</key>
 	<string>com.segue.release</string>
+	<key>AssociatedBundleIdentifiers</key>
+	<array>
+		<string>com.raydocs.segue</string>
+	</array>
 	<key>ProgramArguments</key>
 	<array>
 		<string>/Library/Application Support/Segue/bin/current/segue-release</string>

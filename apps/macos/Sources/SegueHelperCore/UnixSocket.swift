@@ -172,21 +172,37 @@ public final class AcceptWaiter {
         _ = Darwin.close(writeFD)
     }
 
+    public enum Outcome: Equatable {
+        case readable
+        case timedOut
+        case stopped
+    }
+
     /// True when `listenFD` is readable, false once woken or on a poll
     /// error other than EINTR.
     public func waitReadable(_ listenFD: Int32) -> Bool {
+        wait(listenFD, timeoutMilliseconds: -1) == .readable
+    }
+
+    /// Sleeps until `listenFD` is readable, `wake()` is called, or
+    /// `timeoutMilliseconds` elapses (`-1` waits indefinitely with zero idle
+    /// wakeups).
+    public func wait(_ listenFD: Int32, timeoutMilliseconds: Int32) -> Outcome {
         var fds = [
             pollfd(fd: listenFD, events: Int16(POLLIN), revents: 0),
             pollfd(fd: readFD, events: Int16(POLLIN), revents: 0),
         ]
         while true {
-            let ready = poll(&fds, 2, -1)
+            let ready = poll(&fds, 2, timeoutMilliseconds)
             if ready < 0 {
                 if errno == EINTR { continue }
-                return false
+                return .stopped
             }
-            if fds[1].revents != 0 { return false }
-            if fds[0].revents != 0 { return true }
+            if ready == 0 {
+                return .timedOut
+            }
+            if fds[1].revents != 0 { return .stopped }
+            if fds[0].revents != 0 { return .readable }
         }
     }
 

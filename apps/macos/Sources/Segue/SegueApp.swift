@@ -43,7 +43,7 @@ struct SegueApp: App {
             configFolder: folder
         )
         let iconStore = MenuBarIconStore(model: model)
-        let installer = HelperInstallModel(installer: BundledHelperInstaller.inBundle()) { [model] in
+        let installer = HelperInstallModel(installer: SMAppServiceHelperInstaller.inBundle()) { [model] in
             await model.refresh()
         }
         _model = StateObject(wrappedValue: model)

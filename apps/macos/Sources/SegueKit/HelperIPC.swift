@@ -40,3 +40,13 @@ public typealias ReleaseMessageKind = SegueHelperProtocol.ReleaseMessageKind
 public typealias ReleaseErrorBody = SegueHelperProtocol.ReleaseErrorBody
 public typealias ReleaseReport = SegueHelperProtocol.ReleaseReport
 public typealias ReleaseEnvelope = SegueHelperProtocol.ReleaseEnvelope
+
+// Privileged installer wire types (`InstallerProtocol.swift`).
+public typealias InstallerProtocolVersion = SegueHelperProtocol.InstallerProtocolVersion
+public typealias InstallerProtocolError = SegueHelperProtocol.InstallerProtocolError
+public typealias InstallerOutcomeCode = SegueHelperProtocol.InstallerOutcomeCode
+public typealias InstallerMessageKind = SegueHelperProtocol.InstallerMessageKind
+public typealias InstallerErrorCode = SegueHelperProtocol.InstallerErrorCode
+public typealias InstallerErrorBody = SegueHelperProtocol.InstallerErrorBody
+public typealias InstallerResult = SegueHelperProtocol.InstallerResult
+public typealias InstallerEnvelope = SegueHelperProtocol.InstallerEnvelope

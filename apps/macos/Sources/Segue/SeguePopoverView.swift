@@ -587,13 +587,17 @@ struct SeguePopoverView: View {
                                 .font(.system(size: 11.5))
                                 .foregroundStyle(mutedText)
                             Spacer()
-                            Button(installer.isInstalling ? "修复中…" : "修复") {
+                            Button(
+                                installer.isInstalling
+                                    ? "修复中…"
+                                    : (installer.lastOutcome == .requiresApproval ? "打开系统设置" : "修复")
+                            ) {
                                 Task { await installer.install(helper: model.helperAvailability) }
                             }
                             .buttonStyle(SegueSecondaryButtonStyle(fill: surfaceFill, hairline: hairlineColor))
                             .fixedSize()
                             .disabled(!installCanHelp || model.isBusy)
-                            .help("需要管理员密码；同一版本已完整安装时不做任何改动")
+                            .help("通过 macOS 后台服务验证重装；同一版本已完整安装时不做任何改动")
                         }
                     }
 
@@ -710,6 +714,9 @@ struct SeguePopoverView: View {
         if installer.isInstalling {
             return "正在安装…"
         }
+        if installer.lastOutcome == .requiresApproval {
+            return "打开系统设置"
+        }
         return model.helperAvailability == .notInstalled ? "安装保护服务" : "修复保护服务"
     }
 
@@ -734,6 +741,10 @@ struct SeguePopoverView: View {
             case .notInstalled, .ready, .unknown:
                 return nil
             }
+        case .requiresApproval:
+            return model.helperAvailability == .ready
+                ? nil
+                : ("请在「系统设置 → 通用 → 登录项与扩展」中允许 Segue 后台运行，开启后将自动完成安装。", false)
         case .cancelled:
             return model.helperAvailability == .ready ? nil : ("已取消，系统未做任何修改。", false)
         case .newerInstalled:
@@ -1366,8 +1377,11 @@ struct SeguePopoverView: View {
             }
             switch model.helperAvailability {
             case .notInstalled:
+                if installer.lastOutcome == .requiresApproval {
+                    return "等待在系统设置「登录项与扩展」中允许 Segue 后台运行"
+                }
                 return installer.hasInstaller
-                    ? "点击下方「安装保护服务」，按系统提示输入管理员密码"
+                    ? "点击下方「安装保护服务」，在系统设置中允许后台保护服务运行"
                     : "请在终端用 sudo 运行 App 内的 install-helper.sh --apply"
             case .versionMismatch:
                 return "App 与后台保护服务协议版本不一致，请同步更新"
