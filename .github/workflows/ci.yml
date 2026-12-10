@@ -347,6 +347,16 @@ jobs:
             --url "https://downloads.example.test/SegueSetup-0.1.0-${{ github.run_number }}.exe" `
             --out "${{ steps.kernel.outputs.work }}\release.json"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      # The tray app and the dev-signed setup, for checks on a real box.
+      - name: Keep the tray app and setup
+        if: env.USE_AZURE_SIGNING != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: segue-windows-${{ github.run_number }}
+          retention-days: 7
+          path: |
+            apps/windows/ui/target/release/Segue.exe
+            ${{ steps.kernel.outputs.setup }}
       # A second setup one build newer, from the same signed payload, for the
       # matrix's no-UAC update through SegueService (update-run-service).
       - name: Pack and sign the next build's setup for the matrix
