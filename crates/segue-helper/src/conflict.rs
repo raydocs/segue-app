@@ -85,6 +85,9 @@ pub struct ForeignFilter {
     pub owner: Option<String>,
     pub block: bool,
     pub fields: Vec<FilterField>,
+    /// The program an `ALE_APP_ID` condition names, as BFE stores it (a
+    /// lowercase native path).
+    pub app: Option<String>,
 }
 
 /// A block at the connect layer that is not limited to one program, a
@@ -104,7 +107,14 @@ pub fn vetoes(filter: &ForeignFilter) -> bool {
 }
 
 /// One conflict per owner of vetoing filters, with how many there are.
-pub fn wfp_conflicts(filters: &[ForeignFilter]) -> Vec<Conflict> {
+/// A kill switch lets its own program through: when every program the
+/// owner's permits name is one program (`program` turns BFE's path into
+/// its name), the conflict names that program rather than the provider or
+/// sublayer (mihomo's TUN strict route calls its sublayer `Meta`).
+pub fn wfp_conflicts(
+    filters: &[ForeignFilter],
+    program: impl Fn(&str) -> Option<String>,
+) -> Vec<Conflict> {
     let mut groups: Vec<(Option<String>, usize)> = Vec::new();
     for filter in filters.iter().filter(|f| vetoes(f)) {
         match groups.iter_mut().find(|(owner, _)| *owner == filter.owner) {
@@ -114,7 +124,24 @@ pub fn wfp_conflicts(filters: &[ForeignFilter]) -> Vec<Conflict> {
     }
     groups
         .into_iter()
-        .map(|(owner, count)| Conflict::new(WFP_BLOCK, owner, format!("{count} 条拦截规则")))
+        .map(|(owner, count)| {
+            let mut exempt: Vec<String> = Vec::new();
+            for filter in filters {
+                if filter.block || filter.owner != owner {
+                    continue;
+                }
+                if let Some(name) = filter.app.as_deref().and_then(&program) {
+                    if !exempt.contains(&name) {
+                        exempt.push(name);
+                    }
+                }
+            }
+            let owner = match exempt.as_slice() {
+                [one] => Some(one.clone()),
+                _ => owner,
+            };
+            Conflict::new(WFP_BLOCK, owner, format!("{count} 条拦截规则"))
+        })
         .collect()
 }
 
@@ -132,6 +159,9 @@ pub struct RouteEntry {
     pub description: String,
     /// A WinTun, TUN, tunnel or PPP interface rather than a network card.
     pub virtual_adapter: bool,
+    /// The program that created the adapter, when the machine says (a
+    /// WinTun adapter belongs to the process that made it).
+    pub program: Option<String>,
 }
 
 /// The default route, or a public route of /8 or shorter.
@@ -171,11 +201,11 @@ pub fn tun_conflicts(routes: &[RouteEntry], own_luid: Option<u64>) -> Vec<Confli
             continue;
         }
         seen.push(route.luid);
-        found.push(Conflict::new(
-            TUN_ROUTE,
-            adapter_owner(&route.description, &route.alias),
-            route.alias.clone(),
-        ));
+        let owner = route
+            .program
+            .clone()
+            .or_else(|| adapter_owner(&route.description, &route.alias));
+        found.push(Conflict::new(TUN_ROUTE, owner, route.alias.clone()));
     }
     found
 }
@@ -306,6 +336,7 @@ mod tests {
             owner: Some(owner.into()),
             block,
             fields,
+            app: None,
         }
     }
 
@@ -331,19 +362,63 @@ mod tests {
                 owner: Some("Segue AI lock".into()),
                 block: true,
                 fields: vec![FilterField::RemoteAddress(23)],
+                app: None,
             },
             ForeignFilter {
                 provider: None,
                 owner: None,
                 block: true,
                 fields: vec![FilterField::RemoteAddress(0)],
+                app: None,
             },
         ];
         assert_eq!(
-            wfp_conflicts(&filters),
+            wfp_conflicts(&filters, |_| None),
             vec![
                 Conflict::new(WFP_BLOCK, Some("Mullvad VPN".into()), "2 条拦截规则"),
                 Conflict::new(WFP_BLOCK, None, "1 条拦截规则"),
+            ]
+        );
+    }
+
+    /// mihomo's strict route: a provider-less sublayer `Meta` blocks DNS
+    /// and all IPv6 and lets only its own binary through, so the conflict
+    /// names that program. Two different exempt programs name nobody.
+    #[test]
+    fn a_kill_switch_is_named_after_the_one_program_it_exempts() {
+        let mihomo = r"\device\harddiskvolume3\program files\clash verge\verge-mihomo.exe";
+        let exempt = |owner: &str, app: &str| ForeignFilter {
+            provider: None,
+            owner: Some(owner.into()),
+            block: false,
+            fields: vec![FilterField::Caller],
+            app: Some(app.into()),
+        };
+        let unprovided = |owner: &str, fields| ForeignFilter {
+            provider: None,
+            ..filter(owner, true, fields)
+        };
+        let filters = vec![
+            exempt("Meta", mihomo),
+            unprovided("Meta", vec![FilterField::RemotePort(53)]),
+            unprovided("Meta", vec![]),
+            exempt("Meta", mihomo),
+            unprovided("Other", vec![]),
+            exempt("Other", r"\device\harddiskvolume3\program files\a\a.exe"),
+            exempt("Other", r"\device\harddiskvolume3\program files\b\b.exe"),
+        ];
+        let program = |path: &str| {
+            Some(if path == mihomo {
+                "Clash Verge".to_owned()
+            } else {
+                path.to_owned()
+            })
+        };
+        assert_eq!(
+            wfp_conflicts(&filters, program),
+            vec![
+                Conflict::new(WFP_BLOCK, Some("Clash Verge".into()), "2 条拦截规则"),
+                Conflict::new(WFP_BLOCK, Some("Other".into()), "1 条拦截规则"),
             ]
         );
     }
@@ -357,14 +432,19 @@ mod tests {
             alias: alias.into(),
             description: desc.into(),
             virtual_adapter: virt,
+            program: None,
         };
         let v4 = |a, b, c, d| IpAddr::V4(Ipv4Addr::new(a, b, c, d));
         let routes = vec![
             // The physical NIC's default route is normal.
             route(1, v4(0, 0, 0, 0), 0, "Ethernet", "Intel(R) Ethernet", false),
-            // Clash Verge's TUN: split default.
-            route(2, v4(1, 0, 0, 0), 8, "Clash", "Meta Tunnel", true),
-            route(2, v4(128, 0, 0, 0), 1, "Clash", "Meta Tunnel", true),
+            // Clash Verge's TUN: split default, named after the program
+            // that created the adapter rather than mihomo's tunnel type.
+            RouteEntry {
+                program: Some("Clash Verge".into()),
+                ..route(2, v4(1, 0, 0, 0), 8, "Meta", "Meta Tunnel", true)
+            },
+            route(2, v4(128, 0, 0, 0), 1, "Meta", "Meta Tunnel", true),
             // A private /8 through a corporate adapter is not a takeover.
             route(3, v4(10, 0, 0, 0), 8, "Corp", "Corp Tunnel", true),
             // Segue's own adapter, by LUID and by name.
@@ -383,7 +463,7 @@ mod tests {
         assert_eq!(
             tun_conflicts(&routes, Some(4)),
             vec![
-                Conflict::new(TUN_ROUTE, Some("Meta".into()), "Clash"),
+                Conflict::new(TUN_ROUTE, Some("Clash Verge".into()), "Meta"),
                 Conflict::new(TUN_ROUTE, Some("WireGuard".into()), "wg0"),
                 Conflict::new(TUN_ROUTE, Some("tun-x".into()), "tun-x"),
             ]

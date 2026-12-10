@@ -1,25 +1,41 @@
 //! What other programs did to this machine's network, read for
 //! [`segue_helper::conflict`]: every provider's WFP filters at the connect
-//! layers, routes through virtual adapters, adapter DNS servers, and the
-//! process behind a local DNS listener. Read-only.
+//! layers, routes through virtual adapters and the process that created
+//! each adapter, adapter DNS servers, and the process behind a local DNS
+//! listener. Read-only.
 
 use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::ptr::{null, null_mut};
 
+use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
+    CM_Get_DevNode_PropertyW, CM_Locate_DevNodeW, CM_LOCATE_DEVNODE_NORMAL, CR_SUCCESS,
+};
+use windows_sys::Win32::Devices::Properties::{
+    DEVPKEY_Device_CreatorProcessId, DEVPKEY_Device_LastArrivalDate, DEVPROPTYPE,
+    DEVPROP_TYPE_FILETIME, DEVPROP_TYPE_UINT32,
+};
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_BUFFER_OVERFLOW, ERROR_INSUFFICIENT_BUFFER, NO_ERROR,
+    CloseHandle, DEVPROPKEY, ERROR_BUFFER_OVERFLOW, ERROR_INSUFFICIENT_BUFFER, FILETIME,
+    INVALID_HANDLE_VALUE, NO_ERROR,
 };
 use windows_sys::Win32::NetworkManagement::IpHelper::{
-    FreeMibTable, GetAdaptersAddresses, GetExtendedUdpTable, GetIfEntry2, GetIpForwardTable2,
-    GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_MULTICAST, GAA_FLAG_SKIP_UNICAST, IP_ADAPTER_ADDRESSES_LH,
-    MIB_IF_ROW2, MIB_IPFORWARD_TABLE2, MIB_UDPTABLE_OWNER_PID, UDP_TABLE_OWNER_PID,
+    ConvertInterfaceLuidToGuid, FreeMibTable, GetAdaptersAddresses, GetExtendedUdpTable,
+    GetIfEntry2, GetIpForwardTable2, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_MULTICAST,
+    GAA_FLAG_SKIP_UNICAST, IP_ADAPTER_ADDRESSES_LH, MIB_IF_ROW2, MIB_IPFORWARD_TABLE2,
+    MIB_UDPTABLE_OWNER_PID, UDP_TABLE_OWNER_PID,
 };
+use windows_sys::Win32::NetworkManagement::Ndis::NET_LUID_LH;
 use windows_sys::Win32::Networking::WinSock::{
     AF_INET, AF_INET6, AF_UNSPEC, SOCKADDR, SOCKADDR_IN, SOCKADDR_IN6, SOCKADDR_INET,
 };
+use windows_sys::Win32::Storage::FileSystem::{
+    CreateFileW, GetFinalPathNameByHandleW, FILE_NAME_NORMALIZED, FILE_SHARE_DELETE,
+    FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, VOLUME_NAME_DOS,
+};
+use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ};
 use windows_sys::Win32::System::Threading::{
-    OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
+    GetProcessTimes, OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 
 use segue_helper::conflict::{
@@ -27,7 +43,7 @@ use segue_helper::conflict::{
 };
 use segue_helper::Conflict;
 
-use super::{from_wide, wfp::Wfp};
+use super::{from_guid, from_wide, wfp::Wfp, wide};
 
 /// `IF_TYPE_PPP`, `IF_TYPE_PROP_VIRTUAL` (WinTun), `IF_TYPE_TUNNEL`.
 const VIRTUAL_TYPES: [u32; 3] = [23, 53, 131];
@@ -37,7 +53,9 @@ const IF_OPER_STATUS_UP: i32 = 1;
 pub fn scan(wfp: &Wfp, own_luid: Option<u64>) -> Vec<Conflict> {
     let mut found = Vec::new();
     if let Ok(filters) = wfp.foreign_filters() {
-        found.extend(wfp_conflicts(&filters));
+        found.extend(wfp_conflicts(&filters, |path| {
+            file_path(path).map(|p| program_name(&p))
+        }));
     }
     let tuns = tun_conflicts(&routes(), own_luid);
     let tun_owner = tuns.first().and_then(|c| c.owner.clone());
@@ -57,7 +75,7 @@ fn routes() -> Vec<RouteEntry> {
     if unsafe { GetIpForwardTable2(AF_UNSPEC, &mut table) } != NO_ERROR || table.is_null() {
         return Vec::new();
     }
-    let mut interfaces: BTreeMap<u64, Option<(String, String, bool)>> = BTreeMap::new();
+    let mut interfaces: BTreeMap<u64, Option<Interface>> = BTreeMap::new();
     let mut out = Vec::new();
     let count = unsafe { (*table).NumEntries } as usize;
     let rows = unsafe { std::slice::from_raw_parts((*table).Table.as_ptr(), count) };
@@ -67,7 +85,13 @@ fn routes() -> Vec<RouteEntry> {
             continue;
         };
         let info = interfaces.entry(luid).or_insert_with(|| interface(luid));
-        let Some((alias, description, virtual_adapter)) = info.clone() else {
+        let Some(Interface {
+            alias,
+            description,
+            virtual_adapter,
+            program,
+        }) = info.clone()
+        else {
             continue;
         };
         out.push(RouteEntry {
@@ -77,14 +101,24 @@ fn routes() -> Vec<RouteEntry> {
             alias,
             description,
             virtual_adapter,
+            program,
         });
     }
     unsafe { FreeMibTable(table as *const _) };
     out
 }
 
-/// Alias, description and whether it is virtual, for an interface that is up.
-fn interface(luid: u64) -> Option<(String, String, bool)> {
+#[derive(Clone)]
+struct Interface {
+    alias: String,
+    description: String,
+    virtual_adapter: bool,
+    /// For a virtual adapter, the program that created it.
+    program: Option<String>,
+}
+
+/// An interface that is up, with its program when it is virtual.
+fn interface(luid: u64) -> Option<Interface> {
     // SAFETY: plain data, filled in by GetIfEntry2.
     let mut row: MIB_IF_ROW2 = unsafe { std::mem::zeroed() };
     row.InterfaceLuid.Value = luid;
@@ -98,7 +132,117 @@ fn interface(luid: u64) -> Option<(String, String, bool)> {
     // virtual switch, which carries the host's own default route.
     let virtual_adapter = VIRTUAL_TYPES.contains(&row.Type)
         || (row.Type == IF_TYPE_ETHERNET && !hardware && !description.contains("Hyper-V"));
-    Some((alias, description, virtual_adapter))
+    Some(Interface {
+        alias,
+        description,
+        virtual_adapter,
+        program: virtual_adapter.then(|| creator(luid)).flatten(),
+    })
+}
+
+/// The program whose process created this adapter's device, while it still
+/// runs: PnP keeps `DEVPKEY_Device_CreatorProcessId` for software devices
+/// such as WinTun's. A process that started after the adapter arrived only
+/// reused the PID.
+fn creator(luid: u64) -> Option<String> {
+    let mut guid: windows_sys::core::GUID = unsafe { std::mem::zeroed() };
+    let net_luid = NET_LUID_LH { Value: luid };
+    if unsafe { ConvertInterfaceLuidToGuid(&net_luid, &mut guid) } != NO_ERROR {
+        return None;
+    }
+    let key = format!(
+        r"SYSTEM\CurrentControlSet\Control\Network\{{4D36E972-E325-11CE-BFC1-08002BE10318}}\{{{}}}\Connection",
+        from_guid(&guid)
+    );
+    let mut buf = [0u16; 512];
+    let mut size = std::mem::size_of_val(&buf) as u32;
+    let read = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            wide(&key).as_ptr(),
+            wide("PnPInstanceId").as_ptr(),
+            RRF_RT_REG_SZ,
+            null_mut(),
+            buf.as_mut_ptr().cast(),
+            &mut size,
+        )
+    };
+    if read != NO_ERROR {
+        return None;
+    }
+    let mut node = 0u32;
+    if unsafe { CM_Locate_DevNodeW(&mut node, buf.as_ptr(), CM_LOCATE_DEVNODE_NORMAL) }
+        != CR_SUCCESS
+    {
+        return None;
+    }
+    let pid: u32 = device_property(node, &DEVPKEY_Device_CreatorProcessId, DEVPROP_TYPE_UINT32)?;
+    let arrived: FILETIME =
+        device_property(node, &DEVPKEY_Device_LastArrivalDate, DEVPROP_TYPE_FILETIME)?;
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if handle.is_null() {
+        return None;
+    }
+    let mut times: [FILETIME; 4] = unsafe { std::mem::zeroed() };
+    let [created, exited, kernel, user] = &mut times;
+    let timed = unsafe { GetProcessTimes(handle, created, exited, kernel, user) } != 0;
+    unsafe { CloseHandle(handle) };
+    let ticks = |t: &FILETIME| (u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime);
+    if !timed || ticks(&times[0]) > ticks(&arrived) {
+        return None;
+    }
+    process_path(pid).map(|p| program_name(&p))
+}
+
+/// One fixed-size device property of the expected type.
+fn device_property<T: Copy>(node: u32, key: &DEVPROPKEY, expected: DEVPROPTYPE) -> Option<T> {
+    let mut value = std::mem::MaybeUninit::<T>::uninit();
+    let mut kind: DEVPROPTYPE = 0;
+    let mut size = std::mem::size_of::<T>() as u32;
+    let read = unsafe {
+        CM_Get_DevNode_PropertyW(
+            node,
+            key,
+            &mut kind,
+            value.as_mut_ptr().cast(),
+            &mut size,
+            0,
+        )
+    };
+    (read == CR_SUCCESS && kind == expected && size as usize == std::mem::size_of::<T>())
+        .then(|| unsafe { value.assume_init() })
+}
+
+/// A WFP app ID (`\device\harddiskvolume3\program files\...`, lowercase)
+/// as the file's real path with its real case, when the file exists.
+fn file_path(native: &str) -> Option<String> {
+    let path = wide(format!(r"\\?\GLOBALROOT{native}"));
+    let handle = unsafe {
+        CreateFileW(
+            path.as_ptr(),
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            null(),
+            OPEN_EXISTING,
+            0,
+            null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return None;
+    }
+    let mut buf = [0u16; 1024];
+    let len = unsafe {
+        GetFinalPathNameByHandleW(
+            handle,
+            buf.as_mut_ptr(),
+            buf.len() as u32,
+            FILE_NAME_NORMALIZED | VOLUME_NAME_DOS,
+        )
+    };
+    unsafe { CloseHandle(handle) };
+    let len = len as usize;
+    (len > 0 && len < buf.len()).then(|| String::from_utf16_lossy(&buf[..len]))
 }
 
 fn adapter_dns() -> Vec<AdapterDns> {
