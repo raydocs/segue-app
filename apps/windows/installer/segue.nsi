@@ -8,6 +8,9 @@
 
 Unicode True
 SetCompressor /SOLID lzma
+; The Rust binaries share much of their code, but the 25 MB kernel sits
+; between them: the default 8 MB window reaches none of it (about 370 kB).
+SetCompressorDictSize 64
 
 !ifndef SEGUE_VERSION
   !error "SEGUE_VERSION must be defined"
