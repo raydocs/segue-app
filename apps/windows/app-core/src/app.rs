@@ -18,7 +18,7 @@ use crate::diagnostics::{
 use crate::loopback_proxy::FakeUserEnv;
 use crate::loopback_proxy::UserEnv;
 use crate::model::{refusal_copy, ClientError, Model, View};
-use crate::pipe::{PipeError, Transport, RELEASE_PIPE, SERVICE_PIPE};
+use crate::pipe::{PipeError, Transport, RELEASE_PIPE, SERVICE_PIPE, TRANSACT_TIMEOUT};
 use crate::protocol::{
     release, ArmIntent, DiagnosticsPayload, DisarmIntent, DisarmReason, Envelope, ErrorBody,
     HelperStatus, Kind, ProtocolError,
@@ -29,6 +29,9 @@ use crate::update::{Installed, Prepare, UpdateView, Updater};
 /// How long Restore waits for the service before going to SegueRelease,
 /// the same 3 s as the macOS menu.
 pub const RESTORE_SERVICE_TIMEOUT: Duration = Duration::from_secs(3);
+/// An exported zip's `diagnostics_read`, which carries up to 16 MiB of
+/// crash dumps.
+pub const EXPORT_DIAGNOSTICS_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// How long one `status_wait` may hold when nothing changes. The local
 /// survey (proxy settings) is read at least this often.
@@ -439,7 +442,7 @@ impl App {
         };
 
         let (payload, collection_note) =
-            match tokio::time::timeout(RESTORE_SERVICE_TIMEOUT, self.service_diagnostics(true))
+            match tokio::time::timeout(EXPORT_DIAGNOSTICS_TIMEOUT, self.service_diagnostics(true))
                 .await
                 .unwrap_or(Err(ClientError::TimedOut))
             {
@@ -647,7 +650,15 @@ impl App {
     async fn service_diagnostics(&self, dumps: bool) -> Result<DiagnosticsPayload, ClientError> {
         let reply = self
             .transport
-            .transact(SERVICE_PIPE, &Envelope::diagnostics_read(dumps).encode())
+            .transact_within(
+                SERVICE_PIPE,
+                &Envelope::diagnostics_read(dumps).encode(),
+                if dumps {
+                    EXPORT_DIAGNOSTICS_TIMEOUT
+                } else {
+                    TRANSACT_TIMEOUT
+                },
+            )
             .await
             .map_err(pipe_error)?;
         let reply = Envelope::decode(&reply).map_err(protocol_error)?;

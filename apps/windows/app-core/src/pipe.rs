@@ -11,9 +11,9 @@ use crate::fake::FakeService;
 
 pub const SERVICE_PIPE: &str = r"\\.\pipe\segue-service";
 pub const RELEASE_PIPE: &str = r"\\.\pipe\segue-release";
-/// `diagnostics_read` with `include_dumps` carries up to 4 MiB of crash
+/// `diagnostics_read` with `include_dumps` carries up to 16 MiB of crash
 /// dumps as base64.
-pub const MAX_REPLY_BYTES: u64 = 8 << 20;
+pub const MAX_REPLY_BYTES: u64 = 32 << 20;
 pub const TRANSACT_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
