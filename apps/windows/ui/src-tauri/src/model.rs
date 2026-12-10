@@ -10,6 +10,7 @@ use crate::diagnostics::{ReadbackSample, SnapshotInput};
 use crate::protocol::{
     ai_layer, release, HelperStatus, KernelStatus, KERNEL_FAILED, PROTOCOL_VERSION,
 };
+use crate::telemetry::Event;
 use crate::tono::{ClearProxyOutcome, LocalSurvey};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -81,7 +82,15 @@ pub struct Model {
     pub busy: bool,
     pub connect_in_flight: bool,
     read_serial: u64,
+    /// Telemetry events this model noticed; the app moves them to the queue.
+    pub events: Vec<Event>,
+    /// Click to first fully connected read-back.
+    pub connect_started: Option<std::time::Instant>,
+    reconnect_started: Option<std::time::Instant>,
 }
+
+/// How long a Connect may take before it is reported as a timeout.
+pub const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 
 impl Default for Model {
     fn default() -> Self {
@@ -100,6 +109,9 @@ impl Default for Model {
             busy: false,
             connect_in_flight: false,
             read_serial: 0,
+            events: Vec::new(),
+            connect_started: None,
+            reconnect_started: None,
         }
     }
 }
@@ -132,6 +144,11 @@ impl Model {
     pub fn apply_clear_proxy(&mut self, outcome: Result<ClearProxyOutcome, String>) {
         match outcome {
             Ok(ClearProxyOutcome::Cleared(server)) => {
+                self.events.push(
+                    Event::new("migration")
+                        .step("clear_dead_proxy")
+                        .outcome("success"),
+                );
                 self.local.dead_proxy = None;
                 if let Some(tono) = self.helper.as_mut().and_then(|h| h.tono.as_mut()) {
                     if tono.proxy.state == "dead" {
@@ -150,12 +167,27 @@ impl Model {
                 self.notice = Some("检测到该本机代理端口已有程序监听，未修改代理设置。".into());
             }
             Err(err) => {
+                self.events.push(
+                    Event::new("migration")
+                        .code("clear_proxy_failed")
+                        .step("clear_dead_proxy")
+                        .outcome("failure"),
+                );
                 self.action_error = Some(err);
             }
         }
     }
 
     pub fn apply_tono_uninstall(&mut self, outcome: Result<(), String>) {
+        self.events.push(
+            Event::new("migration")
+                .step("launch_tono_uninstaller")
+                .outcome(if outcome.is_ok() {
+                    "success"
+                } else {
+                    "failure"
+                }),
+        );
         match outcome {
             Ok(()) => {
                 self.notice = Some(
@@ -216,6 +248,12 @@ impl Model {
 
     pub fn restored(&mut self, report: release::Report) {
         let clean = report.outcome == release::RESTORED;
+        self.events.push(
+            Event::new("repair")
+                .code(&report.outcome)
+                .step("release_restore")
+                .outcome(if clean { "success" } else { "partial" }),
+        );
         if clean {
             self.helper = None;
             self.kernel = None;
@@ -231,17 +269,22 @@ impl Model {
     }
 
     pub fn release_failed(&mut self, error: ClientError) {
+        self.events.push(error_event(&error, "release"));
         self.action_error = Some(release_error_copy(&error).into());
     }
 
     fn apply(&mut self, status: HelperStatus) {
+        let old_helper = self.helper.take();
+        let old_kernel_state = self.kernel.as_ref().map(|k| k.state.clone());
         self.availability = Availability::Ready;
         self.mismatched_version = None;
         self.kernel = status
             .kernel_status_json
             .as_deref()
             .and_then(|json| serde_json::from_str(json).ok());
+        self.note_transitions(old_helper.as_ref(), old_kernel_state.as_deref(), &status);
         self.helper = Some(status);
+        self.note_connect_progress();
         let sample = ReadbackSample {
             helper: self.helper.clone(),
             kernel: self.kernel.clone(),
@@ -253,6 +296,156 @@ impl Model {
                 self.samples.drain(..drop_count);
             }
         }
+    }
+
+    fn note_transitions(
+        &mut self,
+        old: Option<&HelperStatus>,
+        old_kernel: Option<&str>,
+        new: &HelperStatus,
+    ) {
+        let new_kernel = self.kernel.as_ref().map(|k| k.state.as_str());
+        if old_kernel != new_kernel {
+            if old_kernel == Some("connected") && new_kernel == Some("reconnecting") {
+                self.reconnect_started = Some(std::time::Instant::now());
+                self.events
+                    .push(Event::new("reconnect").step("started").outcome("started"));
+            } else if old_kernel == Some("reconnecting") {
+                if let Some(started) = self.reconnect_started.take() {
+                    let ok = new_kernel == Some("connected");
+                    self.events.push(
+                        Event::new("reconnect")
+                            .step("finished")
+                            .outcome(if ok { "success" } else { "failure" })
+                            .duration(started.elapsed()),
+                    );
+                }
+            }
+        }
+        let failed = |h: Option<&HelperStatus>| {
+            h.and_then(|h| h.kernel.as_ref())
+                .is_some_and(|r| r.state == KERNEL_FAILED)
+        };
+        if failed(Some(new)) && !failed(old) {
+            // The exit text is a code; the stderr tail may name hosts.
+            let exit = new
+                .kernel
+                .as_ref()
+                .and_then(|r| r.last_exit.as_deref())
+                .unwrap_or(KERNEL_FAILED);
+            self.events.push(
+                Event::new("kernel_failure")
+                    .code(exit)
+                    .tag("kernel_state", KERNEL_FAILED)
+                    .flag("armed", new.armed),
+            );
+        }
+        let last_error = new.last_error.as_deref().filter(|e| !e.is_empty());
+        if let Some(text) =
+            last_error.filter(|e| Some(*e) != old.and_then(|h| h.last_error.as_deref()))
+        {
+            let code = text.split(' ').next().unwrap_or("service_error");
+            self.events.push(
+                Event::new("error")
+                    .code(code)
+                    .tag("source", "service_status"),
+            );
+        }
+        let refusal = |h: Option<&HelperStatus>| {
+            h.and_then(|h| h.tono.as_ref())
+                .and_then(|t| t.last_refusal.clone())
+        };
+        let tono_active = |h: Option<&HelperStatus>| {
+            h.and_then(|h| h.tono.as_ref())
+                .is_some_and(|t| t.wfp_filters > 0 || t.wfp_provider || !t.nrpt_keys.is_empty())
+        };
+        if let Some(reason) = refusal(Some(new)) {
+            if refusal(old).as_deref() != Some(reason.as_str()) {
+                self.events.push(
+                    Event::new("migration")
+                        .code(reason.split([' ', ':']).next().unwrap_or("refused"))
+                        .step("handoff")
+                        .outcome("failure"),
+                );
+            }
+        } else if tono_active(old) && !tono_active(Some(new)) {
+            self.events
+                .push(Event::new("migration").step("handoff").outcome("success"));
+        }
+    }
+
+    /// Reports connect time once the read-back is fully connected, or a
+    /// timeout after [`CONNECT_TIMEOUT`].
+    fn note_connect_progress(&mut self) {
+        let Some(started) = self.connect_started else {
+            return;
+        };
+        if self.view().phase == Phase::Connected {
+            self.connect_started = None;
+            self.events.push(
+                Event::new("connect")
+                    .outcome("success")
+                    .duration(started.elapsed()),
+            );
+        } else if started.elapsed() > CONNECT_TIMEOUT {
+            self.connect_started = None;
+            let state = self
+                .helper
+                .as_ref()
+                .and_then(|h| h.kernel.as_ref())
+                .map(|r| r.state.clone())
+                .or_else(|| self.kernel.as_ref().map(|k| k.posture.clone()))
+                .unwrap_or_else(|| "no_readback".into());
+            self.events.push(
+                Event::new("connect")
+                    .code(&state)
+                    .outcome("timeout")
+                    .duration(started.elapsed()),
+            );
+        }
+    }
+
+    /// A Connect the service refused or could not answer.
+    pub fn connect_failed(&mut self, error: &ClientError) {
+        if let Some(started) = self.connect_started.take() {
+            self.events.push(
+                Event::new("connect")
+                    .code(&error_code(error))
+                    .outcome("failure")
+                    .duration(started.elapsed()),
+            );
+        }
+    }
+
+    /// The health sample sent every 30 minutes.
+    pub fn health(&self) -> Event {
+        let view = self.view();
+        let h = self.helper.as_ref();
+        let mut event = Event::new("health")
+            .flag("protected", view.phase == Phase::Connected)
+            .flag("armed", h.is_some_and(|h| h.armed))
+            .flag("ai_lock_held", h.is_some_and(|h| h.held))
+            .tag("helper", self.availability.as_str())
+            .int("helper_protocol", PROTOCOL_VERSION)
+            .flag(
+                "tono_present",
+                self.local.tono_uninstallable || h.is_some_and(|h| h.tono.is_some()),
+            );
+        if let Some(k) = self.kernel.as_ref() {
+            event = event
+                .tag("kernel_state", &k.state)
+                .tag("posture", &k.posture);
+        }
+        if let Some(layer) = h.and_then(|h| h.ai_layer.as_deref()) {
+            event = event.tag("ai_layer", layer);
+        }
+        if let Some(dns) = h.and_then(|h| h.dns_mode.as_deref()) {
+            event = event.tag("dns_mode", dns);
+        }
+        if let Some(r) = h.and_then(|h| h.kernel.as_ref()) {
+            event = event.tag("service_state", &r.state);
+        }
+        event
     }
 
     /// Captures the current model state for `status.json` + `readbacks.json`
@@ -286,6 +479,7 @@ impl Model {
     /// An unavailable service replaces the whole read-back; anything else is
     /// a message beside the read-back that still stands.
     fn note(&mut self, error: ClientError) -> Option<(String, Option<String>)> {
+        self.events.push(error_event(&error, "service"));
         let availability = match error {
             ClientError::NotInstalled => Availability::NotInstalled,
             ClientError::VersionMismatch(version) => {
@@ -780,6 +974,30 @@ pub struct View {
     pub health: Vec<HealthRow>,
     pub footer: String,
     pub protocol_version: i64,
+}
+
+/// The closed-set code of a service error.
+pub fn error_code(error: &ClientError) -> String {
+    match error {
+        ClientError::Rejected { code, .. } => code.clone(),
+        ClientError::NotInstalled => "service_not_installed".into(),
+        ClientError::VersionMismatch(_) => "service_version_mismatch".into(),
+        ClientError::Unauthorized => "service_unauthorized".into(),
+        ClientError::Malformed => "service_malformed".into(),
+        ClientError::Transport => "service_transport".into(),
+        ClientError::TimedOut => "service_timed_out".into(),
+    }
+}
+
+pub fn error_event(error: &ClientError, source: &str) -> Event {
+    let kind = if matches!(error, ClientError::Rejected { .. }) {
+        "refusal"
+    } else {
+        "error"
+    };
+    Event::new(kind)
+        .code(&error_code(error))
+        .tag("source", source)
 }
 
 fn service_error_copy(error: &ClientError) -> (String, Option<String>) {
