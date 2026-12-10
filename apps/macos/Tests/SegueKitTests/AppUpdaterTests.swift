@@ -266,6 +266,75 @@ final class AppUpdaterTests: XCTestCase {
         XCTAssertEqual(applied?.toBuild, 2)
     }
 
+    func testModelDownloadsInTheBackgroundAndTheClickOnlySwaps() async throws {
+        let app = try makeApp(build: 1, in: root.appendingPathComponent("Applications"))
+        let zip = try zipApp(build: 2)
+        let data = try Data(contentsOf: zip)
+        let hosts = HostLog()
+        StubURLProtocol.setHandler { request in
+            let name = request.url?.lastPathComponent ?? ""
+            hosts.append(name)
+            return name == "Segue-2.zip" ? (200, data) : (404, Data())
+        }
+        // Leftovers of an older offer and an interrupted download.
+        let work = root.appendingPathComponent("work")
+        for stale in ["1", "7"] {
+            try FileManager.default.createDirectory(
+                at: work.appendingPathComponent(stale), withIntermediateDirectories: true
+            )
+        }
+        let key = Curve25519.Signing.PrivateKey()
+        let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        let body = #"{"build":2,"minimumBuild":1,"sha256":"\#(digest)","url":"https://downloads.example.test/Segue-2.zip","version":"0.2.0"}"#
+        var relaunched: URL?
+        let model = await AppUpdateModel(
+            updater: makeUpdater(app: app, requirement: #"identifier "com.raydocs.segue""#),
+            feed: FixedFeed(envelope: try sign(body, context: "segue-release-v1\0", key: key)),
+            keys: [trusted(key)],
+            relaunch: { relaunched = $0 }
+        )
+        await model.check()
+        // The background download lands without a click, and nothing swaps.
+        for _ in 0 ..< 200 where !FileManager.default.fileExists(
+            atPath: work.appendingPathComponent("2/unpacked/Segue.app").path
+        ) {
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        try await Task.sleep(nanoseconds: 200_000_000)
+        XCTAssertEqual(bundleBuild(app), "1", "nothing installs before the click")
+        XCTAssertEqual(hosts.items, [AppUpdater.lzmaEnvelopeFile, "Segue-2.zip"])
+        let left = try FileManager.default.contentsOfDirectory(atPath: work.path).sorted()
+        XCTAssertEqual(left, ["2"], "only the offered build's download stays")
+        XCTAssertFalse(
+            FileManager.default.fileExists(atPath: work.appendingPathComponent("2/Segue.zip").path),
+            "the archive is removed once unpacked"
+        )
+
+        // A second check does not download again; the click fetches nothing.
+        await model.check()
+        await model.install(tonoUpdateRunning: false)
+        XCTAssertEqual(relaunched, app)
+        XCTAssertEqual(bundleBuild(app), "2")
+        XCTAssertEqual(hosts.items, [AppUpdater.lzmaEnvelopeFile, "Segue-2.zip"])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: work.appendingPathComponent("2").path))
+    }
+
+    func testASwapRechecksTheCachedBundle() async throws {
+        let app = try makeApp(build: 1, in: root.appendingPathComponent("Applications"))
+        let zip = try zipApp(build: 2)
+        serve(zip)
+        let updater = makeUpdater(app: app, requirement: #"identifier "com.raydocs.segue""#)
+        let prepared = try await updater.prepare(release(build: 2, zip: zip))
+        // The cache is the user's: a bundle changed after prepare is refused.
+        try Data("tampered".utf8).write(to: prepared.app.appendingPathComponent("Contents/MacOS/Segue"))
+        XCTAssertThrowsError(try updater.swap(prepared)) { error in
+            guard case .signature? = error as? AppUpdateError else {
+                return XCTFail("expected a signature refusal, got \(error)")
+            }
+        }
+        XCTAssertEqual(bundleBuild(app), "1")
+    }
+
     func testModelPrefersTheSignedLZMAArchiveAndFallsBackToTheZip() async throws {
         let app = try makeApp(build: 1, in: root.appendingPathComponent("Applications"))
         let key = Curve25519.Signing.PrivateKey()

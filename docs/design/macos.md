@@ -628,17 +628,25 @@ so there is no `update_stage` verb and no separate root updater yet:
    `admit_release`, checked against the cloud contract vector), and shows
    "更新并重启" when the feed's build is above the running app's
    `CFBundleVersion`, with a stronger notice below `minimumBuild`.
-2. On click, unless a Tono update is in flight (`updateRunning`, §8.2),
-   `AppUpdater` downloads `url` into `~/Library/Caches/Segue/updates/<build>/`,
-   checks the sha256, unpacks it (`aa extract` for an `.aar`, else `ditto`),
+2. Right after a check finds it, in the background, `AppUpdater.prepare`
+   streams `url` to a file in `~/Library/Caches/Segue/updates/<build>/`
+   (the signed LZMA copy first when `release-lzma.json` offers one, else the
+   zip; each from every `cloud.json` entry in turn), checks the sha256 from
+   disk, unpacks it (`aa extract` for an `.aar`, else `ditto`),
    requires exactly one app with
    bundle id `com.raydocs.segue` and `CFBundleVersion` equal to the feed's
    build, and checks its static signature
    (`kSecCSCheckAllArchitectures | kSecCSCheckNestedCode | kSecCSStrictValidate`)
    against `SeguePublisherSigning.requirement`. An ad-hoc or relaxed test
    build updates only when launched with `SEGUE_UPDATE_REQUIREMENT`;
-   otherwise it never offers an update.
-3. It copies the app beside the installed one, checks that copy again, and
+   otherwise it never offers an update. Other `<build>` folders are
+   removed. A failed background download records `update` step `prefetch`
+   and shows nothing; the click downloads again. Nothing installs until the
+   click.
+3. On click, unless a Tono update is in flight (`updateRunning`, §8.2),
+   `AppUpdater.swap` checks the cached bundle again (the cache is the
+   user's; a copy that no longer verifies is downloaded once more), copies
+   the app beside the installed one, checks that copy again, and
    swaps them with one `renamex_np(RENAME_SWAP)`, so the app path always
    holds a whole app. The old bundle moves to `updates/previous/`. It writes
    `updates/pending-helper-install` and relaunches.
