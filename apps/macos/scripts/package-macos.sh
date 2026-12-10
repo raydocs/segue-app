@@ -224,6 +224,11 @@ cat >"$APP_PATH/Contents/Info.plist" <<EOF
 	<string>13.0</string>
 	<key>LSUIElement</key>
 	<true/>
+	<key>LSEnvironment</key>
+	<dict>
+		<key>MallocSpaceEfficient</key>
+		<string>1</string>
+	</dict>
 </dict>
 </plist>
 EOF
