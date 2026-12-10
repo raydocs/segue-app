@@ -147,8 +147,8 @@ done
 if [[ -n "$CORE_REPO" ]]; then
   if [[ -z "$KERNEL_BIN" ]]; then
     echo "Building release segue-kernel from $CORE_REPO..."
-    (cd "$CORE_REPO" && cargo build --release -p segue-kernel)
-    KERNEL_BIN="$CORE_REPO/target/release/segue-kernel"
+    (cd "$CORE_REPO" && cargo build --profile release-kernel -p segue-kernel)
+    KERNEL_BIN="$CORE_REPO/target/release-kernel/segue-kernel"
   fi
   if [[ -z "$AI_LOCK" && -f "$CORE_REPO/crates/segue-kernel/data/ai-lock.txt" ]]; then
     AI_LOCK="$CORE_REPO/crates/segue-kernel/data/ai-lock.txt"

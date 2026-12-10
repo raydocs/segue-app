@@ -179,7 +179,8 @@ if [[ -z "$CORE_REPO" ]]; then
   git -C "$CORE_REPO" checkout -q --detach FETCH_HEAD
 fi
 echo "segue-core $(git -C "$CORE_REPO" rev-parse HEAD)"
-(cd "$CORE_REPO" && cargo build --release --locked -p segue-kernel)
+# release-kernel: fat LTO, size-optimized (segue-core Cargo.toml).
+(cd "$CORE_REPO" && cargo build --profile release-kernel --locked -p segue-kernel)
 
 step "Packaging"
 PACKAGE_ARGS=(
@@ -187,7 +188,7 @@ PACKAGE_ARGS=(
   --version "$VERSION"
   --build "$BUILD"
   --cloud-json "$CLOUD_JSON"
-  --kernel-bin "$CORE_REPO/target/release/segue-kernel"
+  --kernel-bin "$CORE_REPO/target/release-kernel/segue-kernel"
   --ai-lock "$CORE_REPO/crates/segue-kernel/data/ai-lock.txt"
   --sign-identity "$SIGN_ID"
   --zip "$ZIP"
