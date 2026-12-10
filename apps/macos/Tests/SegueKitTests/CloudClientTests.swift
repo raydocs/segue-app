@@ -793,6 +793,83 @@ final class CloudClientTests: XCTestCase {
         )
     }
 
+    func testDeviceListPutsThisMacFirstAndRemovesAnotherDevice() async throws {
+        let config = CloudConfiguration(
+            baseURL: "https://cloud.segue.test",
+            catalogPublicKeys: [],
+            policyPublicKeys: [],
+            ticketPublicKeys: []
+        )
+        let credStore = InMemoryCredentialStore()
+        try credStore.saveRefreshToken("refresh-1", accountKey: config.accountKey)
+        let thisInstall = try credStore.loadOrCreateInstallationId(accountKey: config.accountKey)
+        let tempFolder = FileManager.default.temporaryDirectory
+            .appendingPathComponent("segue-devices-\(UUID().uuidString)", isDirectory: true)
+
+        final class Calls: @unchecked Sendable {
+            private let lock = NSLock()
+            private var items: [String] = []
+            private var pcRevoked = false
+            func record(_ call: String) { lock.lock(); items.append(call); lock.unlock() }
+            func all() -> [String] { lock.lock(); defer { lock.unlock() }; return items }
+            func revokePC() { lock.lock(); pcRevoked = true; lock.unlock() }
+            func isPCRevoked() -> Bool { lock.lock(); defer { lock.unlock() }; return pcRevoked }
+        }
+        let calls = Calls()
+        StubURLProtocol.setHandler { req in
+            let path = req.url?.path ?? ""
+            calls.record("\(req.httpMethod ?? "GET") \(path)")
+            switch path {
+            case "/api/v1/auth/refresh":
+                return (200, Data(#"{"accessToken":"jwt-1","refreshToken":"refresh-2","expiresAt":4102444800}"#.utf8))
+            case "/api/v1/devices/7":
+                calls.revokePC()
+                return (200, Data(#"{"revoked":true,"device_id":7,"newly_revoked":true,"revocation_seq":3}"#.utf8))
+            case "/api/v1/me":
+                let pcStatus = calls.isPCRevoked() ? "revoked" : "active"
+                let json = """
+                {"user":{"id":1,"email":"alice@example.com","plan":"beta","expires_at":null,"device_limit":2},
+                 "devices":[
+                  {"device_id":3,"name":"Old Mac","status":"revoked","platform":"macos","install_id":"old","last_seen_at":10,"created_at":1},
+                  {"device_id":7,"name":"Office PC","status":"\(pcStatus)","platform":"windows","install_id":"pc","last_seen_at":20,"created_at":2},
+                  {"device_id":9,"name":"This Mac","status":"active","platform":"macos","install_id":"\(thisInstall)","last_seen_at":30,"created_at":3}
+                 ]}
+                """
+                return (200, Data(json.utf8))
+            default:
+                return (404, Data(#"{"error":{"code":"NOT_FOUND","message":"missing"}}"#.utf8))
+            }
+        }
+        addTeardownBlock {
+            StubURLProtocol.setHandler(nil)
+            try? FileManager.default.removeItem(at: tempFolder)
+        }
+
+        let model = AccountSessionModel(
+            configuration: config,
+            cloudClient: LiveCloudClient(configuration: config, session: stubSession()),
+            credentialStore: credStore,
+            configFolder: tempFolder,
+            nowProvider: { 1_767_225_600 }
+        )
+        await model.loadDevices()
+        XCTAssertNil(model.errorMessage)
+        XCTAssertEqual(model.deviceLimit, 2)
+        XCTAssertEqual(model.devices?.map(\.id), [9, 7])
+        XCTAssertEqual(model.devices?.map(\.isCurrent), [true, false])
+
+        let thisMac = try XCTUnwrap(model.devices?.first)
+        await model.removeDevice(thisMac)
+        XCTAssertFalse(calls.all().contains { $0.hasPrefix("DELETE") })
+
+        let pc = try XCTUnwrap(model.devices?.last)
+        await model.removeDevice(pc)
+        XCTAssertTrue(calls.all().contains("DELETE /api/v1/devices/7"))
+        XCTAssertEqual(model.devices?.map(\.id), [9])
+        XCTAssertTrue(model.isSignedIn)
+        XCTAssertEqual(model.statusMessage, "已移除设备「Office PC」，空出一个设备名额。")
+    }
+
     func testDroppedEndpointFailsOverWithinRequestTimeoutAndPreservesSession() async throws {
         let dir = vectorsDir()
         let bootData = try Data(contentsOf: dir.appendingPathComponent("bootstrap.json"))

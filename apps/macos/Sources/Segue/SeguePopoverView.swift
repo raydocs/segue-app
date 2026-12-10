@@ -25,6 +25,8 @@ struct SeguePopoverView: View {
     @State private var codeInput = ""
     @State private var powerActionInFlight = false
     @State private var tonoAccountBannerDismissed = false
+    @State private var devicesExpanded = false
+    @State private var pendingDeviceRemoval: UInt64?
 
     private var theme: MantaMaterialTheme {
         MantaMaterialTheme(rawValue: materialThemeRaw) ?? .pearl
@@ -95,6 +97,8 @@ struct SeguePopoverView: View {
             isMenuOpen = false
             showingSettings = false
             showingQuitNotice = false
+            devicesExpanded = false
+            pendingDeviceRemoval = nil
             pendingThemeToast = nil
             model.cancelRestoreNetwork()
             model.setMenuOpen(false)
@@ -274,6 +278,17 @@ struct SeguePopoverView: View {
                     }
                     .buttonStyle(SegueSecondaryButtonStyle(fill: surfaceFill, hairline: hairlineColor))
 
+                    Button(devicesExpanded ? "收起设备" : "我的设备") {
+                        pendingDeviceRemoval = nil
+                        withAnimation(.easeInOut(duration: 0.2)) {
+                            devicesExpanded.toggle()
+                        }
+                        if devicesExpanded {
+                            Task { await account.loadDevices() }
+                        }
+                    }
+                    .buttonStyle(SegueSecondaryButtonStyle(fill: surfaceFill, hairline: hairlineColor))
+
                     Button("退出登录") {
                         Task {
                             let outcome = await account.signOutFromServerAndClearLocal()
@@ -285,6 +300,9 @@ struct SeguePopoverView: View {
                     .buttonStyle(SegueSecondaryButtonStyle(fill: surfaceFill, hairline: hairlineColor))
                 }
                 .disabled(account.isWorking || model.isBusy || powerActionInFlight)
+                if devicesExpanded {
+                    deviceList
+                }
             } else if account.challengeId == nil {
                 Text("账号登录")
                     .font(.system(size: 11))
@@ -338,6 +356,121 @@ struct SeguePopoverView: View {
         .padding(.vertical, 10)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(cardBackground)
+    }
+
+    private var deviceList: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Rectangle().fill(hairlineColor).frame(height: 1)
+                .padding(.vertical, 2)
+            HStack {
+                Text("我的设备")
+                    .font(.system(size: 11))
+                    .foregroundStyle(subtleText)
+                Spacer()
+                if let devices = account.devices, let limit = account.deviceLimit {
+                    Text("已用 \(devices.count)/\(limit)")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(devices.count >= limit ? warningColor : mutedText)
+                }
+            }
+            if let devices = account.devices {
+                ForEach(devices) { device in
+                    deviceRow(device)
+                }
+                Text(deviceListFootnote(count: devices.count))
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(subtleText)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else if account.isWorking {
+                Text("正在读取设备…")
+                    .font(.system(size: 11))
+                    .foregroundStyle(subtleText)
+            }
+        }
+    }
+
+    private func deviceRow(_ device: AccountDevice) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: device.platform == "windows" ? "pc" : "laptopcomputer")
+                .font(.system(size: 12))
+                .foregroundStyle(mutedText)
+                .frame(width: 18)
+            VStack(alignment: .leading, spacing: 1) {
+                HStack(spacing: 5) {
+                    Text(device.name)
+                        .font(.system(size: 12, weight: .medium))
+                        .lineLimit(1)
+                    if device.isCurrent {
+                        Text("本机")
+                            .font(.system(size: 10))
+                            .foregroundStyle(mutedText)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1)
+                            .background(
+                                RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                    .fill(surfaceFill)
+                            )
+                    }
+                }
+                Text(deviceSubtitle(device))
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(subtleText)
+                    .lineLimit(1)
+            }
+            Spacer(minLength: 4)
+            if !device.isCurrent {
+                if pendingDeviceRemoval == device.id {
+                    Button("取消") { pendingDeviceRemoval = nil }
+                        .buttonStyle(.plain)
+                        .font(.system(size: 11))
+                        .foregroundStyle(mutedText)
+                    Button("确认移除") {
+                        pendingDeviceRemoval = nil
+                        Task { await account.removeDevice(device) }
+                    }
+                    .buttonStyle(.plain)
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(dangerColor)
+                } else {
+                    Button("移除") { pendingDeviceRemoval = device.id }
+                        .buttonStyle(.plain)
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(dangerColor)
+                }
+            }
+        }
+        .padding(.vertical, 4)
+        .disabled(account.isWorking)
+    }
+
+    private func deviceSubtitle(_ device: AccountDevice) -> String {
+        let platform: String
+        switch device.platform {
+        case "macos": platform = "Mac"
+        case "windows": platform = "Windows"
+        default: platform = device.platform
+        }
+        if device.isCurrent {
+            return "\(platform) · 正在使用"
+        }
+        guard let lastSeen = device.lastSeenAt else {
+            return platform
+        }
+        let formatter = RelativeDateTimeFormatter()
+        formatter.locale = Locale(identifier: "zh_CN")
+        formatter.unitsStyle = .short
+        let when = formatter.localizedString(
+            for: Date(timeIntervalSince1970: TimeInterval(lastSeen)),
+            relativeTo: Date()
+        )
+        return "\(platform) · 最近使用 \(when)"
+    }
+
+    private func deviceListFootnote(count: Int) -> String {
+        if let limit = account.deviceLimit, count >= limit {
+            return "名额已满。移除一台设备，或直接在新设备登录：会自动移除最久没用的那台。"
+        }
+        return "移除后，那台设备会退出登录，再用需要重新登录。"
     }
 
     private var dualGuaranteeStrip: some View {
