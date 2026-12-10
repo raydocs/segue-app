@@ -31,6 +31,9 @@ public protocol CloudControlling: Sendable {
     func logout(refreshToken: String, installationId: String) async throws
 
     func setTunnelProxy(_ endpoint: CloudProxyEndpoint?)
+
+    /// `POST /api/v1/telemetry` with a prepared batch body.
+    func postTelemetry(accessToken: String, body: Data) async throws
 }
 
 public extension CloudControlling {
@@ -51,6 +54,10 @@ public extension CloudControlling {
     }
 
     func setTunnelProxy(_: CloudProxyEndpoint?) {}
+
+    func postTelemetry(accessToken _: String, body _: Data) async throws {
+        throw CloudAPIError.http(status: 501, code: "TELEMETRY_NOT_IMPLEMENTED", message: "postTelemetry is not implemented")
+    }
 }
 
 private final class CloudRefuseRedirects: NSObject, URLSessionTaskDelegate {
@@ -302,6 +309,19 @@ public final class LiveCloudClient: CloudControlling, @unchecked Sendable {
             bearerToken: accessToken,
             body: nil,
             as: OkBody.self
+        )
+    }
+
+    /// Same endpoint order, 6 s failover and tunnel proxy as every other
+    /// call, so a blocked entry costs telemetry one timeout, not a batch.
+    public func postTelemetry(accessToken: String, body: Data) async throws {
+        struct Accepted: Decodable {}
+        _ = try await perform(
+            method: "POST",
+            path: "/api/v1/telemetry",
+            bearerToken: accessToken,
+            body: body,
+            as: Accepted.self
         )
     }
 

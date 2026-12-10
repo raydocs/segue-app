@@ -146,6 +146,13 @@ public final class ConnectionModel: ObservableObject {
     private var pollTask: Task<Void, Never>?
     private var pollingStopped = false
     private var connectInFlight = false
+    private var connectStartedAt: Date?
+    private var reconnectStartedAt: Date?
+
+    /// Automatic telemetry. Nil in tests that do not look at it.
+    public var telemetry: TelemetryReporter?
+    /// How long a Connect may take before it is reported as a timeout.
+    public static let connectTimeout: TimeInterval = 120
 
     private struct ReadbackSample: Codable, Equatable {
         var kernel: KernelStatus?
@@ -230,6 +237,7 @@ public final class ConnectionModel: ObservableObject {
             return
         }
         connectInFlight = true
+        connectStartedAt = Date()
         recompute()
         defer {
             connectInFlight = false
@@ -265,12 +273,85 @@ public final class ConnectionModel: ObservableObject {
                 mismatchedVersion = nil
                 apply(helper: refreshed)
                 lastError = tonoHandoffErrorText ?? Self.tonoActiveRefusalMessage
+                recordConnectFailure(error)
                 return
             }
+            recordConnectFailure(error)
             guard serial == readSerial else {
                 return
             }
             note(error)
+        }
+    }
+
+    private func recordConnectFailure(_ error: Error) {
+        guard let started = connectStartedAt else { return }
+        connectStartedAt = nil
+        let cause = Telemetry.errorEvent(error, source: "connect")
+        telemetry?.record(TelemetryEvent(
+            kind: "connect",
+            code: cause.code,
+            outcome: "failure",
+            durationMs: Int(Date().timeIntervalSince(started) * 1000)
+        ))
+    }
+
+    /// Connect time: from the click to the first fully connected read-back.
+    private func noteConnectProgress() {
+        guard let started = connectStartedAt else { return }
+        let elapsed = Date().timeIntervalSince(started)
+        if showsConnected {
+            connectStartedAt = nil
+            telemetry?.record(TelemetryEvent(kind: "connect", outcome: "success", durationMs: Int(elapsed * 1000)))
+        } else if elapsed > Self.connectTimeout {
+            connectStartedAt = nil
+            telemetry?.record(TelemetryEvent(
+                kind: "connect",
+                code: latestHelper?.kernel?.state ?? latestKernel?.posture.rawValue ?? "no_readback",
+                outcome: "timeout",
+                durationMs: Int(elapsed * 1000)
+            ))
+        }
+    }
+
+    /// The health sample the reporter sends every 30 minutes.
+    public func telemetryHealth() -> [TelemetryEvent] {
+        var attrs: [String: TelemetryValue] = [
+            "protected": .bool(showsConnected),
+            "armed": .bool(helperArmed),
+            "ai_lock_held": .bool(helperHeld),
+            "helper": .token(Self.availabilityCode(helperAvailability)),
+            "tono_present": .bool(tonoDetectedOnMac),
+            "helper_protocol": .int(HelperProtocolVersion.current),
+        ]
+        if let state = kernelState { attrs["kernel_state"] = .token(state.rawValue) }
+        if let posture = kernelPosture { attrs["posture"] = .token(posture.rawValue) }
+        if let policyVersion { attrs["policy_version"] = .int(Int(clamping: policyVersion)) }
+        if let aiLayerMode { attrs["ai_layer"] = .token(aiLayerMode) }
+        if let dnsMode { attrs["dns_mode"] = .token(dnsMode) }
+        if let helperKernelState { attrs["service_state"] = .token(helperKernelState) }
+        return [TelemetryEvent(kind: "health", attrs: attrs)]
+    }
+
+    public func telemetryMetadata() -> TelemetryMetadata {
+        let versions = makeVersions()
+        return TelemetryMetadata(
+            appVersion: versions.appVersion,
+            appBuild: versions.appBuild,
+            helperBuild: versions.installedHelperBuild,
+            // The kernel ships in the helper's build folder (bin/<build>/).
+            kernelBuild: versions.installedHelperBuild,
+            osVersion: versions.osVersion
+        )
+    }
+
+    static func availabilityCode(_ availability: HelperAvailability) -> String {
+        switch availability {
+        case .unknown: return "unknown"
+        case .ready: return "ready"
+        case .notInstalled: return "not_installed"
+        case .versionMismatch: return "version_mismatch"
+        case .unauthorized: return "unauthorized"
         }
     }
 
@@ -562,8 +643,10 @@ public final class ConnectionModel: ObservableObject {
             }
             tonoAppURL = Self.locateTonoApp(candidates: tonoAppCandidates, fileManager: fileManager)
             present(notice: Self.tonoAppTrashedNotice)
+            telemetry?.record(TelemetryEvent(kind: "migration", step: "trash_app", outcome: "success"))
             return true
         } catch {
+            telemetry?.record(TelemetryEvent(kind: "migration", code: "trash_failed", step: "trash_app", outcome: "failure"))
             present(error: "无法将 Tono.app 移到废纸篓，请稍后在访达中手动移除。")
             return false
         }
@@ -585,6 +668,7 @@ public final class ConnectionModel: ObservableObject {
             mismatchedVersion = nil
             apply(helper: status)
             present(notice: Self.brokenLoopbackClearedNotice)
+            telemetry?.record(TelemetryEvent(kind: "migration", step: "clear_dead_loopback", outcome: "success"))
             return true
         } catch {
             guard serial == readSerial else {
@@ -701,6 +785,12 @@ public final class ConnectionModel: ObservableObject {
             throw HelperClientError.transport
         }
         let report = try await release.restore()
+        telemetry?.record(TelemetryEvent(
+            kind: "repair",
+            code: report.outcome,
+            step: "release_restore",
+            outcome: report.outcome == ReleaseOutcome.restored ? "success" : "partial"
+        ))
         if report.outcome == ReleaseOutcome.restored {
             latestHelper = nil
             recompute()
@@ -866,6 +956,7 @@ public final class ConnectionModel: ObservableObject {
             guard serial == readSerial else {
                 return false
             }
+            telemetry?.record(Telemetry.errorEvent(error, source: "kernel_poll"))
             if lastError == nil, !Self.hidesKernelError(helperAvailability) {
                 lastError = Self.userMessage(for: error)
             }
@@ -874,15 +965,63 @@ public final class ConnectionModel: ObservableObject {
     }
 
     private func apply(kernel: KernelStatus) {
+        let previous = latestKernel?.state
         latestKernel = kernel
         recompute()
         remember()
+        noteKernelTransition(from: previous, to: kernel.state)
+        noteConnectProgress()
     }
 
     private func apply(helper: HelperStatus) {
+        let previous = latestHelper
         latestHelper = helper
         recompute()
         remember()
+        noteHelperTransition(from: previous, to: helper)
+        noteConnectProgress()
+    }
+
+    private func noteKernelTransition(from old: KernelState?, to new: KernelState) {
+        guard old != new else { return }
+        if old == .connected, new == .reconnecting {
+            reconnectStartedAt = Date()
+            telemetry?.record(TelemetryEvent(kind: "reconnect", step: "started", outcome: "started"))
+        } else if old == .reconnecting, let started = reconnectStartedAt {
+            reconnectStartedAt = nil
+            telemetry?.record(TelemetryEvent(
+                kind: "reconnect",
+                step: "finished",
+                outcome: new == .connected ? "success" : "failure",
+                durationMs: Int(Date().timeIntervalSince(started) * 1000)
+            ))
+        }
+    }
+
+    private func noteHelperTransition(from old: HelperStatus?, to new: HelperStatus) {
+        guard let telemetry else { return }
+        let newKernel = new.kernel?.state
+        if newKernel == "kernel_failed", old?.kernel?.state != "kernel_failed" {
+            // The exit text (`exit 1`, `signal 9`) is a code; the stderr tail
+            // may name hosts and is never sent.
+            telemetry.record(TelemetryEvent(
+                kind: "kernel_failure",
+                code: new.kernel?.lastExit ?? "kernel_failed",
+                attrs: ["kernel_state": .token("kernel_failed"), "armed": .bool(new.armed)]
+            ))
+        }
+        if let lastError = new.lastError, lastError != old?.lastError {
+            telemetry.record(TelemetryEvent(
+                kind: "error",
+                code: String(lastError.split(separator: " ", maxSplits: 1).first ?? "helper_error"),
+                attrs: ["source": .token("helper_status")]
+            ))
+        }
+        if let failure = new.tono?.handoffFailure, old?.tono?.handoffFailure != failure {
+            telemetry.record(TelemetryEvent(kind: "migration", code: failure.kind.rawValue, step: "handoff", outcome: "failure"))
+        } else if old?.tono?.hasActiveState == true, new.tono?.hasActiveState == false, new.tono?.handoffFailure == nil {
+            telemetry.record(TelemetryEvent(kind: "migration", step: "handoff", outcome: "success"))
+        }
     }
 
     private func remember() {
@@ -1021,6 +1160,7 @@ public final class ConnectionModel: ObservableObject {
     }
 
     private func note(_ error: Error) {
+        telemetry?.record(Telemetry.errorEvent(error, source: "helper"))
         // Every user action resets `restoreFailed` in `begin()`, so while it
         // is set the error comes from a background poll. That poll may update
         // what it learned about the helper, but must not replace or clear the

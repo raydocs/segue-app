@@ -303,6 +303,11 @@ public final class HelperInstallModel: ObservableObject {
     private let afterInstall: @MainActor () async -> Void
     private var approvalWatchTask: Task<Void, Never>?
 
+    /// Install and repair results for telemetry. Set by the app.
+    public var telemetry: TelemetryReporter?
+    /// Telemetry names a run with a helper already present a repair.
+    private var runKind = "install"
+
     /// `afterInstall` runs after every attempt that reached the installer, so
     /// what the menu shows next comes from a fresh read-back.
     public init(
@@ -350,6 +355,7 @@ public final class HelperInstallModel: ObservableObject {
             return
         }
         cancelApprovalWatch()
+        runKind = helper == .notInstalled ? "install" : "repair"
         await runInstall(using: installer)
     }
 
@@ -360,9 +366,11 @@ public final class HelperInstallModel: ObservableObject {
 
     private func runInstall(using installer: any HelperInstalling) async {
         isInstalling = true
+        let started = Date()
         let outcome = await installer.install()
         lastOutcome = outcome
         isInstalling = false
+        telemetry?.record(Self.event(kind: runKind, outcome: outcome, durationMs: Int(Date().timeIntervalSince(started) * 1000)))
         switch outcome {
         case .requiresApproval:
             startApprovalWatch(using: installer)
@@ -370,6 +378,22 @@ public final class HelperInstallModel: ObservableObject {
             break
         case .installed, .newerInstalled, .failed:
             await afterInstall()
+        }
+    }
+
+    /// `failed` carries macOS's own text; only its fixed code is sent.
+    static func event(kind: String, outcome: HelperInstallOutcome, durationMs: Int) -> TelemetryEvent {
+        switch outcome {
+        case .installed:
+            return TelemetryEvent(kind: kind, outcome: "success", durationMs: durationMs)
+        case .newerInstalled:
+            return TelemetryEvent(kind: kind, code: "newer_installed", outcome: "noop", durationMs: durationMs)
+        case .requiresApproval:
+            return TelemetryEvent(kind: kind, code: "requires_approval", outcome: "pending", durationMs: durationMs)
+        case .cancelled:
+            return TelemetryEvent(kind: kind, code: "cancelled", outcome: "cancelled", durationMs: durationMs)
+        case .failed:
+            return TelemetryEvent(kind: kind, code: "install_failed", outcome: "failure", durationMs: durationMs)
         }
     }
 

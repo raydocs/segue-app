@@ -1159,6 +1159,125 @@ describe('segue-cloud Worker e2e', () => {
     ).toEqual([409, 'RELEASE_DIGEST_CONFLICT']);
   });
 
+  it('ingests device telemetry, keeps only allowlisted codes, and answers the ops queries', async () => {
+    const ops = h.env.OPS_AUTH_TOKEN;
+    for (const email of ['tel-a@example.com', 'tel-b@example.com']) {
+      const up = await h.req('PUT', '/api/v1/ops/users', {
+        token: ops,
+        body: { email, status: 'active', plan: 'beta', device_limit: 2, expires_at: h.now + 3600 },
+      });
+      expect(up.status).toBe(200);
+    }
+    const a = await signIn('tel-a@example.com', 'inst-tel-a', 'Mac A');
+    const b = await signIn('tel-b@example.com', 'inst-tel-b', 'PC B');
+    const batch = (platform: string, build: string, events: unknown[]) => ({
+      platform,
+      app_version: '0.3.0',
+      app_build: build,
+      helper_build: build,
+      os_version: 'Version 15.1 (Build 24B83)',
+      events,
+    });
+    const send = async (token: string, body: unknown) => {
+      const res = await h.req('POST', '/api/v1/telemetry', { token, body });
+      return { status: res.status, body: (await res.json()) as Record<string, unknown> };
+    };
+
+    // No session, no ingest.
+    expect((await send('', batch('macos', '41', []))).status).toBe(401);
+
+    const first = await send(
+      a.accessToken,
+      batch('macos', '41', [
+        { id: 'evt-a-0001', at: h.now - 30, kind: 'health', attrs: { protected: true, armed: true, ai_lock_held: true } },
+        { id: 'evt-a-0002', at: h.now - 20, kind: 'refusal', code: 'intent_write_failed', attrs: { helper: 'ready', reason: '203.0.113.7', stage: 'intent_write', note: 'x' } },
+        { id: 'evt-a-0003', at: h.now - 10, kind: 'connect', outcome: 'success', duration_ms: 2300 },
+        // Free text, an email, a path, or an unknown kind is rejected whole.
+        { id: 'evt-a-0004', kind: 'error', code: 'user@example.com' },
+        { id: 'evt-a-0005', kind: 'error', code: '/Users/example/x' },
+        { id: 'evt-a-0006', kind: 'visited_domain', code: 'example' },
+        { id: 'evt-a-0007', kind: 'error', code: 'has spaces in it' },
+      ]),
+    );
+    expect(first).toEqual({ status: 200, body: { accepted: 3, duplicates: 0, rejected: 4 } });
+    // A retry after a lost response stores nothing twice.
+    const retry = await send(
+      a.accessToken,
+      batch('macos', '41', [{ id: 'evt-a-0002', kind: 'refusal', code: 'intent_write_failed' }]),
+    );
+    expect(retry.body).toEqual({ accepted: 0, duplicates: 1, rejected: 0 });
+    // A version string carrying an address is refused.
+    const badOs = await send(a.accessToken, { ...batch('macos', '41', []), os_version: 'host 192.0.2.4' });
+    expect(badOs.status).toBe(400);
+
+    // B's plan expires; its session still reports (support needs it most then).
+    await h.req('PUT', '/api/v1/ops/users', {
+      token: ops,
+      body: { email: 'tel-b@example.com', status: 'active', plan: 'beta', device_limit: 2, expires_at: h.now + 60 },
+    });
+    h.setNow(h.now + 120);
+    expect((await h.req('GET', '/api/v1/bootstrap', { token: b.accessToken })).status).toBe(403);
+    const expired = await send(
+      b.accessToken,
+      batch('windows', '42', [
+        { id: 'evt-b-0001', kind: 'refusal', code: 'intent_write_failed' },
+        { id: 'evt-b-0002', kind: 'update', outcome: 'rollback', step: 'verify_signature', attrs: { from_build: '41', to_build: '42' } },
+        { id: 'evt-b-0003', kind: 'health', attrs: { protected: false, armed: true, ai_lock_held: false } },
+        { id: 'evt-b-0004', kind: 'connect', outcome: 'success', duration_ms: 4100 },
+      ]),
+    );
+    expect(expired.body).toEqual({ accepted: 4, duplicates: 0, rejected: 0 });
+
+    const get = async (path: string) => {
+      const res = await h.req('GET', path, { token: ops });
+      expect(res.status).toBe(200);
+      return (await res.json()) as Record<string, any>;
+    };
+    // Ops routes need the ops token.
+    expect((await h.req('GET', '/api/v1/ops/telemetry/summary', { token: a.accessToken })).status).toBe(401);
+
+    const since = h.now - 3600;
+    const byCode = await get(`/api/v1/ops/telemetry/summary?since=${since}&group_by=kind,code`);
+    expect(byCode.groups[0]).toMatchObject({
+      kind: 'refusal',
+      code: 'intent_write_failed',
+      events: 2,
+      devices: 2,
+      sample_device_ids: [a.deviceId, b.deviceId].sort((x, y) => x - y),
+    });
+    // Health samples stay out of the problem summary unless asked for.
+    expect(byCode.groups.some((g: { kind: string }) => g.kind === 'health')).toBe(false);
+    const winOnly = await get(`/api/v1/ops/telemetry/summary?since=${since}&platform=windows&kind=update`);
+    expect(winOnly.groups).toEqual([
+      expect.objectContaining({ kind: 'update', code: null, platform: 'windows', build: '42', events: 1 }),
+    ]);
+
+    const builds = await get(`/api/v1/ops/telemetry/builds?since=${since}`);
+    const mac41 = builds.builds.find((r: { build: string }) => r.build === '41');
+    const win42 = builds.builds.find((r: { build: string }) => r.build === '42');
+    expect(mac41).toMatchObject({ platform: 'macos', devices: 1, protected_ratio: 1, ai_lock_held_ratio: 1, problem_events: 1, connect_ms_avg: 2300 });
+    expect(win42).toMatchObject({ platform: 'windows', protected_ratio: 0, ai_lock_held_ratio: 0, updates_failed: 1, problem_events: 2, connect_ms_avg: 4100 });
+
+    const trend = await get(`/api/v1/ops/telemetry/trend?since=${since}&code=intent_write_failed&bucket=86400`);
+    expect(trend.points.map((p: { build: string; events: number }) => [p.build, p.events])).toEqual([
+      ['41', 1],
+      ['42', 1],
+    ]);
+
+    const timeline = await get(`/api/v1/ops/telemetry/devices/${a.deviceId}?since=${since}`);
+    expect(timeline.device).toMatchObject({ id: a.deviceId, client_platform: 'macos' });
+    expect(JSON.stringify(timeline)).not.toContain('example.com');
+    expect(timeline.events.map((e: { kind: string }) => e.kind)).toEqual(['connect', 'refusal', 'health']);
+    // The address-shaped value and the unknown attribute were dropped.
+    expect(timeline.events[1].attrs).toEqual({ helper: 'ready', stage: 'intent_write' });
+
+    // Retention: the cron deletes rows received more than 30 days ago.
+    h.setNow(h.now + 31 * 86400);
+    await h.runCron();
+    const left = await h.db.prepare('SELECT COUNT(*) AS n FROM telemetry_events').first<{ n: number }>();
+    expect(left?.n).toBe(0);
+  });
+
   it('reads the client address from CF-Connecting-IP or the rightmost forwarded hop', () => {
     const cf = new Request('https://cloud.example.test/api/v1/auth/email/start', {
       headers: {
