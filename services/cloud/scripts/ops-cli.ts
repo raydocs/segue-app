@@ -8,6 +8,10 @@ import {
   opsPutAiList,
   opsPutHomeLines,
   opsRevokeDevice,
+  opsTelemetry,
+  opsTelemetryDevice,
+  parseSinceFlag,
+  type TelemetryQuery,
   opsUpsertUser,
   parseReleasePlatform,
   type HomeLineSpec,
@@ -71,6 +75,10 @@ function usage(): string {
     '    (policy-preview.json must set version; server-added AI entries must be listed exactly in --approve-server-additions)',
     '  publish-release --url <base> --file <release.json> [--platform macos|windows] [--key-id 1] [--key-file <pkcs8.b64>]  (release.json: build, version, url, sha256, minimumBuild)',
     '  revoke-device --url <base> --device-id <n>',
+    '  telemetry summary --url <base> [--since 24h] [--until <t>] [--platform macos|windows] [--kind <k>] [--code <c>] [--build <b>] [--group-by kind,code,platform,build] [--all]   (problems only unless --all, --kind or --outcome)',
+    '  telemetry builds  --url <base> [--since 7d] [--platform ...]   (per-build health, problems per device, connect time)',
+    '  telemetry trend   --url <base> --code <c> [--since 7d] [--bucket 3600]',
+    '  telemetry device  --url <base> --device-id <n> [--since 7d] [--limit 200]   (one device timeline, newest first)',
     'Env vars: SEGUE_OPS_TOKEN (or --token-file), SEGUE_OPS_KEY_PKCS8 (or --key-file)',
   ].join('\n');
 }
@@ -79,6 +87,12 @@ export async function runOpsCli(argv: string[]): Promise<string> {
   const [command, ...rest] = argv;
   if (!command || command === '--help' || command === '-h') {
     return usage();
+  }
+  if (command === 'telemetry') {
+    const [view, ...telemetryArgs] = rest;
+    if (view === 'summary' || view === 'builds' || view === 'trend' || view === 'device') {
+      return runTelemetryCommand(view, parseFlags(telemetryArgs));
+    }
   }
   const flags = parseFlags(rest);
 
@@ -215,5 +229,37 @@ export async function runOpsCli(argv: string[]): Promise<string> {
     return JSON.stringify(res);
   }
 
+  if (command === 'telemetry') {
+    // `telemetry <view>`: parseFlags rejects positionals, so take the view first.
+    throw new Error('telemetry needs a view: summary, builds, trend or device');
+  }
+
   throw new Error(`Unknown ops command: ${command}`);
+}
+
+async function runTelemetryCommand(
+  view: 'summary' | 'builds' | 'trend' | 'device',
+  flags: Record<string, string>,
+): Promise<string> {
+  const baseUrl = requireFlag(flags, 'url');
+  const opsToken = readSecretFlagOrEnv(flags, 'token-file', 'SEGUE_OPS_TOKEN');
+  const nowSecs = Math.floor(Date.now() / 1000);
+  const query: TelemetryQuery = {
+    since: parseSinceFlag(flags.since ?? (view === 'summary' ? '24h' : '7d'), nowSecs),
+    until: parseSinceFlag(flags.until, nowSecs),
+    platform: flags.platform,
+    kind: flags.kind,
+    code: flags.code,
+    build: flags.build,
+    outcome: flags.outcome,
+    groupBy: flags['group-by'],
+    bucket: flags.bucket ? Number(flags.bucket) : undefined,
+    limit: flags.limit ? Number(flags.limit) : undefined,
+    all: flags.all === 'true',
+  };
+  if (view === 'device') {
+    const deviceId = Number(requireFlag(flags, 'device-id'));
+    return JSON.stringify(await opsTelemetryDevice({ baseUrl, opsToken, deviceId, query }), null, 2);
+  }
+  return JSON.stringify(await opsTelemetry({ baseUrl, opsToken, view, query }), null, 2);
 }

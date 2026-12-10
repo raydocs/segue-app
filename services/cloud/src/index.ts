@@ -24,6 +24,14 @@ import {
 } from './ops.js';
 import { handleRelayRevocationsText, handleRelaySync } from './relay.js';
 import { handleOpsPutRelease, handleReleaseFeed } from './release.js';
+import {
+  handleOpsTelemetryBuilds,
+  handleOpsTelemetryDevice,
+  handleOpsTelemetrySummary,
+  handleOpsTelemetryTrend,
+  handleTelemetryIngest,
+  pruneTelemetry,
+} from './telemetry.js';
 
 function parsePositiveIdSegment(raw: string): number {
   if (!/^[1-9][0-9]*$/.test(raw)) {
@@ -80,6 +88,10 @@ export function createWorkerHandler(deps: WorkerDeps = {}): ExportedHandler<Env>
           return await handleMe(request, env, nowSecs);
         }
 
+        if (method === 'POST' && path === '/api/v1/telemetry') {
+          return await handleTelemetryIngest(request, env, nowSecs);
+        }
+
         const userDeviceMatch = /^\/api\/v1\/devices\/([^/]+)$/.exec(path);
         if (method === 'DELETE' && userDeviceMatch?.[1]) {
           const deviceId = parsePositiveIdSegment(userDeviceMatch[1]);
@@ -116,6 +128,21 @@ export function createWorkerHandler(deps: WorkerDeps = {}): ExportedHandler<Env>
           return await handleOpsPutRelease(request, env, nowSecs, 'windows');
         }
 
+        if (method === 'GET' && path === '/api/v1/ops/telemetry/summary') {
+          return await handleOpsTelemetrySummary(request, env, nowSecs);
+        }
+        if (method === 'GET' && path === '/api/v1/ops/telemetry/builds') {
+          return await handleOpsTelemetryBuilds(request, env, nowSecs);
+        }
+        if (method === 'GET' && path === '/api/v1/ops/telemetry/trend') {
+          return await handleOpsTelemetryTrend(request, env, nowSecs);
+        }
+        const opsTelemetryDeviceMatch = /^\/api\/v1\/ops\/telemetry\/devices\/([^/]+)$/.exec(path);
+        if (method === 'GET' && opsTelemetryDeviceMatch?.[1]) {
+          const deviceId = parsePositiveIdSegment(opsTelemetryDeviceMatch[1]);
+          return await handleOpsTelemetryDevice(request, env, nowSecs, deviceId);
+        }
+
         const opsDeviceMatch = /^\/api\/v1\/ops\/devices\/([^/]+)$/.exec(path);
         if (method === 'DELETE' && opsDeviceMatch?.[1]) {
           const deviceId = parsePositiveIdSegment(opsDeviceMatch[1]);
@@ -149,6 +176,7 @@ export function createWorkerHandler(deps: WorkerDeps = {}): ExportedHandler<Env>
         ).bind(sessionRetentionCutoff),
         env.DB.prepare('DELETE FROM rate_limits WHERE window_start < ?1').bind(rateLimitCutoff),
       ]);
+      await pruneTelemetry(env.DB, nowSecs);
     },
   };
 }

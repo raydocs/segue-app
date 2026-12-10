@@ -83,6 +83,14 @@ envelope (no auth; signed under `segue-release-v1\0` with a policy key).
 `PUT /api/v1/ops/release/windows` (`pnpm ops publish-release --platform windows`)
 publish them; builds only move forward on each platform.
 
+## Telemetry
+
+`POST /api/v1/telemetry` takes batches of closed-set events from signed-in
+devices; `pnpm ops telemetry summary|builds|trend|device` queries them
+(`docs/design/telemetry.md`). Rows are kept 30 days.
+`pnpm telemetry-e2e-cloud --dir <dir>` starts a throwaway origin for client
+end-to-end runs.
+
 ## Contract parity
 
 `scripts/export-contract-fixtures.ts` drives the real Worker handler over

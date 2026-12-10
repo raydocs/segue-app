@@ -11,7 +11,10 @@
 - AI-lock floor: `apps/macos/scripts/ai-lock.floor.txt`, `apps/macos/Sources/SegueAILayer/AILockList.swift`, and `services/cloud/src/ai-lock.ts` mirror `raydocs/segue-core`'s `crates/segue-kernel/data/ai-lock.txt` (add-only).
 - CI: hosted `rust`, `cloud`, and `macos` (`macos-26`) jobs run on PRs into `main` and `feat/**`. `macos-xcode27` is opt-in (`workflow_dispatch` with `run_xcode27=true`).
 
+## Telemetry: check it first
+- Debugging a client bug? Query telemetry first: `pnpm ops telemetry summary|builds|trend|device` in `services/cloud`. New failure paths report a code (`docs/design/telemetry.md`).
+
 ## Domain Docs
 - macOS: `docs/design/macos.md`, `apps/macos/scripts/vm/README.md`
 - Windows: `docs/design/windows.md`
-- Client & cloud: `docs/design/segue-client.md`, `docs/design/segue-cloud-mvp.md`, `services/cloud/README.md`
+- Client & cloud: `docs/design/segue-client.md`, `docs/design/segue-cloud-mvp.md`, `services/cloud/README.md`, `docs/design/telemetry.md`
