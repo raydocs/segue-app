@@ -55,7 +55,7 @@ mkdir -m 700 /root/segue-keys                          # 从电脑 scp 那三个
 
 它会做这些事：检查公钥齐全、`ticket-1.pkcs8` 和公钥对得上；在 `/etc/segue-cloud/secrets` 里生成 JWT、OTP、运维令牌和中继同步令牌（已经存在的就保留）；从 Cloudflare 官网取它的 IP 段，加上 `FORWARDER_IPS`，作为可信的转发方；然后用 Docker 启动三个容器：
 
-- `cloud`：Node + SQLite 源站，数据在 `/var/lib/segue-cloud/data`，带健康检查（`/healthz`）。
+- `cloud`：SQLite 源站，同一份 Node 代码跑在 Bun 上（内存约为 Node 的一半），数据在 `/var/lib/segue-cloud/data`，带健康检查（`/healthz`）。
 - `caddy`：给 `DOMAIN_A` 和 `DOMAIN_B` 自动签 Let's Encrypt 证书。只有 Cloudflare 和转发 VPS 能告诉源站真实的用户 IP，其他人伪造的转发头一律丢掉。
 - `backup`：每 6 小时用 `VACUUM INTO` 拍一份一致快照，gzip 后放在 `/var/lib/segue-cloud/backups`，保留 14 天。
 
