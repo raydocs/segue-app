@@ -22,7 +22,8 @@ param(
   [Parameter(Mandatory = $true)][string]$StageDir,
   # PFX that signed the payload; signs the fixture exes with the same publisher.
   [Parameter(Mandatory = $true)][string]$PfxPath,
-  [string]$PfxPassword = "segue-dev-test",
+  # PFX password; empty uses sign-dev.ps1's default.
+  [string]$PfxPassword = "",
   # Build number of $SetupExe; defaults to the number after the last '-'.
   [string]$Build = "",
   [string]$WorkDir = "$env:SystemDrive\segue-matrix",
@@ -292,7 +293,9 @@ $TonoUninstall = Join-Path $fixtureDir "tono-service-uninstall.exe"
 foreach ($copy in @($script:PipeClient, $StubService, $TonoService, $TonoRelease, $TonoUninstall)) {
   Copy-Item -LiteralPath $fixture -Destination $copy -Force
 }
-& (Join-Path $PSScriptRoot "..\..\installer\sign-dev.ps1") -Files @($script:PipeClient, $StubService) -PfxPath $PfxPath -PfxPassword $PfxPassword -TrustMachine | Out-Null
+$signArgs = @{ Files = @($script:PipeClient, $StubService); PfxPath = $PfxPath; TrustMachine = $true }
+if ($PfxPassword -ne "") { $signArgs.PfxPassword = $PfxPassword }
+& (Join-Path $PSScriptRoot "..\..\installer\sign-dev.ps1") @signArgs | Out-Null
 
 Write-Host "segue-matrix: setup=$SetupExe build=$Build work=$WorkDir"
 
