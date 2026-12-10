@@ -6,13 +6,15 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const cloudDir = path.resolve(__dirname, '..');
-const tscBin = path.join(cloudDir, 'node_modules/.bin/tsc');
+// Run TypeScript's own entry with node: `.bin/tsc` is a `.cmd` shim on Windows.
+const tscBin = path.join(cloudDir, 'node_modules/typescript/bin/tsc');
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'segue-cloud-ops-'));
 
 try {
   execFileSync(
-    tscBin,
+    process.execPath,
     [
+      tscBin,
       '--project',
       path.join(cloudDir, 'tsconfig.json'),
       '--noEmit',

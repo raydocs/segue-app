@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
+import { DatabaseSync, type SQLInputValue, type StatementSync } from 'node:sqlite';
 
 function normalizeBindParam(value: unknown): SQLInputValue {
   if (
@@ -22,11 +22,11 @@ function normalizeBindParam(value: unknown): SQLInputValue {
 }
 
 class SqliteD1PreparedStatement {
-  private readonly db: DatabaseSync;
+  private readonly db: SqliteD1Database;
   private readonly sql: string;
   private readonly params: SQLInputValue[];
 
-  constructor(db: DatabaseSync, sql: string, params: SQLInputValue[] = []) {
+  constructor(db: SqliteD1Database, sql: string, params: SQLInputValue[] = []) {
     this.db = db;
     this.sql = sql;
     this.params = params;
@@ -41,7 +41,7 @@ class SqliteD1PreparedStatement {
   }
 
   async first<T = Record<string, unknown>>(colName?: string): Promise<T | null> {
-    const stmt = this.db.prepare(this.sql);
+    const stmt = this.db.statement(this.sql);
     const row = stmt.get(...this.params) as Record<string, unknown> | undefined;
     if (!row) return null;
     if (colName !== undefined) {
@@ -55,7 +55,7 @@ class SqliteD1PreparedStatement {
   }
 
   async all<T = Record<string, unknown>>(): Promise<D1Result<T>> {
-    const stmt = this.db.prepare(this.sql);
+    const stmt = this.db.statement(this.sql);
     const rows = stmt.all(...this.params) as Record<string, unknown>[];
     return {
       results: rows.map((r) => ({ ...r }) as T),
@@ -73,7 +73,7 @@ class SqliteD1PreparedStatement {
   }
 
   async raw<T = unknown[]>(options?: { columnNames?: boolean }): Promise<T[]> {
-    const stmt = this.db.prepare(this.sql);
+    const stmt = this.db.statement(this.sql);
     const rows = stmt.all(...this.params) as Record<string, unknown>[];
     const out = rows.map((r) => Object.values(r)) as unknown as T[];
     if (options?.columnNames && rows[0]) {
@@ -83,7 +83,7 @@ class SqliteD1PreparedStatement {
   }
 
   execSyncStatement(): D1Result {
-    const stmt = this.db.prepare(this.sql);
+    const stmt = this.db.statement(this.sql);
     if (statementReturnsRows(this.sql)) {
       const rows = stmt.all(...this.params) as Record<string, unknown>[];
       return {
@@ -125,6 +125,8 @@ function statementReturnsRows(sql: string): boolean {
 export class SqliteD1Database {
   readonly rawDb: DatabaseSync;
   readonly dbPath: string;
+  /** Compiled once per SQL text: handlers run the same few dozen queries. */
+  private readonly statements = new Map<string, StatementSync>();
 
   constructor(migrationsDir: string, dbPath = ':memory:') {
     this.dbPath = dbPath;
@@ -179,7 +181,16 @@ export class SqliteD1Database {
   }
 
   prepare(query: string): D1PreparedStatement {
-    return new SqliteD1PreparedStatement(this.rawDb, query) as unknown as D1PreparedStatement;
+    return new SqliteD1PreparedStatement(this, query) as unknown as D1PreparedStatement;
+  }
+
+  statement(sql: string): StatementSync {
+    let stmt = this.statements.get(sql);
+    if (!stmt) {
+      stmt = this.rawDb.prepare(sql);
+      this.statements.set(sql, stmt);
+    }
+    return stmt;
   }
 
   async batch<T = unknown>(statements: D1PreparedStatement[]): Promise<D1Result<T>[]> {
@@ -237,6 +248,7 @@ export class SqliteD1Database {
         // Ignore checkpoint error during close
       }
     }
+    this.statements.clear();
     this.rawDb.close();
   }
 }
