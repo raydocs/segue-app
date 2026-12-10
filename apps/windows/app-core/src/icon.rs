@@ -84,31 +84,17 @@ fn in_glyph(x: f32, y: f32) -> bool {
     })
 }
 
-/// An RGBA PNG with stored (uncompressed) deflate blocks, so no encoder
-/// crate is needed.
+/// An RGBA PNG; `zlib` compresses its unfiltered rows into a zlib stream
+/// (the build script's encoder, so the app links none).
 #[allow(dead_code)]
-pub fn png(size: u32) -> Vec<u8> {
+pub fn png(size: u32, zlib: impl Fn(&[u8]) -> Vec<u8>) -> Vec<u8> {
     let rgba = rgba(size);
     let mut raw = Vec::with_capacity(rgba.len() + size as usize);
     for row in rgba.chunks((size * 4) as usize) {
         raw.push(0);
         raw.extend_from_slice(row);
     }
-    let mut zlib = vec![0x78, 0x01];
-    let blocks: Vec<&[u8]> = raw.chunks(0xffff).collect();
-    for (i, block) in blocks.iter().enumerate() {
-        zlib.push(u8::from(i + 1 == blocks.len()));
-        let len = block.len() as u16;
-        zlib.extend_from_slice(&len.to_le_bytes());
-        zlib.extend_from_slice(&(!len).to_le_bytes());
-        zlib.extend_from_slice(block);
-    }
-    let (mut a, mut b) = (1u32, 0u32);
-    for &byte in &raw {
-        a = (a + byte as u32) % 65521;
-        b = (b + a) % 65521;
-    }
-    zlib.extend_from_slice(&((b << 16) | a).to_be_bytes());
+    let zlib = zlib(&raw);
 
     let mut ihdr = Vec::new();
     ihdr.extend_from_slice(&size.to_be_bytes());
@@ -141,11 +127,22 @@ fn crc32(bytes: &[u8]) -> u32 {
     !crc
 }
 
-/// An `.ico` with one 32-bit BMP image (bottom-up BGRA, empty AND mask)
-/// per size, so Windows picks a sharp one for each place it shows the icon.
+/// An `.ico` with one 32-bit image per size, so Windows picks a sharp one
+/// for each place it shows the icon: a BMP (bottom-up BGRA, empty AND mask)
+/// below 256 px, and at 256 px a PNG compressed with `zlib`, which keeps
+/// the largest image from being most of the file.
 #[allow(dead_code)]
-pub fn ico(sizes: &[u32]) -> Vec<u8> {
-    let images: Vec<Vec<u8>> = sizes.iter().map(|&size| bmp(size)).collect();
+pub fn ico(sizes: &[u32], zlib: impl Fn(&[u8]) -> Vec<u8>) -> Vec<u8> {
+    let images: Vec<Vec<u8>> = sizes
+        .iter()
+        .map(|&size| {
+            if size >= 256 {
+                png(size, &zlib)
+            } else {
+                bmp(size)
+            }
+        })
+        .collect();
     let mut out = vec![0, 0, 1, 0];
     out.extend_from_slice(&(sizes.len() as u16).to_le_bytes());
     let mut offset = 6 + 16 * sizes.len() as u32;

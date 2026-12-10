@@ -7,7 +7,10 @@ fn main() {
     // embedded in Segue.exe. It is drawn in code and gitignored, so the
     // repository carries no image files.
     std::fs::create_dir_all("icons").expect("create icons/");
-    std::fs::write("icons/icon.ico", icon::ico(&[16, 24, 32, 48, 256])).expect("write icon.ico");
+    let ico = icon::ico(&[16, 24, 32, 48, 256], |raw| {
+        miniz_oxide::deflate::compress_to_vec_zlib(raw, 10)
+    });
+    std::fs::write("icons/icon.ico", ico).expect("write icon.ico");
     println!("cargo:rerun-if-changed=../app-core/src/icon.rs");
     #[cfg(windows)]
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {

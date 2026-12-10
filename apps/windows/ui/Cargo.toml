@@ -15,7 +15,9 @@ description = "Segue for Windows: the tray app (Native Shell) that talks to Segu
 [profile.release]
 lto = true
 codegen-units = 1
-opt-level = "s"
+# "z" over "s": Segue.exe is 1.6 MB smaller, and no slower to its first
+# frame on the Windows test box.
+opt-level = "z"
 strip = true
 
 [lib]
@@ -52,6 +54,9 @@ nsh-platform-windows = { git = "https://github.com/longbridge/nsh", tag = "v0.9.
 [dev-dependencies]
 nsh-engine = { git = "https://github.com/longbridge/nsh", tag = "v0.9.0", default-features = false }
 nsh-testing = { git = "https://github.com/longbridge/nsh", tag = "v0.9.0", default-features = false }
+
+[build-dependencies]
+miniz_oxide = "0.8"
 
 [target.'cfg(windows)'.build-dependencies]
 winresource = "0.1"
