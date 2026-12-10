@@ -19,6 +19,10 @@ SetCompressor /SOLID lzma
 !endif
 
 !include "MUI2.nsh"
+!ifdef SEGUE_ICON
+  !define MUI_ICON "${SEGUE_ICON}"
+  !define MUI_UNICON "${SEGUE_ICON}"
+!endif
 !include "LogicLib.nsh"
 
 Name "Segue Uninstaller"

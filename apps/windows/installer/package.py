@@ -50,6 +50,9 @@ SEMVER_RE = re.compile(r"^([0-9]+)\.([0-9]+)\.([0-9]+)(?:[-+][A-Za-z0-9._-]+)?$"
 
 INSTALLER_DIR = pathlib.Path(__file__).resolve().parent
 REPO_ROOT = INSTALLER_DIR.parents[2]
+# Written by the UI crate's build.rs from the placeholder icon drawing, so
+# build the UI before staging.
+APP_ICON = REPO_ROOT / "apps" / "windows" / "ui" / "src-tauri" / "icons" / "icon.ico"
 DEFAULT_AI_LOCK = REPO_ROOT / "apps" / "macos" / "Tests" / "SegueAILayerTests" / "Fixtures" / "ai-lock.txt"
 
 
@@ -296,6 +299,11 @@ def stage_payload(
     if sha256_file(wintun_dst) != WINTUN_DLL_SHA256:
         raise ValueError("copied wintun.dll digest mismatch")
 
+    if not APP_ICON.is_file():
+        raise FileNotFoundError(f"missing app icon (build the UI first): {APP_ICON}")
+    icon = (stage_dir / "segue.ico").resolve()
+    shutil.copy2(APP_ICON, icon)
+
     shutil.copy2(ai_lock, bin_out / "ai-lock.txt")
     shutil.copy2(cloud_json, bin_out / "cloud.json")
     shutil.copy2(cloud_json, app_out / "cloud.json")
@@ -310,6 +318,7 @@ def stage_payload(
             f"-DSEGUE_VI_VERSION={vi}",
             f"-DSEGUE_PUBLISHER={publisher}",
             f"-DSEGUE_OUT_FILE={uninstall_out}",
+            f"-DSEGUE_ICON={icon}",
             str(INSTALLER_DIR / "uninstall.nsi"),
         ]
         subprocess.run(cmd, check=True)
@@ -350,6 +359,7 @@ def pack_installer(
         stage_dir / "payload" / "bin" / "segue-kernel.exe",
         stage_dir / "payload" / "app" / "Segue.exe",
         stage_dir / "uninstall.exe",
+        stage_dir / "segue.ico",
     ):
         if not required.is_file():
             raise FileNotFoundError(f"missing staged artifact before NSIS pack: {required}")
@@ -366,6 +376,7 @@ def pack_installer(
         f"-DSEGUE_PUBLISHER={publisher}",
         f"-DSEGUE_ALLOW_DEV={'1' if allow_dev else '0'}",
         f"-DSEGUE_STAGE_DIR={stage_dir.resolve()}",
+        f"-DSEGUE_ICON={(stage_dir / 'segue.ico').resolve()}",
         f"-DSEGUE_OUT_FILE={out_resolved}",
         str(INSTALLER_DIR / "segue.nsi"),
     ]
