@@ -11,10 +11,12 @@ private final class ScriptedCommands: SystemCommands {
     var files: [String: String] = [:]
     var directories: [String: [String]] = [:]
     private(set) var ran: [String] = []
+    var onRun: ((String) -> Void)?
 
     func run(program: String, arguments: [String], standardInput _: String?) throws -> SystemCommandOutput {
         let key = ([program] + arguments).joined(separator: " ")
         ran.append(key)
+        onRun?(key)
         guard let out = outputs[key] else {
             return SystemCommandOutput(status: 1, stdout: "", stderr: "unscripted")
         }
@@ -119,7 +121,7 @@ final class NetworkConflictsTests: XCTestCase {
         commands.files["/etc/resolver/example.com"] = "nameserver 127.0.0.1\nport 1053\n"
         commands.files["/etc/resolver/example.net"] = ResolverFiles.marker + "\nnameserver 127.0.0.1\nport 5354\n"
         commands.files["/etc/resolver/example.org"] = "nameserver 192.0.2.53\n"
-        commands.outputs["/usr/sbin/lsof -nP -iUDP:1053 -Fp"] = "p42\n"
+        commands.outputs["/usr/sbin/lsof -nP -iUDP:1053 -Fpn"] = "p42\nf9\nn127.0.0.1:1053\n"
         let loopback = LoopbackSettingsStatus(serviceDNS: [ServiceDNSReport(service: "Wi-Fi", servers: [])])
         let scanner = NetworkConflictScanner(
             commands: commands,
@@ -135,6 +137,82 @@ final class NetworkConflictsTests: XCTestCase {
             NetworkConflict(kind: NetworkConflict.pacProxy, owner: "sing-box", detail: "Wi-Fi 127.0.0.1:33331"),
             NetworkConflict(kind: NetworkConflict.resolverFile, owner: "sing-box", detail: "example.com"),
         ])
+    }
+
+    /// A local DNS server on port 53 is named after the process bound to
+    /// port 53, not a client that only sends queries to some port 53.
+    func testDNSOwnerIsTheProcessBoundToLocalPort53() {
+        let commands = ScriptedCommands()
+        commands.outputs["/usr/sbin/lsof -nP -iUDP:53 -Fpn"] = """
+        p301
+        f12
+        n192.0.2.10:63115->192.0.2.1:53
+        p501
+        f9
+        n127.0.0.1:53
+        """
+        commands.outputs["/bin/ps -o comm= -p 301"] = "/usr/bin/dig\n"
+        commands.outputs["/bin/ps -o comm= -p 501"] = "/Applications/Clash Verge.app/Contents/MacOS/verge-mihomo\n"
+        let loopback = LoopbackSettingsStatus(serviceDNS: [ServiceDNSReport(service: "Wi-Fi", servers: ["127.0.0.1"])])
+        let scanner = NetworkConflictScanner(commands: commands, resolverDirectory: "/etc/resolver", lockedSuffixes: { [] })
+
+        let found = scanner.scan(loopback: loopback, ownTun: nil)
+
+        XCTAssertEqual(found, [
+            NetworkConflict(kind: NetworkConflict.dnsOverride, owner: "Clash Verge", detail: "Wi-Fi 127.0.0.1"),
+        ])
+    }
+
+    /// Turning protection on installs the AI lock before the conflict scan
+    /// or the network survey runs any command, so a hung `lsof` or
+    /// `networksetup` cannot hold the lock back.
+    func testArmInstallsTheLockBeforeScanningForConflicts() throws {
+        let directory = try temporaryDirectory("arm-scan")
+        addTeardownBlock { try? FileManager.default.removeItem(at: directory) }
+        let supervisor = KernelSupervisor(
+            kernelPath: "/Library/Application Support/Segue/bin/current/segue-kernel",
+            configPath: directory.appendingPathComponent("kernel.json").path,
+            stateDir: directory.appendingPathComponent("kernel").path,
+            launcher: FakeLauncher()
+        )
+        let layerCommands = RecordingSystemCommands()
+        let layer = AILayerController(
+            commands: layerCommands,
+            kernel: supervisor,
+            list: AILockList(suffixes: ["example.com"], cidrs: []),
+            paths: AILayerPaths(
+                resolverDirectory: "/etc/resolver",
+                guardAddress: "127.0.0.1",
+                guardPort: AILayerPaths.defaultGuardPort
+            )
+        )
+        let probes = ScriptedCommands()
+        var ranBeforeLock: [String] = []
+        probes.onRun = { if layerCommands.anchorRules == nil { ranBeforeLock.append($0) } }
+        let session = HelperSession(
+            store: IntentStore(fileURL: directory.appendingPathComponent("ai-lock.intent")),
+            kernel: supervisor,
+            layer: layer,
+            control: nil,
+            reconcileOnInit: false,
+            tunnelTimeout: 0,
+            loopback: LoopbackSettings(commands: probes),
+            conflicts: NetworkConflictScanner(commands: probes, resolverDirectory: "/etc/resolver", lockedSuffixes: { [] })
+        )
+
+        _ = try session.handle(HelperEnvelope.arm(ArmIntent(
+            generation: 4,
+            anchorRevision: 1,
+            manifestDigest: "abc",
+            egress: [],
+            exitIfaces: [],
+            strict: false,
+            evidence: ArmEvidence(policyVersion: nil, posture: "off")
+        )))
+
+        XCTAssertNotNil(layerCommands.anchorRules)
+        XCTAssertFalse(probes.ran.isEmpty, "arm should still rescan")
+        XCTAssertEqual(ranBeforeLock, [])
     }
 
     /// A second read inside the TTL reuses the scan; a forced one reruns it.

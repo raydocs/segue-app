@@ -332,6 +332,7 @@ public final class HelperSession {
     }
 
     public func handle(_ envelope: HelperEnvelope) throws -> HelperEnvelope {
+        var rescanConflicts = false
         switch envelope.kind {
         case .arm:
             guard let arm = envelope.arm else { throw HelperProtocolError.malformed }
@@ -352,15 +353,9 @@ public final class HelperSession {
             lock.lock()
             releasePending = false
             lock.unlock()
-            // Scan fresh on every arm, so a takeover that started since the
-            // last read-back is named in this reply.
-            _ = conflicts?.scan(
-                loopback: loopback?.currentStatus(forceRefresh: true),
-                ownTun: kernel.snapshotWithStatusJSON().snapshot.tunInterface,
-                forceRefresh: true
-            )
             converge { try layer.arm() }
             startKernel()
+            rescanConflicts = true
         case .disarm:
             guard let disarm = envelope.disarm else { throw HelperProtocolError.malformed }
             // Quitting the app keeps the hold (design §1, "App quit"). A
@@ -469,6 +464,18 @@ public final class HelperSession {
             _ = loopback?.clearBroken()
         case .status, .error:
             throw HelperProtocolError.malformed
+        }
+        if rescanConflicts {
+            // Scan fresh on every arm, so a takeover that started since the
+            // last read-back is named in this reply. Only after the lock is
+            // installed and the transition lock is released: `lsof` and
+            // `networksetup` can hang, and that must never hold the lock
+            // back or block a disarm.
+            _ = conflicts?.scan(
+                loopback: loopback?.currentStatus(forceRefresh: true),
+                ownTun: kernel.snapshotWithStatusJSON().snapshot.tunInterface,
+                forceRefresh: true
+            )
         }
         return HelperEnvelope.status(currentStatus())
     }

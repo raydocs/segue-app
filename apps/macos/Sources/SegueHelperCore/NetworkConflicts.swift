@@ -357,8 +357,35 @@ public final class NetworkConflictScanner {
         listenerProgram(arguments: ["-nP", "-iTCP:\(port)", "-sTCP:LISTEN", "-Fp"])
     }
 
+    /// `-iUDP:53` also lists clients whose remote port is 53, so only a
+    /// socket whose local address ends in the port counts.
     private func listenerProgram(udpPort port: UInt16) -> String? {
-        listenerProgram(arguments: ["-nP", "-iUDP:\(port)", "-Fp"])
+        guard let out = try? commands.run(
+            program: programs.lsof,
+            arguments: ["-nP", "-iUDP:\(port)", "-Fpn"],
+            standardInput: nil
+        ) else { return nil }
+        for pid in Self.udpBoundPIDs(lsof: out.stdout, port: port) {
+            if let path = programPath(pid: pid) { return path }
+        }
+        return nil
+    }
+
+    /// PIDs in `lsof -Fpn` output with a UDP socket bound to local `port`
+    /// (`n127.0.0.1:53`, `n*:53`, `n[::1]:53`). A connected client reads
+    /// `nlocal->remote:53` and is left out.
+    static func udpBoundPIDs(lsof text: String, port: UInt16) -> [Int32] {
+        var found: [Int32] = []
+        var pid: Int32?
+        for raw in text.split(whereSeparator: \.isNewline) {
+            if raw.hasPrefix("p") {
+                pid = Int32(raw.dropFirst())
+            } else if raw.hasPrefix("n"), let pid, !found.contains(pid) {
+                let local = raw.dropFirst().components(separatedBy: "->")[0]
+                if local.split(separator: ":").last == Substring(String(port)) { found.append(pid) }
+            }
+        }
+        return found
     }
 
     private func listenerProgram(arguments: [String]) -> String? {
