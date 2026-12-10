@@ -57,11 +57,14 @@ Section "Uninstall" SecUninstall
     FileRead $CurrentFile $CurrentBuild
     FileClose $CurrentFile
     ; Trim trailing CR/LF.
-    StrCpy $1 $CurrentBuild 1 -1
-    ${DoWhile} $1 == "$\n"
-    ${OrIf} $1 == "$\r"
-      StrCpy $CurrentBuild $CurrentBuild -1
+    ${Do}
       StrCpy $1 $CurrentBuild 1 -1
+      ${If} $1 == "$\n"
+      ${OrIf} $1 == "$\r"
+        StrCpy $CurrentBuild $CurrentBuild -1
+      ${Else}
+        ${ExitDo}
+      ${EndIf}
     ${Loop}
     ${If} ${FileExists} "$PROGRAMFILES64\Segue\bin\$CurrentBuild\segue-update.exe"
       StrCpy $UpdaterPath "$PROGRAMFILES64\Segue\bin\$CurrentBuild\segue-update.exe"

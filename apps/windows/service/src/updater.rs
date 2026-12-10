@@ -1471,12 +1471,13 @@ impl<'a, H: UpdateHost> Updater<'a, H> {
     }
 
     fn shortcut_matches(&self, build: &str) -> bool {
-        let want = self.layout.app_exe(build).display().to_string();
+        let want_path = self.layout.app_exe(build);
+        let want = canonical_or_raw(&want_path);
         self.host
             .read_shortcut(&self.layout.shortcut_path)
             .ok()
             .flatten()
-            .is_some_and(|have| same_image(&have.display().to_string(), &want))
+            .is_some_and(|have| same_image(&canonical_or_raw(&have), &want))
     }
 
     fn boot_repair_matches(&self) -> bool {
@@ -1616,6 +1617,13 @@ fn same_command_line(a: &str, b: &str) -> bool {
     let (exe_a, args_a) = split(a);
     let (exe_b, args_b) = split(b);
     same_image(&exe_a, &exe_b) && args_a == args_b
+}
+
+fn canonical_or_raw(path: &Path) -> String {
+    fs::canonicalize(path)
+        .unwrap_or_else(|_| path.to_path_buf())
+        .display()
+        .to_string()
 }
 
 fn now_secs() -> u64 {

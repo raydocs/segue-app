@@ -980,9 +980,11 @@ mod tests {
         let lnk = dir.join("Segue.lnk");
         write_shell_link(&lnk, &app).unwrap();
         let read_back = read_shell_link(&lnk).unwrap().unwrap();
+        let canon_got = fs::canonicalize(&read_back).unwrap().display().to_string();
+        let canon_want = fs::canonicalize(&app).unwrap().display().to_string();
         assert!(
-            crate::caller::same_image(&read_back.display().to_string(), &app.display().to_string()),
-            "read_back={read_back:?} expected={app:?}"
+            crate::caller::same_image(&canon_got, &canon_want),
+            "read_back={canon_got:?} expected={canon_want:?}"
         );
 
         let boot_exe = dir.join("boot").join("segue-update.exe");

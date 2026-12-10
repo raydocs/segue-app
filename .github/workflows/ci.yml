@@ -115,7 +115,9 @@ jobs:
         shell: pwsh
         run: |
           cargo build --release --locked -p segue-service
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo build --release --locked --manifest-path apps/windows/ui/src-tauri/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Prepare kernel binary for packaging check
         id: kernel
         shell: pwsh
@@ -131,6 +133,7 @@ jobs:
             $kernelPath = Join-Path $work "segue-kernel.exe"
             Set-Content -LiteralPath $stubSrc -Value 'fn main() { std::process::exit(0); }'
             rustc $stubSrc --edition 2021 -C opt-level=s -o $kernelPath
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
           "work=$work" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
           "kernel=$kernelPath" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
@@ -148,6 +151,7 @@ jobs:
             --service-bin-dir target/release `
             --app-exe apps/windows/ui/src-tauri/target/release/Segue.exe `
             --kernel-exe "${{ steps.kernel.outputs.kernel }}"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $files = (Get-Content -LiteralPath "${{ steps.kernel.outputs.stage }}\sign-inner.txt") -join ","
           "inner_files=$files" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
       - name: Azure login for Artifact Signing
@@ -187,6 +191,7 @@ jobs:
             --version 0.1.0 `
             @devFlag `
             --out "${{ steps.kernel.outputs.setup }}"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Sign setup executable with Azure Artifact Signing
         if: env.USE_AZURE_SIGNING == 'true'
         uses: azure/artifact-signing-action@v2
@@ -217,6 +222,7 @@ jobs:
             --version 0.1.0 `
             --url "https://downloads.example.test/SegueSetup-0.1.0-${{ github.run_number }}.exe" `
             --out "${{ steps.kernel.outputs.work }}\release.json"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
   cloud:
     runs-on: ubuntu-latest
