@@ -33,6 +33,7 @@ pub mod release;
 pub mod service;
 pub mod spec;
 pub mod supervisor;
+pub mod updater;
 
 #[cfg(windows)]
 #[allow(unsafe_code)]

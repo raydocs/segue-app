@@ -168,25 +168,25 @@ pub fn decode_request(line: &[u8]) -> Result<Request, RefusalCode> {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StatusEvidence {
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tcp_proof_ms: Option<u64>,
     /// The name layer read back as held.
     pub dns_readback: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProcessReport {
     pub state: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KernelReport {
     pub state: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pid: Option<u32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_exit: Option<String>,
     /// Redacted tail (≤2 KiB) of `kernel.stderr.log`, set only while `state`
     /// is `kernel_failed`.
@@ -214,7 +214,7 @@ pub struct DiagnosticsBody {
 
 /// The status read-back. The keys the macOS `HelperStatus` requires are
 /// here with the same meaning; the Windows-only ones are added at the end.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StatusBody {
     pub armed: bool,
     pub generation: u64,
@@ -222,15 +222,16 @@ pub struct StatusBody {
     pub rules_digest: String,
     pub evidence: StatusEvidence,
     /// Always present, `null` when nothing is wrong.
+    #[serde(default)]
     pub last_error: Option<String>,
     pub ai_layer: AiLayer,
     pub helper: ProcessReport,
     pub kernel: KernelReport,
     pub guard_listening: bool,
     pub dns_mode: DnsMode,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ai_list_error: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kernel_status_json: Option<String>,
     // Windows.
     /// The filters enumerated under Segue's provider equal the expected set.
@@ -238,11 +239,14 @@ pub struct StatusBody {
     /// Every armed name is held by a correct Segue NRPT rule.
     pub names_held: bool,
     /// The LUID the tunnel permit names, while it exists.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tun_luid: Option<u64>,
     /// Read-only Tono migration and loopback proxy report when notable.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tono: Option<TonoSurvey>,
+    /// Build folder name of the running `SegueService.exe` (`bin\<build>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -325,4 +329,18 @@ pub fn report_reply<T: Serialize>(report: &T) -> Vec<u8> {
         report: Some(report),
         error: None,
     })
+}
+
+/// Request line `segue-update` sends on `\\.\pipe\segue-service`.
+pub const STATUS_READ_REQUEST: &[u8] = b"{\"version\":1,\"kind\":\"status_read\"}\n";
+
+/// Decodes a `status` reply line returned by `SegueService`.
+pub fn decode_status_reply(line: &[u8]) -> Result<StatusBody, RefusalCode> {
+    let (object, kind) = envelope(line)?;
+    if kind != "status" {
+        return Err(RefusalCode::Malformed);
+    }
+    only_body(&object, Some("status"))?;
+    let value = object.get("status").cloned().unwrap_or(Value::Null);
+    serde_json::from_value(value).map_err(|_| RefusalCode::Malformed)
 }

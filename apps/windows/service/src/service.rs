@@ -499,6 +499,7 @@ impl<M: Machine> Service<M> {
             names_held: layer.names_held,
             tun_luid: inputs.tunnel.permitted_luid(),
             tono: tono.is_notable().then_some(tono),
+            build: self.paths.build_name(),
         }
     }
 }

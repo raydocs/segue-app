@@ -32,11 +32,13 @@ use super::machine::WinMachine;
 use super::pipe::{current_user_sid, PipeServer};
 use super::scm::{self, WinServiceControl};
 use super::{trust, wide};
-use crate::caller::{authorize, image_text, parse_allowed_sids, CallerPolicy};
+use crate::caller::{
+    authorize, authorize_role, image_text, parse_allowed_sids, CallerPolicy, CallerRole,
+};
 use crate::kernel::HttpControl;
 use crate::paths::{Paths, PIPE_RELEASE, PIPE_SERVICE};
 use crate::protocol::{
-    decode_release_request, decode_request, error_reply, report_reply, MAX_LINE_BYTES,
+    decode_release_request, decode_request, error_reply, report_reply, Request, MAX_LINE_BYTES,
 };
 use crate::release::Restorer;
 use crate::service::{Service, TICK_MS};
@@ -162,8 +164,8 @@ fn own_publisher() -> Option<String> {
         .and_then(|exe| trust::publisher(&exe))
 }
 
-/// Answers one request line with one reply line.
-type LineHandler = dyn Fn(&[u8]) -> Vec<u8> + Send + Sync;
+/// Answers one request line with one reply line for the caller's role.
+type LineHandler = dyn Fn(CallerRole, &[u8]) -> Vec<u8> + Send + Sync;
 
 /// Accepts connections on `pipe` forever, one thread each. Every caller is
 /// checked before a byte is read; each line is answered by `handle`.
@@ -171,6 +173,7 @@ fn listen(
     pipe: &'static str,
     paths: Paths,
     failures: Arc<LastFailureStore>,
+    allow_status_reader: bool,
     handle: Arc<LineHandler>,
 ) {
     let publisher = own_publisher();
@@ -197,12 +200,23 @@ fn listen(
                 let verdict = connection
                     .caller()
                     .map_err(|_| "caller unreadable")
-                    .and_then(|facts| authorize(&facts, &policy).map_err(|d| d.as_str()));
+                    .and_then(|facts| {
+                        if allow_status_reader {
+                            authorize_role(&facts, &policy).map_err(|d| d.as_str())
+                        } else {
+                            authorize(&facts, &policy)
+                                .map(|()| CallerRole::App)
+                                .map_err(|d| d.as_str())
+                        }
+                    });
                 let mut file = connection.into_file();
-                if let Err(why) = verdict {
-                    let _ = file.write_all(&error_reply(RefusalCode::Unauthorized, why));
-                    return;
-                }
+                let role = match verdict {
+                    Ok(role) => role,
+                    Err(why) => {
+                        let _ = file.write_all(&error_reply(RefusalCode::Unauthorized, why));
+                        return;
+                    }
+                };
                 let mut reader = BufReader::new(file.try_clone().expect("pipe handle clones"));
                 loop {
                     let mut line = Vec::new();
@@ -218,7 +232,7 @@ fn listen(
                         }
                         Ok(_) => {}
                     }
-                    if file.write_all(&handle(&line)).is_err() || file.flush().is_err() {
+                    if file.write_all(&handle(role, &line)).is_err() || file.flush().is_err() {
                         return;
                     }
                 }
@@ -246,15 +260,23 @@ fn service_body() -> std::io::Result<()> {
     )));
     let handler = {
         let service = service.clone();
-        Arc::new(move |line: &[u8]| match decode_request(line) {
-            Ok(request) => service
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .handle(request),
-            Err(code) => error_reply(code, "request refused"),
-        })
+        Arc::new(
+            move |role: CallerRole, line: &[u8]| match decode_request(line) {
+                Ok(request)
+                    if role == CallerRole::StatusReader
+                        && !matches!(request, Request::StatusRead) =>
+                {
+                    error_reply(RefusalCode::Unauthorized, "status_read only")
+                }
+                Ok(request) => service
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .handle(request),
+                Err(code) => error_reply(code, "request refused"),
+            },
+        )
     };
-    listen(PIPE_SERVICE, paths, failures, handler);
+    listen(PIPE_SERVICE, paths, failures, true, handler);
     report(SERVICE_RUNNING, NO_ERROR);
     // Converge from intent once the pipe listens (rule 2), then every tick.
     let started = Instant::now();
@@ -280,11 +302,13 @@ fn release_body() -> std::io::Result<()> {
         WinMachine::open()?,
         WinServiceControl,
     )));
-    let handler = Arc::new(move |line: &[u8]| match decode_release_request(line) {
-        Ok(()) => report_reply(&restorer.lock().unwrap_or_else(|p| p.into_inner()).restore()),
-        Err(code) => error_reply(code, "request refused"),
-    });
-    listen(PIPE_RELEASE, paths, failures, handler);
+    let handler = Arc::new(
+        move |_: CallerRole, line: &[u8]| match decode_release_request(line) {
+            Ok(()) => report_reply(&restorer.lock().unwrap_or_else(|p| p.into_inner()).restore()),
+            Err(code) => error_reply(code, "request refused"),
+        },
+    );
+    listen(PIPE_RELEASE, paths, failures, false, handler);
     report(SERVICE_RUNNING, NO_ERROR);
     // Nothing to do until the SCM stops it: sleep until the handler wakes us.
     let _ = MAIN.set(std::thread::current());

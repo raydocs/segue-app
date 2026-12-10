@@ -22,7 +22,7 @@
 
 use std::collections::BTreeSet;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::ai_list::AiLockList;
 use crate::guid::Guid;
@@ -110,7 +110,7 @@ impl Observation {
 }
 
 /// `ai_layer` in the status, same strings as macOS.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AiLayer {
     /// Held, names on the kernel.
@@ -125,7 +125,7 @@ pub enum AiLayer {
 }
 
 /// `dns_mode` in the status. Never `system` while armed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DnsMode {
     Kernel,
