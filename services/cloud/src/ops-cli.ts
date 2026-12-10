@@ -4,6 +4,8 @@ import {
   POLICY_SIG_CONTEXT,
   RELEASE_SIG_CONTEXT,
   canonicalDomain,
+  isNonNegInt,
+  isValidPlan,
   signEnvelope,
   validateAndNormalizePolicyBody,
   type RuleAction,
@@ -202,6 +204,116 @@ export async function opsUpsertUser(
     payload.home_line_id = opts.homeLineId;
   }
   return opsRequestJson(opts, 'PUT', '/api/v1/ops/users', payload);
+}
+
+export interface OpsUserRow {
+  id: number;
+  email: string;
+  status: string;
+  plan: string;
+  device_limit: number;
+  expires_at: number | null;
+  home_line_id: string | null;
+  updated_at: number;
+}
+
+export async function opsGetUser(
+  opts: OpsClientOptions & { email: string },
+): Promise<{ user: OpsUserRow | null }> {
+  return opsRequestJson(opts, 'GET', `/api/v1/ops/users?email=${encodeURIComponent(opts.email)}`);
+}
+
+export interface TonoUserImportReport {
+  dry_run: boolean;
+  /** Accounts created (in a dry run: accounts that would be created). */
+  created: string[];
+  /** Emails that already had a Segue account. Those accounts are left untouched. */
+  skipped: string[];
+  invalid: Array<{ row: number; email: string | null; reason: string }>;
+}
+
+interface TonoUserFields {
+  email: string;
+  status: 'active' | 'disabled';
+  plan: string;
+  deviceLimit: number;
+  expiresAt: number | null;
+}
+
+/** Returns the checked fields, or the reason the row cannot be imported. */
+function readTonoUser(entry: unknown): TonoUserFields | string {
+  if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+    return 'row is not an object';
+  }
+  const row = entry as Record<string, unknown>;
+  const email = typeof row.email === 'string' ? row.email.trim().toLowerCase() : '';
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+    return 'email is missing or invalid';
+  }
+  if (row.status !== 'active' && row.status !== 'disabled') {
+    return 'status must be active or disabled';
+  }
+  const plan = row.plan === undefined ? 'beta' : row.plan;
+  if (typeof plan !== 'string' || plan === '' || !isValidPlan(plan)) {
+    return 'plan must be 1..=32 ASCII [A-Za-z0-9_-]';
+  }
+  const deviceLimit = row.device_limit === undefined ? 2 : row.device_limit;
+  if (typeof deviceLimit !== 'number' || !Number.isInteger(deviceLimit) || deviceLimit < 1 || deviceLimit > 25) {
+    return 'device_limit must be an integer 1..=25';
+  }
+  const expiresAt = row.expires_at === undefined ? null : row.expires_at;
+  if (expiresAt !== null && !isNonNegInt(expiresAt)) {
+    return 'expires_at must be a non-negative integer or null';
+  }
+  return { email, status: row.status, plan, deviceLimit, expiresAt };
+}
+
+/**
+ * Creates a Segue account for each Tono user that has none yet. An email that
+ * already has an account is skipped, never rewritten, so a rerun changes
+ * nothing and a disabled account stays disabled. Sends no email.
+ */
+export async function importTonoUsers(
+  opts: OpsClientOptions & { users: unknown[]; dryRun?: boolean },
+): Promise<TonoUserImportReport> {
+  const report: TonoUserImportReport = {
+    dry_run: opts.dryRun ?? false,
+    created: [],
+    skipped: [],
+    invalid: [],
+  };
+  const seen = new Set<string>();
+  for (const [index, entry] of opts.users.entries()) {
+    const row = index + 1;
+    const rawEmail = (entry as { email?: unknown } | null)?.email;
+    const parsed = readTonoUser(entry);
+    if (typeof parsed === 'string') {
+      report.invalid.push({ row, email: typeof rawEmail === 'string' ? rawEmail : null, reason: parsed });
+      continue;
+    }
+    if (seen.has(parsed.email)) {
+      report.invalid.push({ row, email: parsed.email, reason: 'duplicate email in file' });
+      continue;
+    }
+    seen.add(parsed.email);
+    const existing = await opsGetUser({ ...opts, email: parsed.email });
+    if (existing.user) {
+      report.skipped.push(parsed.email);
+      continue;
+    }
+    if (!opts.dryRun) {
+      await opsUpsertUser({
+        ...opts,
+        email: parsed.email,
+        status: parsed.status,
+        plan: parsed.plan,
+        deviceLimit: parsed.deviceLimit,
+        expiresAt: parsed.expiresAt,
+      });
+    }
+    report.created.push(parsed.email);
+  }
+  return report;
 }
 
 export async function opsPutHomeLines(

@@ -187,6 +187,29 @@ export async function handleOpsUpsertUser(
   return jsonResponse(200, { user: row });
 }
 
+export async function handleOpsGetUser(request: Request, env: Env): Promise<Response> {
+  await requireStaticBearer(request, env.OPS_AUTH_TOKEN, 'OPS_AUTH_TOKEN');
+  const email = (new URL(request.url).searchParams.get('email') ?? '').trim().toLowerCase();
+  if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+    throw badRequest('INVALID_EMAIL', 'Valid email is required');
+  }
+  const row = await env.DB.prepare(
+    'SELECT id, email, status, plan, device_limit, expires_at, home_line_id, updated_at FROM users WHERE email = ?1',
+  )
+    .bind(email)
+    .first<{
+      id: number;
+      email: string;
+      status: string;
+      plan: string;
+      device_limit: number;
+      expires_at: number | null;
+      home_line_id: string | null;
+      updated_at: number;
+    }>();
+  return jsonResponse(200, { user: row ?? null });
+}
+
 export async function handleOpsPutHomeLines(
   request: Request,
   env: Env,

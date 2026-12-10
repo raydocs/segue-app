@@ -1,0 +1,12 @@
+[
+  { "email": "Ada@Tono-Import.example", "status": "active", "plan": "beta", "device_limit": 2, "expires_at": null },
+  { "email": "grace@tono-import.example", "status": "active", "device_limit": 3, "expires_at": 1800000000 },
+  { "email": "linus@tono-import.example", "status": "disabled" },
+  { "email": "not-an-email", "status": "active" },
+  { "email": "margaret@tono-import.example", "status": "paused" },
+  { "email": "barbara@tono-import.example", "status": "active", "device_limit": 26 },
+  { "email": "ada@tono-import.example", "status": "active" },
+  { "email": "ken@tono-import.example", "status": "active", "plan": "bad plan!" },
+  { "email": "hedy@tono-import.example", "status": "active", "expires_at": -5 },
+  { "email": "existing@tono-import.example", "status": "active" }
+]

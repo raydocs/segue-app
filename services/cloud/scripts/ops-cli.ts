@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import {
   generateEd25519Keypair,
+  importTonoUsers,
   opsListHomeLines,
   opsPublishCatalog,
   opsPublishPolicyTwoPhase,
@@ -70,6 +71,7 @@ function usage(): string {
     '    (policy-preview.json must set version; server-added AI entries must be listed exactly in --approve-server-additions)',
     '  publish-release --url <base> --file <release.json> [--key-id 1] [--key-file <pkcs8.b64>]  (release.json: build, version, url, sha256, minimumBuild)',
     '  revoke-device --url <base> --device-id <n>',
+    '  import-tono-users --url <base> --file <tono-users.json> [--dry-run]  (JSON array or {"users": [...]}; each row: email, status active|disabled, plan?, device_limit?, expires_at?; existing accounts are skipped; sends no email)',
     'Env vars: SEGUE_OPS_TOKEN (or --token-file), SEGUE_OPS_KEY_PKCS8 (or --key-file)',
   ].join('\n');
 }
@@ -197,6 +199,24 @@ export async function runOpsCli(argv: string[]): Promise<string> {
     const keyId = Number(flags['key-id'] ?? '1');
     const release = JSON.parse(fs.readFileSync(filePath, 'utf8')) as Record<string, unknown>;
     const res = await opsPublishRelease({ baseUrl, opsToken, pkcs8Base64, keyId, release });
+    return JSON.stringify(res);
+  }
+
+  if (command === 'import-tono-users') {
+    const filePath = requireFlag(flags, 'file');
+    const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8')) as unknown;
+    const users = Array.isArray(parsed)
+      ? parsed
+      : (parsed as { users?: unknown } | null)?.users;
+    if (!Array.isArray(users)) {
+      throw new Error('--file must hold a JSON array or {"users": [...]}');
+    }
+    const res = await importTonoUsers({
+      baseUrl,
+      opsToken,
+      users,
+      dryRun: flags['dry-run'] !== undefined,
+    });
     return JSON.stringify(res);
   }
 

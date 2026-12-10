@@ -18,6 +18,7 @@ import {
   handleOpsPolicyPreview,
   handleOpsPutAiList,
   handleOpsPutCatalog,
+  handleOpsGetUser,
   handleOpsPutHomeLines,
   handleOpsPutPolicy,
   handleOpsUpsertUser,
@@ -86,6 +87,9 @@ export function createWorkerHandler(deps: WorkerDeps = {}): ExportedHandler<Env>
         // Operator surface
         if (method === 'PUT' && path === '/api/v1/ops/users') {
           return await handleOpsUpsertUser(request, env, nowSecs);
+        }
+        if (method === 'GET' && path === '/api/v1/ops/users') {
+          return await handleOpsGetUser(request, env);
         }
         if (method === 'PUT' && path === '/api/v1/ops/home-lines') {
           return await handleOpsPutHomeLines(request, env, nowSecs);

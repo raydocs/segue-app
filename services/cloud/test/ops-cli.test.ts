@@ -2,12 +2,14 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { Env } from '../src/env.js';
 import { createWorkerHandler } from '../src/index.js';
 import {
   OpsHttpError,
   generateEd25519Keypair,
+  importTonoUsers,
+  opsGetUser,
   opsListHomeLines,
   opsPublishCatalog,
   opsPublishPolicyTwoPhase,
@@ -26,6 +28,57 @@ import { createSqliteD1 } from './d1-sqlite.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const migrationsDir = path.resolve(__dirname, '../migrations');
+const tonoUsersFixture = path.resolve(__dirname, 'fixtures/tono-users.sample.json');
+
+async function opsWorkerHarness() {
+  const keys = {
+    ticket: await generateEd25519Keypair(),
+    catalog: await generateEd25519Keypair(),
+    policy: await generateEd25519Keypair(),
+  };
+  const db = createSqliteD1(migrationsDir);
+  const now = 1_767_225_600;
+  const env: Env = {
+    DB: db,
+    JWT_SECRET: 'ops-import-test-jwt-secret-123456',
+    OTP_HMAC_SECRET: 'ops-import-test-otp-secret-123456',
+    TICKET_SIGNING_KEY_PKCS8: keys.ticket.pkcs8Base64,
+    TICKET_KEY_ID: '1',
+    TICKET_PUBLIC_KEYS_JSON: JSON.stringify([{ key_id: 1, public_key: keys.ticket.publicKeyBase64 }]),
+    CATALOG_PUBLIC_KEYS_JSON: JSON.stringify([{ key_id: 1, public_key: keys.catalog.publicKeyBase64 }]),
+    POLICY_PUBLIC_KEYS_JSON: JSON.stringify([{ key_id: 1, public_key: keys.policy.publicKeyBase64 }]),
+    OPS_AUTH_TOKEN: 'ops-import-bearer-secret-999',
+    RELAY_SYNC_TOKEN: 'relay-import-bearer-secret-999',
+    TICKET_TTL_SECS: '43200',
+    BUILD_SHA: 'test',
+  };
+  const sentMail: unknown[] = [];
+  const worker = createWorkerHandler({
+    nowSeconds: () => now,
+    sendMail: async (m) => {
+      sentMail.push(m);
+    },
+  });
+  const ctx = {
+    waitUntil: () => {},
+    passThroughOnException: () => {},
+  } as unknown as ExecutionContext;
+  const fetchFn: FetchLike = async (input, init) => {
+    const workerRes = await worker.fetch!(
+      new Request(input, init) as unknown as Request<unknown, IncomingRequestCfProperties>,
+      env,
+      ctx,
+    );
+    return workerRes as unknown as Response;
+  };
+  return {
+    db,
+    fetchFn,
+    sentMail,
+    baseUrl: 'https://cloud.segue.test',
+    opsToken: env.OPS_AUTH_TOKEN,
+  };
+}
 
 describe('ops-cli offline key and Worker control-plane flow', () => {
   const cleanups: Array<() => void> = [];
@@ -235,6 +288,100 @@ describe('ops-cli offline key and Worker control-plane flow', () => {
     expect(revRes.revoked).toBe(true);
     expect(revRes.newly_revoked).toBe(true);
     expect(revRes.device_id).toBe(verifyJson.device.device_id);
+  });
+
+  it('imports Tono users idempotently: dry run writes nothing, reruns create nothing, existing accounts keep their state', async () => {
+    const { db, fetchFn, sentMail, baseUrl, opsToken } = await opsWorkerHarness();
+    cleanups.push(() => db.close());
+    const users = JSON.parse(fs.readFileSync(tonoUsersFixture, 'utf8')) as unknown[];
+
+    // The file says active, but Segue already has this account disabled.
+    await opsUpsertUser({
+      baseUrl,
+      opsToken,
+      fetchFn,
+      email: 'existing@tono-import.example',
+      status: 'disabled',
+    });
+
+    const dry = await importTonoUsers({ baseUrl, opsToken, fetchFn, users, dryRun: true });
+    expect(dry.dry_run).toBe(true);
+    expect(dry.created).toEqual([
+      'ada@tono-import.example',
+      'grace@tono-import.example',
+      'linus@tono-import.example',
+    ]);
+    expect((await opsGetUser({ baseUrl, opsToken, fetchFn, email: 'ada@tono-import.example' })).user).toBeNull();
+
+    const first = await importTonoUsers({ baseUrl, opsToken, fetchFn, users });
+    expect(first.dry_run).toBe(false);
+    expect(first.created).toEqual(dry.created);
+    expect(first.skipped).toEqual(['existing@tono-import.example']);
+    expect(first.invalid).toEqual([
+      { row: 4, email: 'not-an-email', reason: 'email is missing or invalid' },
+      { row: 5, email: 'margaret@tono-import.example', reason: 'status must be active or disabled' },
+      { row: 6, email: 'barbara@tono-import.example', reason: 'device_limit must be an integer 1..=25' },
+      { row: 7, email: 'ada@tono-import.example', reason: 'duplicate email in file' },
+      { row: 8, email: 'ken@tono-import.example', reason: 'plan must be 1..=32 ASCII [A-Za-z0-9_-]' },
+      { row: 9, email: 'hedy@tono-import.example', reason: 'expires_at must be a non-negative integer or null' },
+    ]);
+
+    const getUser = (email: string) => opsGetUser({ baseUrl, opsToken, fetchFn, email });
+    expect((await getUser('ada@tono-import.example')).user).toMatchObject({
+      status: 'active',
+      plan: 'beta',
+      device_limit: 2,
+      expires_at: null,
+    });
+    expect((await getUser('grace@tono-import.example')).user).toMatchObject({
+      status: 'active',
+      device_limit: 3,
+      expires_at: 1800000000,
+    });
+    expect((await getUser('linus@tono-import.example')).user).toMatchObject({ status: 'disabled' });
+    expect((await getUser('existing@tono-import.example')).user).toMatchObject({ status: 'disabled' });
+
+    const usersBefore = await db
+      .prepare('SELECT email, status, plan, device_limit, expires_at FROM users ORDER BY email')
+      .all();
+    const rerun = await importTonoUsers({ baseUrl, opsToken, fetchFn, users });
+    expect(rerun.created).toEqual([]);
+    expect(rerun.skipped).toEqual([
+      'ada@tono-import.example',
+      'grace@tono-import.example',
+      'linus@tono-import.example',
+      'existing@tono-import.example',
+    ]);
+    expect(rerun.invalid).toEqual(first.invalid);
+    const usersAfter = await db
+      .prepare('SELECT email, status, plan, device_limit, expires_at FROM users ORDER BY email')
+      .all();
+    expect(usersAfter.results).toEqual(usersBefore.results);
+
+    // The import never sends the login email.
+    expect(sentMail).toEqual([]);
+  });
+
+  it('import-tono-users --dry-run reports the file through the CLI without writing', async () => {
+    const { db, fetchFn, baseUrl, opsToken } = await opsWorkerHarness();
+    cleanups.push(() => db.close());
+    cleanups.push(() => {
+      vi.unstubAllGlobals();
+      vi.unstubAllEnvs();
+    });
+    vi.stubGlobal('fetch', fetchFn);
+    vi.stubEnv('SEGUE_OPS_TOKEN', opsToken);
+
+    const out = JSON.parse(
+      await runOpsCli(['import-tono-users', '--url', baseUrl, '--file', tonoUsersFixture, '--dry-run']),
+    ) as { dry_run: boolean; created: string[]; skipped: string[]; invalid: unknown[] };
+    expect(out.dry_run).toBe(true);
+    expect(out.created).toHaveLength(4);
+    expect(out.skipped).toEqual([]);
+    expect(out.invalid).toHaveLength(6);
+    expect(
+      (await opsGetUser({ baseUrl, opsToken, fetchFn, email: 'ada@tono-import.example' })).user,
+    ).toBeNull();
   });
 
   it('keygen --out writes private key with 0600 permissions', async () => {
