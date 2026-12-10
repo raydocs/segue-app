@@ -123,6 +123,7 @@ final class FakeControlClient: KernelControlClient {
     var selectedExits: [String] = []
     var selectExitHandler: ((String) -> String?)?
     private(set) var connectCalls = 0
+    private(set) var wakeCalls = 0
     private(set) var readStatusCalls = 0
     private(set) var readStatusJSONCalls = 0
 
@@ -145,6 +146,8 @@ final class FakeControlClient: KernelControlClient {
     }
 
     func connect() { connectCalls += 1 }
+
+    func wake() { wakeCalls += 1 }
 }
 
 final class StaticPeers: PeerCredentialSource {

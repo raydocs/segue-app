@@ -225,7 +225,7 @@ public final class HelperSession {
         timer.setEventHandler { [weak self] in
             let tick = Date()
             if tick.timeIntervalSince(lastTick) > interval + Self.wakeGap {
-                self?.networkMayHaveRecovered()
+                self?.systemDidWake()
             }
             lastTick = tick
             self?.watchdogTick()
@@ -272,6 +272,14 @@ public final class HelperSession {
     /// is started again, so nobody has to press Connect. Intent and the
     /// layer are untouched (rule 1): the guard holds while the kernel comes
     /// back up, as on any start.
+    /// The Mac woke from sleep (the watchdog saw a gap in its ticks). The
+    /// kernel hears it at once with `POST /v1/wake`; then the usual
+    /// recovery path runs.
+    public func systemDidWake() {
+        control?.wake()
+        networkMayHaveRecovered()
+    }
+
     public func networkMayHaveRecovered() {
         transitionLock.lock()
         defer { transitionLock.unlock() }

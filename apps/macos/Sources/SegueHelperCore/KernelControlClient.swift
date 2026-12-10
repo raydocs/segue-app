@@ -38,6 +38,10 @@ public protocol KernelControlClient: AnyObject {
     /// carrier now instead of waiting for the first proxied flow, so
     /// `state` can turn `connected` without traffic.
     func connect()
+    /// Fire-and-forget `POST /v1/wake`: the Mac just woke, so the kernel
+    /// re-reads routes and replaces carriers now instead of noticing the
+    /// clock jump on its next 10 s check.
+    func wake()
 }
 
 public extension KernelControlClient {
@@ -82,6 +86,10 @@ public final class LiveKernelControlClient: KernelControlClient {
 
     public func connect() {
         _ = callRaw(method: "POST", path: "/v1/connect")
+    }
+
+    public func wake() {
+        _ = callRaw(method: "POST", path: "/v1/wake")
     }
 
     // MARK: - request
