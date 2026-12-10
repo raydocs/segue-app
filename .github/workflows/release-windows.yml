@@ -127,13 +127,11 @@ jobs:
               ticket_public_keys = $keys.ticket_public_keys
             } | ConvertTo-Json -Depth 5
             [IO.File]::WriteAllText($cloud, $dev)
-            node scripts/release/feed.mjs check-cloud-json --file $cloud --dev true
           } else {
             if ([string]::IsNullOrWhiteSpace($env:CLOUD_JSON_VAR)) { throw "vars.SEGUE_CLOUD_JSON is not set (see RELEASE.md)" }
+            # package.py stage --release refuses placeholder, loopback and private-key cloud.json.
             [IO.File]::WriteAllText($cloud, $env:CLOUD_JSON_VAR)
-            node scripts/release/feed.mjs check-cloud-json --file $cloud
           }
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $dist = Join-Path $work "dist"
           New-Item -ItemType Directory -Path $dist -Force | Out-Null
           "work=$work" >> $env:GITHUB_OUTPUT
