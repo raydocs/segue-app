@@ -92,6 +92,45 @@ jobs:
         run: cargo clippy --all-targets --locked -- -D warnings
       - name: Test
         run: cargo test --locked
+      # Telemetry end to end: a throwaway local cloud (first cloud.json entry
+      # dead, so the client must fail over), a real sign-in, an injected
+      # intent_write_failed refusal, then the agent query that must find it.
+      - name: Install pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: "10"
+          run_install: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: pnpm
+          cache-dependency-path: services/cloud/pnpm-lock.yaml
+      - name: Telemetry end to end against a local cloud
+        shell: pwsh
+        run: |
+          $cloud = Resolve-Path ../../../../services/cloud
+          $dir = Join-Path $env:RUNNER_TEMP "telemetry-e2e"
+          Push-Location $cloud
+          pnpm install --frozen-lockfile
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $server = Start-Process node -ArgumentList "scripts/telemetry-e2e-cloud.mjs","--dir",$dir,"--port","8788" `
+            -RedirectStandardOutput "$dir.out.log" -RedirectStandardError "$dir.err.log" -PassThru -NoNewWindow
+          Pop-Location
+          for ($i = 0; $i -lt 120 -and -not (Test-Path "$dir/ready.json"); $i++) { Start-Sleep 1 }
+          if (-not (Test-Path "$dir/ready.json")) { Get-Content "$dir.out.log","$dir.err.log"; throw "local cloud did not start" }
+          $env:SEGUE_TELEMETRY_E2E_DIR = $dir
+          cargo test --locked live_cloud_receives_an_injected_refusal -- --nocapture
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Push-Location $cloud
+          $env:SEGUE_OPS_TOKEN = Get-Content "$dir/ops-token" -Raw
+          $summary = pnpm -s ops telemetry summary --url http://127.0.0.1:8788 --platform windows | Out-String
+          Pop-Location
+          Write-Output $summary
+          Stop-Process -Id $server.Id -Force
+          $groups = ($summary | ConvertFrom-Json).groups
+          if (-not ($groups | Where-Object { $_.kind -eq "refusal" -and $_.code -eq "intent_write_failed" -and $_.platform -eq "windows" })) {
+            throw "the ops summary did not find the injected Windows refusal"
+          }
 
   # Builds SegueSetup.exe (NSIS + wintun.dll 0.14.1 + segue-update), signs
   # inner binaries and the setup executable, and verifies every signature.
@@ -132,6 +171,28 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo build --release --locked --manifest-path apps/windows/ui/src-tauri/Cargo.toml
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      # Unit tests never launch the tray app, so a crash on every launch
+      # would pass CI. Run the release Segue.exe for 10 s and fail if it exits
+      # or Windows logs an application crash for it.
+      - name: Launch the release tray app and check it stays up
+        shell: pwsh
+        run: |
+          $started = Get-Date
+          $out = Join-Path $env:RUNNER_TEMP "segue-launch"
+          $app = Start-Process -FilePath apps/windows/ui/src-tauri/target/release/Segue.exe -PassThru `
+            -RedirectStandardOutput "$out.out.log" -RedirectStandardError "$out.err.log"
+          Start-Sleep 10
+          $crashes = @(Get-WinEvent -FilterHashtable @{ LogName = "Application"; Id = 1000; StartTime = $started } -ErrorAction SilentlyContinue |
+            Where-Object { $_.Message -match "Segue\.exe" })
+          $exited = $app.HasExited
+          if ($exited) { $code = $app.ExitCode } else { Stop-Process -Id $app.Id -Force }
+          if ($exited -or $crashes.Count -gt 0) {
+            Get-Content "$out.out.log", "$out.err.log" -ErrorAction SilentlyContinue
+            $crashes | ForEach-Object { $_.Message }
+            if ($exited) { throw "Segue.exe exited within 10 s (exit $code)" }
+            throw "Windows logged an application crash for Segue.exe"
+          }
+          "Segue.exe stayed running for 10 s with no crash event"
       - name: Prepare kernel binary and cloud.json for packaging check
         id: kernel
         shell: pwsh

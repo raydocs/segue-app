@@ -185,6 +185,11 @@ pub struct Account {
     clock: fn() -> u64,
     device_name: String,
     state: Mutex<State>,
+    /// One refresh at a time: the cloud revokes the whole session family
+    /// when a refresh token is used twice, and telemetry refreshes too.
+    refresh_lock: Mutex<()>,
+    /// Codes of failures shown to the user, for telemetry to collect.
+    failure_codes: Mutex<Vec<String>>,
 }
 
 pub fn unix_now() -> u64 {
@@ -225,6 +230,8 @@ impl Account {
                 signed_in,
                 ..State::default()
             }),
+            refresh_lock: Mutex::new(()),
+            failure_codes: Mutex::new(Vec::new()),
         }
     }
 
@@ -475,6 +482,7 @@ impl Account {
     }
 
     fn refresh(&self) -> Result<(), Failure> {
+        let _one_at_a_time = self.refresh_lock.lock().expect("refresh lock");
         let token = self
             .credentials
             .get(CredentialKey::RefreshToken)
@@ -521,6 +529,32 @@ impl Account {
                 self.call(method, path, None)
             }
             other => other,
+        }
+    }
+
+    /// `POST /api/v1/telemetry` with one batch body. Refreshes the session
+    /// like any call, but a failure only leaves the batch queued: it never
+    /// signs out or shows an error. Blocking.
+    pub fn post_telemetry(&self, body: Value) -> bool {
+        if !self.configured() || !self.signed_in() {
+            return false;
+        }
+        let fresh = {
+            let s = self.state();
+            s.has_access && (self.clock)() + 60 < s.access_expires_at
+        };
+        if !fresh && self.refresh().is_err() {
+            return false;
+        }
+        match self.call(Method::Post, "/api/v1/telemetry", Some(body.clone())) {
+            Ok(_) => true,
+            Err(Failure::Account(AccountFailure::SessionEnded)) => {
+                self.refresh().is_ok()
+                    && self
+                        .call(Method::Post, "/api/v1/telemetry", Some(body))
+                        .is_ok()
+            }
+            Err(_) => false,
         }
     }
 
@@ -757,7 +791,29 @@ impl Account {
         let _ = self.save(&saved);
     }
 
+    /// Failure codes since the last call, oldest first.
+    pub fn take_failure_codes(&self) -> Vec<String> {
+        std::mem::take(&mut *self.failure_codes.lock().expect("failure codes"))
+    }
+
     fn fail(&self, failure: Failure) {
+        let code = match &failure {
+            Failure::Account(AccountFailure::SessionEnded) => "cloud_SESSION_ENDED".to_owned(),
+            Failure::Account(AccountFailure::PlanExpired) => "cloud_PLAN_EXPIRED".to_owned(),
+            Failure::Account(_) => "cloud_QUOTA_EXHAUSTED".to_owned(),
+            Failure::RateLimited => "cloud_rate_limited".to_owned(),
+            Failure::Http(code) => format!("cloud_{code}"),
+            Failure::Transport => "cloud_transport".to_owned(),
+            Failure::Undecodable => "cloud_undecodable".to_owned(),
+            Failure::Admission(_) => "bootstrap_admission".to_owned(),
+            Failure::Store => "credential_store".to_owned(),
+        };
+        if let Ok(mut codes) = self.failure_codes.lock() {
+            codes.push(code);
+            if codes.len() > 50 {
+                codes.remove(0);
+            }
+        }
         let message = match &failure {
             Failure::Account(AccountFailure::SessionEnded) => {
                 let _ = self.credentials.delete(CredentialKey::RefreshToken);

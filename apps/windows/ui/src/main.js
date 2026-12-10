@@ -344,5 +344,14 @@ document.addEventListener("visibilitychange", () => {
   if (!document.hidden) run("refresh");
 });
 
+$("telemetry-toggle").addEventListener("change", (event) => {
+  invoke("set_telemetry", { on: event.target.checked }).then((on) => {
+    $("telemetry-toggle").checked = on;
+  });
+});
+invoke("telemetry_enabled").then((on) => {
+  $("telemetry-toggle").checked = on;
+});
+
 invoke("view").then(render);
 poll();

@@ -20,6 +20,7 @@ use crate::protocol::{
     release, ArmIntent, DiagnosticsPayload, DisarmIntent, DisarmReason, Envelope, ErrorBody,
     HelperStatus, Kind, ProtocolError,
 };
+use crate::telemetry::{Event, Metadata, Telemetry};
 #[cfg(test)]
 use crate::tono::FakeUserEnv;
 use crate::tono::UserEnv;
@@ -35,6 +36,9 @@ pub struct App {
     env: Arc<dyn UserEnv>,
     account: Arc<Account>,
     updater: Option<Arc<Updater>>,
+    telemetry: Arc<Telemetry>,
+    /// From the service's last `diagnostics_read`.
+    service_build: Mutex<Option<String>>,
 }
 
 /// What the window renders: the protection view, the account beside it,
@@ -66,7 +70,73 @@ impl App {
             env,
             account: Arc::new(account),
             updater: None,
+            telemetry: Arc::new(Telemetry::new(None)),
+            service_build: Mutex::new(None),
         }
+    }
+
+    pub fn with_telemetry(mut self, telemetry: Telemetry) -> Self {
+        self.telemetry = Arc::new(telemetry);
+        self
+    }
+
+    pub fn telemetry(&self) -> &Arc<Telemetry> {
+        &self.telemetry
+    }
+
+    /// The settings switch (on by default).
+    pub fn set_telemetry(&self, on: bool) {
+        self.telemetry.set_enabled(on);
+        if !on {
+            self.model().events.clear();
+        }
+    }
+
+    /// Moves what the model noticed into the queue, adds a health sample
+    /// and the service's new last-failure and update records when asked,
+    /// then sends. Never touches protection; cloud calls run on the
+    /// blocking pool.
+    pub async fn telemetry_tick(&self, with_health: bool) -> usize {
+        let (events, health) = {
+            let mut m = self.model();
+            let events = std::mem::take(&mut m.events);
+            (events, with_health.then(|| m.health()))
+        };
+        for event in events {
+            self.telemetry.record(event);
+        }
+        for code in self.account.take_failure_codes() {
+            self.telemetry
+                .record(Event::new("error").code(&code).tag("source", "account"));
+        }
+        let mut service_build = None;
+        if with_health && self.telemetry.enabled() {
+            if let Ok(Ok(payload)) =
+                tokio::time::timeout(RESTORE_SERVICE_TIMEOUT, self.service_diagnostics()).await
+            {
+                service_build = payload.installed_build.clone();
+                let files: Vec<(String, String)> = payload
+                    .last_failures
+                    .iter()
+                    .map(|f| (f.name.clone(), f.body.clone()))
+                    .collect();
+                self.telemetry.note_service_records(&files);
+            }
+            if let Some(health) = health {
+                self.telemetry.record(self.telemetry.take_dropped(health));
+            }
+        }
+        if let Some(build) = service_build.clone() {
+            *self.service_build.lock().expect("build lock") = Some(build);
+        }
+        let telemetry = Arc::clone(&self.telemetry);
+        let account = Arc::clone(&self.account);
+        let meta = Metadata::current(self.service_build.lock().expect("build lock").clone());
+        tokio::task::spawn_blocking(move || {
+            telemetry.flush(&meta, &|body| account.post_telemetry(body))
+        })
+        .await
+        .unwrap_or(0)
     }
 
     pub fn with_updater(mut self, updater: Option<Updater>) -> Self {
@@ -104,9 +174,28 @@ impl App {
             }
             m.tono_update_in_flight()
         };
+        let started = std::time::Instant::now();
+        let feed = Arc::clone(&updater);
         let outcome = tokio::task::spawn_blocking(move || updater.install(tono_updating))
             .await
             .unwrap_or(Installed::Stayed);
+        // Setup's own steps (swap, health, rollback) arrive from its
+        // result file; this is what the app saw.
+        let event = match (&outcome, feed.view().and_then(|v| v.error)) {
+            (Installed::Relaunched, _) => {
+                Some(Event::new("update").step("relaunch").outcome("applied"))
+            }
+            (Installed::Stayed, Some(error)) => Some(
+                Event::new("update")
+                    .code(crate::update::error_code(&error))
+                    .step("app")
+                    .outcome("failure"),
+            ),
+            (Installed::Stayed, None) => None,
+        };
+        if let Some(event) = event {
+            self.telemetry.record(event.duration(started.elapsed()));
+        }
         self.model().busy = false;
         outcome == Installed::Relaunched
     }
@@ -153,6 +242,7 @@ impl App {
             let mut m = self.model();
             m.begin().then(|| {
                 m.connect_in_flight = true;
+                m.connect_started = Some(std::time::Instant::now());
                 (m.begin_read(), m.next_generation())
             })
         }) else {
@@ -166,6 +256,9 @@ impl App {
         m.connect_in_flight = false;
         m.busy = false;
         m.set_local(local);
+        if let Err(error) = &result {
+            m.connect_failed(error);
+        }
         m.settle_action(serial, result);
         m.view()
     }
@@ -464,6 +557,9 @@ impl App {
                         true
                     }
                     Err(error) => {
+                        self.model()
+                            .events
+                            .push(crate::model::error_event(&error, "sync"));
                         self.account.note(match error {
                             ClientError::Rejected { code, .. } => refusal_copy(&code),
                             ClientError::NotInstalled => {
@@ -592,6 +688,88 @@ mod tests {
 
     fn app(scenario: &str) -> App {
         App::new(Transport::Fake(Arc::new(FakeService::new(scenario))))
+    }
+
+    /// A refused Connect is queued with its connect failure, and a health
+    /// sample rides along; nothing is sent while signed out.
+    #[tokio::test]
+    async fn a_refused_connect_is_queued_for_telemetry() {
+        let app = app("refuse:intent_write_failed");
+        app.refresh().await;
+        app.connect().await;
+        assert_eq!(
+            app.telemetry_tick(true).await,
+            0,
+            "signed out: nothing leaves"
+        );
+        let queued = app.telemetry().queued();
+        let kinds: Vec<String> = queued
+            .iter()
+            .map(|e| format!("{}:{}", e.kind, e.code.as_deref().unwrap_or("")))
+            .collect();
+        assert!(
+            kinds.contains(&"refusal:intent_write_failed".to_owned()),
+            "{kinds:?}"
+        );
+        assert!(
+            kinds.contains(&"connect:intent_write_failed".to_owned()),
+            "{kinds:?}"
+        );
+        assert!(kinds.iter().any(|k| k.starts_with("health:")), "{kinds:?}");
+    }
+
+    /// End to end against `services/cloud/scripts/telemetry-e2e-cloud.ts`:
+    /// signs in through its `cloud.json` (first entry dead), injects an
+    /// `intent_write_failed` refusal and sends it. Runs only when
+    /// `SEGUE_TELEMETRY_E2E_DIR` names that directory.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn live_cloud_receives_an_injected_refusal() {
+        let Some(dir) = std::env::var_os("SEGUE_TELEMETRY_E2E_DIR").map(PathBuf::from) else {
+            return;
+        };
+        let email = std::env::var("SEGUE_TELEMETRY_E2E_EMAIL")
+            .unwrap_or_else(|_| "win-e2e@example.com".into());
+        let config = crate::cloud::CloudConfig::read(&dir.join("cloud.json")).expect("cloud.json");
+        let transport = crate::cloud::CloudTransport::new(&config).expect("transport");
+        let account = Account::new(
+            Some(config),
+            Some(Box::new(transport)),
+            Box::new(crate::account::MemoryCredentials::default()),
+            None,
+            crate::account::unix_now,
+            "Win-E2E".into(),
+        );
+        let app = App::with_env(
+            Transport::Fake(Arc::new(FakeService::new("refuse:intent_write_failed"))),
+            Arc::new(FakeUserEnv::from_scenario("off")),
+            account,
+        );
+        app.start_sign_in(email.clone()).await;
+        let code = std::fs::read_to_string(dir.join("otp").join(&email)).expect("otp");
+        app.verify_code(code.trim().to_owned()).await;
+        assert!(app.account.signed_in(), "{:?}", app.account.view().error);
+        // The throwaway cloud publishes no catalog, so a Connect would stop
+        // at sync; deliver the refusal through the model's reply path.
+        {
+            let mut m = app.model();
+            let serial = m.begin_read();
+            m.settle_action(
+                serial,
+                Err(ClientError::Rejected {
+                    code: "intent_write_failed".into(),
+                    message: String::new(),
+                }),
+            );
+        }
+        let sent = app.telemetry_tick(true).await;
+        // The refusal, the health sample, and the sync failure
+        // (`cloud_CATALOG_UNAVAILABLE`) verify_code ran into.
+        assert!(sent >= 3, "sent {sent}");
+        assert!(app.telemetry().queued().is_empty());
+        // The cloud transport owns a runtime, which must not drop in async code.
+        tokio::task::spawn_blocking(move || drop(app))
+            .await
+            .unwrap();
     }
 
     #[tokio::test(start_paused = true)]

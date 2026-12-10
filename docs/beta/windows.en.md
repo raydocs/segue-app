@@ -114,6 +114,21 @@ Send the zip to **[PENDING: feedback channel]** with:
 - the window's title and any red message (a screenshot is best);
 - whether this PC used Tono before.
 
+### Automatic error reports
+
+Segue sends error reports to us automatically, so we can find and fix problems without waiting for your report. It sends only while you are signed in. When it cannot reach us it keeps up to 500 reports on this PC and sends them later; it never slows or interrupts protection.
+
+What it sends:
+
+- error and refusal codes (such as `intent_write_failed`), the codes of kernel and background-service failures, and whether Segue exited unexpectedly last time;
+- the result of updates, installs, repairs and the Tono migration, and the step that failed or rolled back;
+- reconnects, watchdog events and how long connecting took;
+- every 30 minutes: whether you are protected, whether the AI lock holds, the app, protection service and kernel builds, and the Windows version.
+
+What it never sends: the sites you visit, URLs, DNS queries, traffic, your or the exit's IP addresses, your email, file paths or raw logs. The cloud keeps reports for 30 days.
+
+To turn it off, expand **保护自检与故障工具** (Self-check and troubleshooting) and untick **自动发送错误报告** (Send error reports automatically). Reports still waiting on this PC are deleted too.
+
 ## 7. If your network breaks
 
 Try these in order and stop when one works:

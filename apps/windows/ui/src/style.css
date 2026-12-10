@@ -596,3 +596,24 @@ body:not([data-phase="connected"]) .exit-name .dot {
 .quit-notice span {
   flex: 1;
 }
+
+.telemetry-row {
+  display: flex;
+  gap: 10px;
+  align-items: flex-start;
+  margin-top: 12px;
+  font-size: 12px;
+  cursor: pointer;
+}
+.telemetry-row input {
+  margin-top: 2px;
+}
+.telemetry-row span {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.telemetry-row small {
+  opacity: 0.6;
+  font-size: 11px;
+}

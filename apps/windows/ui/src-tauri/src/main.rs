@@ -13,6 +13,7 @@ mod icon;
 mod model;
 mod pipe;
 mod protocol;
+mod telemetry;
 mod tono;
 mod update;
 
@@ -178,9 +179,22 @@ fn updater() -> Option<update::Updater> {
         .map(|updater| updater.with_entries(config.base_urls().unwrap_or_default()))
 }
 
+#[tauri::command]
+fn telemetry_enabled(app: Shared<'_>) -> bool {
+    app.telemetry().enabled()
+}
+
+/// The settings switch: 自动发送错误报告.
+#[tauri::command]
+fn set_telemetry(app: Shared<'_>, on: bool) -> bool {
+    app.set_telemetry(on);
+    app.telemetry().enabled()
+}
+
 /// Quits the tray app only. Protection stays as the service holds it.
 #[tauri::command]
-fn quit(handle: AppHandle) {
+fn quit(app: Shared<'_>, handle: AppHandle) {
+    app.telemetry().clear_running_marker();
     handle.exit(0);
 }
 
@@ -209,7 +223,8 @@ fn main() {
     tauri::Builder::default()
         .manage(Arc::new(
             App::with_env(pipe::Transport::from_env(), tono::from_env(), account())
-                .with_updater(updater()),
+                .with_updater(updater())
+                .with_telemetry(telemetry::Telemetry::new(telemetry::default_dir())),
         ))
         .invoke_handler(tauri::generate_handler![
             view,
@@ -231,14 +246,34 @@ fn main() {
             clear_dead_proxy,
             uninstall_tono,
             install_update,
+            telemetry_enabled,
+            set_telemetry,
             quit
         ])
         .setup(|app| {
             let shared = Arc::clone(app.state::<Arc<App>>().inner());
+            let updates = Arc::clone(&shared);
             tauri::async_runtime::spawn(async move {
                 loop {
-                    shared.check_update().await;
+                    updates.check_update().await;
                     tokio::time::sleep(update::CHECK_INTERVAL).await;
+                }
+            });
+            // Telemetry: health now and every 30 minutes, a send every
+            // minute. Never on the path of a protection action.
+            tauri::async_runtime::spawn(async move {
+                if let Some(event) = shared.telemetry().take_unclean_exit() {
+                    shared.telemetry().record(event);
+                }
+                let mut since_health = telemetry::HEALTH_INTERVAL;
+                loop {
+                    let health = since_health >= telemetry::HEALTH_INTERVAL;
+                    if health {
+                        since_health = std::time::Duration::ZERO;
+                    }
+                    shared.telemetry_tick(health).await;
+                    tokio::time::sleep(telemetry::FLUSH_INTERVAL).await;
+                    since_health += telemetry::FLUSH_INTERVAL;
                 }
             });
             if let Some(window) = app.get_webview_window("main") {
@@ -253,7 +288,13 @@ fn main() {
                 .show_menu_on_left_click(false)
                 .on_menu_event(|handle, event| match event.id().as_ref() {
                     "open" => show_window(handle),
-                    "quit" => handle.exit(0),
+                    "quit" => {
+                        handle
+                            .state::<Arc<App>>()
+                            .telemetry()
+                            .clear_running_marker();
+                        handle.exit(0);
+                    }
                     _ => {}
                 })
                 .on_tray_icon_event(|tray, event| {

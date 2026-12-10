@@ -44,6 +44,18 @@ pub const DOWNLOAD_FAILED: &str = "下载更新失败，请稍后重试。";
 pub const CANCELLED: &str = "已取消更新，当前版本未改动。";
 pub const SETUP_FAILED: &str = "安装程序没有完成更新，当前版本未改动。请导出诊断包并反馈。";
 
+/// The closed-set telemetry code for a message this module shows.
+pub fn error_code(message: &str) -> &'static str {
+    match message {
+        TONO_UPDATING => "tono_update_running",
+        REJECTED => "rejected",
+        DOWNLOAD_FAILED => "download_failed",
+        CANCELLED => "cancelled",
+        SETUP_FAILED => "setup_failed",
+        _ => "unknown",
+    }
+}
+
 /// What the window shows while a newer build exists.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct UpdateView {

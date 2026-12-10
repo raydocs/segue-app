@@ -107,6 +107,18 @@ pub fn collect(paths: &Paths) -> DiagnosticsBody {
         });
     }
 
+    // The last update/install result, for telemetry. Fixed fields only;
+    // `detail` is redacted like everything else.
+    if let Some(body) = read_bounded_utf8(
+        &paths.state_dir().join("update").join("result.json"),
+        MAX_LAST_FAILURE_BYTES,
+    ) {
+        last_failures.push(DiagnosticsFile {
+            name: "update.result.json".to_owned(),
+            body: segue_helper::redact(&body, None, &secrets, &[]),
+        });
+    }
+
     // Current `.log` files take priority over `.log.1` backups inside the
     // total pipe reply budget.
     let mut raw_logs = read_matching_files(&paths.logs_dir(), MAX_PER_LOG_BYTES, |name| {
