@@ -149,6 +149,13 @@ jobs:
             ${{ runner.temp }}/segue-release/SHA256SUMS
           if-no-files-found: ignore
           retention-days: 14
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: segue-macos-${{ env.VERSION }}-${{ env.BUILD }}${{ env.DRY_RUN == 'true' && '-dry-run' || '' }}-dSYMs
+          path: ${{ runner.temp }}/segue-release/dSYMs
+          if-no-files-found: ignore
+          retention-days: 90
       - name: Remove the release keychain
         if: always() && env.DRY_RUN != 'true'
         run: |
