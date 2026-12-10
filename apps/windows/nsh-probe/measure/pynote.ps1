@@ -1,0 +1,13 @@
+Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes
+Add-Type 'using System; using System.Runtime.InteropServices; public static class K { [DllImport("user32.dll")] public static extern void keybd_event(byte v, byte s, uint f, IntPtr e); [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow(); [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h, uint m, IntPtr w, IntPtr l); [DllImport("user32.dll")] public static extern IntPtr LoadKeyboardLayout(string id, uint f); [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h); }'
+function key($vk){ [K]::keybd_event($vk,0,0,[IntPtr]::Zero); Start-Sleep -Milliseconds 40; [K]::keybd_event($vk,0,2,[IntPtr]::Zero); Start-Sleep -Milliseconds 60 }
+function typ($s){ foreach($ch in $s.ToUpper().ToCharArray()){ key ([byte][char]$ch) } }
+$n=Start-Process notepad -PassThru; Start-Sleep 3; $n.Refresh()
+$h=[K]::LoadKeyboardLayout('00000804',1); [K]::PostMessage([K]::GetForegroundWindow(),0x50,[IntPtr]::Zero,$h)|out-null; Start-Sleep 1
+typ 'nihao'; key 0x20; Start-Sleep -Milliseconds 500; typ 'ceshi'; Start-Sleep -Milliseconds 500; Add-Type 'using System; using System.Runtime.InteropServices; public static class M { [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y); [DllImport("user32.dll")] public static extern void mouse_event(uint f, uint x, uint y, uint d, IntPtr e); }'; [M]::SetCursorPos(1200,400)|out-null; Start-Sleep -Milliseconds 150; [M]::mouse_event(2,0,0,0,[IntPtr]::Zero); [M]::mouse_event(4,0,0,0,[IntPtr]::Zero); Start-Sleep 1
+$A=[System.Windows.Automation.AutomationElement]; $root=$A::FromHandle((Get-Process notepad | ? MainWindowHandle -ne 0 | select -First 1).MainWindowHandle)
+$c=New-Object System.Windows.Automation.PropertyCondition($A::ControlTypeProperty,[System.Windows.Automation.ControlType]::Document)
+$d=$root.FindFirst([System.Windows.Automation.TreeScope]::Descendants,$c); if(-not $d){ $c=New-Object System.Windows.Automation.PropertyCondition($A::ControlTypeProperty,[System.Windows.Automation.ControlType]::Edit); $d=$root.FindFirst([System.Windows.Automation.TreeScope]::Descendants,$c) }
+$v=try{ $d.GetCurrentPattern([System.Windows.Automation.TextPattern]::Pattern).DocumentRange.GetText(100) }catch{ try{$d.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).Current.Value}catch{'?'} }
+Add-Content -Encoding UTF8 C:\Users\dev\lab\pinyin.log ((Get-Date).ToUniversalTime().ToString('HH:mm:ss')+" notepad control nihao+space, ceshi then click desktop: ""$v""")
+& C:\Users\dev\lab\shot.ps1 -Name note-after; Get-Process notepad | Stop-Process -Force

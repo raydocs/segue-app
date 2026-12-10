@@ -1,0 +1,4 @@
+param([int]$X,[int]$Y,[switch]$Right)
+Add-Type 'using System; using System.Runtime.InteropServices; public static class I { [DllImport("user32.dll")] public static extern bool SetProcessDPIAware(); [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y); [DllImport("user32.dll")] public static extern void mouse_event(uint f, uint x, uint y, uint d, IntPtr e); }'
+[I]::SetProcessDPIAware() | out-null; [I]::SetCursorPos($X,$Y) | out-null; Start-Sleep -Milliseconds 100; [I]::mouse_event(1,1,0,0,[IntPtr]::Zero); Start-Sleep -Milliseconds 100; [I]::mouse_event(1,[uint32]::MaxValue,0,0,[IntPtr]::Zero); Start-Sleep -Milliseconds 200
+if ($Right) { [I]::mouse_event(8,0,0,0,[IntPtr]::Zero); [I]::mouse_event(16,0,0,0,[IntPtr]::Zero) } else { [I]::mouse_event(2,0,0,0,[IntPtr]::Zero); [I]::mouse_event(4,0,0,0,[IntPtr]::Zero) }
