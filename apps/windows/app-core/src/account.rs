@@ -1017,9 +1017,8 @@ pub mod test_cloud {
     use super::Cloud;
 
     pub const BOOTSTRAP: &str =
-        include_str!("../../../../../crates/segue-client/vectors/cloud/bootstrap.json");
-    pub const KEYS: &str =
-        include_str!("../../../../../crates/segue-client/vectors/cloud/keys.json");
+        include_str!("../../../../crates/segue-client/vectors/cloud/bootstrap.json");
+    pub const KEYS: &str = include_str!("../../../../crates/segue-client/vectors/cloud/keys.json");
     /// `keys.json`'s `now`.
     pub const NOW: u64 = 1_767_225_605;
 

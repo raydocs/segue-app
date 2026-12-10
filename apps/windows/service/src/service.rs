@@ -23,12 +23,13 @@ use std::fs;
 
 use sha2::{Digest, Sha256};
 
+use segue_helper::conflict::nrpt_conflicts;
 use segue_helper::last_failure::{FailureReason, FailureStage};
 use segue_helper::nrpt::is_segue_key;
 use segue_helper::wfp;
 use segue_helper::{
-    fence, AiLayer, AiLockList, ArmRequest, Desired, DisarmRequest, HelperCore, KernelState,
-    KernelWant, LastFailureStore, Observation, RefusalCode, StoredIntent, TunnelIdentity,
+    AiLayer, AiLockList, ArmRequest, Conflict, Desired, DisarmRequest, HelperCore, KernelState,
+    KernelWant, LastFailureStore, Observation, RefusalCode, TunnelIdentity,
 };
 
 use crate::bundle;
@@ -53,6 +54,10 @@ pub const ROUTE_WAIT_MS: u64 = 5_000;
 /// of foreign WFP or NRPT edits, as the macOS helper's drift repair.
 pub const DRIFT_REPAIR_MS: u64 = 5_000;
 
+/// How long a scan for other programs in Segue's way is reused. An arm
+/// always scans again.
+pub const CONFLICT_SCAN_MS: u64 = 10_000;
+
 pub struct Service<M: Machine> {
     paths: Paths,
     core: HelperCore,
@@ -60,12 +65,14 @@ pub struct Service<M: Machine> {
     supervisor: Supervisor,
     control: Box<dyn KernelControl>,
     allow_dev_verbs: bool,
-    last_tono_refusal: Option<String>,
     /// What the last converging tick saw, when, and its read-back.
     last_tick: Option<(TickSeen, u64, StatusBody)>,
     /// A wake or route change is waiting for a usable route; the deadline
     /// is set on the first tick after it.
     recovery: Option<Option<u64>>,
+    /// The last scan for other programs' takeovers: when, for which Segue
+    /// adapter, and what it found. `None` scans on the next read-back.
+    conflict_scan: Option<(std::time::Instant, Option<u64>, Vec<Conflict>)>,
 }
 
 /// What a tick reads without touching WFP or NRPT. A change converges now.
@@ -108,9 +115,9 @@ impl<M: Machine> Service<M> {
             supervisor,
             control,
             allow_dev_verbs,
-            last_tono_refusal: None,
             last_tick: None,
             recovery: None,
+            conflict_scan: None,
         }
     }
 
@@ -124,22 +131,6 @@ impl<M: Machine> Service<M> {
         let disarmed = matches!(request, Request::Disarm(_));
         match request {
             Request::Arm(body) => {
-                let candidate = StoredIntent {
-                    armed: true,
-                    generation: body.generation,
-                    name: body.intent.as_str().to_owned(),
-                };
-                if let Err(code) = fence(self.core.intent(), &candidate) {
-                    return error_reply(code, "arm refused");
-                }
-                if let Err(refusal) = self.machine.tono_prepare_arm() {
-                    self.core
-                        .failures()
-                        .record(FailureStage::Converge, FailureReason::TonoActive);
-                    self.last_tono_refusal = Some(refusal.reason.clone());
-                    return error_reply(refusal.code(), &refusal.wire_message());
-                }
-                self.last_tono_refusal = None;
                 let arm = ArmRequest {
                     generation: body.generation,
                     intent: body.intent,
@@ -148,6 +139,8 @@ impl<M: Machine> Service<M> {
                     return error_reply(code, "arm refused");
                 }
                 diagnostics::event(&format!("arm generation {}", body.generation));
+                // Name whatever is in the way in this arm's own reply.
+                self.conflict_scan = None;
                 // A user's connect may start a kernel that settled, failed
                 // or was paused.
                 self.supervisor.release_settled();
@@ -163,8 +156,12 @@ impl<M: Machine> Service<M> {
                 diagnostics::event(&format!("disarm generation {}", body.generation));
             }
             Request::StatusRead | Request::StatusWait(_) => {}
-            Request::DiagnosticsRead => {
-                return diagnostics_reply(&diagnostics::collect(&self.paths));
+            // The host serves it: it needs the caller's process.
+            Request::UpdateRun(_) => {
+                return error_reply(RefusalCode::Internal, "update_run is served by the host");
+            }
+            Request::DiagnosticsRead { dumps } => {
+                return diagnostics_reply(&diagnostics::collect(&self.paths, dumps));
             }
             Request::KernelPause => {
                 if !self.allow_dev_verbs {
@@ -297,6 +294,13 @@ impl<M: Machine> Service<M> {
     /// first; a kernel started before that fails its own route lookup.
     pub fn network_may_have_recovered(&mut self) {
         self.recovery.get_or_insert(None);
+    }
+
+    /// The machine woke from sleep: the running kernel hears it at once
+    /// (`POST /v1/wake`), then the usual recovery runs.
+    pub fn system_woke(&mut self) {
+        self.control.wake();
+        self.network_may_have_recovered();
     }
 
     /// A pending recovery whose route is usable, or whose wait ran out:
@@ -494,6 +498,7 @@ impl<M: Machine> Service<M> {
         let desired = self.desired(inputs);
         let wfp = self.machine.wfp_read();
         let nrpt = self.machine.nrpt_read();
+        let conflicts = self.conflicts(inputs, nrpt.as_ref().ok());
         let provider_left = !self.core.intent().armed && wfp.as_ref().is_ok_and(|s| s.provider);
         let wfp_ok = wfp.is_ok();
         let nrpt_ok = nrpt.is_ok();
@@ -528,21 +533,14 @@ impl<M: Machine> Service<M> {
             }
         }
         let list_ok = inputs.list.is_ok();
-        let mut tono = self.machine.tono_survey();
-        if self.last_tono_refusal.is_some() {
-            tono.last_refusal = self.last_tono_refusal.clone();
-        }
-        let tono_clear = tono.can_arm_observed();
         let mut held = layer.held;
         let mut ai_layer = layer.ai_layer;
-        if layer.armed && !(list_ok && guard_ok && tono_clear) {
+        if layer.armed && !(list_ok && guard_ok) {
             held = false;
             ai_layer = AiLayer::Degraded;
         }
         let last_error = if layer.armed && !list_ok {
             Some(FailureReason::AiListInvalid.as_str().to_owned())
-        } else if layer.armed && !tono_clear {
-            Some(RefusalCode::TonoActive.as_str().to_owned())
         } else if layer.last_error.is_some() {
             layer.last_error
         } else if !guard_ok {
@@ -575,9 +573,34 @@ impl<M: Machine> Service<M> {
             filters_exact: layer.filters_exact,
             names_held: layer.names_held,
             tun_luid: inputs.tunnel.permitted_luid(),
-            tono: tono.is_notable().then_some(tono),
             build: self.paths.build_name(),
+            conflicts,
         }
+    }
+
+    /// Foreign NRPT rules for locked suffixes, from the table just read,
+    /// then the machine's scan, reused for [`CONFLICT_SCAN_MS`].
+    fn conflicts(
+        &mut self,
+        inputs: &Inputs,
+        nrpt: Option<&crate::machine::NrptState>,
+    ) -> Vec<Conflict> {
+        let own = inputs.tunnel.live_luid;
+        let fresh = self.conflict_scan.as_ref().is_some_and(|(at, luid, _)| {
+            *luid == own && at.elapsed().as_millis() < u128::from(CONFLICT_SCAN_MS)
+        });
+        if !fresh {
+            let found = self.machine.conflicts(own);
+            self.conflict_scan = Some((std::time::Instant::now(), own, found));
+        }
+        let mut conflicts = match (inputs.list.as_ref(), nrpt) {
+            (Ok(list), Some(state)) => nrpt_conflicts(list.suffixes(), &state.local),
+            _ => Vec::new(),
+        };
+        if let Some((_, _, found)) = &self.conflict_scan {
+            conflicts.extend(found.iter().cloned());
+        }
+        conflicts
     }
 }
 

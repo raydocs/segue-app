@@ -12,7 +12,6 @@ The app's screens are in Chinese. This guide quotes each button in Chinese with 
 
 - A 64-bit PC on Windows 10 (22H2) or Windows 11, where you can approve an administrator prompt.
 - An email address enabled for the beta. The beta is invite-only, so send your email to the Segue team first.
-- If you used Tono: **Tono accounts are not imported.** Sign up for a new Segue account with your email (see "Sign in").
 
 ## 1. Install
 
@@ -70,31 +69,27 @@ Common cases:
 
 **退出托盘图标** (Quit tray icon), at the bottom of the window and in the tray menu, closes the window and the tray icon. **It does not release the AI lock**: AI sites stay blocked and everything else works. To switch Segue off completely, turn off the main switch first, then quit.
 
-## 4. Moving off Tono
+## 4. A broken local proxy
 
-You can install Segue on a PC that still has Tono. Setup does not touch Tono.
+If the system proxy points at a local port nothing listens on, web pages stop loading. This happens when a proxy app quits without undoing its settings. The window names the address and offers **关闭失效代理** (Turn off broken proxy). You decide whether to press it. Segue never touches the settings of a proxy app that is running, such as Clash Verge.
 
-- **The first time you turn on the switch**: Segue asks Tono to release its network protection and remove its background services with Tono's own tools. Segue checks that Tono's rules are gone before it turns its own protection on. You stay online the whole time: Tono lets go before Segue takes over, and if Tono can't let go, Segue does not turn on.
-- **Tono is updating**: the window says Tono is finishing an update and asks you to wait. Turn on the switch after Tono's update finishes.
-- **Tono couldn't release**: the window says Tono could not release its network protection and Segue did not turn on, followed by Tono's reason. Your PC stays as it was. Report it.
-- **A dead local proxy**: if the system proxy points at a local port nothing listens on, which stops web pages loading, the window names the address and offers **关闭失效代理** (Turn off broken proxy). You decide whether to press it. Segue never touches a proxy app that is running, such as Clash Verge.
-- **Removing the Tono app**: while Tono is still installed, the window offers **卸载 Tono** (Uninstall Tono). It starts Tono's own uninstaller; approve the administrator prompt and follow its steps. Tono's records in `%ProgramData%\Tono` are kept.
-- **Your account**: Tono accounts are not imported. When the window notes that this PC had Tono and asks you to sign up for a new Segue account, sign in with your email as in step 2.
+If another VPN or proxy app is taking over the network (for example Clash Verge in TUN or system-proxy mode), the window names the program and what it holds in red, such as "Clash Verge 正在接管网络" (Clash Verge is taking over the network), and says what to do: quit or pause it, or turn off its TUN or system-proxy mode, then connect Segue again.
+
+If Clash Verge's TUN mode has strict route on, it blocks Segue's own DNS. Segue still connects, but AI names do not resolve. The window then says 已连接，但 AI 域名无法解析 (connected, but AI names don't resolve) and asks you to turn off Clash Verge's 严格路由 (strict route) or quit it.
 
 ## 5. Update Segue
 
 Segue checks for a new version when it starts and every 6 hours after that. When there is one, a notice appears near the top of the window. Segue **never installs it on its own**; it updates only when you click:
 
 1. When the window shows "Segue <version> 可以更新了。" (Segue <version> is ready to update), click **更新并重启** (Update and restart). If it shows "当前版本已停止支持，请更新到 Segue <version>。" (This version is no longer supported, please update to Segue <version>), your version is too old; update soon.
-2. Segue downloads the new installer and checks its checksum and code signature. The button shows **正在更新…** (Updating…) meanwhile. Once the checks pass, User Account Control appears; click **Yes**.
-3. When the setup window (in English) finishes, Segue reopens on the new version by itself. You don't need to turn off the main switch first: the AI lock stays on during the update, and your sign-in and settings are kept.
+2. Segue already downloaded the new installer in the background when it found the update, and checked its checksum and code signature, so the click doesn't wait for a download. The button shows **正在更新…** (Updating…) while the Segue service checks the installer again and installs it. No User Account Control prompt appears and no setup window opens.
+3. After about a minute Segue reopens on the new version by itself. You don't need to turn off the main switch first: the AI lock stays on during the update, and your sign-in and settings are kept.
 
 What the other messages mean:
 
-- **Tono 正在完成更新，完成后再更新 Segue。** (Tono is finishing an update): wait until Tono's update is done, then click again.
 - **下载更新失败，请稍后重试。** (Download failed, try again later): a network problem; click again later.
 - **下载的更新未通过校验，已丢弃，当前版本未改动。** (The download failed verification and was discarded): the file didn't match the published one, and Segue didn't run it. Try again; if it keeps happening, report it.
-- **已取消更新，当前版本未改动。** (Update cancelled): you clicked **No** in User Account Control. Click again when you want to update.
+- **已取消更新，当前版本未改动。** (Update cancelled): only on an install older than this update method, where User Account Control still appears and you clicked **No**. Click again when you want to update.
 - **安装程序没有完成更新，当前版本未改动。请导出诊断包并反馈。** (Setup didn't finish the update): if the new version doesn't come up properly within 60 seconds, the installer switches back to the old version on its own. Export diagnostics (section 6) and report it.
 
 You can also update by hand: download the new `SegueSetup-<version>-<build>.exe` from the download page in section 1, double-click it, and click **Yes** in User Account Control. When it finishes, right-click the tray icon, click **退出托盘图标** (Quit tray icon) → **确认退出** (Confirm quit), then open **Segue** from the **Start menu**.
@@ -112,7 +107,6 @@ Send the zip to **[PENDING: feedback channel]** with:
 - what happened and what you were doing;
 - roughly when;
 - the window's title and any red message (a screenshot is best);
-- whether this PC used Tono before.
 
 ### Automatic error reports
 
@@ -121,7 +115,7 @@ Segue sends error reports to us automatically, so we can find and fix problems w
 What it sends:
 
 - error and refusal codes (such as `intent_write_failed`), the codes of kernel and background-service failures, and whether Segue exited unexpectedly last time;
-- the result of updates, installs, repairs and the Tono migration, and the step that failed or rolled back;
+- the result of updates, installs and repairs, and the step that failed or rolled back;
 - reconnects, watchdog events and how long connecting took;
 - every 30 minutes: whether you are protected, whether the AI lock holds, the app, protection service and kernel builds, and the Windows version.
 

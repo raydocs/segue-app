@@ -17,10 +17,12 @@
 //! - [`last_failure`]: the per-daemon last-failure file (rule 5).
 //! - [`refusal`]: the wire refusal codes (rule 6).
 //! - [`ai_list`]: the AI destination list both layers render from.
+//! - [`conflict`]: other VPNs and proxies in Segue's way, by what they do.
 
 #![forbid(unsafe_code)]
 
 pub mod ai_list;
+pub mod conflict;
 pub mod guid;
 pub mod helper;
 pub mod intent;
@@ -31,6 +33,7 @@ pub mod refusal;
 pub mod wfp;
 
 pub use ai_list::{AiListError, AiLockList, Cidr, CidrError};
+pub use conflict::Conflict;
 pub use guid::Guid;
 pub use helper::{
     AiLayer, Desired, DnsMode, HelperCore, KernelState, KernelWant, LayerStatus, Observation,

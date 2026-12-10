@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/segue-client", "crates/segue-helper", "apps/windows/service"]
+members = ["crates/segue-client", "crates/segue-helper", "apps/windows/service", "apps/windows/app-core"]
 
 [workspace.package]
 edition = "2021"

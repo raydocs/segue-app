@@ -7,9 +7,7 @@ use std::collections::BTreeSet;
 use std::io;
 
 use segue_helper::wfp::WfpPlan;
-use segue_helper::{Guid, NrptRule, ObservedNrptRule};
-
-use crate::migration::{MigrationRefusal, TonoSurvey};
+use segue_helper::{Conflict, Guid, NrptRule, ObservedNrptRule};
 
 /// What BFE holds under Segue's provider.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -51,15 +49,10 @@ pub trait Machine {
     fn physical_route_ready(&mut self) -> bool {
         true
     }
-
-    /// Read-only survey of Tono services, update state, WFP/NRPT keys, and proxy.
-    fn tono_survey(&mut self) -> TonoSurvey {
-        TonoSurvey::clean()
-    }
-
-    /// Ensures Tono is not mid-update, hands off or cleans up by key when its
-    /// binaries are gone, and verifies by observation before Segue arms.
-    fn tono_prepare_arm(&mut self) -> Result<TonoSurvey, MigrationRefusal> {
-        Ok(TonoSurvey::clean())
+    /// Other programs' WFP blocks, takeover routes through virtual
+    /// adapters, and DNS overrides (`segue_helper::conflict`). Read-only.
+    /// `own_luid` is Segue's adapter, which is never a conflict.
+    fn conflicts(&mut self, _own_luid: Option<u64>) -> Vec<Conflict> {
+        Vec::new()
     }
 }

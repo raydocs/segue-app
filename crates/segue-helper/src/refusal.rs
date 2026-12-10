@@ -78,8 +78,11 @@ codes!(RefusalCode {
     GuardPortTaken => "guard_port_taken",
     /// The WinTun adapter could not be created or opened.
     WintunFailed => "wintun_failed",
-    /// Tono is armed or mid-update; Segue will not arm beside it.
-    TonoActive => "tono_active",
+    /// `update_run`: the feed, the build, the bytes or the publisher did not
+    /// check out. Nothing ran.
+    SetupRejected => "setup_rejected",
+    /// `update_run`: a setup the service started is still running.
+    SetupBusy => "setup_busy",
 });
 
 impl RefusalCode {

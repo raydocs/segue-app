@@ -1,4 +1,4 @@
-#[path = "src/icon.rs"]
+#[path = "../../app-core/src/icon.rs"]
 mod icon;
 
 fn main() {
@@ -8,6 +8,6 @@ fn main() {
     std::fs::create_dir_all("icons").expect("create icons/");
     std::fs::write("icons/icon.png", icon::png(32)).expect("write icon.png");
     std::fs::write("icons/icon.ico", icon::ico(&[16, 24, 32, 48, 256])).expect("write icon.ico");
-    println!("cargo:rerun-if-changed=src/icon.rs");
+    println!("cargo:rerun-if-changed=../../app-core/src/icon.rs");
     tauri_build::build();
 }

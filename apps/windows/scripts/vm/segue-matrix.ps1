@@ -1,15 +1,14 @@
 <#
 .SYNOPSIS
   Segue Windows test matrix (lane W7): install, arm, AI lock, kill recovery,
-  update/rollback, diagnostics export, Tono migration, uninstall.
+  update/rollback, diagnostics export, uninstall.
 .DESCRIPTION
   The Windows counterpart of apps/macos/scripts/vm-ailock-matrix.sh and
   vm-app-e2e.sh. Takes a clean Windows machine through the rows of
   docs/design/windows.md section 6 and prints one PASS/FAIL/SKIP line per row,
   then a SUMMARY line. Exits 1 when any row fails.
 
-  It installs services, WFP filters, NRPT rules, and synthetic Tono objects,
-  so it refuses to run unless SEGUE_WIN_MATRIX=throwaway and the shell is
+  It installs services, WFP filters, and NRPT rules, so it refuses to run unless SEGUE_WIN_MATRIX=throwaway and the shell is
   elevated. Run it in Windows PowerShell 5.1 (powershell.exe) or pwsh.
 
   See README.md next to this script for the inputs and the real-machine command.
@@ -30,16 +29,18 @@ param(
   # Optional: a directory with install-bundle.json (one install_bundle request
   # line) for a reachable relay; enables the tunnel and kill-kernel rows.
   [string]$BundleDir = "",
-  # Optional: a real Tono setup .exe for the real-Tono handoff row.
-  [string]$TonoSetup = "",
   # Optional: run only rows whose names match one of these wildcards.
-  [string[]]$Only = @()
+  [string[]]$Only = @(),
+  # Optional: a second signed SegueSetup packed from the same stage with build
+  # $Build + 1, for the update-run-service row (no UAC update through
+  # SegueService). Without it that row is skipped.
+  [string]$NextSetupExe = ""
 )
 
 $ErrorActionPreference = "Stop"
 
 if ($env:SEGUE_WIN_MATRIX -ne "throwaway") {
-  throw "Refusing to run: set SEGUE_WIN_MATRIX=throwaway on a machine you can wipe (installs services, WFP, NRPT, and synthetic Tono state)."
+  throw "Refusing to run: set SEGUE_WIN_MATRIX=throwaway on a machine you can wipe (installs services, WFP, and NRPT state)."
 }
 $principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
 if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
@@ -50,6 +51,7 @@ if (Get-Service SegueService -ErrorAction SilentlyContinue) {
 }
 
 $SetupExe = (Resolve-Path -LiteralPath $SetupExe).Path
+if ($NextSetupExe -ne "") { $NextSetupExe = (Resolve-Path -LiteralPath $NextSetupExe).Path }
 $StageDir = (Resolve-Path -LiteralPath $StageDir).Path
 $PfxPath = (Resolve-Path -LiteralPath $PfxPath).Path
 if ($Build -eq "") { $Build = [IO.Path]::GetFileNameWithoutExtension($SetupExe).Split("-")[-1] }
@@ -58,10 +60,10 @@ $WorkDir = (Resolve-Path -LiteralPath $WorkDir).Path
 
 $SegueRoot = Join-Path $env:ProgramFiles "Segue"
 $StateDir = Join-Path $env:ProgramData "Segue"
-$TonoData = Join-Path $env:ProgramData "Tono"
-$TonoInstall = Join-Path $env:ProgramFiles "Tono"
 $Shortcut = Join-Path $env:ProgramData "Microsoft\Windows\Start Menu\Programs\Segue.lnk"
 $UninstallKey = "HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Segue"
+$WerDumpsKey = "HKLM:\Software\Microsoft\Windows\Windows Error Reporting\LocalDumps"
+$DumpExes = @("SegueService.exe", "segue-kernel.exe", "Segue.exe")
 $AiName = "api.anthropic.com"
 $AiIp = "160.79.104.10"        # inside cidr 160.79.104.0/23 of ai-lock.txt
 $PlainIp = "1.1.1.1"           # a literal IP outside the AI CIDRs
@@ -122,7 +124,7 @@ function Current-Build {
 # The installed Segue.exe is the only image the service answers. For each
 # call, the signed stand-in takes its place and the original goes back after,
 # so reinstall and update rows still see the shipped file.
-function Invoke-Pipe([string]$Pipe, [string]$Json, [int]$TimeoutMs = 20000) {
+function Invoke-Pipe([string]$Pipe, [string]$Json, [int]$TimeoutMs = 20000, [string]$SetupFile = "") {
   $app = Join-Path $SegueRoot ("app\" + (Current-Build) + "\Segue.exe")
   $saved = "$app.matrix-orig"
   $req = Join-Path $WorkDir "request.json"
@@ -130,7 +132,10 @@ function Invoke-Pipe([string]$Pipe, [string]$Json, [int]$TimeoutMs = 20000) {
   Move-Item -LiteralPath $app -Destination $saved -Force
   try {
     Copy-Item -LiteralPath $script:PipeClient -Destination $app -Force
-    $r = Invoke-Native $app @($Pipe, $req) $TimeoutMs
+    $pipeArgs = @($Pipe, $req)
+    if ($SetupFile -ne "") { $pipeArgs += $SetupFile }
+    $r = Invoke-Native $app $pipeArgs $TimeoutMs
+    $script:PipeErr = $r.Err
   } finally {
     Remove-Item -LiteralPath $app -Force -ErrorAction SilentlyContinue
     Move-Item -LiteralPath $saved -Destination $app -Force
@@ -255,13 +260,6 @@ function Intent-Hash { return (Get-FileHash -LiteralPath (Join-Path $StateDir "a
 # old bin\<build> never removes the running updater.
 function Updater { return (Join-Path $StageDir "payload\bin\segue-update.exe") }
 
-function Tono-Survey {
-  $exe = Join-Path $SegueRoot ("bin\" + (Current-Build) + "\SegueService.exe")
-  $r = Invoke-Native $exe @("tono-survey") 60000
-  if ($r.Code -ne 0) { throw "tono-survey exit $($r.Code): $($r.Err)" }
-  return ($r.Out | ConvertFrom-Json)
-}
-
 # ---- results -------------------------------------------------------------
 
 $Results = New-Object Collections.ArrayList
@@ -303,10 +301,7 @@ $r = Invoke-Native $csc @("/nologo", "/target:exe", "/platform:x64", "/r:System.
 if ($r.Code -ne 0) { throw "csc failed: $($r.Out)$($r.Err)" }
 $script:PipeClient = Join-Path $fixtureDir "Segue.exe"
 $StubService = Join-Path $fixtureDir "SegueService.exe"
-$TonoService = Join-Path $fixtureDir "tono-service.exe"
-$TonoRelease = Join-Path $fixtureDir "tono-release.exe"
-$TonoUninstall = Join-Path $fixtureDir "tono-service-uninstall.exe"
-foreach ($copy in @($script:PipeClient, $StubService, $TonoService, $TonoRelease, $TonoUninstall)) {
+foreach ($copy in @($script:PipeClient, $StubService)) {
   Copy-Item -LiteralPath $fixture -Destination $copy -Force
 }
 $signArgs = @{ Files = @($script:PipeClient, $StubService); PfxPath = $PfxPath; TrustMachine = $true }
@@ -444,6 +439,99 @@ Row "kill-service" {
   "held while down; SCM restarted and re-armed from intent"
 }
 
+# ---- other VPNs and proxies in the way -------------------------------------
+# Each row fakes what another VPN or proxy does to the machine and checks
+# that Segue names it, leaves it alone, and stops naming it once it is gone.
+
+# Starts a matrix-fixture.exe role and waits for its ready file.
+function Start-FixtureRole([string]$Name, [string[]]$RoleArgs) {
+  $ready = Join-Path $WorkDir "$Name.ready"
+  Remove-Item -LiteralPath $ready -Force -ErrorAction SilentlyContinue
+  $argText = (($RoleArgs + @($ready)) | ForEach-Object { Quote-Arg $_ }) -join " "
+  $p = Start-Process -FilePath $fixture -ArgumentList $argText -PassThru -WindowStyle Hidden
+  if (-not (Wait-Until { Test-Path -LiteralPath $ready } 20)) {
+    Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+    Fail "fixture $Name did not start (exit $($p.ExitCode))"
+  }
+  return $p
+}
+
+function Find-Conflict([string]$Kind, [scriptblock]$Match) {
+  return @((Get-Status).conflicts) | Where-Object { $_ -and $_.kind -eq $Kind -and (& $Match $_) } | Select-Object -First 1
+}
+
+Row "conflict-wfp-block" {
+  # A kill switch's block-all at ALE_AUTH_CONNECT_V4 in its own sublayer,
+  # scoped to an interface no adapter has, so nothing is really blocked.
+  $p = Start-FixtureRole "wfp-block" @("wfp-block")
+  try {
+    $ok = Wait-Until { $null -ne (Find-Conflict "wfp_block" { param($c) $c.owner -eq "Matrix Fake VPN" }) } 25
+    Assert $ok ("status_read did not name the blocking provider: " + (@((Get-Status).conflicts) | ConvertTo-Json -Compress))
+    $c = Find-Conflict "wfp_block" { param($c) $c.owner -eq "Matrix Fake VPN" }
+    Assert-Ordinary "foreign block sublayer present"
+  } finally {
+    Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+  }
+  $gone = Wait-Until { $null -eq (Find-Conflict "wfp_block" { param($c) $c.owner -eq "Matrix Fake VPN" }) } 25
+  Assert $gone "still reported after the provider's dynamic session closed"
+  "wfp_block owner=$($c.owner) detail=$($c.detail); gone after"
+}
+
+Row "conflict-second-tun" {
+  # A second TUN holding a public /8, the way a TUN-mode proxy splits the
+  # default route.
+  $dll = Join-Path $SegueRoot ("bin\" + (Current-Build) + "\wintun.dll")
+  $p = Start-FixtureRole "tun" @("tun", $dll)
+  try {
+    $idx = $null
+    Assert (Wait-Until { $script:tunIdx = (Get-NetAdapter -Name "MatrixTun" -ErrorAction Stop).ifIndex; $true } 15) "MatrixTun adapter did not appear"
+    $idx = $script:tunIdx
+    New-NetIPAddress -InterfaceIndex $idx -IPAddress 198.18.250.1 -PrefixLength 30 -PolicyStore ActiveStore | Out-Null
+    New-NetRoute -InterfaceIndex $idx -DestinationPrefix "11.0.0.0/8" -NextHop 0.0.0.0 -PolicyStore ActiveStore | Out-Null
+    $ok = Wait-Until { $null -ne (Find-Conflict "tun_route" { param($c) $c.detail -eq "MatrixTun" }) } 25
+    Assert $ok ("status_read did not name the second TUN: " + (@((Get-Status).conflicts) | ConvertTo-Json -Compress))
+    $c = Find-Conflict "tun_route" { param($c) $c.detail -eq "MatrixTun" }
+    Assert ($null -eq (Find-Conflict "tun_route" { param($c) $c.detail -like "Segue*" })) "Segue's own adapter reported as a conflict"
+  } finally {
+    Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+  }
+  $gone = Wait-Until { $null -eq (Find-Conflict "tun_route" { param($c) $c.detail -eq "MatrixTun" }) } 25
+  Assert $gone "still reported after the adapter went away"
+  "tun_route owner=$($c.owner) detail=$($c.detail); gone after"
+}
+
+Row "conflict-live-proxy" {
+  # Another program's system-proxy mode: a live listener set as this user's
+  # WinINet proxy. The app (not the service) reads it; Segue.exe --survey
+  # prints what the app sees. The live proxy must stay enabled.
+  $key = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings"
+  $saved = Get-ItemProperty -Path $key
+  $listener = New-Object Net.Sockets.TcpListener([Net.IPAddress]::Loopback, 18097)
+  $listener.Start()
+  try {
+    Set-ItemProperty -Path $key -Name ProxyEnable -Value 1 -Type DWord
+    Set-ItemProperty -Path $key -Name ProxyServer -Value "127.0.0.1:18097"
+    $out = Join-Path $WorkDir "survey.json"
+    Remove-Item -LiteralPath $out -Force -ErrorAction SilentlyContinue
+    $app = Join-Path $SegueRoot ("app\" + (Current-Build) + "\Segue.exe")
+    $r = Invoke-Native $app @("--survey", $out) 30000
+    Assert ($r.Code -eq 0 -and (Test-Path -LiteralPath $out)) "Segue.exe --survey exit $($r.Code)"
+    $c = @([IO.File]::ReadAllText($out) | ConvertFrom-Json) | Where-Object { $_.kind -eq "system_proxy" -and $_.detail -eq "127.0.0.1:18097" } | Select-Object -First 1
+    Assert ($null -ne $c) ("no system_proxy conflict: " + [IO.File]::ReadAllText($out))
+    Assert ($c.owner -like "*owershell*") "owner is '$($c.owner)', not this PowerShell"
+    Assert ((Get-ItemProperty -Path $key).ProxyEnable -eq 1) "the live proxy was turned off"
+  } finally {
+    $listener.Stop()
+    Set-ItemProperty -Path $key -Name ProxyEnable -Value ([int]$saved.ProxyEnable) -Type DWord
+    if ($null -ne $saved.ProxyServer) {
+      Set-ItemProperty -Path $key -Name ProxyServer -Value $saved.ProxyServer
+    } else {
+      Remove-ItemProperty -Path $key -Name ProxyServer -ErrorAction SilentlyContinue
+    }
+  }
+  "system_proxy owner=$($c.owner) detail=$($c.detail); left enabled"
+}
+
 Row "diagnostics-pipe" {
   $script:DiagMarker = "segue-matrix-" + [guid]::NewGuid().ToString("N")
   foreach ($daemon in @("service", "release")) {
@@ -460,6 +548,43 @@ Row "diagnostics-pipe" {
     Assert ($f[0].body -match $script:DiagMarker) "$name body lacks the matrix line"
   }
   "service.stderr.log and release.stderr.log lines cross the pipe"
+}
+
+Row "crash-dump" {
+  $dumps = Join-Path $StateDir "dumps"
+  foreach ($exe in $DumpExes) {
+    $k = Get-ItemProperty -LiteralPath "$WerDumpsKey\$exe" -ErrorAction SilentlyContinue
+    Assert ($null -ne $k) "LocalDumps\$exe missing"
+    Assert ($k.DumpFolder -eq $dumps) "LocalDumps\$exe DumpFolder is $($k.DumpFolder)"
+    Assert ($k.DumpCount -eq 3 -and $k.DumpType -eq 1) "LocalDumps\$exe count $($k.DumpCount) type $($k.DumpType)"
+  }
+  foreach ($ace in @((Get-Acl -LiteralPath $dumps).Access | Where-Object { $_.IdentityReference -match "Users$" -and $_.AccessControlType -eq "Allow" })) {
+    Assert ($ace.InheritanceFlags -eq "None") "dumps\ Users entry is inherited by the dumps"
+  }
+  # A stand-in segue-kernel.exe fails fast; WER writes its minidump.
+  $crasher = Join-Path $fixtureDir "segue-kernel.exe"
+  Copy-Item -LiteralPath $fixture -Destination $crasher -Force
+  $started = (Get-Date).AddSeconds(-2)
+  $null = Invoke-Native $crasher @() 60000
+  $ok = Wait-Until {
+    $script:dmp = Get-ChildItem -LiteralPath $dumps -Filter "segue-kernel.exe.*.dmp" | Where-Object { $_.LastWriteTime -ge $started } | Select-Object -First 1
+    $null -ne $script:dmp
+  } 60
+  Assert $ok "no segue-kernel.exe dump in $dumps"
+  $leak = @((Get-Acl -LiteralPath $script:dmp.FullName).Access | Where-Object { $_.IdentityReference -match "Users$|Everyone$" -and $_.AccessControlType -eq "Allow" })
+  Assert ($leak.Count -eq 0) "$($script:dmp.Name) grants $($leak[0].IdentityReference) $($leak[0].FileSystemRights)"
+
+  $r = Invoke-Pipe "segue-service" '{"version":1,"kind":"diagnostics_read"}'
+  $d = @($r.diagnostics.dumps | Where-Object { $_.name -eq $script:dmp.Name })
+  Assert ($d.Count -eq 1) "diagnostics_read lists no $($script:dmp.Name)"
+  Assert ($d[0].process -eq "segue-kernel") "process $($d[0].process)"
+  Assert ($d[0].exception -match '^0x[0-9a-f]{8}$') "exception $($d[0].exception)"
+  Assert ($null -eq $d[0].data) "dump bytes sent without include_dumps"
+  $r = Invoke-Pipe "segue-service" '{"version":1,"kind":"diagnostics_read","include_dumps":true}'
+  $d = @($r.diagnostics.dumps | Where-Object { $_.name -eq $script:dmp.Name })
+  $bytes = [Convert]::FromBase64String($d[0].data)
+  Assert ($bytes.Length -eq $script:dmp.Length) "include_dumps sent $($bytes.Length) of $($script:dmp.Length) bytes"
+  "$($script:dmp.Name): $($d[0].exception), listed and sent on request"
 }
 
 Row "diagnostics-zip" {
@@ -546,6 +671,88 @@ Row "restore-service-wedged" {
 $Payload = Join-Path $StageDir "payload"
 $NextBuild = [int]$Build
 
+# ---- update_run: SegueService runs a setup it verified, no UAC ----------
+#
+# The stand-in Segue.exe plays a user who controls the installed app: it may
+# send any release and any file. Releases are signed with the CI dev cloud's
+# public test policy key (sign-test-release.mjs); a real install never trusts it.
+
+$ReleaseSigner = Join-Path $PSScriptRoot "sign-test-release.mjs"
+$TestPolicyLabel = "segue-cloud-contract-policy-v1"
+
+function Test-Release([int]$B, [string]$File, [string]$Label = $TestPolicyLabel) {
+  $sha = (Get-FileHash -Algorithm SHA256 -LiteralPath $File).Hash.ToLowerInvariant()
+  $out = Join-Path $WorkDir "release-$B.json"
+  $r = Invoke-Native "node" @($ReleaseSigner, "sign", "--label", $Label, "--build", "$B", "--sha256", $sha, "--out", $out)
+  if ($r.Code -ne 0) { throw "sign-test-release: $($r.Err)" }
+  return ([IO.File]::ReadAllText($out)).Trim()
+}
+
+function Send-UpdateRun([string]$Release, [string]$File, [int]$TimeoutMs = 20000) {
+  $json = (@{ version = 1; kind = "update_run"; update_run = @{ schemaVersion = 1; release = $Release; setup_handle = "__SETUP_HANDLE__" } } | ConvertTo-Json -Compress -Depth 4)
+  return Invoke-Pipe "segue-service" $json $TimeoutMs $File
+}
+
+function Assert-TestKeyTrusted {
+  $cloud = Get-Content -LiteralPath (Join-Path $SegueRoot ("bin\" + (Current-Build) + "\cloud.json")) -Raw | ConvertFrom-Json
+  $pub = (Invoke-Native "node" @($ReleaseSigner, "public", "--label", $TestPolicyLabel)).Out.Trim()
+  if (-not (@($cloud.policy_public_keys | ForEach-Object { $_.public_key.Trim() }) -contains $pub)) {
+    Skip "the installed cloud.json does not trust the test policy key (not the CI dev cloud.json)"
+  }
+}
+
+Row "update-run-refuses" {
+  if (-not (Get-Command node -ErrorAction SilentlyContinue)) { Skip "node is not on PATH" }
+  Assert-TestKeyTrusted
+  $old = Current-Build
+  $next = [int]$old + 1
+  # An unsigned exe: the fixture itself, which sign-dev.ps1 never signs.
+  $unsigned = $fixture
+  $cases = @(
+    @("same build", (Test-Release ([int]$old) $SetupExe), $SetupExe),
+    @("older build", (Test-Release ([Math]::Max(1, [int]$old - 1)) $SetupExe), $SetupExe),
+    @("foreign release key", (Test-Release $next $SetupExe "someone-else"), $SetupExe),
+    @("bytes are not the release's", (Test-Release $next $unsigned), $SetupExe),
+    @("unsigned setup", (Test-Release $next $unsigned), $unsigned)
+  )
+  foreach ($c in $cases) {
+    $r = Send-UpdateRun $c[1] $c[2]
+    Assert ($null -ne $r -and $r.kind -eq "error" -and $r.error.code -eq "setup_rejected") "$($c[0]): $($r | ConvertTo-Json -Compress -Depth 4)"
+  }
+  # A forged signature over a valid body.
+  $forged = (Test-Release $next $SetupExe) | ConvertFrom-Json
+  $forged.sig = ("A" * 86) + "=="
+  $r = Send-UpdateRun ($forged | ConvertTo-Json -Compress) $SetupExe
+  Assert ($r.error.code -eq "setup_rejected") "forged signature: $($r | ConvertTo-Json -Compress -Depth 4)"
+  Assert ((Current-Build) -eq $old) "current moved to $(Current-Build)"
+  Assert (-not (Test-Path -LiteralPath (Join-Path $StateDir "setup"))) "a rejected setup copy was left in %ProgramData%\Segue\setup"
+  "6 forged, stale, foreign, swapped and unsigned requests refused; nothing ran"
+}
+
+Row "update-run-service" {
+  if ($NextSetupExe -eq "") { Skip "needs -NextSetupExe (a setup packed with build $Build + 1)" }
+  if (-not (Get-Command node -ErrorAction SilentlyContinue)) { Skip "node is not on PATH" }
+  Assert-TestKeyTrusted
+  $old = Current-Build
+  $next = [int][IO.Path]::GetFileNameWithoutExtension($NextSetupExe).Split("-")[-1]
+  Assert ($next -gt [int]$old) "-NextSetupExe build $next is not above $old"
+  Arm-And-Hold
+  $intent = Intent-Hash
+  # Not elevated: the stand-in runs as this shell's user, but the run is
+  # SegueService's. No UAC can appear on a service-started setup.
+  $r = Send-UpdateRun (Test-Release $next $NextSetupExe) $NextSetupExe 600000
+  Assert ($null -ne $r -and $r.kind -eq "update_started") "update_run: $($r | ConvertTo-Json -Compress -Depth 4)"
+  Assert ($r.update_started.build -eq $next) "update_started build $($r.update_started.build)"
+  Assert ($script:PipeErr -match "setup_exit=0") "setup exit: $($script:PipeErr.Trim())"
+  Assert ((Read-Result).code -eq "ok") "result.json code $((Read-Result).code)"
+  Assert-WholeBuild "$next"
+  Assert ((Intent-Hash) -eq $intent) "ai-lock.intent changed"
+  Wait-Held
+  Assert-AiHeld "after a service-run update"
+  $script:NextBuild = $next
+  "SegueService ran SegueSetup $next as SYSTEM; whole build $next, intent unchanged, held"
+}
+
 Row "update" {
   Arm-And-Hold
   $intent = Intent-Hash
@@ -558,6 +765,25 @@ Row "update" {
   Wait-Held
   Assert-AiHeld "after update"
   "now on build $script:NextBuild, intent unchanged, held"
+}
+
+# Boot repair runs boot\segue-update.exe, the committed copy. When the current
+# build is incomplete it rolls back to the previous one, and the rollback must
+# not try to replace the running boot\segue-update.exe.
+Row "repair-rollback-incomplete" {
+  $res = Read-Result
+  $bad = Current-Build
+  $prev = "$($res.previous_build)"
+  Assert ($res.code -eq "ok" -and $prev -and $prev -ne $bad) "needs a committed update with a previous build; result.json $($res | ConvertTo-Json -Compress)"
+  $intent = Intent-Hash
+  Remove-Item -Force -LiteralPath (Join-Path $SegueRoot "bin\$bad\segue-update.exe")
+  $rep = Invoke-Native (Join-Path $StateDir "boot\segue-update.exe") @("repair")
+  Assert ($rep.Code -eq 0) "boot repair exit $($rep.Code): $($rep.Err.Trim())"
+  Assert ((Read-Result).code -eq "rolled_back") "result.json code $((Read-Result).code), expected rolled_back"
+  Assert-WholeBuild $prev
+  Assert ((Intent-Hash) -eq $intent) "ai-lock.intent changed"
+  Wait-Held 60
+  "bin\$bad incomplete; boot repair rolled back to $prev"
 }
 
 foreach ($stage in @("verify_source", "place_folders", "stop_services", "swap_current", "write_bindings", "start_services", "verify_health", "commit")) {
@@ -601,145 +827,6 @@ Row "rollback-unhealthy" {
   "build $script:NextBuild never answered; rolled back to $old"
 }
 
-# ---- Tono migration ------------------------------------------------------
-
-$TonoPresent = $null -ne (Get-Service TonoService -ErrorAction SilentlyContinue)
-
-function Tono-Clear {
-  foreach ($svc in @("TonoRelease", "TonoService")) {
-    if (Get-Service $svc -ErrorAction SilentlyContinue) {
-      $null = Invoke-Native "sc.exe" @("stop", $svc); Start-Sleep 1
-      $null = Invoke-Native "sc.exe" @("delete", $svc)
-    }
-  }
-  $null = Invoke-Native $fixture @("wfp-del")
-  $null = Invoke-Native $fixture @("nrpt-del")
-  foreach ($p in @($TonoData, $TonoInstall)) { if (Test-Path -LiteralPath $p) { Remove-Item -Recurse -Force -LiteralPath $p } }
-}
-
-# Synthetic Tono: services from the fixture, Tono-keyed WFP and NRPT objects.
-function Tono-Plant([switch]$Uninstaller, [switch]$Binaries) {
-  New-Item -ItemType Directory -Force -Path (Join-Path $TonoData "bin") | Out-Null
-  $svcExe = Join-Path $TonoData "bin\tono-service.exe"
-  $relExe = Join-Path $TonoData "bin\tono-release.exe"
-  Copy-Item -LiteralPath $TonoService -Destination $svcExe -Force
-  Copy-Item -LiteralPath $TonoRelease -Destination $relExe -Force
-  foreach ($pair in @(@("TonoService", $svcExe), @("TonoRelease", $relExe))) {
-    $r = Invoke-Native "sc.exe" @("create", $pair[0], "binPath=", $pair[1], "start=", "auto")
-    Assert ($r.Code -eq 0) "sc create $($pair[0]): $($r.Out)"
-    $r = Invoke-Native "sc.exe" @("start", $pair[0])
-    Assert ($r.Code -eq 0) "sc start $($pair[0]): $($r.Out)"
-  }
-  if ($Uninstaller) {
-    New-Item -ItemType Directory -Force -Path (Join-Path $TonoInstall "resources") | Out-Null
-    Copy-Item -LiteralPath $TonoUninstall -Destination (Join-Path $TonoInstall "resources\tono-service-uninstall.exe") -Force
-  }
-  $r = Invoke-Native $fixture @("wfp-add"); Assert ($r.Code -eq 0) "wfp-add: $($r.Err)"
-  $r = Invoke-Native $fixture @("nrpt-add"); Assert ($r.Code -eq 0) "nrpt-add: $($r.Err)"
-  if (-not $Binaries) {
-    $null = Invoke-Native "sc.exe" @("stop", "TonoService"); $null = Invoke-Native "sc.exe" @("stop", "TonoRelease")
-    Start-Sleep 2
-    Remove-Item -Force -LiteralPath $svcExe, $relExe
-  }
-  $s = Tono-Survey
-  Assert ($s.wfp_provider -and $s.wfp_filters -ge 1) "synthetic Tono WFP not seen by tono-survey"
-  Assert (@($s.nrpt_keys).Count -ge 1) "synthetic Tono NRPT keys not seen by tono-survey"
-  return $s
-}
-
-function Assert-TonoGone($s) {
-  Assert (-not $s.wfp_provider -and $s.wfp_filters -eq 0) "Tono WFP left: provider=$($s.wfp_provider) filters=$($s.wfp_filters)"
-  Assert (@($s.nrpt_keys).Count -eq 0) "Tono NRPT keys left: $($s.nrpt_keys -join ',')"
-}
-
-# PowerShell scopes dynamically: inside Row, $Body is Row's own parameter, so
-# the Tono body travels under another name.
-function Tono-Row([string]$Name, [scriptblock]$TonoBody) {
-  Row $Name {
-    if ($TonoPresent) { Skip "a real Tono is installed; synthetic Tono rows need a machine without it" }
-    Ensure-Disarmed
-    try { & $TonoBody } finally { Tono-Clear }
-  }
-}
-
-Tono-Row "tono-clean" {
-  $s = Tono-Survey
-  Assert ($s.tono_service -eq "absent" -and $s.update.state -eq "none" -and $s.wfp_filters -eq 0) "machine is not Tono-clean"
-  Arm-And-Hold
-  Assert ($null -eq (Get-Status).tono) "status carries a tono block on a clean machine"
-  "no Tono; arm held, no tono status"
-}
-
-Tono-Row "tono-update-in-flight" {
-  New-Item -ItemType Directory -Force -Path $TonoData | Out-Null
-  $p = Start-Process -FilePath (Join-Path $env:WINDIR "System32\PING.EXE") -ArgumentList "-n", "600", "127.0.0.1" -WindowStyle Hidden -PassThru
-  try {
-    $started = (Get-Process -Id $p.Id).StartTime.ToFileTimeUtc()
-    Write-Utf8 (Join-Path $TonoData "state.json") ('{"consumed_sequence":1,"generation":1,"attempt":{"attemptId":"segue-matrix","receipt":{"phase":"installationAuthorized"},"execution":"Consumed","executor":{"pid":' + $p.Id + ',"started_at":' + $started + '}},"manual_installer":null}')
-    Assert ((Tono-Survey).update.state -eq "in_flight") "survey does not see the update in flight"
-    $intent = Intent-Hash
-    $r = Send-Arm
-    Assert ($r.kind -eq "error" -and $r.error.code -eq "tono_active") "arm was not refused with tono_active: $($r | ConvertTo-Json -Compress -Depth 4)"
-    Assert ((Intent-Hash) -eq $intent) "ai-lock.intent changed on refusal"
-    "arm refused: $($r.error.message)"
-  } finally { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue }
-}
-
-Tono-Row "tono-handoff" {
-  $null = Tono-Plant -Uninstaller -Binaries
-  Arm-And-Hold
-  $s = Tono-Survey
-  Assert-TonoGone $s
-  Assert ($s.tono_service -eq "absent" -and $s.tono_release -eq "absent") "Tono services left: $($s.tono_service)/$($s.tono_release)"
-  Assert-AiHeld "after handoff"
-  "tono-service-uninstall.exe ran; Tono gone; held"
-}
-
-Tono-Row "tono-pending-update" {
-  $null = Tono-Plant -Uninstaller -Binaries
-  $state = Join-Path $TonoData "state.json"
-  Write-Utf8 $state '{"consumed_sequence":3,"generation":5,"attempt":{"attemptId":"segue-matrix","receipt":{"phase":"installationAuthorized"},"execution":"Uncertain","executor":{"pid":99996,"started_at":133000000000000000}},"manual_installer":null}'
-  $hash = (Get-FileHash -LiteralPath $state).Hash
-  Assert ((Tono-Survey).update.state -eq "pending") "survey does not see a pending update"
-  Arm-And-Hold
-  $s = Tono-Survey
-  Assert-TonoGone $s
-  foreach ($svc in @("TonoService", "TonoRelease")) {
-    Assert ((Invoke-Native "sc.exe" @("qc", $svc)).Out -match "DISABLED") "$svc is not disabled"
-  }
-  Assert ((Get-FileHash -LiteralPath $state).Hash -eq $hash) "Tono state.json changed"
-  "emergency disarm, services disabled, state.json kept"
-}
-
-Tono-Row "tono-binary-gone" {
-  $null = Tono-Plant
-  $dns = Join-Path $TonoData "protected-dns.json"
-  Write-Utf8 $dns '{"version":1,"interfaces":[{"luid":"0x6008000000000","servers":["192.0.2.53"]}]}'
-  $hash = (Get-FileHash -LiteralPath $dns).Hash
-  $before = Tono-Survey
-  Assert (-not $before.has_service_uninstaller -and -not $before.has_service_binary) "Tono binaries still found"
-  Arm-And-Hold
-  $s = Tono-Survey
-  Assert-TonoGone $s
-  Assert ((Get-FileHash -LiteralPath $dns).Hash -eq $hash) "protected-dns.json changed"
-  Assert (@($s.captured_dns_files) -contains "protected-dns.json") "protected-dns.json not reported"
-  "cleaned up by key; protected-dns.json reported and kept"
-}
-
-Row "tono-real-handoff" {
-  if ($TonoSetup -eq "") { Skip "needs -TonoSetup <Tono setup .exe>" }
-  Ensure-Disarmed
-  $r = Invoke-Native (Resolve-Path -LiteralPath $TonoSetup).Path @("/S")
-  Assert ($r.Code -eq 0) "Tono setup /S exit $($r.Code)"
-  Assert (Wait-Until { (Get-Service TonoService -ErrorAction SilentlyContinue).Status -eq "Running" } 120) "TonoService did not start"
-  Arm-And-Hold
-  $s = Tono-Survey
-  Assert-TonoGone $s
-  Assert ($s.tono_service -eq "absent") "TonoService still $($s.tono_service)"
-  Assert-AiHeld "after real Tono handoff"
-  "real Tono handed off; held"
-}
-
 # ---- reboot (by hand) ----------------------------------------------------
 
 Row "reboot-armed" { Skip "reboot rows run by hand (docs/design/windows.md section 6); the script never reboots" }
@@ -764,7 +851,10 @@ Row "uninstall-armed" {
     Assert ($left.Count -eq 0) "$d\ still has $($left.Count) entries"
   }
   Assert (Test-Path -LiteralPath (Join-Path $StateDir "logs")) "logs\ removed (rule 5 keeps it)"
-  "uninstalled while armed; AI names and CIDRs released; logs kept"
+  foreach ($exe in $DumpExes) {
+    Assert (-not (Test-Path -LiteralPath "$WerDumpsKey\$exe")) "LocalDumps\$exe left"
+  }
+  "uninstalled while armed; AI names and CIDRs released; logs kept; LocalDumps keys gone"
 }
 
 # ---- report --------------------------------------------------------------
