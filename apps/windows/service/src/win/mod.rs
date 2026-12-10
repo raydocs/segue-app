@@ -60,9 +60,12 @@ pub fn from_guid(value: &windows_sys::core::GUID) -> segue_helper::Guid {
 pub struct Handle(pub HANDLE);
 
 impl Handle {
-    /// `None` for a null or `INVALID_HANDLE_VALUE` result.
+    /// `None` for a null or `INVALID_HANDLE_VALUE` result, leaving the
+    /// calling API's last error intact for the caller to read.
     pub fn new(raw: HANDLE) -> Option<Self> {
-        (!raw.is_null() && raw as isize != -1).then_some(Self(raw))
+        // Lazy: an eagerly built `Self(raw)` would be dropped on `None`, and
+        // `CloseHandle(NULL)` overwrites the last error with ERROR_INVALID_HANDLE.
+        (!raw.is_null() && raw as isize != -1).then(|| Self(raw))
     }
 }
 
@@ -74,3 +77,20 @@ impl Drop for Handle {
 
 // SAFETY: a kernel handle may be used and closed from any thread.
 unsafe impl Send for Handle {}
+
+#[cfg(test)]
+mod tests {
+    use super::Handle;
+    use windows_sys::Win32::Foundation::{GetLastError, ERROR_INVALID_PARAMETER};
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+
+    #[test]
+    fn a_failed_open_keeps_its_last_error() {
+        // No process has PID 0xFFFF_FFFC, so OpenProcess fails with
+        // ERROR_INVALID_PARAMETER, which callers such as the Tono executor
+        // check read after `Handle::new` returns `None`.
+        let raw = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, 0xFFFF_FFFC) };
+        assert!(Handle::new(raw).is_none());
+        assert_eq!(unsafe { GetLastError() }, ERROR_INVALID_PARAMETER);
+    }
+}

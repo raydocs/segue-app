@@ -6,6 +6,7 @@
 use segue_client::Phase;
 use serde::Serialize;
 
+use crate::diagnostics::{ReadbackSample, SnapshotInput};
 use crate::protocol::{
     ai_layer, release, HelperStatus, KernelStatus, KERNEL_FAILED, PROTOCOL_VERSION,
 };
@@ -18,6 +19,18 @@ pub enum Availability {
     NotInstalled,
     VersionMismatch,
     Unauthorized,
+}
+
+impl Availability {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Unknown => "unknown",
+            Self::Ready => "ready",
+            Self::NotInstalled => "not_installed",
+            Self::VersionMismatch => "version_mismatch",
+            Self::Unauthorized => "unauthorized",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -47,12 +60,15 @@ impl ClientError {
 pub const RESTORED_NOTICE: &str = "SegueRelease 服务已恢复本机网络。";
 pub const PARTIAL_RESTORE_NOTICE: &str =
     "SegueRelease 服务已恢复本机网络，但部分项目没有读回干净。请导出诊断信息。";
+pub const EXPORT_WRITE_FAILED: &str = "无法写入诊断压缩包，请检查下载目录权限。";
+const MAX_READBACK_SAMPLES: usize = 20;
 
 pub struct Model {
     availability: Availability,
     mismatched_version: Option<i64>,
     helper: Option<HelperStatus>,
     kernel: Option<KernelStatus>,
+    samples: Vec<ReadbackSample>,
     local: LocalSurvey,
     /// From the last status poll; the next good poll clears it.
     poll_error: Option<String>,
@@ -74,6 +90,7 @@ impl Default for Model {
             mismatched_version: None,
             helper: None,
             kernel: None,
+            samples: Vec::new(),
             local: LocalSurvey::default(),
             poll_error: None,
             action_error: None,
@@ -217,6 +234,45 @@ impl Model {
             .as_deref()
             .and_then(|json| serde_json::from_str(json).ok());
         self.helper = Some(status);
+        let sample = ReadbackSample {
+            helper: self.helper.clone(),
+            kernel: self.kernel.clone(),
+        };
+        if self.samples.last() != Some(&sample) {
+            self.samples.push(sample);
+            if self.samples.len() > MAX_READBACK_SAMPLES {
+                let drop_count = self.samples.len() - MAX_READBACK_SAMPLES;
+                self.samples.drain(..drop_count);
+            }
+        }
+    }
+
+    /// Captures the current model state for `status.json` + `readbacks.json`
+    /// without clearing `action_error`, so the exported zip records the error
+    /// the user saw when they clicked Export.
+    pub fn snapshot(&self) -> SnapshotInput {
+        let view = self.view();
+        SnapshotInput {
+            availability: self.availability.as_str(),
+            phase: view.phase,
+            status_line: view.title,
+            shows_connected: view.phase == Phase::Connected,
+            helper: self.helper.clone(),
+            kernel: self.kernel.clone(),
+            last_error: self
+                .action_error
+                .clone()
+                .or_else(|| self.poll_error.clone()),
+            samples: self.samples.clone(),
+        }
+    }
+
+    pub fn exported(&mut self, display_path: String) {
+        self.notice = Some(format!("已导出诊断包：{display_path}"));
+    }
+
+    pub fn export_failed(&mut self) {
+        self.action_error = Some(EXPORT_WRITE_FAILED.into());
     }
 
     /// An unavailable service replaces the whole read-back; anything else is
@@ -457,6 +513,9 @@ impl Model {
                 || degraded
                 || (error.is_some() && armed)
                 || (revoked && armed));
+        let danger = error.is_some() || unavailable || revoked || kernel_failed || degraded;
+        let offer_export =
+            !confirm && (danger || self.notice.as_deref() == Some(PARTIAL_RESTORE_NOTICE));
         let alert = (unavailable
             || error.is_some()
             || self.notice.is_some()
@@ -465,7 +524,7 @@ impl Model {
             || detail.is_some()
             || offer_reconnect)
             .then(|| Alert {
-                danger: error.is_some() || unavailable || revoked || kernel_failed || degraded,
+                danger,
                 notice: self.notice.clone(),
                 warning,
                 error: error.map(Into::into),
@@ -473,6 +532,7 @@ impl Model {
                 detail,
                 offer_reconnect,
                 offer_recheck: unavailable && !confirm,
+                offer_export,
                 offer_restore,
             });
 
@@ -570,6 +630,7 @@ impl Model {
             migration,
             restore_confirm: confirm,
             restore_disabled: self.busy || confirm,
+            export_disabled: self.busy,
             health,
             footer: match tun.as_deref() {
                 Some(tun) if shows_connected => format!("WinTun {tun} · 托盘常驻"),
@@ -668,6 +729,7 @@ pub struct Alert {
     pub detail: Option<String>,
     pub offer_reconnect: bool,
     pub offer_recheck: bool,
+    pub offer_export: bool,
     pub offer_restore: bool,
 }
 
@@ -706,6 +768,7 @@ pub struct View {
     pub migration: Option<MigrationView>,
     pub restore_confirm: bool,
     pub restore_disabled: bool,
+    pub export_disabled: bool,
     pub health: Vec<HealthRow>,
     pub footer: String,
     pub protocol_version: i64,

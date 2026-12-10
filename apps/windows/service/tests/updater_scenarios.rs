@@ -263,6 +263,7 @@ fn healthy_status(build: &str, armed: bool) -> StatusBody {
             state: if armed { "running" } else { "stopped" }.into(),
             pid: armed.then_some(4242),
             last_exit: None,
+            last_stderr: None,
         },
         guard_listening: armed,
         dns_mode: if armed {

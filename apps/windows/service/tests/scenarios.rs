@@ -787,3 +787,115 @@ fn restore_that_cannot_remove_filters_is_partial_and_records_why() {
     let failure = rig.paths.failures("release").read().unwrap();
     assert_eq!(failure.reason.as_str(), "wfp_remove_failed");
 }
+
+#[test]
+fn kernel_failed_publishes_redacted_last_stderr_tail_only_when_failed() {
+    let rig = Rig::new("last-stderr");
+    std::fs::create_dir_all(rig.paths.logs_dir()).unwrap();
+    let stderr_path = rig.paths.logs_dir().join("kernel.stderr.log");
+    let early = format!("EARLY-MARK\n{}", "padding line\n".repeat(400));
+    let tail = "wintun failed at C:\\Users\\alice\\Segue Bearer 0123456789abcdef\n";
+    std::fs::write(&stderr_path, format!("{early}{tail}")).unwrap();
+
+    let mut svc = rig.start();
+    assert!(status(&mut svc)["kernel"].get("last_stderr").is_none());
+    arm(&mut svc, 1);
+    assert!(status(&mut svc)["kernel"].get("last_stderr").is_none());
+
+    for step in 0..=10 {
+        rig.kernel.lock().unwrap().crash = Some(4);
+        svc.tick(step * 1_000);
+    }
+    let failed = status(&mut svc);
+    assert_eq!(failed["kernel"]["state"], "kernel_failed");
+    let reported = failed["kernel"]["last_stderr"].as_str().unwrap();
+    assert!(!reported.contains("EARLY-MARK"), "{reported}");
+    assert!(!reported.contains("alice"), "{reported}");
+    assert!(!reported.contains("0123456789abcdef"), "{reported}");
+    assert!(reported.contains("<home>\\Segue"), "{reported}");
+    assert!(reported.contains("Bearer <redacted>"), "{reported}");
+}
+
+#[test]
+fn diagnostics_read_returns_redacted_logs_failures_and_build_without_secrets() {
+    let rig = Rig::new("diag-read");
+    std::fs::create_dir_all(rig.paths.logs_dir()).unwrap();
+    std::fs::create_dir_all(rig.paths.config_dir()).unwrap();
+    std::fs::create_dir_all(rig.paths.kernel_state_dir()).unwrap();
+    std::fs::write(rig.paths.current_pointer(), "2026.12.10-1\r\n").unwrap();
+
+    let ctrl_secret = "ctrl_secret_token_9876543210";
+    std::fs::write(
+        rig.paths.control_token(),
+        format!(r#"{{"addr":"127.0.0.1:19191","token":"{ctrl_secret}"}}"#),
+    )
+    .unwrap();
+    std::fs::write(
+        rig.paths.kernel_config(),
+        r#"{"outbounds":{"ny":{"password":"outbound-keep-out-secret"}}}"#,
+    )
+    .unwrap();
+    std::fs::write(rig.paths.allowed_sid(), "S-1-5-21-1000-2000-3000-1001\n").unwrap();
+
+    rig.paths.failures("service").record_at(
+        segue_helper::FailureStage::Converge,
+        segue_helper::FailureReason::GuardPortTaken,
+        1_700_000_111,
+    );
+    rig.paths.failures("release").record_at(
+        segue_helper::FailureStage::Restore,
+        segue_helper::FailureReason::WfpRemoveFailed,
+        1_700_000_222,
+    );
+    std::fs::write(
+        rig.paths.daemon_stderr_log("service"),
+        format!("SegueService started for C:\\Users\\alice\\Desktop secret={ctrl_secret}\n"),
+    )
+    .unwrap();
+    std::fs::write(
+        rig.paths.daemon_stderr_log("release"),
+        "SegueRelease clean\n",
+    )
+    .unwrap();
+    std::fs::write(
+        rig.paths.logs_dir().join("kernel.log"),
+        r#"{"private_key":"raw-private-key-secret"} SGT1.eyJ2IjoxfQ.ticket_sig_secret"#,
+    )
+    .unwrap();
+
+    let mut svc = rig.start();
+    let req = decode_request(br#"{"version":1,"kind":"diagnostics_read"}"#).unwrap();
+    let reply: Value = serde_json::from_slice(&svc.handle(req)).unwrap();
+    assert_eq!(reply["kind"], "diagnostics");
+    let diag = &reply["diagnostics"];
+    assert_eq!(diag["installed_build"], "2026.12.10-1");
+    assert!(!diag["service_version"].as_str().unwrap().is_empty());
+
+    let failures = diag["last_failures"].as_array().unwrap();
+    let failure_names: Vec<&str> = failures
+        .iter()
+        .map(|f| f["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        failure_names,
+        vec!["release.last-failure.json", "service.last-failure.json"]
+    );
+
+    let logs = diag["logs"].as_array().unwrap();
+    let log_names: Vec<&str> = logs.iter().map(|f| f["name"].as_str().unwrap()).collect();
+    assert_eq!(
+        log_names,
+        vec!["kernel.log", "release.stderr.log", "service.stderr.log"]
+    );
+    let raw = serde_json::to_string(&reply).unwrap();
+    for forbidden in [
+        ctrl_secret,
+        "outbound-keep-out-secret",
+        "raw-private-key-secret",
+        "ticket_sig_secret",
+        "alice",
+        "S-1-5-21-1000-2000-3000-1001",
+    ] {
+        assert!(!raw.contains(forbidden), "leaked {forbidden} in {raw}");
+    }
+}

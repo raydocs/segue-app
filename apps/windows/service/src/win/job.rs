@@ -9,7 +9,6 @@
 //! Before every spawn the kernel image must carry the service's own
 //! Authenticode publisher.
 
-use std::fs::OpenOptions;
 use std::io;
 use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
@@ -64,13 +63,6 @@ impl JobLauncher {
     }
 }
 
-fn append(path: &std::path::Path) -> io::Result<std::fs::File> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    OpenOptions::new().create(true).append(true).open(path)
-}
-
 impl KernelLauncher for JobLauncher {
     fn launch(&mut self, request: &LaunchRequest) -> io::Result<Box<dyn KernelChild>> {
         let theirs = trust::publisher(&request.program);
@@ -81,8 +73,8 @@ impl KernelLauncher for JobLauncher {
         let mut child = Command::new(&request.program)
             .args(&request.args)
             .stdin(Stdio::null())
-            .stdout(append(&request.stdout)?)
-            .stderr(append(&request.stderr)?)
+            .stdout(crate::diagnostics::open_log_append(&request.stdout)?)
+            .stderr(crate::diagnostics::open_log_append(&request.stderr)?)
             .creation_flags(CREATE_NO_WINDOW)
             .spawn()?;
         if unsafe { AssignProcessToJobObject(self.job.0, child.as_raw_handle()) } == 0 {

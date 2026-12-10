@@ -58,6 +58,27 @@ impl Paths {
         self.state_dir.join("logs")
     }
 
+    pub fn daemon_stdout_log(&self, daemon: &str) -> PathBuf {
+        self.logs_dir().join(format!("{daemon}.stdout.log"))
+    }
+
+    pub fn daemon_stderr_log(&self, daemon: &str) -> PathBuf {
+        self.logs_dir().join(format!("{daemon}.stderr.log"))
+    }
+
+    /// Plain build identifier from `%ProgramData%\Segue\current`, falling back
+    /// to the service binary's parent directory name when valid.
+    pub fn installed_build(&self) -> Option<String> {
+        if let Ok(text) = std::fs::read_to_string(self.current_pointer()) {
+            let build = text.trim();
+            if valid_build_name(build) {
+                return Some(build.to_owned());
+            }
+        }
+        let dir_name = self.bin_dir.file_name()?.to_str()?.trim();
+        valid_build_name(dir_name).then(|| dir_name.to_owned())
+    }
+
     /// `--state-dir` of the kernel; it writes `control.json` here.
     pub fn kernel_state_dir(&self) -> PathBuf {
         self.state_dir.join("kernel")

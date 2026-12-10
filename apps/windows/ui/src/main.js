@@ -47,8 +47,11 @@ function render(view) {
     setText("alert-detail", alert.detail);
     $("reconnect").hidden = !alert.offer_reconnect;
     $("recheck").hidden = !alert.offer_recheck;
+    $("alert-export").hidden = !alert.offer_export;
     $("alert-restore").hidden = !alert.offer_restore;
-    for (const id of ["reconnect", "recheck", "alert-restore"]) $(id).disabled = view.busy;
+    for (const id of ["reconnect", "recheck", "alert-export", "alert-restore"]) {
+      $(id).disabled = view.busy;
+    }
   }
 
   const mig = view.migration;
@@ -66,6 +69,7 @@ function render(view) {
 
   $("confirm").hidden = !view.restore_confirm;
   for (const id of ["confirm-restore", "cancel-restore"]) $(id).disabled = view.busy;
+  $("export-diag").disabled = view.export_disabled;
   $("restore").disabled = view.restore_disabled;
 
   const health = $("health");
@@ -180,6 +184,8 @@ $("switch").addEventListener("click", () => {
 });
 $("reconnect").addEventListener("click", () => run("connect"));
 $("recheck").addEventListener("click", () => run("refresh"));
+$("alert-export").addEventListener("click", () => run("export_diagnostics"));
+$("export-diag").addEventListener("click", () => run("export_diagnostics"));
 $("alert-restore").addEventListener("click", () => run("request_restore"));
 $("restore").addEventListener("click", () => run("request_restore"));
 $("confirm-restore").addEventListener("click", () => run("confirm_restore"));
