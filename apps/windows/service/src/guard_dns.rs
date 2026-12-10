@@ -275,6 +275,8 @@ mod tests {
         assert_eq!(&buf[6..8], &[0, 0], "ANCOUNT 0");
         assert!(len > 12);
         stop.store(true, Ordering::Relaxed);
+        // As `GuardRunner`: an empty datagram ends the blocked receive.
+        client.send_to(&[], addr).unwrap();
         thread.join().unwrap();
     }
 }
