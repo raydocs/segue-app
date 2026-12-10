@@ -11,9 +11,36 @@ public protocol ReleaseFeedFetching: Sendable {
 
 extension LiveCloudClient: ReleaseFeedFetching {}
 
+/// Why no download entry served the update.
+public enum DownloadCause: String, Codable, Equatable, Sendable {
+    /// No network, or no entry could be reached.
+    case offline
+    case timedOut
+    /// An entry answered with a status other than 200.
+    case server
+    case other
+
+    static func of(_ error: Error) -> DownloadCause {
+        guard let code = (error as? URLError)?.code else { return .other }
+        switch code {
+        case .notConnectedToInternet, .networkConnectionLost, .cannotFindHost, .cannotConnectToHost,
+             .dnsLookupFailed, .internationalRoamingOff, .dataNotAllowed:
+            return .offline
+        case .timedOut:
+            return .timedOut
+        default:
+            return .other
+        }
+    }
+}
+
 public enum AppUpdateError: Error, Equatable {
     case notNewer
-    case download
+    case download(DownloadCause)
+    /// The disk is full while saving the download.
+    case diskFull
+    /// The update cache under `workDirectory` cannot be written.
+    case cacheUnwritable
     case tooLarge
     case digestMismatch
     case unpack
@@ -34,6 +61,7 @@ public enum AppUpdateError: Error, Equatable {
 public struct AppUpdater: Sendable {
     public static let maxDownloadBytes = 512 << 20
     public static let pendingHelperInstallFile = "pending-helper-install"
+    public static let lastAttemptFile = "last-attempt.json"
 
     public let appURL: URL
     public let workDirectory: URL
@@ -145,13 +173,13 @@ public struct AppUpdater: Sendable {
         let fm = FileManager.default
         let buildDir = workDirectory.appendingPathComponent(String(release.build), isDirectory: true)
         try? fm.removeItem(at: buildDir)
-        try fm.createDirectory(at: buildDir, withIntermediateDirectories: true)
+        try Self.cacheWrite { try fm.createDirectory(at: buildDir, withIntermediateDirectories: true) }
         defer { try? fm.removeItem(at: buildDir) }
 
         let data = try await download(release)
 
         let zip = buildDir.appendingPathComponent("Segue.zip")
-        try data.write(to: zip)
+        try Self.cacheWrite { try data.write(to: zip) }
         let unpacked = buildDir.appendingPathComponent("unpacked", isDirectory: true)
         guard Self.run("/usr/bin/ditto", ["-x", "-k", zip.path, unpacked.path]) == 0 else {
             throw AppUpdateError.unpack
@@ -202,13 +230,23 @@ public struct AppUpdater: Sendable {
     /// entry that fails, times out or serves other bytes hands over to the
     /// next; only when none matches does the update fail.
     private func download(_ release: ReleaseInfo) async throws -> Data {
-        var failure = AppUpdateError.download
+        var failure = AppUpdateError.download(.other)
         for url in downloadURLs(for: release) {
             var request = URLRequest(url: url)
             request.cachePolicy = .reloadIgnoringLocalCacheData
-            guard let (body, response) = try? await session.data(for: request),
-                  (response as? HTTPURLResponse)?.statusCode == 200
-            else {
+            // A bad body outranks an error status, which outranks a network cause.
+            let body: Data
+            do {
+                let (data, response) = try await session.data(for: request)
+                guard (response as? HTTPURLResponse)?.statusCode == 200 else {
+                    if case .download = failure { failure = .download(.server) }
+                    continue
+                }
+                body = data
+            } catch {
+                if case let .download(cause) = failure, cause != .server {
+                    failure = .download(DownloadCause.of(error))
+                }
                 continue
             }
             guard body.count <= Self.maxDownloadBytes else {
@@ -279,6 +317,22 @@ public struct AppUpdater: Sendable {
         return SecStaticCodeCheckValidityWithErrors(code, flags, requirement, nil)
     }
 
+    /// A write into the update cache, with a full disk told apart.
+    private static func cacheWrite(_ body: () throws -> Void) throws {
+        do {
+            try body()
+        } catch {
+            let ns = error as NSError
+            let posix = (ns.userInfo[NSUnderlyingErrorKey] as? NSError).flatMap {
+                $0.domain == NSPOSIXErrorDomain ? $0.code : nil
+            }
+            let full = (ns.domain == NSCocoaErrorDomain && ns.code == NSFileWriteOutOfSpaceError)
+                || (ns.domain == NSPOSIXErrorDomain && ns.code == Int(ENOSPC))
+                || posix == Int(ENOSPC)
+            throw full ? AppUpdateError.diskFull : AppUpdateError.cacheUnwritable
+        }
+    }
+
     private static func run(_ executable: String, _ arguments: [String]) -> Int32 {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: executable)
@@ -292,6 +346,34 @@ public struct AppUpdater: Sendable {
         }
         process.waitUntilExit()
         return process.terminationStatus
+    }
+}
+
+/// The last install attempt on this Mac. It survives the relaunch after a
+/// swap, so the exported diagnostics show how the latest update went.
+public struct UpdateAttempt: Codable, Equatable, Sendable {
+    public var at: String
+    public var fromBuild: UInt64
+    public var toBuild: UInt64
+    /// `applied` (swapped, relaunching) or `failure`.
+    public var outcome: String
+    /// The failed step, as in the update telemetry event.
+    public var step: String?
+    public var code: String?
+    /// What the menu showed.
+    public var message: String?
+
+    public init(
+        at: String, fromBuild: UInt64, toBuild: UInt64, outcome: String,
+        step: String? = nil, code: String? = nil, message: String? = nil
+    ) {
+        self.at = at
+        self.fromBuild = fromBuild
+        self.toBuild = toBuild
+        self.outcome = outcome
+        self.step = step
+        self.code = code
+        self.message = message
     }
 }
 
@@ -310,6 +392,7 @@ public final class AppUpdateModel: ObservableObject {
 
     @Published public private(set) var available: ReleaseInfo?
     @Published public private(set) var phase: Phase = .idle
+    @Published public private(set) var lastAttempt: UpdateAttempt?
 
     private let updater: AppUpdater?
     private let feed: (any ReleaseFeedFetching)?
@@ -330,6 +413,26 @@ public final class AppUpdateModel: ObservableObject {
         self.feed = feed
         self.keys = keys
         self.relaunch = relaunch
+        if let file = attemptFile, let data = try? Data(contentsOf: file) {
+            lastAttempt = try? JSONDecoder().decode(UpdateAttempt.self, from: data)
+        }
+    }
+
+    private var attemptFile: URL? {
+        updater?.workDirectory.appendingPathComponent(AppUpdater.lastAttemptFile)
+    }
+
+    private func recordAttempt(
+        _ release: ReleaseInfo, outcome: String, step: String? = nil, code: String? = nil, message: String? = nil
+    ) {
+        guard let updater, let file = attemptFile else { return }
+        let attempt = UpdateAttempt(
+            at: DiagnosticsWriter.timestamp(Date()), fromBuild: updater.installedBuild, toBuild: release.build,
+            outcome: outcome, step: step, code: code, message: message
+        )
+        lastAttempt = attempt
+        try? FileManager.default.createDirectory(at: updater.workDirectory, withIntermediateDirectories: true)
+        try? JSONEncoder().encode(attempt).write(to: file, options: .atomic)
     }
 
     deinit {
@@ -371,7 +474,9 @@ public final class AppUpdateModel: ObservableObject {
         ]
         guard !tonoUpdateRunning else {
             telemetry?.record(TelemetryEvent(kind: "update", code: "tono_update_running", step: "gate", outcome: "failure", attrs: builds))
-            phase = .failed("Tono 正在完成更新，完成后再更新 Segue。")
+            let message = "Tono 正在完成更新，完成后再更新 Segue。"
+            recordAttempt(release, outcome: "failure", step: "gate", code: "tono_update_running", message: message)
+            phase = .failed(message)
             return
         }
         phase = .installing
@@ -384,6 +489,7 @@ public final class AppUpdateModel: ObservableObject {
                 kind: "update", step: "swap", outcome: "applied",
                 durationMs: Int(Date().timeIntervalSince(started) * 1000), attrs: builds
             ))
+            recordAttempt(release, outcome: "applied")
             relaunch(updater.appURL)
         } catch {
             telemetry?.record(TelemetryEvent(
@@ -394,14 +500,19 @@ public final class AppUpdateModel: ObservableObject {
                 durationMs: Int(Date().timeIntervalSince(started) * 1000),
                 attrs: builds
             ))
-            phase = .failed(Self.message(for: error))
+            let message = Self.message(for: error)
+            recordAttempt(
+                release, outcome: "failure", step: Self.failedStep(error),
+                code: Self.attemptCode(error), message: message
+            )
+            phase = .failed(message)
         }
     }
 
     /// Which step of `AppUpdater.apply` an error comes from.
     static func failedStep(_ error: Error) -> String {
         switch error as? AppUpdateError {
-        case .download, .tooLarge, .digestMismatch: return "download"
+        case .download, .diskFull, .cacheUnwritable, .tooLarge, .digestMismatch: return "download"
         case .unpack: return "unpack"
         case .wrongBundle, .signature: return "verify_signature"
         case .notWritable: return "stage"
@@ -409,6 +520,12 @@ public final class AppUpdateModel: ObservableObject {
         case .notNewer: return "check"
         case nil: return "unknown"
         }
+    }
+
+    /// The telemetry code plus the download cause, such as `download_offline`.
+    static func attemptCode(_ error: Error) -> String {
+        if case let .download(cause)? = error as? AppUpdateError { return "download_" + cause.rawValue }
+        return Telemetry.caseName(error)
     }
 
     static func message(for error: Error) -> String {
@@ -419,7 +536,21 @@ public final class AppUpdateModel: ObservableObject {
             return "没有权限替换 Segue.app，请从 DMG 手动安装新版本。"
         case .notNewer:
             return "已是最新版本。"
-        default:
+        case .download(.offline):
+            return "下载更新失败：无法连接更新服务器，请检查网络后重试。"
+        case .download(.timedOut):
+            return "下载更新失败：连接超时，请检查网络后重试。"
+        case .download(.server):
+            return "下载更新失败：更新服务器暂时不可用，请稍后重试。"
+        case .tooLarge:
+            return "下载更新失败：更新文件大小异常，已丢弃，当前版本未改动。"
+        case .diskFull:
+            return "下载更新失败：磁盘空间不足，请清理空间后重试。"
+        case .cacheUnwritable:
+            return "下载更新失败：无法写入更新缓存目录，请稍后重试。"
+        case .unpack:
+            return "更新文件无法解压，已丢弃，当前版本未改动。"
+        case .download(.other), nil:
             return "下载更新失败，请稍后重试。"
         }
     }

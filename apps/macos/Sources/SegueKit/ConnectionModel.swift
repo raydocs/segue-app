@@ -480,10 +480,11 @@ public final class ConnectionModel: ObservableObject {
         to directory: URL,
         now: Date = Date(),
         secrets: [String] = [],
-        peerAddresses: [String] = []
+        peerAddresses: [String] = [],
+        lastUpdate: UpdateAttempt? = nil
     ) throws -> URL {
         try DiagnosticsWriter.write(
-            document: makeDocument(now: now),
+            document: makeDocument(now: now, lastUpdate: lastUpdate),
             to: directory,
             now: now,
             home: homePath,
@@ -502,11 +503,12 @@ public final class ConnectionModel: ObservableObject {
         logs: [DiagnosticsLog] = [],
         now: Date = Date(),
         secrets: [String] = [],
-        peerAddresses: [String] = []
+        peerAddresses: [String] = [],
+        lastUpdate: UpdateAttempt? = nil
     ) throws -> URL {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
-        let status = try encoder.encode(makeDocument(now: now))
+        let status = try encoder.encode(makeDocument(now: now, lastUpdate: lastUpdate))
         let history = try encoder.encode(samples)
         var files: [(name: String, bytes: Data)] = [
             ("status.json", status),
@@ -1196,7 +1198,7 @@ public final class ConnectionModel: ObservableObject {
 
     private static let maxLastFailureBytes = 64 * 1024
 
-    private func makeDocument(now: Date) -> DiagnosticsDocument {
+    private func makeDocument(now: Date, lastUpdate: UpdateAttempt? = nil) -> DiagnosticsDocument {
         DiagnosticsDocument(
             schemaVersion: DiagnosticsDocument.currentSchema,
             exportedAt: DiagnosticsWriter.timestamp(now),
@@ -1207,7 +1209,8 @@ public final class ConnectionModel: ObservableObject {
             helper: latestHelper,
             lastError: lastError,
             versions: makeVersions(),
-            tonoAppPresent: tonoAppURL != nil
+            tonoAppPresent: tonoAppURL != nil,
+            lastUpdate: lastUpdate
         )
     }
 

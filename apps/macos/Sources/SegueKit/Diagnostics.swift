@@ -46,6 +46,8 @@ public struct DiagnosticsDocument: Codable, Equatable, Sendable {
     public var helper: HelperStatus?
     public var lastError: String?
     public var tonoAppPresent: Bool?
+    /// The last update install attempt (`AppUpdateModel.lastAttempt`).
+    public var lastUpdate: UpdateAttempt?
 
     public init(
         schemaVersion: Int,
@@ -57,7 +59,8 @@ public struct DiagnosticsDocument: Codable, Equatable, Sendable {
         helper: HelperStatus?,
         lastError: String?,
         versions: DiagnosticsVersions? = nil,
-        tonoAppPresent: Bool? = nil
+        tonoAppPresent: Bool? = nil,
+        lastUpdate: UpdateAttempt? = nil
     ) {
         self.schemaVersion = schemaVersion
         self.exportedAt = exportedAt
@@ -69,6 +72,7 @@ public struct DiagnosticsDocument: Codable, Equatable, Sendable {
         self.helper = helper
         self.lastError = lastError
         self.tonoAppPresent = tonoAppPresent
+        self.lastUpdate = lastUpdate
     }
 }
 
