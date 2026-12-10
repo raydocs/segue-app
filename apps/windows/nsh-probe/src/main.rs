@@ -12,8 +12,9 @@ use nsh_platform_macos as platform;
 use nsh_platform_windows as platform;
 
 use nsh_base::{button, input, theme};
+use nsh_core::desktop::{QuitMode, WindowAttributes};
 use nsh_core::element::desktop::{
-    current_window, quit, set_tray, tray, window as app_window, MenuItem,
+    current_window, quit, set_quit_mode, set_tray, tray, window as app_window, MenuItem,
 };
 use nsh_core::element::ImageSrc;
 use nsh_core::prelude::*;
@@ -39,15 +40,25 @@ fn native(registry: &mut Registry) {
 
 #[component]
 pub fn App() -> impl IntoElement {
+    // A tray app: closing hides the window, only the tray's 退出 quits.
+    set_quit_mode(QuitMode::Explicit);
     app_window()
         .id("main")
         .title("Segue")
-        .on_close_press(|_| current_window().hide())
+        .attributes({
+            let mut a = WindowAttributes::default();
+            a.close_on_press = Some(false);
+            a
+        })
         .content(panel)
 }
 
 fn panel() -> impl IntoElement {
     let win = current_window();
+    {
+        let w = win.clone();
+        win.on_close_press(move |_| w.hide());
+    }
     let on = signal(false);
     let email = signal(String::new());
     let code = signal(String::new());
