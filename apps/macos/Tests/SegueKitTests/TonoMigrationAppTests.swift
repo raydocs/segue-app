@@ -17,6 +17,7 @@ final class TonoMigrationAppTests: XCTestCase {
     private final class StubHelperClient: HelperControlling, @unchecked Sendable {
         var currentStatus: HelperStatus
         var armError: Error?
+        var readError: Error?
         var clearLoopbackCalls = 0
 
         init(status: HelperStatus) {
@@ -24,7 +25,8 @@ final class TonoMigrationAppTests: XCTestCase {
         }
 
         func readStatus() async throws -> HelperStatus {
-            currentStatus
+            if let readError { throw readError }
+            return currentStatus
         }
 
         func arm(_ intent: ArmIntent) async throws -> HelperStatus {
@@ -117,10 +119,53 @@ final class TonoMigrationAppTests: XCTestCase {
         XCTAssertNotNil(model.tonoUpdatingNotice)
         XCTAssertTrue(model.tonoUpdatingNotice?.contains("注册新的 Segue 账号") ?? false)
         XCTAssertFalse(model.canOfferMoveTonoAppToTrash, "must not offer Trash while Tono updates")
+        XCTAssertNil(model.tonoTakeoverNotice, "an updating Tono is not taken over")
 
         await model.connect()
         XCTAssertFalse(model.showsConnected)
         XCTAssertEqual(model.lastError, ConnectionModel.tonoActiveRefusalMessage)
+    }
+
+    func testTakeoverNoticeShowsBeforeSegueTakesOverARunningTono() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("tono-takeover-\(UUID().uuidString)", isDirectory: true)
+        let fakeTonoApp = dir.appendingPathComponent("Tono.app", isDirectory: true)
+        try FileManager.default.createDirectory(at: fakeTonoApp, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: dir) }
+
+        // Tono still holds its anchor and resolver file; nothing has taken it over.
+        let running = TonoMigrationStatus(
+            loadedLabels: ["com.raydocs.tono.core-helper"],
+            helperBinaryPresent: true,
+            supportDirectoryPresent: true,
+            loadedAnchors: ["com.apple/tono"],
+            resolverFiles: ["claude.ai"]
+        )
+        let helper = StubHelperClient(status: baseHelperStatus(tono: running))
+        helper.readError = HelperClientError.notInstalled
+        let model = ConnectionModel(
+            client: StubControlClient(),
+            configFolder: dir.appendingPathComponent("Segue"),
+            homePath: home,
+            helper: helper,
+            tonoAppCandidates: [fakeTonoApp.path]
+        )
+
+        await model.refresh()
+        XCTAssertEqual(model.helperAvailability, .notInstalled)
+        XCTAssertEqual(model.tonoTakeoverNotice, ConnectionModel.tonoInstallTakeoverNotice)
+
+        helper.readError = nil
+        await model.refresh()
+        XCTAssertEqual(model.helperAvailability, .ready)
+        XCTAssertEqual(model.tonoTakeoverNotice, ConnectionModel.tonoActiveTakeoverNotice)
+        XCTAssertFalse(model.canOfferMoveTonoAppToTrash)
+
+        // Taken over: the notice gives way to the Trash offer.
+        helper.currentStatus.tono = TonoMigrationStatus(helperBinaryPresent: true, supportDirectoryPresent: true)
+        await model.refresh()
+        XCTAssertNil(model.tonoTakeoverNotice)
+        XCTAssertTrue(model.canOfferMoveTonoAppToTrash)
     }
 
     func testTonoHandoffRefusalShowsTonoReasonAndScrubsHomePath() async throws {

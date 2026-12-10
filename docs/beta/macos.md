@@ -86,6 +86,7 @@ sudo "/Applications/Segue.app/Contents/Resources/install-helper.sh" --apply
 Mac 上装过 Tono 也没关系，Segue 会用 Tono 自己的恢复工具接手，不需要你先卸载 Tono。
 
 - **安装时**：Segue 安装保护服务的同时，会让 Tono 释放它的网络保护，并停用 Tono 的后台服务。迁移全过程你的网络都能用：Tono 先放手，Segue 才接管；Tono 放不了手时，Segue 就不开启。
+- **接管之前**：Tono 还在运行时，面板会提示“检测到本机装有 Tono”（还没安装保护服务）或“检测到 Tono 仍在运行”（已安装），说明 Segue 会在安装、修复或开启保护时接管 Tono 的网络设置。
 - **Tono 正在更新**：面板会提示“Tono 正在完成更新，完成后再开启连接”。等 Tono 更新完再打开总开关。
 - **Tono 没能释放**：面板会显示“Tono 未能释放网络保护（原因），已保留原状态”。这时 Segue 不会开启，你的 Mac 保持原样。请导出诊断包并反馈。
 - **失效的本地代理**：如果系统里还留着一个没人监听的本地代理或 DNS（会导致所有 App 上不了网），面板会说明是哪个端口，并提供 **关闭失效代理/DNS** 按钮，由你决定是否关闭。正在运行的代理软件（例如 Clash Verge）的设置，Segue 不会动。

@@ -88,6 +88,7 @@ Common cases:
 You don't need to uninstall Tono first. Segue takes over using Tono's own recovery tools.
 
 - **During install**: while Segue installs its protection service, it asks Tono to release its network protection and switches off Tono's background services. You stay online the whole time: Tono lets go before Segue takes over, and if Tono can't let go, Segue does not turn on.
+- **Before the takeover**: while Tono is still running, the panel says it found Tono and that Segue takes over Tono's network settings when you install the protection service, repair, or turn protection on.
 - **Tono is updating**: the panel says Tono is finishing an update. Wait for it to finish, then turn on the switch.
 - **Tono couldn't release**: the panel says Tono could not release its network protection and gives Tono's reason. Segue stays off and your Mac stays as it was. Export diagnostics and report it.
 - **A dead local proxy**: if a local proxy or DNS setting points at a port nothing listens on, which breaks every app, the panel names it and offers **关闭失效代理/DNS** (Turn off broken proxy/DNS). You decide whether to press it. Segue never touches a proxy app that is running, such as Clash Verge.

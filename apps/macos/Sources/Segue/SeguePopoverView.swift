@@ -1038,6 +1038,7 @@ struct SeguePopoverView: View {
 
     private var shouldShowTonoAccountSignupOnly: Bool {
         guard !model.canOfferMoveTonoAppToTrash,
+              model.tonoTakeoverNotice == nil,
               model.tonoUpdatingNotice == nil,
               model.tonoHandoffErrorText == nil,
               model.notice != ConnectionModel.tonoAppTrashedNotice,
@@ -1092,6 +1093,7 @@ struct SeguePopoverView: View {
     }
 
     private var shouldShowTonoMigrationBanner: Bool {
+        if model.tonoTakeoverNotice != nil { return true }
         guard !helperUnavailable else { return false }
         return model.tonoUpdatingNotice != nil
             || unshownTonoHandoffError != nil
@@ -1102,6 +1104,12 @@ struct SeguePopoverView: View {
 
     private var tonoMigrationBanner: some View {
         VStack(alignment: .leading, spacing: 7) {
+            if let takeover = model.tonoTakeoverNotice {
+                Text(takeover)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(isDark ? Color.white.opacity(0.88) : Color.black.opacity(0.82))
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             if let updating = model.tonoUpdatingNotice {
                 Text(updating)
                     .font(.system(size: 11.5, weight: .medium))

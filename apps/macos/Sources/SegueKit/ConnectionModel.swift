@@ -55,6 +55,10 @@ public final class ConnectionModel: ObservableObject {
         "Tono 正在完成更新，请稍候再连接。Tono 账号不会导入，请注册新的 Segue 账号。"
     public static let tonoAccountSignupNotice =
         "检测到此 Mac 曾使用 Tono：Tono 账号不会导入，请注册新的 Segue 账号。"
+    public static let tonoInstallTakeoverNotice =
+        "检测到本机装有 Tono：安装保护服务时，Segue 会接管 Tono 的网络设置。Tono 账号不会导入，请注册新的 Segue 账号。"
+    public static let tonoActiveTakeoverNotice =
+        "检测到 Tono 仍在运行：开启保护或修复时，Segue 会接管 Tono 的网络设置。Tono 账号不会导入，请注册新的 Segue 账号。"
     public static let tonoAppTrashedNotice =
         "已将 Tono.app 移到废纸篓。Tono 账号不会导入，请注册新的 Segue 账号。"
     public static let brokenLoopbackClearedNotice =
@@ -469,6 +473,22 @@ public final class ConnectionModel: ObservableObject {
             || tonoStatus?.ledgerPresent == true
             || tonoStatus?.helperBinaryPresent == true
             || tonoStatus?.hasActiveState == true
+    }
+
+    /// Before Segue takes Tono over (install, Repair, or Connect), says that it
+    /// will, so a tester with Tono still running is not left guessing.
+    public var tonoTakeoverNotice: String? {
+        if let tono = tonoStatus, tono.updateRunning || tono.handoffFailure != nil {
+            return nil
+        }
+        switch helperAvailability {
+        case .notInstalled:
+            return tonoAppURL != nil ? Self.tonoInstallTakeoverNotice : nil
+        case .ready:
+            return tonoStatus?.hasActiveState == true ? Self.tonoActiveTakeoverNotice : nil
+        case .unknown, .versionMismatch, .unauthorized:
+            return nil
+        }
     }
 
     public var tonoUpdatingNotice: String? {
