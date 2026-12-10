@@ -1,0 +1,137 @@
+# Segue for Mac: beta tester guide
+
+[中文](macos.md) · The Windows guide is `docs/beta/windows.en.md` on the `feat/segue-windows` branch.
+
+Segue sends AI services (Claude, ChatGPT, Cursor, Copilot, Gemini and others) only through Segue's dedicated exit, while other sites and apps keep working, either directly or through a faster overseas route. If Segue quits or fails, AI sites still cannot leak out over your own connection. They simply stop opening until Segue reconnects, and everything else keeps working.
+
+The app's screens are in Chinese. This guide quotes each button in Chinese with an English gloss, for example **网络急救** (Network rescue).
+
+> **[PENDING]** marks anything that depends on work not finished yet: Apple Developer ID signing and notarization, the production cloud address, the download link and the feedback channel. These get filled in before the beta goes out.
+
+## What you need
+
+- A Mac on macOS 13 or later, and its administrator password.
+- An email address enabled for the beta. The beta is invite-only, so send your email to the Segue team first.
+- If you used Tono: **Tono accounts are not imported.** Sign up for a new Segue account with your email (see "Sign in").
+
+## 1. Install
+
+1. Download `Segue.dmg`: **[PENDING: download link]**
+2. Open the DMG and drag **Segue** into **Applications**.
+3. Open Segue from Applications. The first time, macOS asks whether you want to open an app downloaded from the internet. Click **Open**.
+   - **[PENDING: Developer ID signing and notarization]** Beta builds will be signed with Segue's Apple Developer ID and notarized. Until then macOS blocks the app and the protection service refuses it. Please don't work around that.
+4. Segue has no Dock icon. It lives in the **menu bar** at the top right of the screen; click its icon to open the Segue panel.
+5. The panel says **未安装保护服务** (protection service not installed). Click **安装保护服务** (Install protection service) in the banner.
+6. Segue opens **System Settings → General → Login Items & Extensions** (called **Login Items** on macOS 13 and 14). Under **Allow in the Background**, turn Segue on and enter your administrator password when asked. You only do this once per Mac. macOS may also show a "Background Items Added" notification; that is expected.
+7. Go back to the Segue panel. There is nothing else to click: Segue finishes installing as soon as the switch is on. While it waits, the panel asks you to allow Segue in Login Items.
+8. When the panel title reads **保护已关闭** (protection off), Segue is installed and ready for sign-in.
+
+If the install fails, the panel shows **安装失败：…** (install failed) with the reason. Click **重新检测** (Check again), or open **保护自检与故障工具** (Self-check and troubleshooting) and click **修复** (Repair) on the **重装保护服务** (Reinstall protection service) row. If it still fails, use the fallback below.
+
+### Fallback: install from Terminal
+
+Use this only when the in-app install does not work. Open Terminal (Applications → Utilities → Terminal), paste this line, press Return, and type your Mac login password (nothing appears as you type):
+
+```sh copy Copy Install Command
+sudo "/Applications/Segue.app/Contents/Resources/install-helper.sh" --apply
+```
+
+Only run the script that ships **inside Segue in your Applications folder**, never a copy someone sends you. No error, or `already installed`, means it worked. If it says a newer build is already installed, download the latest Segue and install that instead.
+
+## 2. Sign in
+
+1. In the Segue panel, type your email and click **发送验证码** (Send code).
+2. Enter the 6-digit code from the email and click **验证登录** (Verify).
+3. The account area now shows your email and plan.
+
+Common cases:
+
+- **No code arrives**: usually your email is not enabled for the beta yet. Segue only sends codes to enabled addresses. Ask the team to enable it, then try again.
+- **This account is pending activation.**: same as above.
+- **Too many sign-in attempts.**: wait a few minutes and try again.
+- **Couldn't reach the Segue cloud service.**: Segue cannot reach its cloud. **[PENDING: production cloud address]** Test builds may not be able to sign in until the production cloud is live.
+- Each account allows **2 devices** by default, counting Macs and Windows PCs together. Before moving to another computer, click **退出登录** (Sign out) on the old one to free its slot.
+
+## 3. Connect and pick an exit
+
+1. Click the **main switch** to the right of the status text. The first connect downloads your configuration automatically. If you are not signed in, the panel says "Sign in before connecting."; finish step 2 first.
+2. The title shows **正在跃动建连…** (connecting), then **已保护连接** (protected). The two cards below read:
+   - **AI 专属锁** (AI lock): **隧道锁定** (locked to the tunnel). AI traffic only leaves through Segue's exit.
+   - **普通流量** (Other traffic): **智能分流** (smart routing). Domestic sites go direct, overseas sites go through the faster route.
+3. Click **出口路线** (Exit route) to open the exit list:
+   - **自动优选** (Auto, tagged 推荐, recommended): Segue picks the best exit. This is the right choice for most people.
+   - Or click a specific exit. The number on the right is its latency in milliseconds; lower is faster.
+   - The list appears once you are connected. Before that it says the list loads after connecting.
+4. To turn protection off, click the switch again. Everything then goes direct and the AI lock is released.
+
+**States you may see:**
+
+| Panel title | Meaning | What to do |
+| --- | --- | --- |
+| 已保护连接 (protected) | Everything works | Nothing |
+| 隧道重连中 (reconnecting) | Your network changed or the exit is briefly unavailable. AI sites don't open for now; everything else works | Wait. If it doesn't recover, click **重新连接** (Reconnect) |
+| 内核服务异常 (connection engine failed) | The connection engine did not start | Click **重新连接** (Reconnect). If that fails, export diagnostics and report it |
+| AI 护盾降级 (AI shield degraded) | Some protection rules didn't reach the system | Export diagnostics and report it. Use **急救恢复网络** (Restore network) if you need to |
+| 未安装保护服务 / 保护服务版本不匹配 / 保护服务拒绝连接 (service missing, wrong version, or refused) | The background protection service is missing, out of date, or doesn't accept this copy of the app | Click **安装保护服务** (Install) or **修复保护服务** (Repair) as offered, or install the latest Segue |
+
+**退出图标** (Quit icon), at the bottom right of the panel, only removes the menu bar icon. **It does not release the AI lock**: AI sites stay blocked and everything else works. To switch Segue off completely, turn off the main switch first, then quit.
+
+## 4. Moving off Tono
+
+You don't need to uninstall Tono first. Segue takes over using Tono's own recovery tools.
+
+- **During install**: while Segue installs its protection service, it asks Tono to release its network protection and switches off Tono's background services. You stay online the whole time: Tono lets go before Segue takes over, and if Tono can't let go, Segue does not turn on.
+- **Tono is updating**: the panel says Tono is finishing an update. Wait for it to finish, then turn on the switch.
+- **Tono couldn't release**: the panel says Tono could not release its network protection and gives Tono's reason. Segue stays off and your Mac stays as it was. Export diagnostics and report it.
+- **A dead local proxy**: if a local proxy or DNS setting points at a port nothing listens on, which breaks every app, the panel names it and offers **关闭失效代理/DNS** (Turn off broken proxy/DNS). You decide whether to press it. Segue never touches a proxy app that is running, such as Clash Verge.
+- **After the takeover**: the panel says Segue has taken over Tono's network settings and offers **移到废纸篓** (Move to Trash) for Tono.app, or **暂不处理** (Not now). Tono's data and update records in `/Library/Application Support/Tono` are kept.
+- **Your account**: Tono accounts are not imported. When the panel notes that this Mac used Tono and asks you to sign up for a new Segue account, sign in with your email as in step 2. Click **知道了** (Got it) to dismiss it.
+
+## 5. Export diagnostics and report a bug
+
+1. Open the Segue panel and expand **保护自检与故障工具** (Self-check and troubleshooting) at the bottom.
+2. Click **导出诊断包** (Export diagnostics), choose a folder such as Desktop, and click **Export**.
+3. The panel says "Diagnostics exported." and the folder now holds `segue-diagnostics-<date-time>.zip`.
+
+The zip holds Segue's status, recent checks and its background services' logs. Your home folder path, sign-in credentials and tunnel addresses are removed, and nothing is uploaded automatically.
+
+Send the zip to **[PENDING: feedback channel]** with:
+
+- what happened and what you were doing;
+- roughly when;
+- the panel's title and any red message (a screenshot is best);
+- whether this Mac used Tono before.
+
+## 6. If your network breaks
+
+Try these in order and stop when one works:
+
+1. **Turn off the main switch.** Everything goes direct and the AI lock is released.
+2. **Network rescue.** Expand **保护自检与故障工具** and click **网络急救** (Network rescue). When something is wrong, the red banner also offers **急救恢复网络** (Restore network). Then click **确认恢复网络** (Confirm). This disconnects the tunnel, releases the AI lock, and removes the rules Segue wrote into the system. It works even when the background protection service is stuck, because a separate recovery service carries it out.
+3. **Clean up from Terminal.** If Segue won't open, or Network rescue fails, open Terminal, run this line and enter your Mac password:
+
+   ```sh copy Copy Cleanup Command
+   sudo "/Applications/Segue.app/Contents/Resources/install-helper.sh" --uninstall
+   ```
+
+   It stops Segue's background services and removes every network rule Segue wrote, and only those, so other apps' settings are untouched. Your network should come back right away, with no restart. To keep testing, install the protection service again as in section 1.
+
+Remember: while Segue is on but the tunnel is down, **AI sites don't open and other sites do.** That is the protection working, not a fault. You only need these steps when ordinary sites fail too.
+
+## 7. Uninstall
+
+1. Click **退出登录** (Sign out) in the panel. This removes the Mac from your account and frees a device slot.
+2. Turn off the main switch.
+3. Open Terminal and run:
+
+   ```sh copy Copy Uninstall Command
+   sudo "/Applications/Segue.app/Contents/Resources/install-helper.sh" --uninstall
+   ```
+
+4. Click **退出图标** (Quit icon) → **确认退出** (Confirm quit) at the bottom right of the panel, then drag Segue from Applications to the Trash.
+5. If Segue still appears in **System Settings → General → Login Items & Extensions**, turn it off.
+6. Optional, to remove everything:
+   - `~/Library/Application Support/Segue` (your configuration)
+   - `/Library/Application Support/Segue` and `/Library/Logs/Segue` (service state and logs; needs an administrator)
+
+Step 3 keeps the on/off record in `/Library/Application Support/Segue`. If you uninstall without turning the switch off, the AI lock comes back when you reinstall; open Segue and turn the switch off.
