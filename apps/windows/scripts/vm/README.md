@@ -29,7 +29,8 @@ installed yet. It never reboots. Run it in Windows PowerShell
 `matrix-fixture.cs` compiles with the .NET Framework `csc.exe` that ships with
 Windows. Copies of it, under different names, act as the pipe client
 (`Segue.exe`, swapped into `app\<current>\` for one call at a time), an
-unhealthy `SegueService.exe` for the rollback row. The unsigned original is
+unhealthy `SegueService.exe` for the rollback row, and a `segue-kernel.exe`
+that fails fast for `crash-dump`. The unsigned original is
 the unsigned setup in `update-run-refuses`.
 
 ## Rows
@@ -48,13 +49,14 @@ the unsigned setup in `update-run-refuses`.
 | `conflict-second-tun` | a second WinTun adapter `MatrixTun` routing `11.0.0.0/8`: `tun_route` for it, never for Segue's adapter, gone after | runs |
 | `conflict-live-proxy` | a live listener as this user's WinINet proxy: `Segue.exe --survey` names `system_proxy` with the listening PowerShell as owner, and the proxy stays enabled | runs |
 | `diagnostics-pipe` | `diagnostics_read` carries `service.stderr.log` and `release.stderr.log` lines | runs |
+| `crash-dump` | `LocalDumps` keys for `SegueService.exe`, `segue-kernel.exe` and `Segue.exe` point at `%ProgramData%\Segue\dumps` (3 minidumps each); a fail-fast stand-in `segue-kernel.exe` leaves a dump Users cannot read; `diagnostics_read` lists its process and exception code and sends its bytes only with `include_dumps` | runs |
 | `diagnostics-zip` | 导出诊断包 in the tray app writes a zip with those SegueService and SegueRelease lines | real box (needs a desktop) |
 | `restore-service-wedged` | SegueService suspended, Restore network: `restored`, NRPT gone, AI reachable | runs |
 | `update` | next build, intent unchanged, held | runs |
 | `update-killed-<stage>-<before/after>` | 16 kill points, boot repair, one whole build | runs |
 | `rollback-unhealthy` | build that never answers rolls back | runs |
 | `reboot-armed`, `reboot-clear` | always SKIP; run by hand | real box |
-| `uninstall-armed` | `uninstall.exe /S` while armed releases names and CIDRs, keeps `logs\` | runs |
+| `uninstall-armed` | `uninstall.exe /S` while armed releases names and CIDRs, keeps `logs\`, removes the `LocalDumps` keys | runs |
 
 JSON lands at `<WorkDir>\segue-matrix.json`.
 

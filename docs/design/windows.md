@@ -44,7 +44,7 @@ Rules 1–9 are `macos.md`'s, unchanged. Each has a Windows test.
 | 2 No process owns protection | Persistent WFP objects live in BFE and NRPT lives in the registry. A starting service converges from `ai-lock.intent`. |
 | 3 Never write proxy or per-adapter DNS | Segue writes only its own WFP provider and its own NRPT keys: no adapter DNS, no WinINet proxy, no DoH flags. |
 | 4 No stored "verified" flag | Status reads WFP enumeration, NRPT keys, the adapter LUID and kernel control on each request. |
-| 5 Last-failure files, logs never discarded | `%ProgramData%\Segue\<service>.last-failure.json`; stdout and stderr to `%ProgramData%\Segue\logs\`; both in the diagnostics zip. |
+| 5 Last-failure files, logs never discarded | `%ProgramData%\Segue\<service>.last-failure.json`; stdout and stderr to `%ProgramData%\Segue\logs\`; both in the diagnostics zip. Windows Error Reporting writes a minidump of a crashing `SegueService.exe`, `segue-kernel.exe` or `Segue.exe` to `%ProgramData%\Segue\dumps\` (the installer's `LocalDumps` keys, 3 per process); the newest go in the zip, and telemetry sends only a `crash` event with the process and exception code. |
 | 6 One refusal code, one action | Same `HelperErrorCode` table, plus `nrpt_rule_foreign`, `nrpt_overridden_by_policy`, `guard_port_taken`, `wintun_failed`. |
 | 7 An update consumes nothing | Same `admit_release` with no floor; the same build reinstalls. |
 | 8 An update never gates IPC | The pipe handler never reads update files. |
@@ -239,7 +239,7 @@ SegueRelease.exe   second LocalSystem service; Restore without the main service
 | `segue-release` LaunchDaemon | `SegueRelease`, own pipe; kills the main service's job first |
 | Unix socket, `getpeereid`, `LOCAL_PEERTOKEN`, code requirement | Pipe DACL (SYSTEM, Administrators, the installing user's SID) and `PIPE_REJECT_REMOTE_CLIENTS`; then `GetNamedPipeClientProcessId`, hold the process handle, token SID equals the `allowed-sid` file, image path equals the installed `Segue.exe`, `WinVerifyTrust` publisher equals the service's own |
 | `kern.bootsessionuuid` for long-lived rights | Boot ID from a volatile registry key |
-| `/Library/Application Support/Segue/`, 0700 | `%ProgramData%\Segue\`: SYSTEM and Administrators write; Users read only `*.last-failure.json` |
+| `/Library/Application Support/Segue/`, 0700 | `%ProgramData%\Segue\`: SYSTEM and Administrators write; Users read only `*.last-failure.json`, and may add crash dumps to `dumps\` but read only their own |
 | `/Library/Logs/Segue/*.log` | `%ProgramData%\Segue\logs\*.log` |
 | utun, `PF_ROUTE`, `IP_BOUND_IF` | WinTun (fixed GUID), `CreateIpForwardEntry2`, `IP_UNICAST_IF` |
 

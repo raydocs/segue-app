@@ -62,6 +62,8 @@ $SegueRoot = Join-Path $env:ProgramFiles "Segue"
 $StateDir = Join-Path $env:ProgramData "Segue"
 $Shortcut = Join-Path $env:ProgramData "Microsoft\Windows\Start Menu\Programs\Segue.lnk"
 $UninstallKey = "HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Segue"
+$WerDumpsKey = "HKLM:\Software\Microsoft\Windows\Windows Error Reporting\LocalDumps"
+$DumpExes = @("SegueService.exe", "segue-kernel.exe", "Segue.exe")
 $AiName = "api.anthropic.com"
 $AiIp = "160.79.104.10"        # inside cidr 160.79.104.0/23 of ai-lock.txt
 $PlainIp = "1.1.1.1"           # a literal IP outside the AI CIDRs
@@ -548,6 +550,43 @@ Row "diagnostics-pipe" {
   "service.stderr.log and release.stderr.log lines cross the pipe"
 }
 
+Row "crash-dump" {
+  $dumps = Join-Path $StateDir "dumps"
+  foreach ($exe in $DumpExes) {
+    $k = Get-ItemProperty -LiteralPath "$WerDumpsKey\$exe" -ErrorAction SilentlyContinue
+    Assert ($null -ne $k) "LocalDumps\$exe missing"
+    Assert ($k.DumpFolder -eq $dumps) "LocalDumps\$exe DumpFolder is $($k.DumpFolder)"
+    Assert ($k.DumpCount -eq 3 -and $k.DumpType -eq 1) "LocalDumps\$exe count $($k.DumpCount) type $($k.DumpType)"
+  }
+  foreach ($ace in @((Get-Acl -LiteralPath $dumps).Access | Where-Object { $_.IdentityReference -match "Users$" -and $_.AccessControlType -eq "Allow" })) {
+    Assert ($ace.InheritanceFlags -eq "None") "dumps\ Users entry is inherited by the dumps"
+  }
+  # A stand-in segue-kernel.exe fails fast; WER writes its minidump.
+  $crasher = Join-Path $fixtureDir "segue-kernel.exe"
+  Copy-Item -LiteralPath $fixture -Destination $crasher -Force
+  $started = (Get-Date).AddSeconds(-2)
+  $null = Invoke-Native $crasher @() 60000
+  $ok = Wait-Until {
+    $script:dmp = Get-ChildItem -LiteralPath $dumps -Filter "segue-kernel.exe.*.dmp" | Where-Object { $_.LastWriteTime -ge $started } | Select-Object -First 1
+    $null -ne $script:dmp
+  } 60
+  Assert $ok "no segue-kernel.exe dump in $dumps"
+  $leak = @((Get-Acl -LiteralPath $script:dmp.FullName).Access | Where-Object { $_.IdentityReference -match "Users$|Everyone$" -and $_.AccessControlType -eq "Allow" })
+  Assert ($leak.Count -eq 0) "$($script:dmp.Name) grants $($leak[0].IdentityReference) $($leak[0].FileSystemRights)"
+
+  $r = Invoke-Pipe "segue-service" '{"version":1,"kind":"diagnostics_read"}'
+  $d = @($r.diagnostics.dumps | Where-Object { $_.name -eq $script:dmp.Name })
+  Assert ($d.Count -eq 1) "diagnostics_read lists no $($script:dmp.Name)"
+  Assert ($d[0].process -eq "segue-kernel") "process $($d[0].process)"
+  Assert ($d[0].exception -match '^0x[0-9a-f]{8}$') "exception $($d[0].exception)"
+  Assert ($null -eq $d[0].data) "dump bytes sent without include_dumps"
+  $r = Invoke-Pipe "segue-service" '{"version":1,"kind":"diagnostics_read","include_dumps":true}'
+  $d = @($r.diagnostics.dumps | Where-Object { $_.name -eq $script:dmp.Name })
+  $bytes = [Convert]::FromBase64String($d[0].data)
+  Assert ($bytes.Length -eq $script:dmp.Length) "include_dumps sent $($bytes.Length) of $($script:dmp.Length) bytes"
+  "$($script:dmp.Name): $($d[0].exception), listed and sent on request"
+}
+
 Row "diagnostics-zip" {
   if (-not (Test-Path variable:script:DiagMarker)) { Skip "diagnostics-pipe did not run" }
   if ((Get-Process -Id $PID).SessionId -eq 0 -or -not [Environment]::UserInteractive) { Skip "no interactive desktop for the tray app" }
@@ -793,7 +832,10 @@ Row "uninstall-armed" {
     Assert ($left.Count -eq 0) "$d\ still has $($left.Count) entries"
   }
   Assert (Test-Path -LiteralPath (Join-Path $StateDir "logs")) "logs\ removed (rule 5 keeps it)"
-  "uninstalled while armed; AI names and CIDRs released; logs kept"
+  foreach ($exe in $DumpExes) {
+    Assert (-not (Test-Path -LiteralPath "$WerDumpsKey\$exe")) "LocalDumps\$exe left"
+  }
+  "uninstalled while armed; AI names and CIDRs released; logs kept; LocalDumps keys gone"
 }
 
 # ---- report --------------------------------------------------------------

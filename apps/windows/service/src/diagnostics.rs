@@ -11,10 +11,12 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
 
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine;
 use serde::Deserialize;
 
 use crate::paths::Paths;
-use crate::protocol::{DiagnosticsBody, DiagnosticsFile};
+use crate::protocol::{DiagnosticsBody, DiagnosticsDump, DiagnosticsFile};
 
 /// Rotate threshold when a daemon opens its stdout/stderr log at startup.
 pub const LOG_ROTATE_BYTES: u64 = 1 << 20;
@@ -22,10 +24,23 @@ pub const LOG_ROTATE_BYTES: u64 = 1 << 20;
 pub const STDERR_TAIL_BYTES: usize = 2 * 1024;
 /// Maximum tail per log file in `diagnostics_read`.
 pub const MAX_PER_LOG_BYTES: usize = 64 * 1024;
-/// Maximum combined log bytes in `diagnostics_read`, keeping the single-line
-/// JSON reply well inside the UI pipe's 1 MiB ceiling.
+/// Maximum combined log bytes in `diagnostics_read`.
 pub const MAX_TOTAL_LOG_BYTES: usize = 512 * 1024;
 const MAX_LAST_FAILURE_BYTES: usize = 16 * 1024;
+/// Crash dumps listed in `diagnostics_read`, newest first. The installer caps
+/// each process at a few dumps (`LocalDumps\<exe>\DumpCount`).
+pub const MAX_DUMPS_LISTED: usize = 10;
+/// Raw dump bytes sent when `include_dumps` asks for them, newest first; a
+/// dump that does not fit is listed without its bytes. Base64 of this stays
+/// inside the app's 8 MiB pipe reply ceiling.
+pub const MAX_DUMP_DATA_BYTES: u64 = 4 * 1024 * 1024;
+
+/// WER names a dump `<image>.<pid>.dmp`; only these images are Segue's.
+const DUMP_PROCESSES: [(&str, &str); 3] = [
+    ("SegueService.exe.", "SegueService"),
+    ("segue-kernel.exe.", "segue-kernel"),
+    ("Segue.exe.", "Segue"),
+];
 
 #[derive(Deserialize)]
 struct ControlTokenOnly {
@@ -91,9 +106,10 @@ pub fn redacted_stderr_tail(path: &Path) -> Option<String> {
     Some(segue_helper::redact(&text, None, &[], &[]))
 }
 
-/// Collects redacted logs, `*.last-failure.json` records, and installed version
-/// facts from `paths` without touching machine state.
-pub fn collect(paths: &Paths) -> DiagnosticsBody {
+/// Collects redacted logs, `*.last-failure.json` records, crash dumps (bytes
+/// only with `dumps`), and installed version facts from `paths` without
+/// touching machine state.
+pub fn collect(paths: &Paths, dumps: bool) -> DiagnosticsBody {
     let control_secret = local_control_secret(paths);
     let secrets: Vec<&str> = control_secret.as_deref().into_iter().collect();
 
@@ -150,7 +166,96 @@ pub fn collect(paths: &Paths) -> DiagnosticsBody {
         installed_build: paths.installed_build(),
         last_failures,
         logs,
+        dumps: collect_dumps(&paths.dumps_dir(), dumps),
     }
+}
+
+/// Segue's minidumps in `dir`, newest first. Dumps are binary and cannot be
+/// redacted, so their bytes only go into a diagnostics zip the user exports;
+/// telemetry uses the process and exception code alone.
+pub fn collect_dumps(dir: &Path, with_data: bool) -> Vec<DiagnosticsDump> {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut dumps: Vec<(DiagnosticsDump, std::path::PathBuf)> = entries
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            let name = entry.file_name().into_string().ok()?;
+            let process = dump_process(&name)?;
+            let path = entry.path();
+            let meta = fs::symlink_metadata(&path).ok()?;
+            if !meta.file_type().is_file() {
+                return None;
+            }
+            let at = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map_or(0, |d| d.as_secs());
+            let dump = DiagnosticsDump {
+                name,
+                process: process.to_owned(),
+                at,
+                size: meta.len(),
+                exception: minidump_exception_code(&path).map(|c| format!("0x{c:08x}")),
+                data: None,
+            };
+            Some((dump, path))
+        })
+        .collect();
+    dumps.sort_by(|(a, _), (b, _)| b.at.cmp(&a.at).then_with(|| a.name.cmp(&b.name)));
+    dumps.truncate(MAX_DUMPS_LISTED);
+    let mut budget = MAX_DUMP_DATA_BYTES;
+    dumps
+        .into_iter()
+        .map(|(mut dump, path)| {
+            if with_data && dump.size <= budget {
+                if let Ok(bytes) = fs::read(&path) {
+                    budget = budget.saturating_sub(bytes.len() as u64);
+                    dump.data = Some(STANDARD.encode(bytes));
+                }
+            }
+            dump
+        })
+        .collect()
+}
+
+fn dump_process(name: &str) -> Option<&'static str> {
+    if !name.to_ascii_lowercase().ends_with(".dmp") {
+        return None;
+    }
+    DUMP_PROCESSES.iter().find_map(|(prefix, process)| {
+        name.get(..prefix.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+            .then_some(*process)
+    })
+}
+
+/// The exception code in a minidump's exception stream (`MDMP` header,
+/// stream directory, stream type 6, `ExceptionRecord.ExceptionCode` 8 bytes
+/// in), or `None` when the file is not a minidump or has no exception.
+pub fn minidump_exception_code(path: &Path) -> Option<u32> {
+    const EXCEPTION_STREAM: u32 = 6;
+    let u32le = |b: &[u8]| u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+    let mut file = File::open(path).ok()?;
+    let mut header = [0u8; 16];
+    file.read_exact(&mut header).ok()?;
+    if &header[..4] != b"MDMP" {
+        return None;
+    }
+    let streams = u32le(&header[8..12]).min(256) as usize;
+    file.seek(SeekFrom::Start(u64::from(u32le(&header[12..16]))))
+        .ok()?;
+    let mut directory = vec![0u8; streams * 12];
+    file.read_exact(&mut directory).ok()?;
+    let rva = directory
+        .chunks_exact(12)
+        .find(|entry| u32le(&entry[..4]) == EXCEPTION_STREAM)
+        .map(|entry| u32le(&entry[8..12]))?;
+    file.seek(SeekFrom::Start(u64::from(rva) + 8)).ok()?;
+    let mut code = [0u8; 4];
+    file.read_exact(&mut code).ok()?;
+    Some(u32::from_le_bytes(code))
 }
 
 fn local_control_secret(paths: &Paths) -> Option<String> {

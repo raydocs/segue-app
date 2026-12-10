@@ -977,11 +977,59 @@ fn diagnostics_read_returns_redacted_logs_failures_and_build_without_secrets() {
     )
     .unwrap();
 
+    // WER minidumps: two of Segue's, one of another program's.
+    let dumps = rig.paths.dumps_dir();
+    std::fs::create_dir_all(&dumps).unwrap();
+    let older = minidump(0xc000_0005);
+    let newer = minidump(0xc000_0409);
+    for (name, bytes, at) in [
+        ("segue-kernel.exe.4242.dmp", &older, 1_700_000_100),
+        ("SegueService.exe.900.dmp", &newer, 1_700_000_300),
+        ("notepad.exe.77.dmp", &newer, 1_700_000_400),
+    ] {
+        let path = dumps.join(name);
+        std::fs::write(&path, bytes).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(at))
+            .unwrap();
+    }
+
     let mut svc = rig.start();
     let req = decode_request(br#"{"version":1,"kind":"diagnostics_read"}"#).unwrap();
     let reply: Value = serde_json::from_slice(&svc.handle(req)).unwrap();
     assert_eq!(reply["kind"], "diagnostics");
     let diag = &reply["diagnostics"];
+    let listed: Vec<String> = diag["dumps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| {
+            assert!(d.get("data").is_none(), "bytes only on request: {d}");
+            format!("{}:{}:{}", d["process"], d["exception"], d["at"])
+        })
+        .collect();
+    assert_eq!(
+        listed,
+        [
+            r#""SegueService":"0xc0000409":1700000300"#,
+            r#""segue-kernel":"0xc0000005":1700000100"#,
+        ]
+    );
+    let req =
+        decode_request(br#"{"version":1,"kind":"diagnostics_read","include_dumps":true}"#).unwrap();
+    let with_data: Value = serde_json::from_slice(&svc.handle(req)).unwrap();
+    use base64::Engine;
+    let sent = base64::engine::general_purpose::STANDARD
+        .decode(
+            with_data["diagnostics"]["dumps"][1]["data"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+    assert_eq!(sent, older);
     assert_eq!(diag["installed_build"], "2026.12.10-1");
     assert!(!diag["service_version"].as_str().unwrap().is_empty());
 
@@ -1012,4 +1060,22 @@ fn diagnostics_read_returns_redacted_logs_failures_and_build_without_secrets() {
     ] {
         assert!(!raw.contains(forbidden), "leaked {forbidden} in {raw}");
     }
+}
+
+/// A minimal minidump: header, a two-entry stream directory, and an
+/// exception stream whose record starts with `code`.
+fn minidump(code: u32) -> Vec<u8> {
+    let mut out = Vec::new();
+    for word in [u32::from_le_bytes(*b"MDMP"), 0xa793, 2, 16] {
+        out.extend_from_slice(&word.to_le_bytes());
+    }
+    // ThreadListStream (3), empty; then ExceptionStream (6) at offset 40.
+    for word in [3, 0, 0, 6, 168, 40] {
+        out.extend_from_slice(&u32::to_le_bytes(word));
+    }
+    out.extend_from_slice(&7u32.to_le_bytes()); // thread id
+    out.extend_from_slice(&0u32.to_le_bytes()); // alignment
+    out.extend_from_slice(&code.to_le_bytes());
+    out.resize(40 + 168, 0);
+    out
 }
