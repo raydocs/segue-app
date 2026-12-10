@@ -35,14 +35,14 @@ and nothing is signed.
 
 ```powershell
 cargo build --release --locked -p segue-service
-cargo build --release --locked --manifest-path apps/windows/ui/src-tauri/Cargo.toml
+Push-Location apps/windows/ui; cargo build --release --locked; Pop-Location
 
 python apps/windows/installer/package.py stage `
   --stage-dir target/win-stage `
   --build 1 `
   --version 0.1.0 `
   --service-bin-dir target/release `
-  --app-exe apps/windows/ui/src-tauri/target/release/Segue.exe `
+  --app-exe apps/windows/ui/target/release/Segue.exe `
   --kernel-exe C:\path\to\segue-kernel.exe `
   --cloud-json C:\path\to\cloud.json
 

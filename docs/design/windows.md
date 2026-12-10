@@ -60,7 +60,7 @@ crates/segue-kernel/         (segue-core) Windows tun mode: adapter, addresses, 
 crates/segue-helper/         intent, generations, WFP rule model, NRPT renderer,
                              last-failure; portable, tested on Linux
 apps/windows/service/        SegueService, SegueRelease, segue-update
-apps/windows/ui/             Tauri shell, unprivileged
+apps/windows/ui/             Native Shell window and tray, unprivileged
 apps/windows/installer/      setup .exe
 apps/windows/scripts/vm/     VM matrix
 ```
@@ -221,7 +221,7 @@ turns red only on a leak this design does not admit.
 ## 3. Processes
 
 ```
-Segue.exe          Tauri UI, logged-in user, medium integrity
+Segue.exe          Native Shell UI, logged-in user, medium integrity
    |  named pipe \\.\pipe\segue-service   (same JSON envelopes as service.sock)
    v
 SegueService.exe   LocalSystem, SCM auto-start, depends on BFE, recovery 5/10/30 s
@@ -429,7 +429,7 @@ An app that sets a loopback WinINet proxy and quits without undoing it leaves
 web pages unable to load. The tray app, running as the user, reads the
 proxy; when every entry is loopback and nothing listens on any listed port,
 it offers a button that turns `ProxyEnable` off after checking again
-(`apps/windows/ui/src-tauri/src/loopback_proxy.rs`). A proxy with a
+(`apps/windows/app-core/src/loopback_proxy.rs`). A proxy with a
 listener, such as Clash Verge, is left alone. `SegueService` never writes
 WinINet settings (rule 3).
 

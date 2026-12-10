@@ -3,7 +3,7 @@
 - Clean-room Rust implementation (`crates/segue-helper`, `apps/windows/service`, `apps/windows/app-core`, `apps/windows/ui`); never copy Tono code.
 - Validation:
   - Helper and service: `cargo test -p segue-helper -p segue-service --locked`; Linux cross-check `cargo check -p segue-helper -p segue-service --all-targets --locked --target x86_64-pc-windows-msvc`.
-  - Tray app core (`apps/windows/app-core`, root workspace): `cargo test -p segue-app-core --locked`. Tray UI (`apps/windows/ui/src-tauri`, separate Cargo workspace): `cargo clippy --all-targets --locked -- -D warnings`; without the service, set `SEGUE_FAKE_PIPE=off` (`cargo run` uses the fixture stand-in).
+  - Tray app core (`apps/windows/app-core`, root workspace): `cargo test -p segue-app-core --locked`. Tray UI (`apps/windows/ui`, Native Shell, separate Cargo workspace on its own pinned toolchain, so run cargo from that folder): `cargo clippy --all-targets --locked -- -D warnings && cargo test --locked`; on Linux, `cargo clippy --target x86_64-pc-windows-msvc` (no `--all-targets`: the test-only crates need a C cross-compiler). Without the service, set `SEGUE_FAKE_PIPE=off`.
   - Keep pipe envelopes aligned with `apps/macos/Tests/SegueKitTests/Fixtures/helper-*.json`.
 - Real-Windows test runner constraints (Instabox):
   - The Windows test box has no GitHub push credentials or `gh`; commit locally and export patches with `git format-patch` for a thread with push access.

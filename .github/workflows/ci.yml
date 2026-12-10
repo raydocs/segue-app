@@ -69,24 +69,25 @@ jobs:
           rustup target add x86_64-pc-windows-msvc
           cargo check -p segue-helper -p segue-service -p segue-app-core --all-targets --locked --target x86_64-pc-windows-msvc
 
-  # The Windows tray app's UI is its own Cargo workspace (Tauri pulls in
-  # WebView2), so the `rust` job does not build it. Its UI-agnostic core,
+  # The Windows tray app's UI is its own Cargo workspace on its own
+  # toolchain (Native Shell needs Rust 1.97+), so the `rust` job does not
+  # build it. Its UI-agnostic core,
   # `segue-app-core`, is in the root workspace: the `rust` job runs its tests,
   # on Windows including a round trip over a real named pipe.
   windows-ui:
     if: github.event_name != 'schedule'
     runs-on: windows-latest
-    timeout-minutes: 25
+    timeout-minutes: 40
     defaults:
       run:
-        working-directory: apps/windows/ui/src-tauri
+        working-directory: apps/windows/ui
     steps:
       - uses: actions/checkout@v4
       - name: Install the pinned toolchain
         run: rustup show active-toolchain || rustup toolchain install
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: apps/windows/ui/src-tauri
+          workspaces: apps/windows/ui
       - name: Format
         run: cargo fmt -- --check
       - name: Lint
@@ -109,7 +110,7 @@ jobs:
       - name: Telemetry end to end against a local cloud
         shell: pwsh
         run: |
-          $cloud = Resolve-Path ../../../../services/cloud
+          $cloud = Resolve-Path ../../../services/cloud
           $dir = Join-Path $env:RUNNER_TEMP "telemetry-e2e"
           Push-Location $cloud
           pnpm install --frozen-lockfile
@@ -120,8 +121,11 @@ jobs:
           for ($i = 0; $i -lt 120 -and -not (Test-Path "$dir/ready.json"); $i++) { Start-Sleep 1 }
           if (-not (Test-Path "$dir/ready.json")) { Get-Content "$dir.out.log","$dir.err.log"; throw "local cloud did not start" }
           $env:SEGUE_TELEMETRY_E2E_DIR = $dir
-          cargo test --locked --manifest-path ../../../../Cargo.toml -p segue-app-core live_cloud_receives_an_injected_refusal -- --nocapture
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Push-Location ../../..
+          cargo test --locked -p segue-app-core live_cloud_receives_an_injected_refusal -- --nocapture
+          $code = $LASTEXITCODE
+          Pop-Location
+          if ($code -ne 0) { exit $code }
           Push-Location $cloud
           $env:SEGUE_OPS_TOKEN = Get-Content "$dir/ops-token" -Raw
           $summary = pnpm -s ops telemetry summary --url http://127.0.0.1:8788 --platform windows | Out-String
@@ -158,7 +162,7 @@ jobs:
           cache-on-failure: true
           workspaces: |
             .
-            apps/windows/ui/src-tauri
+            apps/windows/ui
       - name: Ensure NSIS is installed
         shell: pwsh
         run: |
@@ -170,8 +174,12 @@ jobs:
         run: |
           cargo build --release --locked -p segue-service
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo build --release --locked --manifest-path apps/windows/ui/src-tauri/Cargo.toml
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # From its folder, so its rust-toolchain.toml applies.
+          Push-Location apps/windows/ui
+          cargo build --release --locked
+          $code = $LASTEXITCODE
+          Pop-Location
+          if ($code -ne 0) { exit $code }
       # Unit tests never launch the tray app, so a crash on every launch
       # would pass CI. Run the release Segue.exe for 10 s and fail if it exits
       # or Windows logs an application crash for it.
@@ -180,12 +188,19 @@ jobs:
         run: |
           $started = Get-Date
           $out = Join-Path $env:RUNNER_TEMP "segue-launch"
-          $app = Start-Process -FilePath apps/windows/ui/src-tauri/target/release/Segue.exe -PassThru `
+          $app = Start-Process -FilePath apps/windows/ui/target/release/Segue.exe -PassThru `
             -RedirectStandardOutput "$out.out.log" -RedirectStandardError "$out.err.log"
           Start-Sleep 10
           $crashes = @(Get-WinEvent -FilterHashtable @{ LogName = "Application"; Id = 1000; StartTime = $started } -ErrorAction SilentlyContinue |
             Where-Object { $_.Message -match "Segue\.exe" })
           $exited = $app.HasExited
+          if (-not $exited) {
+            # Footprint for the before/after table: the exe, the process tree, private memory.
+            $p = Get-Process -Id $app.Id
+            $tree = @(Get-CimInstance Win32_Process | Where-Object { $_.ParentProcessId -eq $app.Id }).Count + 1
+            "Segue.exe {0:N0} bytes; {1} process(es); private {2:N1} MB; working set {3:N1} MB" -f `
+              (Get-Item apps/windows/ui/target/release/Segue.exe).Length, $tree, ($p.PrivateMemorySize64 / 1MB), ($p.WorkingSet64 / 1MB)
+          }
           if ($exited) { $code = $app.ExitCode } else { Stop-Process -Id $app.Id -Force }
           if ($exited -or $crashes.Count -gt 0) {
             Get-Content "$out.out.log", "$out.err.log" -ErrorAction SilentlyContinue
@@ -248,7 +263,7 @@ jobs:
             "--build", "${{ github.run_number }}",
             "--version", "0.1.0",
             "--service-bin-dir", "target/release",
-            "--app-exe", "apps/windows/ui/src-tauri/target/release/Segue.exe",
+            "--app-exe", "apps/windows/ui/target/release/Segue.exe",
             "--kernel-exe", "${{ steps.kernel.outputs.kernel }}",
             "--cloud-json", "${{ steps.kernel.outputs.cloud }}"
           )
@@ -332,6 +347,16 @@ jobs:
             --url "https://downloads.example.test/SegueSetup-0.1.0-${{ github.run_number }}.exe" `
             --out "${{ steps.kernel.outputs.work }}\release.json"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      # The tray app and the dev-signed setup, for checks on a real box.
+      - name: Keep the tray app and setup
+        if: env.USE_AZURE_SIGNING != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: segue-windows-${{ github.run_number }}
+          retention-days: 7
+          path: |
+            apps/windows/ui/target/release/Segue.exe
+            ${{ steps.kernel.outputs.setup }}
       # A second setup one build newer, from the same signed payload, for the
       # matrix's no-UAC update through SegueService (update-run-service).
       - name: Pack and sign the next build's setup for the matrix

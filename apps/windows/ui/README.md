@@ -1,6 +1,7 @@
 # Segue for Windows: tray app
 
-A Tauri 2 tray app for the logged-in user. It talks to the Segue cloud only
+A tray app for the logged-in user, drawn with Native Shell (NSH 0.9, Rust
+only: no WebView2, no JS engine; one process). It talks to the Segue cloud only
 for the account (sign-in and `/bootstrap`); SegueService (LocalSystem) holds
 the AI lock and runs the kernel, and this app talks to it over
 `\\.\pipe\segue-service` with the same one-line JSON envelopes the macOS app
@@ -40,25 +41,25 @@ read (first byte included), 60 s per response. Transport failures and 502,
 ## Layout
 
 Everything but the window and tray lives in `segue-app-core`
-(`apps/windows/app-core`, in the root Cargo workspace), so another UI toolkit
-can draw the same `app::Screen` and call the same `app::App`.
+(`apps/windows/app-core`, in the root Cargo workspace). This crate draws its
+`app::Screen` and calls its `app::App` on a tokio runtime of its own, so pipe
+calls never block NSH's engine thread.
 
 | Path | What it holds |
 | --- | --- |
-| `src/` | The window: plain HTML, CSS, and JS, no bundler |
-| `src-tauri/src/main.rs` | Tauri commands, the tray icon and menu, the status, update, and telemetry loops |
-| `../app-core/src/protocol.rs` | Envelopes and the release contract; tests read the Mac fixtures in place |
-| `../app-core/src/pipe.rs` | Line-framed named-pipe client, 5 s per request, 1 MiB reply cap |
-| `../app-core/src/app.rs` | Poll, Connect, Disconnect, Restore (service first, then SegueRelease), exit picker, sign-in and sync |
-| `../app-core/src/account.rs` | Sign-in, `/bootstrap` admission and plan through `segue-client`, Credential Manager |
-| `../app-core/src/cloud.rs` | `cloud.json` and the HTTPS transport with endpoint failover |
-| `../app-core/src/model.rs` | The window's view, derived from the read-back like the Mac `ConnectionModel` |
-| `../app-core/src/update.rs` | Release feed, background download and verification, install through SegueService |
-| `../app-core/src/diagnostics.rs` | The diagnostics zip |
-| `../app-core/src/telemetry.rs` | Error reports behind the 自动发送错误报告 switch |
-| `../app-core/src/loopback_proxy.rs` | Turns off a dead loopback WinINet proxy, whichever app left it, on the user's click |
-| `../app-core/src/fake.rs` | A fixture-backed stand-in for SegueService and SegueRelease |
-| `../app-core/src/icon.rs` | The app and tray icon, drawn in code |
+| `src/lib.rs` | The window (hidden on ✕, `QuitMode::Explicit`) and the tray: icon, state tooltip, 打开 Segue, 退出托盘图标 |
+| `src/window.rs` | The sections, top to bottom, as the Mac popover |
+| `src/ui.rs` | The Lumina Manta palette per phase, buttons and cards |
+| `src/ime.rs` | Pinyin's default mode on the first field focus |
+| `src/backend.rs` | The core's runtime, the status push, update and telemetry loops, `--survey` |
+| `tests/app.rs` | The window driven headless over the fixture service |
+| `build.rs` | Writes `icons/icon.ico` (gitignored) for the installer and embeds it in `Segue.exe` |
+
+Text fields keep Notepad's behaviour when the focus moves mid-composition:
+the uncommitted pinyin is dropped, not committed raw (`ce'shi`).
+The first field focused after the window shows starts Microsoft Pinyin in
+its default mode (`ime.rs`; 中 unless the user set 英), as a new Notepad
+window does.
 
 ## Running without the service
 
@@ -73,17 +74,17 @@ refuse `install_bundle`, `exit_*` codes refuse `select_exit`, any other code
 refuses `arm`, for example `refuse:nrpt_rule_foreign`). Windows release builds always use the real
 pipes.
 
+Run cargo from this folder: its `rust-toolchain.toml` pins the newer Rust
+NSH needs (the rest of the repository stays on 1.96).
+
 ```sh
-cd apps/windows/ui/src-tauri
-SEGUE_FAKE_PIPE=off cargo run       # then flip the switch
-cargo test -p segue-app-core --manifest-path ../../../../Cargo.toml
-cargo clippy --all-targets --target x86_64-pc-windows-msvc -- -D warnings
+cd apps/windows/ui
+cargo test                          # the window, headless
+cargo clippy --all-targets -- -D warnings
+cargo clippy --target x86_64-pc-windows-msvc -- -D warnings   # from Linux
 ```
 
-On Linux, Tauri needs `libwebkit2gtk-4.1-dev`, `libgtk-3-dev`,
-`libayatana-appindicator3-dev`, and `libxdo-dev`. The Windows cross-check also
-needs `llvm-rc`. The app and tray icon are drawn in `app-core/src/icon.rs`;
-`build.rs` writes them to the gitignored `src-tauri/icons/`.
+The window itself runs only on Windows (`SEGUE_FAKE_PIPE=off cargo run`).
 
 ## Waiting on the service
 
