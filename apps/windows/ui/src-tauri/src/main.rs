@@ -4,7 +4,9 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod account;
 mod app;
+mod cloud;
 mod fake;
 mod icon;
 mod model;
@@ -19,54 +21,124 @@ use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Manager, State, WindowEvent};
 
-use app::App;
-use model::View;
+use account::Account;
+use app::{App, Screen};
+use cloud::{CloudConfig, CloudTransport};
 
 type Shared<'a> = State<'a, Arc<App>>;
 
 #[tauri::command]
-fn view(app: Shared<'_>) -> View {
-    app.view()
+fn view(app: Shared<'_>) -> Screen {
+    app.screen(app.view())
 }
 
 #[tauri::command]
-async fn refresh(app: Shared<'_>) -> Result<View, ()> {
-    Ok(app.refresh().await)
+async fn refresh(app: Shared<'_>) -> Result<Screen, ()> {
+    Ok(app.screen(app.refresh().await))
 }
 
 #[tauri::command]
-async fn connect(app: Shared<'_>) -> Result<View, ()> {
-    Ok(app.connect().await)
+async fn connect(app: Shared<'_>) -> Result<Screen, ()> {
+    Ok(app.screen(app.connect().await))
 }
 
 #[tauri::command]
-async fn disconnect(app: Shared<'_>) -> Result<View, ()> {
-    Ok(app.disconnect().await)
+async fn disconnect(app: Shared<'_>) -> Result<Screen, ()> {
+    Ok(app.screen(app.disconnect().await))
 }
 
 #[tauri::command]
-fn request_restore(app: Shared<'_>) -> View {
-    app.request_restore()
+fn request_restore(app: Shared<'_>) -> Screen {
+    app.screen(app.request_restore())
 }
 
 #[tauri::command]
-fn cancel_restore(app: Shared<'_>) -> View {
-    app.cancel_restore()
+fn cancel_restore(app: Shared<'_>) -> Screen {
+    app.screen(app.cancel_restore())
 }
 
 #[tauri::command]
-async fn confirm_restore(app: Shared<'_>) -> Result<View, ()> {
-    Ok(app.confirm_restore().await)
+async fn confirm_restore(app: Shared<'_>) -> Result<Screen, ()> {
+    Ok(app.screen(app.confirm_restore().await))
 }
 
 #[tauri::command]
-async fn clear_dead_proxy(app: Shared<'_>) -> Result<View, ()> {
-    Ok(app.clear_dead_proxy().await)
+async fn select_exit(app: Shared<'_>, exit: String) -> Result<Screen, ()> {
+    Ok(app.screen(app.select_exit(&exit).await))
 }
 
 #[tauri::command]
-async fn uninstall_tono(app: Shared<'_>) -> Result<View, ()> {
-    Ok(app.uninstall_tono().await)
+async fn sign_in_start(app: Shared<'_>, email: String) -> Result<Screen, ()> {
+    Ok(app.screen(app.start_sign_in(email).await))
+}
+
+#[tauri::command]
+async fn sign_in_verify(app: Shared<'_>, code: String) -> Result<Screen, ()> {
+    Ok(app.screen(app.verify_code(code).await))
+}
+
+#[tauri::command]
+fn sign_in_cancel(app: Shared<'_>) -> Screen {
+    app.screen(app.cancel_sign_in())
+}
+
+#[tauri::command]
+async fn sync(app: Shared<'_>) -> Result<Screen, ()> {
+    app.sync().await;
+    Ok(app.screen(app.view()))
+}
+
+#[tauri::command]
+async fn sign_out(app: Shared<'_>) -> Result<Screen, ()> {
+    Ok(app.screen(app.sign_out().await))
+}
+
+/// The account for this build's `cloud.json`; without one, no account
+/// section and no sign-in gate. The refresh token lives in Credential
+/// Manager, the sync floors in `%LOCALAPPDATA%\Segue\account.json`.
+fn account() -> Account {
+    let Some(config) = CloudConfig::load() else {
+        return Account::unconfigured();
+    };
+    let Ok(cloud) = CloudTransport::new(&config) else {
+        return Account::unconfigured();
+    };
+    #[cfg(windows)]
+    let credentials: Box<dyn account::Credentials> =
+        Box::new(account::WindowsCredentials::new(&config.account_key()));
+    #[cfg(not(windows))]
+    let credentials: Box<dyn account::Credentials> =
+        Box::new(account::MemoryCredentials::default());
+    let state_file = std::env::var_os("LOCALAPPDATA").map(|dir| {
+        std::path::PathBuf::from(dir)
+            .join("Segue")
+            .join("account.json")
+    });
+    let device = std::env::var("COMPUTERNAME")
+        .ok()
+        .filter(|name| !name.trim().is_empty())
+        .map_or_else(
+            || "Windows PC".to_owned(),
+            |name| name.chars().take(64).collect(),
+        );
+    Account::new(
+        Some(config),
+        Some(Box::new(cloud)),
+        credentials,
+        state_file,
+        account::unix_now,
+        device,
+    )
+}
+
+#[tauri::command]
+async fn clear_dead_proxy(app: Shared<'_>) -> Result<Screen, ()> {
+    Ok(app.screen(app.clear_dead_proxy().await))
+}
+
+#[tauri::command]
+async fn uninstall_tono(app: Shared<'_>) -> Result<Screen, ()> {
+    Ok(app.screen(app.uninstall_tono().await))
 }
 
 /// Quits the tray app only. Protection stays as the service holds it.
@@ -101,6 +173,7 @@ fn main() {
         .manage(Arc::new(App::with_env(
             pipe::Transport::from_env(),
             tono::from_env(),
+            account(),
         )))
         .invoke_handler(tauri::generate_handler![
             view,
@@ -110,6 +183,12 @@ fn main() {
             request_restore,
             cancel_restore,
             confirm_restore,
+            select_exit,
+            sign_in_start,
+            sign_in_verify,
+            sign_in_cancel,
+            sync,
+            sign_out,
             clear_dead_proxy,
             uninstall_tono,
             quit

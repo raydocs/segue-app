@@ -18,6 +18,8 @@ name = "SegueRelease"
 path = "src/bin/segue_release.rs"
 
 [dependencies]
+base64 = "0.22"
+segue-client = { path = "../../../crates/segue-client" }
 segue-helper = { path = "../../../crates/segue-helper" }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }

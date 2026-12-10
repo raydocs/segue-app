@@ -90,6 +90,13 @@ impl Paths {
         self.state_dir.join("current")
     }
 
+    /// The cloud endpoints and the policy and ticket signing keys, the same
+    /// `cloud.json` the app reads. Shipped with the build, so only an
+    /// administrator can change which keys the service trusts.
+    pub fn cloud_config(&self) -> PathBuf {
+        self.bin_dir.join("cloud.json")
+    }
+
     pub fn builtin_ai_list(&self) -> PathBuf {
         self.bin_dir.join("ai-lock.txt")
     }

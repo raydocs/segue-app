@@ -1,7 +1,8 @@
 //! The service pipe contract: the same versioned JSON envelopes as the macOS
 //! helper socket (`apps/macos/Sources/SegueHelperProtocol`). One message is one
-//! JSON object on one line. The app sends `status_read`, `arm`, and `disarm`;
-//! the service answers `status` or `error`. The release pipe speaks the
+//! JSON object on one line. The app sends `status_read`, `arm`, `disarm`,
+//! `install_bundle`, and `select_exit`; the service answers `status` or
+//! `error`. The release pipe speaks the
 //! separate one-verb `restore` contract.
 
 use serde::{Deserialize, Serialize};
@@ -143,6 +144,30 @@ pub struct KernelReport {
     pub last_stderr: Option<String>,
 }
 
+/// `install_bundle`: an admitted `/bootstrap` for the service to check again
+/// and install.
+#[derive(Clone, PartialEq, Eq, Serialize)]
+pub struct InstallBundle {
+    #[serde(rename = "schemaVersion")]
+    pub schema_version: i64,
+    pub kernel_config_json: String,
+    pub policy_bundle_json: String,
+    pub device_ticket: String,
+    pub ai_lock_extra_text: String,
+}
+
+impl std::fmt::Debug for InstallBundle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "InstallBundle(kernel_config: {} bytes, policy: {} bytes, ticket: <redacted>, extra: {} bytes)",
+            self.kernel_config_json.len(),
+            self.policy_bundle_json.len(),
+            self.ai_lock_extra_text.len()
+        )
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ErrorBody {
     pub code: String,
@@ -243,8 +268,8 @@ pub struct Envelope {
     pub arm: Option<ArmIntent>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disarm: Option<DisarmIntent>,
-    /// Never sent by this app; kept so a reply that carries one fails the
-    /// shape check instead of being silently ignored.
+    /// Request bodies kept as JSON: a reply that carries one fails the shape
+    /// check instead of being silently ignored.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub install_bundle: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -284,6 +309,24 @@ impl Envelope {
         Self {
             disarm: Some(body),
             ..Self::bare(Kind::Disarm)
+        }
+    }
+
+    pub fn install_bundle(body: &InstallBundle) -> Self {
+        Self {
+            install_bundle: Some(serde_json::to_value(body).expect("bundle serializes")),
+            ..Self::bare(Kind::InstallBundle)
+        }
+    }
+
+    /// `auto` or an exit name from the kernel's list.
+    pub fn select_exit(exit: &str) -> Self {
+        Self {
+            select_exit: Some(serde_json::json!({
+                "schemaVersion": PROTOCOL_VERSION,
+                "exit": exit,
+            })),
+            ..Self::bare(Kind::SelectExit)
         }
     }
 
@@ -372,6 +415,10 @@ pub struct KernelStatus {
     pub exit_choice: Option<String>,
     #[serde(default)]
     pub current_exit: Option<String>,
+    /// Exit names, from either kernel form: names, or objects with `name`
+    /// and quality.
+    #[serde(default, deserialize_with = "exit_names")]
+    pub exits: Vec<String>,
     #[serde(default)]
     pub revoked: bool,
     #[serde(default)]
@@ -380,6 +427,15 @@ pub struct KernelStatus {
     pub policy: Option<KernelPolicy>,
     #[serde(default)]
     pub tun: Option<KernelTun>,
+}
+
+fn exit_names<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+    let items = Vec::<Value>::deserialize(d)?;
+    Ok(items
+        .iter()
+        .filter_map(|item| item.as_str().or_else(|| item.get("name")?.as_str()))
+        .map(str::to_owned)
+        .collect())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -527,6 +583,28 @@ mod tests {
         let connect = json(&Envelope::arm(ArmIntent::user_connect(5)).encode());
         assert!(connect["arm"]["evidence"].get("policy_version").is_none());
         assert_eq!(connect["arm"]["intent"], "user_connect");
+        // The two verbs the service decodes with `schemaVersion` bodies.
+        let exit = json(&Envelope::select_exit("la").encode());
+        assert_eq!(
+            exit,
+            serde_json::json!({"version": 1, "kind": "select_exit",
+                               "select_exit": {"schemaVersion": 1, "exit": "la"}})
+        );
+        let bundle = InstallBundle {
+            schema_version: PROTOCOL_VERSION,
+            kernel_config_json: "{}".into(),
+            policy_bundle_json: "{}".into(),
+            device_ticket: "SGT1.secret".into(),
+            ai_lock_extra_text: String::new(),
+        };
+        let wire = json(&Envelope::install_bundle(&bundle).encode());
+        assert_eq!(wire["kind"], "install_bundle");
+        assert_eq!(wire["install_bundle"]["schemaVersion"], 1);
+        assert_eq!(wire["install_bundle"]["device_ticket"], "SGT1.secret");
+        assert!(
+            !format!("{bundle:?}").contains("secret"),
+            "Debug hides the ticket"
+        );
     }
 
     #[test]

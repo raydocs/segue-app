@@ -531,6 +531,7 @@ impl Model {
         let migration = self.migration_view(tono, shows_connected);
 
         let switch_on = shows_connected || connecting || guarding || armed;
+        let exits = k.map(|k| k.exits.clone()).unwrap_or_default();
         View {
             phase,
             chip,
@@ -544,6 +545,9 @@ impl Model {
             ordinary_badge,
             ordinary_detail,
             exit,
+            exit_choice: exit_choice.into(),
+            exit_switchable: shows_connected && !self.busy && !confirm,
+            exits,
             alert,
             migration,
             restore_confirm: confirm,
@@ -674,6 +678,12 @@ pub struct View {
     pub ordinary_badge: &'static str,
     pub ordinary_detail: &'static str,
     pub exit: String,
+    /// `auto` or the chosen exit name, for the picker.
+    pub exit_choice: String,
+    /// The picker sends `select_exit` only while connected and idle.
+    pub exit_switchable: bool,
+    /// The kernel's exits, without `auto`.
+    pub exits: Vec<String>,
     pub alert: Option<Alert>,
     pub migration: Option<MigrationView>,
     pub restore_confirm: bool,

@@ -33,6 +33,8 @@ function render(view) {
   $("ordinary-badge").textContent = view.ordinary_badge;
   $("ordinary-detail").textContent = view.ordinary_detail;
   $("exit").textContent = view.exit;
+  renderExits(view);
+  renderAccount(view.account);
 
   const alert = view.alert;
   $("alert").hidden = !alert;
@@ -84,6 +86,77 @@ function render(view) {
   $("footer").textContent = view.footer;
   renderQuit();
 }
+
+function exitButton(view, id, title, tag) {
+  const button = document.createElement("button");
+  button.className = "exit-option";
+  button.setAttribute("role", "radio");
+  button.setAttribute("aria-checked", String(view.exit_choice === id));
+  button.disabled = !view.exit_switchable;
+  const name = document.createElement("span");
+  name.textContent = title;
+  button.append(name);
+  if (tag) {
+    const label = document.createElement("span");
+    label.className = "tag";
+    label.textContent = tag;
+    button.append(label);
+  }
+  button.addEventListener("click", () => {
+    if (view.exit_switchable && current.exit_choice !== id) {
+      invoke("select_exit", { exit: id }).then(render);
+    }
+  });
+  return button;
+}
+
+// The picker: `auto` first, then the kernel's exits, as on the Mac.
+function renderExits(view) {
+  $("exit-list").replaceChildren(
+    exitButton(view, "auto", "自动优选", "推荐"),
+    ...view.exits.map((name) => exitButton(view, name, name, null)),
+  );
+  $("exit-hint").textContent = view.exits.length
+    ? view.exit_switchable
+      ? ""
+      : "连接后可切换出口"
+    : "连接内核后将自动载入可用出口列表";
+}
+
+function renderAccount(account) {
+  $("account").hidden = !account.configured;
+  if (!account.configured) return;
+  const signedIn = account.signed_in;
+  $("account-signed-in").hidden = !signedIn;
+  $("account-email-form").hidden = signedIn || account.awaiting_code;
+  $("account-code-form").hidden = signedIn || !account.awaiting_code;
+  $("account-email").textContent = account.email ?? "";
+  const plan = { plan_expired: "套餐已过期", quota_exhausted: "配额已用尽" }[account.entitlement];
+  $("account-plan").textContent = signedIn ? (plan ?? account.plan ?? "") : "未登录";
+  $("account-sync").textContent =
+    account.policy_version != null
+      ? `节点目录 v${account.catalog_revision} · 策略 v${account.policy_version}`
+      : "尚未同步配置";
+  setText("account-status", account.status);
+  setText("account-error", account.error);
+  for (const el of document.querySelectorAll("#account button, #account input")) {
+    el.disabled = account.working || (signedIn && current.busy);
+  }
+}
+
+$("account-email-form").addEventListener("submit", (event) => {
+  event.preventDefault();
+  invoke("sign_in_start", { email: $("account-email-input").value }).then(render);
+});
+$("account-code-form").addEventListener("submit", (event) => {
+  event.preventDefault();
+  const code = $("account-code-input").value;
+  $("account-code-input").value = "";
+  invoke("sign_in_verify", { code }).then(render);
+});
+$("account-cancel").addEventListener("click", () => run("sign_in_cancel"));
+$("account-sync-now").addEventListener("click", () => run("sync"));
+$("account-sign-out").addEventListener("click", () => run("sign_out"));
 
 function renderQuit() {
   $("quit").textContent = quitArmed ? "确认退出" : "退出托盘图标";
