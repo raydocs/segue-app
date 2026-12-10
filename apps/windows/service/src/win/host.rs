@@ -41,6 +41,8 @@ use crate::service::{Service, TICK_MS};
 use crate::spec::{SEGUE_RELEASE, SEGUE_SERVICE};
 
 static STOP: AtomicBool = AtomicBool::new(false);
+/// The thread that waits for `STOP`; the control handler unparks it.
+static MAIN: std::sync::OnceLock<std::thread::Thread> = std::sync::OnceLock::new();
 static STATUS: AtomicPtr<core::ffi::c_void> = AtomicPtr::new(std::ptr::null_mut());
 
 fn report(state: u32, exit_code: u32) {
@@ -72,6 +74,9 @@ unsafe extern "system" fn control(
     match code {
         SERVICE_CONTROL_STOP | SERVICE_CONTROL_SHUTDOWN => {
             STOP.store(true, Ordering::SeqCst);
+            if let Some(main) = MAIN.get() {
+                main.unpark();
+            }
             report(SERVICE_STOP_PENDING, NO_ERROR);
             NO_ERROR
         }
@@ -233,8 +238,12 @@ fn service_body() -> std::io::Result<()> {
     // Converge from intent once the pipe listens (rule 2), then every tick.
     let started = Instant::now();
     service.lock().unwrap_or_else(|p| p.into_inner()).converge();
+    let _ = MAIN.set(std::thread::current());
     while !STOP.load(Ordering::SeqCst) {
-        std::thread::sleep(Duration::from_millis(TICK_MS));
+        std::thread::park_timeout(Duration::from_millis(TICK_MS));
+        if STOP.load(Ordering::SeqCst) {
+            break;
+        }
         let now = started.elapsed().as_millis() as u64;
         service.lock().unwrap_or_else(|p| p.into_inner()).tick(now);
     }
@@ -256,8 +265,10 @@ fn release_body() -> std::io::Result<()> {
     });
     listen(PIPE_RELEASE, paths, failures, handler);
     report(SERVICE_RUNNING, NO_ERROR);
+    // Nothing to do until the SCM stops it: sleep until the handler wakes us.
+    let _ = MAIN.set(std::thread::current());
     while !STOP.load(Ordering::SeqCst) {
-        std::thread::sleep(Duration::from_millis(500));
+        std::thread::park();
     }
     Ok(())
 }

@@ -21,6 +21,8 @@ use segue_helper::nrpt::GUARD_DNS;
 
 pub const DNS_PORT: u16 = 53;
 
+const STOP_BACKSTOP: Duration = Duration::from_secs(30);
+
 pub fn guard_addr() -> SocketAddr {
     SocketAddr::from((GUARD_DNS, DNS_PORT))
 }
@@ -101,7 +103,10 @@ pub struct GuardDns {
 impl GuardDns {
     pub fn bind(addr: SocketAddr) -> io::Result<Self> {
         let socket = UdpSocket::bind(addr)?;
-        socket.set_read_timeout(Some(Duration::from_millis(500)))?;
+        // `GuardRunner` wakes a blocked receive with a datagram when it
+        // stops the guard; the timeout only bounds a stop whose wake-up was
+        // lost, so an idle guard does not wake the CPU.
+        socket.set_read_timeout(Some(STOP_BACKSTOP))?;
         Ok(Self { socket })
     }
 
@@ -131,7 +136,11 @@ impl GuardDns {
 /// A guard on its own thread, for `Machine::set_guard`.
 #[derive(Default)]
 pub struct GuardRunner {
-    running: Option<(std::sync::Arc<AtomicBool>, std::thread::JoinHandle<()>)>,
+    running: Option<(
+        std::sync::Arc<AtomicBool>,
+        SocketAddr,
+        std::thread::JoinHandle<()>,
+    )>,
 }
 
 impl GuardRunner {
@@ -139,14 +148,25 @@ impl GuardRunner {
         match (listen, self.running.is_some()) {
             (true, false) => {
                 let guard = GuardDns::bind(addr)?;
+                let bound = guard.local_addr()?;
                 let stop = std::sync::Arc::new(AtomicBool::new(false));
                 let flag = stop.clone();
                 let thread = std::thread::spawn(move || guard.serve(&flag));
-                self.running = Some((stop, thread));
+                self.running = Some((stop, bound, thread));
             }
             (false, true) => {
-                if let Some((stop, thread)) = self.running.take() {
+                if let Some((stop, bound, thread)) = self.running.take() {
                     stop.store(true, Ordering::Relaxed);
+                    // An empty datagram from loopback ends the receive; the
+                    // loop then sees `stop`.
+                    let from: SocketAddr = if bound.is_ipv4() {
+                        (std::net::Ipv4Addr::LOCALHOST, 0).into()
+                    } else {
+                        (std::net::Ipv6Addr::LOCALHOST, 0).into()
+                    };
+                    if let Ok(waker) = UdpSocket::bind(from) {
+                        let _ = waker.send_to(&[], bound);
+                    }
                     let _ = thread.join();
                 }
             }
@@ -212,6 +232,24 @@ mod tests {
         let mut notify = query(4);
         notify[2] = (notify[2] & 0x87) | (4 << 3);
         assert_eq!(answer(&notify).unwrap()[3] & 0x0f, 4, "NOTIMP");
+    }
+
+    #[test]
+    fn stopping_the_runner_wakes_the_blocked_receive() {
+        let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let probe = UdpSocket::bind(addr).unwrap();
+        let free = probe.local_addr().unwrap();
+        drop(probe);
+        let mut runner = GuardRunner::default();
+        runner.set(free, true).unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        let started = std::time::Instant::now();
+        runner.set(free, false).unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "stop waited {:?} for the backstop timeout",
+            started.elapsed()
+        );
     }
 
     #[test]

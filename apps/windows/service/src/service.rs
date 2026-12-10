@@ -1,9 +1,11 @@
 //! `SegueService`'s state: the intent (through `segue-helper`'s
 //! [`HelperCore`]), the kernel supervisor, and the machine it converges.
 //!
-//! Every request and every watchdog tick ends in [`Service::converge`], which
-//! reads the machine, applies what the intent asks for, reads the machine
-//! again, and answers with that read-back (rule 4). Order:
+//! Every request ends in [`Service::converge`], which reads the machine,
+//! applies what the intent asks for, reads the machine again, and answers
+//! with that read-back (rule 4). A watchdog tick converges when something it
+//! can see without enumerating WFP or NRPT has moved, and otherwise every
+//! [`DRIFT_REPAIR_MS`]. Order:
 //!
 //! - Armed: WFP, then NRPT, then the guard, then the kernel. The tunnel
 //!   permit and the kernel DNS target appear only after the kernel has
@@ -41,6 +43,10 @@ use crate::supervisor::{Supervisor, TickEvent};
 /// How often the service host calls [`Service::tick`].
 pub const TICK_MS: u64 = 1_000;
 
+/// How often a tick converges when nothing it watches has moved: the repair
+/// of foreign WFP or NRPT edits, as the macOS helper's drift repair.
+pub const DRIFT_REPAIR_MS: u64 = 5_000;
+
 pub struct Service<M: Machine> {
     paths: Paths,
     core: HelperCore,
@@ -48,6 +54,18 @@ pub struct Service<M: Machine> {
     supervisor: Supervisor,
     control: Box<dyn KernelControl>,
     allow_dev_verbs: bool,
+    /// What the last converging tick saw, when, and its read-back.
+    last_tick: Option<(TickSeen, u64, StatusBody)>,
+}
+
+/// What a tick reads without touching WFP or NRPT. A change converges now.
+#[derive(PartialEq, Eq)]
+struct TickSeen {
+    kernel_alive: bool,
+    kernel: Option<(KernelState, Option<u64>)>,
+    live_luid: Option<u64>,
+    armed: bool,
+    generation: u64,
 }
 
 /// What one converge saw before it wrote anything.
@@ -80,6 +98,7 @@ impl<M: Machine> Service<M> {
             supervisor,
             control,
             allow_dev_verbs,
+            last_tick: None,
         }
     }
 
@@ -153,15 +172,25 @@ impl<M: Machine> Service<M> {
         status_reply(&status)
     }
 
-    /// The supervisor and the 12 s reconnect watchdog, then a converge.
+    /// The supervisor and the 12 s reconnect watchdog on every tick, then a
+    /// converge when the kernel, the tunnel adapter or the intent moved, the
+    /// supervisor or watchdog acted, or [`DRIFT_REPAIR_MS`] passed. Otherwise
+    /// it answers with the last converge's read-back.
     pub fn tick(&mut self, now_ms: u64) -> StatusBody {
-        if self.supervisor.tick(now_ms) == TickEvent::BudgetSpent {
-            self.core.kernel_failed();
-        }
-        if self.supervisor.is_alive() {
-            let state = self
-                .control
-                .status()
+        let mut moved = match self.supervisor.tick(now_ms) {
+            TickEvent::Nothing => false,
+            TickEvent::BudgetSpent => {
+                self.core.kernel_failed();
+                true
+            }
+            TickEvent::Restarted | TickEvent::Settled => true,
+        };
+        let kernel_alive = self.supervisor.is_alive();
+        let mut kernel = None;
+        if kernel_alive {
+            let status = self.control.status();
+            let state = status
+                .as_ref()
                 .map_or(KernelState::Other, |status| status.state);
             if state != KernelState::Connected {
                 // As the macOS helper: ask on every tick until connected,
@@ -170,9 +199,29 @@ impl<M: Machine> Service<M> {
             }
             // A timeout makes the desired kernel `Stop`; the converge below
             // stops it. Intent is untouched.
-            self.core.kernel_tick(state, now_ms);
+            moved |= self.core.kernel_tick(state, now_ms);
+            kernel = status.map(|status| (status.state, status.luid));
         }
-        self.converge()
+        let intent = self.core.intent();
+        let seen = TickSeen {
+            kernel_alive,
+            kernel,
+            live_luid: if kernel_alive {
+                self.machine.tunnel_luid()
+            } else {
+                None
+            },
+            armed: intent.armed,
+            generation: intent.generation,
+        };
+        if let Some((last, at, status)) = &self.last_tick {
+            if !moved && *last == seen && now_ms.saturating_sub(*at) < DRIFT_REPAIR_MS {
+                return status.clone();
+            }
+        }
+        let status = self.converge();
+        self.last_tick = Some((seen, now_ms, status.clone()));
+        status
     }
 
     /// Service stop: the kernel ends with the service; WFP and NRPT stay
