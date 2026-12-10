@@ -60,7 +60,8 @@ lists from the process environment or `*_FILE` paths; see `deploy/env.example`.
 
 ## Production go-live
 
-[`deploy/production/`](deploy/production/README.md) runs the Node origin with
+[`deploy/production/`](deploy/production/README.md) runs the Node origin on Bun
+(same code, bundled with `bun build`; CI also runs the test suite on Bun) with
 Caddy TLS for entries A (direct) and B (Cloudflare), a SQLite backup sidecar and
 rotated logs; a Caddy forwarder for entry C; and builds the production
 `cloud.json` from the three entry URLs and the public keys. Everything is driven
