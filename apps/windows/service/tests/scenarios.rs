@@ -127,6 +127,8 @@ struct World {
     log: Vec<String>,
     fail_wfp: bool,
     fail_nrpt_delete: bool,
+    /// WFP enumerations plus NRPT registry walks.
+    reads: usize,
 }
 
 #[derive(Clone)]
@@ -143,6 +145,7 @@ impl FakeMachine {
 
 impl Machine for FakeMachine {
     fn wfp_read(&mut self) -> io::Result<WfpState> {
+        self.world.borrow_mut().reads += 1;
         let w = self.world.borrow();
         Ok(WfpState {
             filters: w.filters.keys().copied().collect(),
@@ -179,6 +182,7 @@ impl Machine for FakeMachine {
         Ok(())
     }
     fn nrpt_read(&mut self) -> io::Result<NrptState> {
+        self.world.borrow_mut().reads += 1;
         let w = self.world.borrow();
         Ok(NrptState {
             local: w.nrpt.values().cloned().collect(),
@@ -406,6 +410,35 @@ fn armed_holds_on_the_guard_then_moves_names_to_the_kernel_once_connected() {
         !log.iter().any(|l| l.starts_with("nrpt delete")),
         "a target switch rewrites in place: {log:?}"
     );
+}
+
+#[test]
+fn idle_ticks_skip_wfp_and_nrpt_until_drift_repair_or_a_kernel_change() {
+    let rig = Rig::new("idleticks");
+    let mut svc = rig.start();
+    arm(&mut svc, 1);
+    rig.connect();
+    svc.tick(1_000);
+    assert_eq!(rig.servers(), BTreeSet::from([KERNEL_DNS.to_string()]));
+
+    rig.world.borrow_mut().reads = 0;
+    for now in [2_000, 3_000, 4_000, 5_000] {
+        let s = svc.tick(now);
+        assert!(s.held, "{s:?}");
+    }
+    assert_eq!(rig.world.borrow().reads, 0, "nothing moved");
+
+    // A foreign edit is repaired on the drift tick, 5 s after the last.
+    rig.world.borrow_mut().nrpt.clear();
+    svc.tick(5_999);
+    assert!(rig.servers().is_empty());
+    svc.tick(6_000);
+    assert_eq!(rig.servers(), BTreeSet::from([KERNEL_DNS.to_string()]));
+
+    // A carrier drop moves names to the guard on the next tick.
+    rig.kernel.lock().unwrap().state = Some(KernelState::Reconnecting);
+    svc.tick(7_000);
+    assert_eq!(rig.servers(), BTreeSet::from([GUARD_DNS.to_string()]));
 }
 
 #[test]
