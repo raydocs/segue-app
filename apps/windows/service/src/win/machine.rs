@@ -6,8 +6,14 @@ use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
-use windows_sys::Win32::NetworkManagement::IpHelper::ConvertInterfaceGuidToLuid;
+use windows_sys::Win32::Foundation::NO_ERROR;
+use windows_sys::Win32::NetworkManagement::IpHelper::{
+    ConvertInterfaceGuidToLuid, GetBestRoute2, MIB_IPFORWARD_ROW2,
+};
 use windows_sys::Win32::NetworkManagement::Ndis::NET_LUID_LH;
+use windows_sys::Win32::Networking::WinSock::{
+    AF_INET, IN_ADDR, IN_ADDR_0, SOCKADDR_IN, SOCKADDR_INET,
+};
 use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
 use segue_helper::wfp::WfpPlan;
@@ -92,6 +98,42 @@ impl Machine for WinMachine {
 
     fn set_guard(&mut self, listen: bool) -> io::Result<()> {
         self.guard.set(guard_addr(), listen)
+    }
+
+    /// The lookup `segue-kernel` makes before it adds any route
+    /// (`GetBestRoute2` for 1.1.1.1), which fails with error 1232 for a few
+    /// seconds after a link comes back.
+    fn physical_route_ready(&mut self) -> bool {
+        let mut target = SOCKADDR_INET::default();
+        target.Ipv4 = SOCKADDR_IN {
+            sin_family: AF_INET,
+            sin_port: 0,
+            sin_addr: IN_ADDR {
+                S_un: IN_ADDR_0 {
+                    S_addr: u32::from_ne_bytes([1, 1, 1, 1]),
+                },
+            },
+            sin_zero: [0; 8],
+        };
+        // SAFETY: plain data, written by GetBestRoute2.
+        let mut row: MIB_IPFORWARD_ROW2 = unsafe { std::mem::zeroed() };
+        let mut source = SOCKADDR_INET::default();
+        // SAFETY: a null LUID and zero index ask for the best route over
+        // every interface; `target`, `row` and `source` are live for the call.
+        let rc = unsafe {
+            GetBestRoute2(
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                &target,
+                0,
+                &mut row,
+                &mut source,
+            )
+        };
+        rc == NO_ERROR
+            && row.InterfaceIndex != 0
+            && Some(unsafe { row.InterfaceLuid.Value }) != self.tunnel_luid()
     }
 
     fn tono_survey(&mut self) -> TonoSurvey {
