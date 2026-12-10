@@ -59,7 +59,7 @@ mkdir -m 700 /root/segue-keys                          # 从电脑 scp 那三个
 - `caddy`：给 `DOMAIN_A` 和 `DOMAIN_B` 自动签 Let's Encrypt 证书。只有 Cloudflare 和转发 VPS 能告诉源站真实的用户 IP，其他人伪造的转发头一律丢掉。
 - `backup`：每 6 小时用 `VACUUM INTO` 拍一份一致快照，gzip 后放在 `/var/lib/segue-cloud/backups`，保留 14 天。
 
-`cloud` 还提供测试版下载：页面在 `https://三个域名/downloads/`（打开域名根目录也会跳过去），文件存在 `/var/lib/segue-cloud/downloads`。发版脚本用运维令牌上传，见 [RELEASE.md](RELEASE.md)。这个目录不在备份里；丢了重新发一次版就行，GitHub 预发布里也有一份。
+`cloud` 还提供测试版下载：页面在 `https://三个域名/downloads/`（打开域名根目录也会跳过去），文件存在 `/var/lib/segue-cloud/downloads`。发版脚本用运维令牌上传，见 [RELEASE.md](RELEASE.md)。这个目录不在每 6 小时的备份里；丢了重新发一次版就行，GitHub 预发布里也有一份。
 
 所有容器的日志自动轮转（每个 10 MB × 5 份）。同一条命令重复跑是安全的，也用来升级：`git pull && ./deploy.sh origin`。
 
@@ -74,7 +74,8 @@ mkdir -m 700 /root/segue-keys                          # 从电脑 scp 那三个
 | SSL/TLS → Edge Certificates | Always Use HTTPS **关**；Minimum TLS **1.2** | 关掉是为了源站续期证书时 Let's Encrypt 能走 http 访问；客户端本来只用 https |
 | Security → Bots | Bot Fight Mode **关** | 它会给 App 的请求弹人机验证，App 没法过 |
 | Rules → Configuration Rules | 主机名等于 `DOMAIN_B` 时：Browser Integrity Check **关**，Security Level **Essentially Off** | 同上，别拦正常的 App 请求 |
-| Rules → Cache Rules | 主机名等于 `DOMAIN_B` 时：**Bypass cache** | 接口响应不能被缓存。下载文件也一起不缓存，每次回源，免费套餐够用 |
+| Rules → Cache Rules，第 1 条 | 主机名等于 `DOMAIN_B` **并且** URI 路径**不**以 `/downloads/` 开头：**Bypass cache** | 接口响应不能被缓存 |
+| Rules → Cache Rules，第 2 条 | 主机名等于 `DOMAIN_B` **并且** URI 路径以 `/downloads/` 开头：**Eligible for cache**；Edge TTL 和 Browser TTL 都选**按源站的 Cache-Control** | 安装包上传后不能再改，源站给它们发 `public, max-age=31536000, immutable`，Cloudflare 缓存后国内下载不用每次回源；下载页和 `latest.json` 发 `no-cache`、还没上传的文件 404 发 `no-store`，所以页面总是最新的，也不会把 404 缓存住。App 照样核对 sha256 |
 | Security → Settings | 不要开 Under Attack Mode | 同 Bot Fight Mode |
 
 不用开 Workers，也不用买付费套餐。
@@ -131,4 +132,4 @@ cp values.env.example values.env && nano values.env    # 只需要 DOMAIN_A、DO
 
 ## 本地测试
 
-`DOCKER="sudo docker" test/smoke.sh` 会在一台装了 Docker 的机器上，用假域名和 Caddy 自带的本地证书，把上面的密钥生成、源站、转发、假 Cloudflare 和 cloud.json 全跑一遍，并检查健康检查、真实 IP、发版上传后三个入口下载到的文件和下载页一致、日志轮转、备份和重启后数据还在。
+`DOCKER="sudo docker" test/smoke.sh` 会在一台装了 Docker 的机器上，用假域名和 Caddy 自带的本地证书，把上面的密钥生成、源站、转发、假 Cloudflare 和 cloud.json 全跑一遍，并检查健康检查、真实 IP、发版上传后三个入口下载到的文件和下载页一致、入口 B 上只有下载文件可以缓存、日志轮转、备份和重启后数据还在。
