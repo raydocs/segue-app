@@ -45,6 +45,7 @@ public struct DiagnosticsDocument: Codable, Equatable, Sendable {
     public var kernel: KernelStatus?
     public var helper: HelperStatus?
     public var lastError: String?
+    public var tonoAppPresent: Bool?
 
     public init(
         schemaVersion: Int,
@@ -55,7 +56,8 @@ public struct DiagnosticsDocument: Codable, Equatable, Sendable {
         kernel: KernelStatus?,
         helper: HelperStatus?,
         lastError: String?,
-        versions: DiagnosticsVersions? = nil
+        versions: DiagnosticsVersions? = nil,
+        tonoAppPresent: Bool? = nil
     ) {
         self.schemaVersion = schemaVersion
         self.exportedAt = exportedAt
@@ -66,6 +68,7 @@ public struct DiagnosticsDocument: Codable, Equatable, Sendable {
         self.kernel = kernel
         self.helper = helper
         self.lastError = lastError
+        self.tonoAppPresent = tonoAppPresent
     }
 }
 

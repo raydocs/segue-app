@@ -22,6 +22,32 @@ do {
 /// or releases the narrow AI layer, and runs `segue-kernel` as a child.
 private func runHelper() throws {
     let paths = HelperPaths.parse(CommandLine.arguments)
+    let failures = LastFailureStore(
+        fileURL: LastFailureStore.url(
+            daemon: LastFailureStore.helperDaemon,
+            besideIntentPath: paths.intentPath
+        ),
+        daemon: LastFailureStore.helperDaemon
+    )
+    let tonoMigrator = TonoMigrator.live(paths: paths)
+    if paths.migrateTonoOnly {
+        if let tonoMigrator {
+            switch tonoMigrator.settleForSegue() {
+            case .ready:
+                break
+            case .updateRunning:
+                FileHandle.standardError.write(Data(
+                    "segue-core-helper: tono update is running; migration deferred\n".utf8
+                ))
+            case let .handoffFailed(failure, _):
+                failures.record(.tonoMigration, .tonoActive)
+                FileHandle.standardError.write(Data(
+                    "segue-core-helper: tono handoff deferred (\(failure.kind.rawValue)): \(failure.reason)\n".utf8
+                ))
+            }
+        }
+        return
+    }
     let uidText = (try? String(contentsOfFile: paths.allowedUIDFile, encoding: .utf8)) ?? ""
     let uids = parseAllowedUIDs(uidText)
     if uids.isEmpty {
@@ -43,13 +69,6 @@ private func runHelper() throws {
         logPath: paths.kernelLogPath,
         control: control
     )
-    let failures = LastFailureStore(
-        fileURL: LastFailureStore.url(
-            daemon: LastFailureStore.helperDaemon,
-            besideIntentPath: paths.intentPath
-        ),
-        daemon: LastFailureStore.helperDaemon
-    )
     let session = HelperSession(
         store: IntentStore(fileURL: URL(fileURLWithPath: paths.intentPath)),
         kernel: supervisor,
@@ -58,7 +77,8 @@ private func runHelper() throws {
         reconcileOnInit: false,
         allowDevVerbs: paths.devVerbs,
         bundlePaths: HelperBundlePaths.from(helperPaths: paths),
-        failures: failures
+        failures: failures,
+        tonoMigrator: tonoMigrator
     )
     let server = HelperSocketServer(
         path: paths.socketPath,

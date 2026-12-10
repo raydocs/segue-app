@@ -18,10 +18,15 @@ public protocol HelperControlling: Sendable {
     func disarm(_ intent: DisarmIntent) async throws -> HelperStatus
     func installBundle(_ bundle: InstallBundleRequest) async throws -> HelperStatus
     func selectExit(_ exit: String) async throws -> HelperStatus
+    func clearBrokenLoopback() async throws -> HelperStatus
 }
 
 public extension HelperControlling {
     func selectExit(_: String) async throws -> HelperStatus {
+        throw HelperClientError.rejected(code: "unsupported")
+    }
+
+    func clearBrokenLoopback() async throws -> HelperStatus {
         throw HelperClientError.rejected(code: "unsupported")
     }
 }
@@ -76,6 +81,10 @@ public final class HelperClient: HelperControlling, @unchecked Sendable {
         try await lane.roundTrip(try HelperEnvelope.selectExit(SelectExitRequest(exit: exit)))
     }
 
+    public func clearBrokenLoopback() async throws -> HelperStatus {
+        try await lane.roundTrip(HelperEnvelope.clearBrokenLoopback())
+    }
+
     private actor Lane {
         private let socket: any HelperSocket
 
@@ -124,7 +133,7 @@ public final class HelperClient: HelperControlling, @unchecked Sendable {
                 throw HelperClientError.malformed
             }
             throw HelperClientError.rejected(code: code)
-        case .arm, .disarm, .statusRead, .kernelPause, .installBundle, .selectExit:
+        case .arm, .disarm, .statusRead, .kernelPause, .installBundle, .selectExit, .clearBrokenLoopback:
             throw HelperClientError.malformed
         }
     }
