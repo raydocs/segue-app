@@ -115,3 +115,54 @@ final class HelperPathsTests: XCTestCase {
         XCTAssertEqual(paths.requirement, "identifier \"com.example.dev\"")
     }
 }
+
+final class FileChangeWatchTests: XCTestCase {
+    /// The helper no longer polls the intent file. The matrix creates it
+    /// after the daemon starts (possibly in a directory made later), copies
+    /// over it in place, and the release daemon replaces it by rename
+    /// during Restore; each must reach the helper.
+    func testSeesLateDirectoryCreateInPlaceWriteAndRenameReplace() throws {
+        let root = try temporaryDirectory("segue-watch")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let url = root.appendingPathComponent("Segue/ai-lock.intent")
+        let changes = DispatchSemaphore(value: 0)
+        let watch = FileChangeWatch(path: url.path, retryInterval: 0.1) { changes.signal() }
+        defer { watch.cancel() }
+        watch.start()
+        // Drain the catch-up calls made while attaching.
+        Thread.sleep(forTimeInterval: 0.3)
+        while changes.wait(timeout: .now()) == .success {}
+
+        try FileManager.default.createDirectory(
+            at: url.deletingLastPathComponent(),
+            withIntermediateDirectories: true
+        )
+        XCTAssertEqual(changes.wait(timeout: .now() + 2), .success, "late directory")
+        Thread.sleep(forTimeInterval: 0.3)
+        while changes.wait(timeout: .now()) == .success {}
+
+        let store = IntentStore(fileURL: url)
+        try store.save(StoredIntent(armed: true, generation: 1, name: "user_connect"))
+        XCTAssertEqual(changes.wait(timeout: .now() + 2), .success, "file created")
+        Thread.sleep(forTimeInterval: 0.2)
+        while changes.wait(timeout: .now()) == .success {}
+
+        let handle = try FileHandle(forWritingTo: url)
+        try handle.write(contentsOf: Data("{}".utf8))
+        try handle.close()
+        XCTAssertEqual(changes.wait(timeout: .now() + 2), .success, "in-place write")
+        Thread.sleep(forTimeInterval: 0.2)
+        while changes.wait(timeout: .now()) == .success {}
+
+        try store.save(.disarmed)
+        XCTAssertEqual(changes.wait(timeout: .now() + 2), .success, "rename replace")
+        Thread.sleep(forTimeInterval: 0.2)
+        while changes.wait(timeout: .now()) == .success {}
+
+        // The replaced inode is watched too, not only the first one.
+        let again = try FileHandle(forWritingTo: url)
+        try again.write(contentsOf: Data("{}".utf8))
+        try again.close()
+        XCTAssertEqual(changes.wait(timeout: .now() + 2), .success, "write after replace")
+    }
+}

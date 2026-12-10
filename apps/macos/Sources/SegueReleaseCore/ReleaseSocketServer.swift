@@ -32,8 +32,9 @@ public final class ReleaseSession {
 /// Line-oriented JSON server for the release daemon, one request at a time.
 /// The peer check is the helper's: allowed uid plus the code-signing
 /// requirement, evaluated before any request line is read. The listen socket
-/// is non-blocking and polled so `stop()` does not need to close it from
-/// another thread.
+/// is non-blocking; the accept thread sleeps in `poll` until a client
+/// connects or `stop()` wakes it, so an idle daemon does not wake up and
+/// `stop()` does not close the socket from another thread.
 public final class ReleaseSocketServer {
     public let path: String
     private let session: ReleaseSession
@@ -44,6 +45,7 @@ public final class ReleaseSocketServer {
     private var started = false
     private var stopped = false
     private var done: DispatchSemaphore?
+    private var waiter: AcceptWaiter?
 
     public init(
         path: String,
@@ -90,14 +92,21 @@ public final class ReleaseSocketServer {
         }
         _ = path.withCString { chmod($0, 0o666) }
 
+        let acceptWaiter: AcceptWaiter
+        do {
+            acceptWaiter = try AcceptWaiter()
+        } catch {
+            throw ReleaseSocketError.failed(String(describing: error))
+        }
         let semaphore = DispatchSemaphore(value: 0)
         lock.lock()
         listenFD = fd
         done = semaphore
+        waiter = acceptWaiter
         handedOff = true
         lock.unlock()
         let thread = Thread { [weak self] in
-            self?.acceptLoop(listenFD: fd)
+            self?.acceptLoop(listenFD: fd, waiter: acceptWaiter)
             semaphore.signal()
         }
         thread.name = "segue-release.accept"
@@ -112,7 +121,9 @@ public final class ReleaseSocketServer {
         }
         stopped = true
         let semaphore = done
+        let acceptWaiter = waiter
         lock.unlock()
+        acceptWaiter?.wake()
         // Longer than the per-connection read timeout so a stuck line
         // finishes and the accept thread can signal before we close.
         _ = semaphore?.wait(timeout: .now() + 5)
@@ -132,16 +143,9 @@ public final class ReleaseSocketServer {
         return stopped
     }
 
-    private func acceptLoop(listenFD: Int32) {
+    private func acceptLoop(listenFD: Int32, waiter: AcceptWaiter) {
         while !isStopped() {
-            var pollSet = pollfd(fd: listenFD, events: Int16(POLLIN), revents: 0)
-            let ready = poll(&pollSet, 1, 50)
-            if isStopped() { break }
-            if ready < 0 {
-                if errno == EINTR { continue }
-                break
-            }
-            if ready == 0 { continue }
+            guard waiter.waitReadable(listenFD), !isStopped() else { break }
             let client = Darwin.accept(listenFD, nil, nil)
             if client < 0 {
                 if errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK { continue }

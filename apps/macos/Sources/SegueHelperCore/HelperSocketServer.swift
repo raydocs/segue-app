@@ -9,8 +9,9 @@ public enum HelperSocketError: Error, Equatable {
 
 /// Line-oriented JSON server. One accept loop, one request at a time.
 /// An unknown protocol version is an error reply, not a crashed process.
-/// The listen socket is non-blocking and polled so `stop()` does not need
-/// to close it from another thread.
+/// The listen socket is non-blocking; the accept thread sleeps in `poll`
+/// until a client connects or `stop()` wakes it, so an idle daemon does
+/// not wake up and `stop()` does not close the socket from another thread.
 public final class HelperSocketServer {
     public let path: String
     private let session: HelperSession
@@ -21,6 +22,7 @@ public final class HelperSocketServer {
     private var started = false
     private var stopped = false
     private var done: DispatchSemaphore?
+    private var waiter: AcceptWaiter?
 
     public init(
         path: String,
@@ -67,14 +69,21 @@ public final class HelperSocketServer {
         }
         _ = path.withCString { chmod($0, 0o666) }
 
+        let acceptWaiter: AcceptWaiter
+        do {
+            acceptWaiter = try AcceptWaiter()
+        } catch {
+            throw HelperSocketError.failed(String(describing: error))
+        }
         let semaphore = DispatchSemaphore(value: 0)
         lock.lock()
         listenFD = fd
         done = semaphore
+        waiter = acceptWaiter
         handedOff = true
         lock.unlock()
         let thread = Thread { [weak self] in
-            self?.acceptLoop(listenFD: fd)
+            self?.acceptLoop(listenFD: fd, waiter: acceptWaiter)
             semaphore.signal()
         }
         thread.name = "segue-core-helper.accept"
@@ -89,7 +98,9 @@ public final class HelperSocketServer {
         }
         stopped = true
         let semaphore = done
+        let acceptWaiter = waiter
         lock.unlock()
+        acceptWaiter?.wake()
         // Longer than the per-connection read timeout so a stuck line
         // finishes and the accept thread can signal before we close.
         _ = semaphore?.wait(timeout: .now() + 5)
@@ -109,16 +120,9 @@ public final class HelperSocketServer {
         return stopped
     }
 
-    private func acceptLoop(listenFD: Int32) {
+    private func acceptLoop(listenFD: Int32, waiter: AcceptWaiter) {
         while !isStopped() {
-            var pollSet = pollfd(fd: listenFD, events: Int16(POLLIN), revents: 0)
-            let ready = poll(&pollSet, 1, 50)
-            if isStopped() { break }
-            if ready < 0 {
-                if errno == EINTR { continue }
-                break
-            }
-            if ready == 0 { continue }
+            guard waiter.waitReadable(listenFD), !isStopped() else { break }
             let client = Darwin.accept(listenFD, nil, nil)
             if client < 0 {
                 if errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK { continue }
