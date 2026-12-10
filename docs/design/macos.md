@@ -630,7 +630,8 @@ so there is no `update_stage` verb and no separate root updater yet:
    `CFBundleVersion`, with a stronger notice below `minimumBuild`.
 2. On click, unless a Tono update is in flight (`updateRunning`, §8.2),
    `AppUpdater` downloads `url` into `~/Library/Caches/Segue/updates/<build>/`,
-   checks the sha256, unpacks it with `ditto`, requires exactly one app with
+   checks the sha256, unpacks it (`aa extract` for an `.aar`, else `ditto`),
+   requires exactly one app with
    bundle id `com.raydocs.segue` and `CFBundleVersion` equal to the feed's
    build, and checks its static signature
    (`kSecCSCheckAllArchitectures | kSecCSCheckNestedCode | kSecCSStrictValidate`)
@@ -653,10 +654,21 @@ path, and `AppUpdater` fetches that path from each `cloud.json` entry in
 order, 6 s per entry like `LiveCloudClient`, until one serves bytes with the
 signed sha256. A URL off that path is fetched as is.
 
+Each release folder also holds `release-lzma.json`: the same release body
+(build, version, `minimumBuild`) signed with the same key and context, naming
+`Segue-<version>-<build>.aar`, an LZMA Apple Archive about a third smaller
+than the zip. Builds that read it fetch it first, through the same entries,
+and install the `.aar`; when it is missing, signed for another build, or the
+archive fails to download, verify or unpack, they install the zip. Older
+builds never look for it. Once `minimumBuild` reaches the first build that
+reads LZMA (`LZMA_READER_BUILD` in `release-macos.sh`), the feed itself names
+the `.aar`.
+
 A failed check leaves the installed app untouched. The app cannot roll
 itself back after a swap; reinstalling from the DMG always works. Publish a
-build with `package-macos.sh --zip Segue-<build>.zip`, upload the zip,
-`shasum -a 256` it, and `pnpm ops publish-release --file release.json`.
+build with `release-macos.sh`, which packages the zip, the `.aar` and the
+DMG (LZMA, `ULMO`), uploads them, and signs both releases with
+`feed.mjs publish --lzma-json`.
 The Windows feed (`/api/v1/release/windows`) uses
 the same envelope, context and keys, so one ops key publishes both.
 
