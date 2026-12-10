@@ -381,13 +381,81 @@ public final class NetworkConflictScanner {
         return path.isEmpty ? nil : path
     }
 
+    /// Proxy and VPN apps by a name their files carry, folded as `fold`
+    /// does, with the name people know them by. Many apps ship the same
+    /// engine (mihomo, sing-box, Xray), so the app is found from the folder
+    /// or bundle ID it runs from. Kept in step with `KNOWN_APPS` in
+    /// `crates/segue-helper/src/conflict.rs`.
+    static let knownApps: [(String, String)] = [
+        ("clash verge", "Clash Verge"),
+        ("verge mihomo", "Clash Verge"),
+        ("io github clash verge rev", "Clash Verge"),
+        ("clash party", "Clash Party"),
+        ("mihomo party", "Clash Party"),
+        ("sparkle", "Sparkle"),
+        ("flclash", "FlClash"),
+        ("bettbox", "Bettbox"),
+        ("clash nyanpasu", "Clash Nyanpasu"),
+        ("clash for windows", "Clash for Windows"),
+        ("clashx meta", "ClashX Meta"),
+        ("com metacubex clashx", "ClashX Meta"),
+        ("clashx", "ClashX"),
+        ("com west2online clashx", "ClashX"),
+        ("clash mi", "Clash Mi"),
+        ("gui for clash", "GUI.for.Clash"),
+        ("gui for singbox", "GUI.for.SingBox"),
+        ("v2rayn", "v2rayN"),
+        ("v2rayu", "V2rayU"),
+        ("nekoray", "NekoRay"),
+        ("nekobox", "NekoBox"),
+        ("throne", "Throne"),
+        ("hiddify", "Hiddify"),
+        ("karing", "Karing"),
+        ("shadowsocks", "Shadowsocks"),
+        ("netch", "Netch"),
+        ("surge", "Surge"),
+        ("com nssurge", "Surge"),
+        ("ws stash", "Stash"),
+        ("quantumult", "Quantumult X"),
+        ("com crossutility quantumult", "Quantumult X"),
+        ("shadowrocket", "Shadowrocket"),
+        ("com liguangming shadowrocket", "Shadowrocket"),
+    ]
+
+    /// Lowercase, with `-`, `_`, `.` and spaces as single spaces.
+    static func fold(_ name: String) -> String {
+        name.lowercased()
+            .split(whereSeparator: { $0 == "-" || $0 == "_" || $0 == "." || $0.isWhitespace })
+            .joined(separator: " ")
+    }
+
+    /// The known app a file, folder or bundle ID belongs to: the longest
+    /// entry it starts with, word for word. A one-word entry may also start
+    /// a longer word (`FlClashCore`); a longer one may not.
+    static func knownApp(_ name: String) -> String? {
+        let folded = fold(name)
+        return knownApps
+            .filter { key, _ in
+                guard folded.hasPrefix(key) else { return false }
+                return !key.contains(" ") || folded.count == key.count
+                    || folded.dropFirst(key.count).hasPrefix(" ")
+            }
+            .max { $0.0.count < $1.0.count }?.1
+    }
+
     /// What to call a program: the outermost `.app` in its path
     /// (`/Applications/Clash Verge.app/Contents/MacOS/verge-mihomo` is
-    /// `Clash Verge`), otherwise the executable name.
+    /// `Clash Verge`), else the outermost folder, bundle ID or file that
+    /// names a known app (a privileged helper or system extension such as
+    /// `com.nssurge.surge-mac.helper` is Surge), else the executable name.
+    /// The home folder's own name is never read as an app.
     public static func programName(_ path: String) -> String {
         let components = path.split(separator: "/").map(String.init)
         if let app = components.first(where: { $0.hasSuffix(".app") }) {
             return String(app.dropLast(4))
+        }
+        for (i, part) in components.enumerated() where !(i > 0 && components[i - 1] == "Users") {
+            if let app = knownApp(part) { return app }
         }
         return components.last ?? path
     }
