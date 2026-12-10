@@ -54,6 +54,10 @@ function render(view) {
     }
   }
 
+  // Another VPN or proxy in Segue's way, named, with what to turn off.
+  $("conflict").hidden = !view.conflict;
+  $("conflict-text").textContent = view.conflict ?? "";
+
   // A loopback system proxy with nothing listening, whichever app left it.
   $("dead-proxy").hidden = !view.dead_proxy;
   $("dead-proxy-text").textContent = view.dead_proxy ?? "";

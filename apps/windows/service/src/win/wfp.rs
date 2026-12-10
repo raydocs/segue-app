@@ -22,6 +22,7 @@ use windows_sys::Win32::Foundation::{
 use windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::*;
 use windows_sys::Win32::System::Rpc::RPC_C_AUTHN_WINNT;
 
+use segue_helper::conflict::{FilterField, ForeignFilter};
 use segue_helper::wfp::{
     Action, Condition, FilterSpec, Layer, Lifetime, WfpPlan, PROVIDER_KEY, SUBLAYER_KEY,
     SUBLAYER_WEIGHT,
@@ -188,6 +189,177 @@ impl Engine {
     }
 }
 
+impl Engine {
+    /// Every provider's filters at the connect layers, reduced to what
+    /// decides whether one can veto Segue's traffic, with the provider's
+    /// (else the sublayer's) display name.
+    pub fn foreign_filters(&self) -> io::Result<Vec<ForeignFilter>> {
+        let mut names: Vec<(windows_sys::core::GUID, Option<String>)> = Vec::new();
+        let mut out = Vec::new();
+        for layer in [
+            FWPM_LAYER_ALE_AUTH_CONNECT_V4,
+            FWPM_LAYER_ALE_AUTH_CONNECT_V6,
+        ] {
+            let template = FWPM_FILTER_ENUM_TEMPLATE0 {
+                layerKey: layer,
+                enumType: FWP_FILTER_ENUM_OVERLAPPING,
+                actionMask: 0xffff_ffff,
+                ..Default::default()
+            };
+            let mut enum_handle: HANDLE = null_mut();
+            check(unsafe {
+                FwpmFilterCreateEnumHandle0(self.handle, &template, &mut enum_handle)
+            })?;
+            let result: io::Result<()> = (|| loop {
+                let mut entries: *mut *mut FWPM_FILTER0 = null_mut();
+                let mut count = 0u32;
+                check(unsafe {
+                    FwpmFilterEnum0(self.handle, enum_handle, 256, &mut entries, &mut count)
+                })?;
+                for i in 0..count as usize {
+                    let filter = unsafe { &**entries.add(i) };
+                    let provider =
+                        (!filter.providerKey.is_null()).then(|| unsafe { *filter.providerKey });
+                    let owner_key = provider.unwrap_or(filter.subLayerKey);
+                    let owner = match names.iter().find(|(k, _)| same(k, &owner_key)) {
+                        Some((_, name)) => name.clone(),
+                        None => {
+                            let name = match provider {
+                                Some(key) => self.provider_name(&key),
+                                None => None,
+                            }
+                            .or_else(|| self.sublayer_name(&filter.subLayerKey));
+                            names.push((owner_key, name.clone()));
+                            name
+                        }
+                    };
+                    out.push(ForeignFilter {
+                        provider: provider.as_ref().map(from_guid),
+                        owner,
+                        block: filter.action.r#type == FWP_ACTION_BLOCK,
+                        fields: (0..filter.numFilterConditions as usize)
+                            .map(|c| field(unsafe { &*filter.filterCondition.add(c) }))
+                            .collect(),
+                    });
+                }
+                if !entries.is_null() {
+                    unsafe { FwpmFreeMemory0(&mut entries as *mut _ as *mut *mut _) };
+                }
+                if count < 256 {
+                    return Ok(());
+                }
+            })();
+            unsafe { FwpmFilterDestroyEnumHandle0(self.handle, enum_handle) };
+            result?;
+        }
+        Ok(out)
+    }
+
+    fn provider_name(&self, key: &windows_sys::core::GUID) -> Option<String> {
+        let mut provider: *mut FWPM_PROVIDER0 = null_mut();
+        if unsafe { FwpmProviderGetByKey0(self.handle, key, &mut provider) } != 0
+            || provider.is_null()
+        {
+            return None;
+        }
+        let name = display_name(unsafe { (*provider).displayData.name });
+        unsafe { FwpmFreeMemory0(&mut provider as *mut _ as *mut *mut _) };
+        name
+    }
+
+    fn sublayer_name(&self, key: &windows_sys::core::GUID) -> Option<String> {
+        let mut sublayer: *mut FWPM_SUBLAYER0 = null_mut();
+        if unsafe { FwpmSubLayerGetByKey0(self.handle, key, &mut sublayer) } != 0
+            || sublayer.is_null()
+        {
+            return None;
+        }
+        let name = display_name(unsafe { (*sublayer).displayData.name });
+        unsafe { FwpmFreeMemory0(&mut sublayer as *mut _ as *mut *mut _) };
+        name
+    }
+}
+
+fn same(a: &windows_sys::core::GUID, b: &windows_sys::core::GUID) -> bool {
+    from_guid(a) == from_guid(b)
+}
+
+fn display_name(name: windows_sys::core::PWSTR) -> Option<String> {
+    if name.is_null() {
+        return None;
+    }
+    let mut len = 0;
+    while unsafe { *name.add(len) } != 0 && len < 512 {
+        len += 1;
+    }
+    let text = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(name, len) });
+    let text = text.trim();
+    (!text.is_empty()).then(|| text.to_owned())
+}
+
+/// One condition, by field. A remote address is its prefix length; an
+/// address range is the width its low and high values share.
+fn field(condition: &FWPM_FILTER_CONDITION0) -> FilterField {
+    let key = &condition.fieldKey;
+    let value = &condition.conditionValue;
+    let is = |k: &windows_sys::core::GUID| same(key, k);
+    if is(&FWPM_CONDITION_ALE_APP_ID)
+        || is(&FWPM_CONDITION_ALE_USER_ID)
+        || is(&FWPM_CONDITION_ALE_PACKAGE_ID)
+    {
+        return FilterField::Caller;
+    }
+    if is(&FWPM_CONDITION_IP_REMOTE_ADDRESS) {
+        return match value.r#type {
+            FWP_UINT32 => FilterField::RemoteAddress(32),
+            FWP_BYTE_ARRAY16_TYPE => FilterField::RemoteAddress(128),
+            FWP_V4_ADDR_MASK => {
+                let mask = unsafe { (*value.Anonymous.v4AddrMask).mask };
+                FilterField::RemoteAddress(mask.count_ones() as u8)
+            }
+            FWP_V6_ADDR_MASK => {
+                FilterField::RemoteAddress(unsafe { (*value.Anonymous.v6AddrMask).prefixLength })
+            }
+            FWP_RANGE_TYPE => {
+                let range = unsafe { &*value.Anonymous.rangeValue };
+                if range.valueLow.r#type == FWP_UINT32 && range.valueHigh.r#type == FWP_UINT32 {
+                    let (low, high) = unsafe {
+                        (
+                            range.valueLow.Anonymous.uint32,
+                            range.valueHigh.Anonymous.uint32,
+                        )
+                    };
+                    FilterField::RemoteAddress((low ^ high).leading_zeros() as u8)
+                } else {
+                    FilterField::Other
+                }
+            }
+            _ => FilterField::Other,
+        };
+    }
+    if is(&FWPM_CONDITION_IP_REMOTE_PORT) {
+        return match value.r#type {
+            FWP_UINT16 => FilterField::RemotePort(unsafe { value.Anonymous.uint16 }),
+            _ => FilterField::Other,
+        };
+    }
+    if is(&FWPM_CONDITION_IP_LOCAL_PORT) {
+        return FilterField::LocalPort;
+    }
+    if is(&FWPM_CONDITION_IP_LOCAL_INTERFACE)
+        || is(&FWPM_CONDITION_INTERFACE_INDEX)
+        || is(&FWPM_CONDITION_INTERFACE_TYPE)
+        || is(&FWPM_CONDITION_SUB_INTERFACE_INDEX)
+        || is(&FWPM_CONDITION_IP_LOCAL_ADDRESS)
+    {
+        return FilterField::Interface;
+    }
+    if is(&FWPM_CONDITION_IP_PROTOCOL) {
+        return FilterField::Protocol;
+    }
+    FilterField::Other
+}
+
 impl Drop for Engine {
     fn drop(&mut self) {
         unsafe { FwpmEngineClose0(self.handle) };
@@ -220,6 +392,10 @@ impl Wfp {
 
     pub fn read(&self) -> io::Result<WfpState> {
         self.durable.read()
+    }
+
+    pub fn foreign_filters(&self) -> io::Result<Vec<ForeignFilter>> {
+        self.durable.foreign_filters()
     }
 
     pub fn apply(&mut self, plan: &WfpPlan) -> io::Result<()> {

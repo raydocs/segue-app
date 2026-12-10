@@ -44,6 +44,9 @@ the unsigned setup in `update-run-refuses`.
 | `expected-leak-literal-ip`, `expected-leak-doh` | §2.5 stated leaks stay leaks | runs |
 | `tunnel-connected`, `kill-kernel` | fixture exit, kernel kill: names fail fast, CIDR dropped, recovery | real box (`-BundleDir`) |
 | `kill-service` | held while down, SCM restart, re-armed from intent | runs |
+| `conflict-wfp-block` | another provider's block-all sublayer at ALE connect (scoped to a LUID no adapter has): `status_read.conflicts` names `wfp_block` owner `Matrix Fake VPN`, gone after its dynamic session closes | runs |
+| `conflict-second-tun` | a second WinTun adapter `MatrixTun` routing `11.0.0.0/8`: `tun_route` for it, never for Segue's adapter, gone after | runs |
+| `conflict-live-proxy` | a live listener as this user's WinINet proxy: `Segue.exe --survey` names `system_proxy` with the listening PowerShell as owner, and the proxy stays enabled | runs |
 | `diagnostics-pipe` | `diagnostics_read` carries `service.stderr.log` and `release.stderr.log` lines | runs |
 | `diagnostics-zip` | 导出诊断包 in the tray app writes a zip with those SegueService and SegueRelease lines | real box (needs a desktop) |
 | `restore-service-wedged` | SegueService suspended, Restore network: `restored`, NRPT gone, AI reachable | runs |

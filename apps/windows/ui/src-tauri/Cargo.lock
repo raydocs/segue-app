@@ -2909,6 +2909,7 @@ dependencies = [
  "keyring",
  "reqwest",
  "segue-client",
+ "segue-helper",
  "segue-service",
  "serde",
  "serde_json",

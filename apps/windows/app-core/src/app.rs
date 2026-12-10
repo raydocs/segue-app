@@ -783,6 +783,38 @@ mod tests {
         assert!(kinds.iter().any(|k| k.starts_with("health:")), "{kinds:?}");
     }
 
+    /// Another program's TUN takeover is shown with its name, reported once
+    /// as its kind only, and named as the reason of the failed connect.
+    #[tokio::test]
+    async fn a_conflict_is_shown_and_reported_by_kind_only() {
+        let app = app("refuse:intent_write_failed,clash_tun");
+        let view = app.refresh().await;
+        assert!(
+            view.conflict
+                .as_deref()
+                .is_some_and(|c| c.starts_with("Clash Verge 正在接管网络（虚拟网卡 Mihomo")),
+            "{:?}",
+            view.conflict
+        );
+        app.refresh().await;
+        app.connect().await;
+        app.telemetry_tick(false).await;
+        let queued = app.telemetry().queued();
+        let conflicts: Vec<_> = queued
+            .iter()
+            .filter(|e| e.code.as_deref() == Some("conflict_tun_route"))
+            .collect();
+        assert_eq!(conflicts.len(), 1, "{queued:?}");
+        assert_eq!(conflicts[0].kind, "error");
+        let connect = queued.iter().find(|e| e.kind == "connect").unwrap();
+        assert_eq!(connect.attrs["reason"], "conflict_tun_route");
+        let wire = serde_json::to_string(&queued).unwrap();
+        assert!(
+            !wire.contains("Clash") && !wire.contains("Mihomo"),
+            "{wire}"
+        );
+    }
+
     /// End to end against `services/cloud/scripts/telemetry-e2e-cloud.ts`:
     /// signs in through its `cloud.json` (first entry dead), injects an
     /// `intent_write_failed` refusal and sends it. Runs only when

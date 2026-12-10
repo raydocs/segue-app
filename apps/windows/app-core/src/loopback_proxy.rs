@@ -6,7 +6,9 @@
 //! `ProxyEnable` in `HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings`
 //! on the user's click, only after re-checking that `ProxyServer` points
 //! exclusively at loopback with no listener on any configured port. A live
-//! loopback proxy such as Clash Verge is left untouched.
+//! loopback proxy such as Clash Verge is left untouched, and reported as a
+//! conflict (`crate::conflict`) named after the program that listens, as is
+//! an automatic proxy (PAC) URL served on a live loopback port.
 
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::sync::{Arc, Mutex};
@@ -29,6 +31,10 @@ pub struct LocalSurvey {
     /// `ProxyServer` string when `ProxyEnable != 0`, every endpoint is loopback,
     /// and no listener answers on any listed port.
     pub dead_proxy: Option<String>,
+    /// A live loopback system proxy or PAC server: another program's
+    /// system-proxy mode, with its owner when the listener's process is
+    /// readable.
+    pub conflicts: Vec<crate::conflict::Conflict>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -114,6 +120,19 @@ fn parse_endpoint(raw: &str) -> Option<LoopbackEndpoint> {
     Some(LoopbackEndpoint { host, port })
 }
 
+/// `AutoConfigURL` (`http://127.0.0.1:33331/pac`) when it is served on a
+/// loopback host; the port defaults by scheme.
+pub fn parse_pac_url(url: &str) -> Option<LoopbackEndpoint> {
+    let (scheme, rest) = url.trim().split_once("://")?;
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+    let default_port = match scheme.to_ascii_lowercase().as_str() {
+        "http" => 80,
+        "https" => 443,
+        _ => return None,
+    };
+    parse_endpoint(authority).or_else(|| parse_endpoint(&format!("{authority}:{default_port}")))
+}
+
 pub fn from_env() -> Arc<dyn UserEnv> {
     let scenario = std::env::var("SEGUE_FAKE_PIPE").ok();
     #[cfg(windows)]
@@ -177,15 +196,31 @@ impl FakeUserEnv {
 impl UserEnv for FakeUserEnv {
     fn survey(&self) -> LocalSurvey {
         let s = self.state.lock().unwrap();
-        let dead_proxy = if s.proxy_enable {
-            parse_loopback_proxy(&s.proxy_server).and_then(|eps| {
-                let live = eps.iter().any(|ep| s.listening_ports.contains(&ep.port));
-                (!live).then(|| s.proxy_server.trim().to_owned())
+        let endpoints = s
+            .proxy_enable
+            .then(|| parse_loopback_proxy(&s.proxy_server))
+            .flatten();
+        let live = endpoints
+            .as_ref()
+            .and_then(|eps| eps.iter().find(|ep| s.listening_ports.contains(&ep.port)));
+        let dead_proxy = endpoints
+            .as_ref()
+            .filter(|_| live.is_none())
+            .map(|_| s.proxy_server.trim().to_owned());
+        let conflicts = live
+            .map(|ep| {
+                crate::conflict::Conflict::new(
+                    crate::conflict::SYSTEM_PROXY,
+                    Some("Clash Verge".into()),
+                    format!("127.0.0.1:{}", ep.port),
+                )
             })
-        } else {
-            None
-        };
-        LocalSurvey { dead_proxy }
+            .into_iter()
+            .collect();
+        LocalSurvey {
+            dead_proxy,
+            conflicts,
+        }
     }
 
     fn clear_dead_proxy(&self) -> Result<ClearProxyOutcome, String> {
@@ -214,17 +249,28 @@ mod win {
     use std::ptr::{null, null_mut};
     use std::time::Duration;
 
+    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_INSUFFICIENT_BUFFER, NO_ERROR};
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        GetExtendedTcpTable, MIB_TCPTABLE_OWNER_PID, TCP_TABLE_OWNER_PID_LISTENER,
+    };
     use windows_sys::Win32::Networking::WinInet::{
         InternetSetOptionW, INTERNET_OPTION_REFRESH, INTERNET_OPTION_SETTINGS_CHANGED,
     };
+    use windows_sys::Win32::Networking::WinSock::AF_INET;
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
+    use crate::conflict::{Conflict, PAC_PROXY, SYSTEM_PROXY};
+    use segue_helper::conflict::program_name;
     use windows_sys::Win32::System::Registry::{
         RegCloseKey, RegGetValueW, RegOpenKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
         KEY_READ, KEY_SET_VALUE, REG_DWORD, RRF_RT_REG_DWORD, RRF_RT_REG_SZ,
     };
 
     use super::{
-        parse_loopback_proxy, ClearProxyOutcome, LocalSurvey, LoopbackEndpoint, LoopbackHost,
-        UserEnv,
+        parse_loopback_proxy, parse_pac_url, ClearProxyOutcome, LocalSurvey, LoopbackEndpoint,
+        LoopbackHost, UserEnv,
     };
 
     const WININET_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Internet Settings";
@@ -333,10 +379,86 @@ mod win {
         Some(server.trim().to_owned())
     }
 
+    /// Live loopback system proxy and PAC server, named after the process
+    /// that listens. A dead proxy is `read_dead_proxy`'s, not a conflict.
+    fn read_live_proxies() -> Vec<Conflict> {
+        let Some(key) = open_reg(HKEY_CURRENT_USER, WININET_KEY, KEY_READ) else {
+            return Vec::new();
+        };
+        let mut found = Vec::new();
+        if reg_dword(&key, "ProxyEnable").unwrap_or(0) != 0 {
+            let server = reg_sz(&key, "ProxyServer").unwrap_or_default();
+            if let Some(live) = parse_loopback_proxy(&server)
+                .and_then(|eps| eps.into_iter().find(endpoint_listening))
+            {
+                found.push(Conflict::new(
+                    SYSTEM_PROXY,
+                    listener_program(live.port),
+                    format!("127.0.0.1:{}", live.port),
+                ));
+            }
+        }
+        if let Some(pac) = reg_sz(&key, "AutoConfigURL")
+            .as_deref()
+            .and_then(parse_pac_url)
+            .filter(endpoint_listening)
+        {
+            found.push(Conflict::new(
+                PAC_PROXY,
+                listener_program(pac.port),
+                format!("127.0.0.1:{}", pac.port),
+            ));
+        }
+        found
+    }
+
+    /// The program listening on an IPv4 TCP port, from the owner PID table.
+    fn listener_program(port: u16) -> Option<String> {
+        let mut size = 0u32;
+        let mut buffer: Vec<u64> = Vec::new();
+        for _ in 0..3 {
+            let rc = unsafe {
+                GetExtendedTcpTable(
+                    buffer.as_mut_ptr().cast(),
+                    &mut size,
+                    0,
+                    AF_INET as u32,
+                    TCP_TABLE_OWNER_PID_LISTENER,
+                    0,
+                )
+            };
+            match rc {
+                NO_ERROR if !buffer.is_empty() => break,
+                ERROR_INSUFFICIENT_BUFFER | NO_ERROR => buffer = vec![0u64; size as usize / 8 + 1],
+                _ => return None,
+            }
+        }
+        if buffer.is_empty() {
+            return None;
+        }
+        let table = buffer.as_ptr() as *const MIB_TCPTABLE_OWNER_PID;
+        let count = unsafe { (*table).dwNumEntries } as usize;
+        let rows = unsafe { std::slice::from_raw_parts((*table).table.as_ptr(), count) };
+        let pid = rows
+            .iter()
+            .find(|row| u16::from_be(row.dwLocalPort as u16) == port)?
+            .dwOwningPid;
+        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if handle.is_null() {
+            return None;
+        }
+        let mut buf = [0u16; 1024];
+        let mut len = buf.len() as u32;
+        let ok = unsafe { QueryFullProcessImageNameW(handle, 0, buf.as_mut_ptr(), &mut len) } != 0;
+        unsafe { CloseHandle(handle) };
+        ok.then(|| program_name(&String::from_utf16_lossy(&buf[..len as usize])))
+    }
+
     impl UserEnv for WinUserEnv {
         fn survey(&self) -> LocalSurvey {
             LocalSurvey {
                 dead_proxy: read_dead_proxy(),
+                conflicts: read_live_proxies(),
             }
         }
 
@@ -384,10 +506,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn pac_urls_on_loopback() {
+        let ep = parse_pac_url("http://127.0.0.1:33331/commands/pac").unwrap();
+        assert_eq!(
+            (ep.host, ep.port),
+            (LoopbackHost::Ipv4([127, 0, 0, 1].into()), 33331)
+        );
+        assert_eq!(
+            parse_pac_url("http://localhost/proxy.pac").unwrap().port,
+            80
+        );
+        assert_eq!(
+            parse_pac_url("https://[::1]:8443/x.pac").unwrap().port,
+            8443
+        );
+        assert_eq!(parse_pac_url("http://proxy.example/x.pac"), None);
+        assert_eq!(parse_pac_url("file://C:/x.pac"), None);
+    }
+
+    #[test]
     fn clear_dead_proxy_leaves_live_and_remote_proxies_untouched() {
         let env = FakeUserEnv::from_scenario("off");
         env.set_proxy(true, "127.0.0.1:7897", &[7897]);
         assert_eq!(env.survey().dead_proxy, None);
+        assert_eq!(
+            env.survey().conflicts[0].kind,
+            crate::conflict::SYSTEM_PROXY
+        );
         assert_eq!(
             env.clear_dead_proxy().unwrap(),
             ClearProxyOutcome::LiveUntouched

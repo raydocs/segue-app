@@ -20,7 +20,8 @@ no free-text field anywhere in the wire format.
 | `update` | Update gate, download, verify, swap, relaunch; Windows also rollback | step and `success` / `failure` / `rollback` |
 | `install`, `repair`, `uninstall` | Protection service install or repair, uninstall; `repair` step `clear_dead_loopback` (Mac) or `clear_dead_proxy` (Windows) when the user clears a dead loopback proxy or DNS | outcome and failing step |
 | `reconnect` | The kernel leaves and regains `connected` | outcome and `duration_ms` |
-| `connect` | Click to the first fully connected read-back, or the failure or 120 s timeout | outcome and `duration_ms` |
+| `connect` | Click to the first fully connected read-back, or the failure or 120 s timeout | outcome and `duration_ms`; `reason` is `conflict_<kind>` when another program was in the way |
+| `error` with code `conflict_<kind>` | The helper/service first reports another program's network takeover of that kind (`tun_route`, `vpn_service`, `system_proxy`, `pac_proxy`, `dns_override`, `resolver_file`; Windows also `wfp_block`, `nrpt_rule`) | the kind only: never the program name, interface, port or suffix |
 | `health` | At launch and every 30 minutes | `protected`, `armed`, `ai_lock_held`, kernel state, policy version, helper availability |
 
 Each batch also carries the platform, app version and build, helper (service)

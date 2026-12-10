@@ -131,6 +131,9 @@ struct World {
     reads: usize,
     /// No usable physical route yet (just after a default route appears).
     route_unusable: bool,
+    /// What `Machine::conflicts` finds, and how often it was asked.
+    conflicts: Vec<segue_helper::Conflict>,
+    conflict_scans: usize,
 }
 
 #[derive(Clone)]
@@ -217,6 +220,11 @@ impl Machine for FakeMachine {
     }
     fn physical_route_ready(&mut self) -> bool {
         !self.world.borrow().route_unusable
+    }
+    fn conflicts(&mut self, _own_luid: Option<u64>) -> Vec<segue_helper::Conflict> {
+        let mut w = self.world.borrow_mut();
+        w.conflict_scans += 1;
+        w.conflicts.clone()
     }
     fn set_guard(&mut self, listen: bool) -> io::Result<()> {
         let mut w = self.world.borrow_mut();
@@ -731,8 +739,28 @@ fn foreign_rules_policy_tables_and_a_taken_guard_port_are_not_held() {
             config_options: Some(8),
         },
     );
+    rig.world.borrow_mut().conflicts = vec![segue_helper::Conflict::new(
+        "wfp_block",
+        Some("Example VPN".into()),
+        "1 条拦截规则",
+    )];
     let mut svc = rig.start();
+    // Named before the arm, with the machine's scan beside it; a second
+    // read reuses that scan, and the arm scans again.
+    let before = status(&mut svc);
+    assert_eq!(
+        before["conflicts"],
+        serde_json::json!([
+            {"kind": "nrpt_rule", "detail": "openai.com"},
+            {"kind": "wfp_block", "owner": "Example VPN", "detail": "1 条拦截规则"},
+        ])
+    );
+    status(&mut svc);
+    let scans = rig.world.borrow().conflict_scans;
+    assert_eq!(scans, 1);
     let s = &arm(&mut svc, 1)["status"];
+    assert_eq!(rig.world.borrow().conflict_scans, 2);
+    assert_eq!(s["conflicts"][0]["kind"], "nrpt_rule");
     assert_eq!(s["held"], false);
     assert_eq!(s["ai_layer"], "degraded");
     assert_eq!(s["last_error"], "nrpt_rule_foreign");

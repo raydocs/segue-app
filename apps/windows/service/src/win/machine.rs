@@ -18,7 +18,9 @@ use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 use segue_helper::wfp::WfpPlan;
 use segue_helper::NrptRule;
 
-use super::{guid, nrpt, wfp::Wfp};
+use segue_helper::Conflict;
+
+use super::{conflicts, guid, nrpt, wfp::Wfp};
 use crate::guard_dns::{guard_addr, GuardRunner};
 use crate::machine::{Machine, NrptState, WfpState};
 use crate::paths::WINTUN_ADAPTER_GUID;
@@ -82,6 +84,10 @@ impl Machine for WinMachine {
         let code = unsafe { ConvertInterfaceGuidToLuid(&adapter, &mut luid) };
         let value = unsafe { luid.Value };
         (code == 0 && value != 0).then_some(value)
+    }
+
+    fn conflicts(&mut self, own_luid: Option<u64>) -> Vec<Conflict> {
+        conflicts::scan(&self.wfp, own_luid)
     }
 
     fn set_guard(&mut self, listen: bool) -> io::Result<()> {

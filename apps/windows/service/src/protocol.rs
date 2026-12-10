@@ -6,7 +6,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use segue_helper::{AiLayer, ArmIntent, DisarmReason, DnsMode, RefusalCode};
+use segue_helper::{AiLayer, ArmIntent, Conflict, DisarmReason, DnsMode, RefusalCode};
 
 pub const PROTOCOL_VERSION: i64 = 1;
 /// A request line longer than this is refused unread. `install_bundle`
@@ -311,6 +311,10 @@ pub struct StatusBody {
     /// Build folder name of the running `SegueService.exe` (`bin\<build>`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub build: Option<String>,
+    /// Other programs in Segue's way (`segue_helper::conflict`), the
+    /// macOS helper's `conflicts`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub conflicts: Vec<Conflict>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]

@@ -23,12 +23,13 @@ use std::fs;
 
 use sha2::{Digest, Sha256};
 
+use segue_helper::conflict::nrpt_conflicts;
 use segue_helper::last_failure::{FailureReason, FailureStage};
 use segue_helper::nrpt::is_segue_key;
 use segue_helper::wfp;
 use segue_helper::{
-    AiLayer, AiLockList, ArmRequest, Desired, DisarmRequest, HelperCore, KernelState, KernelWant,
-    LastFailureStore, Observation, RefusalCode, TunnelIdentity,
+    AiLayer, AiLockList, ArmRequest, Conflict, Desired, DisarmRequest, HelperCore, KernelState,
+    KernelWant, LastFailureStore, Observation, RefusalCode, TunnelIdentity,
 };
 
 use crate::bundle;
@@ -53,6 +54,10 @@ pub const ROUTE_WAIT_MS: u64 = 5_000;
 /// of foreign WFP or NRPT edits, as the macOS helper's drift repair.
 pub const DRIFT_REPAIR_MS: u64 = 5_000;
 
+/// How long a scan for other programs in Segue's way is reused. An arm
+/// always scans again.
+pub const CONFLICT_SCAN_MS: u64 = 10_000;
+
 pub struct Service<M: Machine> {
     paths: Paths,
     core: HelperCore,
@@ -65,6 +70,9 @@ pub struct Service<M: Machine> {
     /// A wake or route change is waiting for a usable route; the deadline
     /// is set on the first tick after it.
     recovery: Option<Option<u64>>,
+    /// The last scan for other programs' takeovers: when, for which Segue
+    /// adapter, and what it found. `None` scans on the next read-back.
+    conflict_scan: Option<(std::time::Instant, Option<u64>, Vec<Conflict>)>,
 }
 
 /// What a tick reads without touching WFP or NRPT. A change converges now.
@@ -109,6 +117,7 @@ impl<M: Machine> Service<M> {
             allow_dev_verbs,
             last_tick: None,
             recovery: None,
+            conflict_scan: None,
         }
     }
 
@@ -130,6 +139,8 @@ impl<M: Machine> Service<M> {
                     return error_reply(code, "arm refused");
                 }
                 diagnostics::event(&format!("arm generation {}", body.generation));
+                // Name whatever is in the way in this arm's own reply.
+                self.conflict_scan = None;
                 // A user's connect may start a kernel that settled, failed
                 // or was paused.
                 self.supervisor.release_settled();
@@ -480,6 +491,7 @@ impl<M: Machine> Service<M> {
         let desired = self.desired(inputs);
         let wfp = self.machine.wfp_read();
         let nrpt = self.machine.nrpt_read();
+        let conflicts = self.conflicts(inputs, nrpt.as_ref().ok());
         let provider_left = !self.core.intent().armed && wfp.as_ref().is_ok_and(|s| s.provider);
         let wfp_ok = wfp.is_ok();
         let nrpt_ok = nrpt.is_ok();
@@ -555,7 +567,33 @@ impl<M: Machine> Service<M> {
             names_held: layer.names_held,
             tun_luid: inputs.tunnel.permitted_luid(),
             build: self.paths.build_name(),
+            conflicts,
         }
+    }
+
+    /// Foreign NRPT rules for locked suffixes, from the table just read,
+    /// then the machine's scan, reused for [`CONFLICT_SCAN_MS`].
+    fn conflicts(
+        &mut self,
+        inputs: &Inputs,
+        nrpt: Option<&crate::machine::NrptState>,
+    ) -> Vec<Conflict> {
+        let own = inputs.tunnel.live_luid;
+        let fresh = self.conflict_scan.as_ref().is_some_and(|(at, luid, _)| {
+            *luid == own && at.elapsed().as_millis() < u128::from(CONFLICT_SCAN_MS)
+        });
+        if !fresh {
+            let found = self.machine.conflicts(own);
+            self.conflict_scan = Some((std::time::Instant::now(), own, found));
+        }
+        let mut conflicts = match (inputs.list.as_ref(), nrpt) {
+            (Ok(list), Some(state)) => nrpt_conflicts(list.suffixes(), &state.local),
+            _ => Vec::new(),
+        };
+        if let Some((_, _, found)) = &self.conflict_scan {
+            conflicts.extend(found.iter().cloned());
+        }
+        conflicts
     }
 }
 
