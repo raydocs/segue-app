@@ -2,6 +2,9 @@ import Darwin
 import Foundation
 import SegueHelperCore
 
+// launchd never trims the log files it opens for us (DaemonLogRotation).
+DaemonLogRotation.rotateStandardStreams()
+
 do {
     try runHelper()
 } catch {

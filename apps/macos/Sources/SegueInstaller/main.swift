@@ -10,6 +10,9 @@ private func sys_launch_activate_socket(
     _ count: UnsafeMutablePointer<Int>
 ) -> Int32
 
+// launchd never trims the log files it opens for us (DaemonLogRotation).
+DaemonLogRotation.rotateStandardStreams()
+
 do {
     try runInstallerDaemon()
 } catch {
