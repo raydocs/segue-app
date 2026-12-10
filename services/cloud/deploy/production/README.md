@@ -107,6 +107,7 @@ cp values.env.example values.env && nano values.env    # 只需要 DOMAIN_A、DO
 
 - **发布目录、规则、更新信息**：运维令牌在源站的 `/etc/segue-cloud/secrets/ops_auth_token`，复制到你电脑上一个权限 600 的文件里，然后
   `pnpm ops publish-catalog --url https://DOMAIN_A --token-file <令牌文件> --file catalog.json --key-id 1 --key-file ~/segue-keys/catalog-1.pkcs8`（规则用 `publish-policy` 和 `policy-1.pkcs8`）。
+- **发测试版**：每个平台一条命令，要准备的证书、公证凭据、Azure 签名和 GitHub secrets 见 [RELEASE.md](RELEASE.md)。
 - **中继同步**：中继配置里的 `cloud_sync.url` 填 `https://DOMAIN_A/api/v1/relay/sync`，令牌是源站上的 `/etc/segue-cloud/secrets/relay_sync_token`。
 - **日志**：`docker compose -p segue-origin logs -f cloud caddy`。
 - **马上备份一次**：`./deploy.sh backup`。建议每天再把 `/var/lib/segue-cloud/backups` 拷到另一台机器。

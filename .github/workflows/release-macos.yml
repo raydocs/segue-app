@@ -1,0 +1,156 @@
+name: Release macOS
+
+# Cut a Segue for Mac beta from main:
+#   gh workflow run release-macos.yml -f version=0.1.0 -f build=7 -f dry_run=false
+# The same run with dry_run=true (the default, and every PR that touches the
+# release path) builds and packages ad-hoc and rehearses the feed publish
+# against a throwaway local origin: no signing, notarizing, upload or publish.
+# Secrets and variables: services/cloud/deploy/production/RELEASE.md.
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "CFBundleShortVersionString, e.g. 0.1.0"
+        required: true
+      build:
+        description: "CFBundleVersion; must be above the live feed's build"
+        required: true
+      minimum_build:
+        description: "Builds below this get the stronger update notice"
+        default: "1"
+      dry_run:
+        description: "Build and rehearse only (no signing, notarizing, upload or publish)"
+        type: boolean
+        default: true
+      core_ref:
+        description: "raydocs/segue-core ref for segue-kernel and ai-lock.txt"
+        default: main
+  pull_request:
+    branches: [main]
+    paths:
+      - .github/workflows/release-macos.yml
+      - apps/macos/scripts/release-macos.sh
+      - apps/macos/scripts/package-macos.sh
+      - scripts/release/**
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-macos-${{ github.event_name == 'pull_request' && github.head_ref || 'dispatch' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  release:
+    runs-on: macos-26
+    timeout-minutes: 60
+    permissions:
+      contents: write
+    env:
+      DRY_RUN: ${{ github.event_name == 'pull_request' || inputs.dry_run }}
+      VERSION: ${{ inputs.version || '0.0.0' }}
+      BUILD: ${{ inputs.build || github.run_number }}
+      MINIMUM_BUILD: ${{ inputs.minimum_build || '1' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/checkout@v4
+        with:
+          repository: raydocs/segue-core
+          ref: ${{ inputs.core_ref || 'main' }}
+          path: .segue-core
+      - name: Select the newest Xcode on the image
+        run: |
+          newest="$(ls -d /Applications/Xcode_*.app | sed -E 's/.*Xcode_([0-9.]+)(_[^/]*)?\.app/\1 &/' | sort -V | tail -n 1 | cut -d' ' -f2)"
+          sudo xcode-select -s "$newest/Contents/Developer"
+          xcodebuild -version
+      - name: Install segue-core's pinned toolchain
+        working-directory: .segue-core
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: .segue-core
+      - uses: pnpm/action-setup@v4
+        with:
+          version: "10"
+          run_install: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: pnpm
+          cache-dependency-path: services/cloud/pnpm-lock.yaml
+      - name: Install cloud dependencies (ops CLI and rehearsal origin)
+        working-directory: services/cloud
+        run: pnpm install --frozen-lockfile
+
+      - name: Install the Developer ID certificate and notary key
+        if: env.DRY_RUN != 'true'
+        env:
+          P12_BASE64: ${{ secrets.MACOS_DEVELOPER_ID_P12_BASE64 }}
+          P12_PASSWORD: ${{ secrets.MACOS_DEVELOPER_ID_P12_PASSWORD }}
+          NOTARY_KEY_P8_BASE64: ${{ secrets.APPLE_NOTARY_KEY_P8_BASE64 }}
+          NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
+        run: |
+          for v in P12_BASE64 P12_PASSWORD NOTARY_KEY_P8_BASE64 NOTARY_KEY_ID NOTARY_ISSUER_ID; do
+            [[ -n "${!v}" ]] || { echo "::error::secret for $v is not set (see RELEASE.md)"; exit 1; }
+          done
+          kc="$RUNNER_TEMP/segue-release.keychain-db"
+          kc_pass="$(openssl rand -hex 24)"
+          security create-keychain -p "$kc_pass" "$kc"
+          security set-keychain-settings -lut 3600 "$kc"
+          security unlock-keychain -p "$kc_pass" "$kc"
+          printf '%s' "$P12_BASE64" | base64 --decode > "$RUNNER_TEMP/devid.p12"
+          security import "$RUNNER_TEMP/devid.p12" -k "$kc" -P "$P12_PASSWORD" -T /usr/bin/codesign
+          rm -f "$RUNNER_TEMP/devid.p12"
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$kc_pass" "$kc" >/dev/null
+          security list-keychains -d user -s "$kc" $(security list-keychains -d user | tr -d '"')
+          security default-keychain -d user -s "$kc"
+          printf '%s' "$NOTARY_KEY_P8_BASE64" | base64 --decode > "$RUNNER_TEMP/notary.p8"
+          xcrun notarytool store-credentials segue-notary \
+            --key "$RUNNER_TEMP/notary.p8" --key-id "$NOTARY_KEY_ID" --issuer "$NOTARY_ISSUER_ID" \
+            --keychain "$kc"
+          rm -f "$RUNNER_TEMP/notary.p8"
+      - name: Write the production cloud.json
+        if: env.DRY_RUN != 'true'
+        env:
+          CLOUD_JSON_VAR: ${{ vars.SEGUE_CLOUD_JSON }}
+        run: |
+          [[ -n "$CLOUD_JSON_VAR" ]] || { echo "::error::vars.SEGUE_CLOUD_JSON is not set (see RELEASE.md)"; exit 1; }
+          printf '%s\n' "$CLOUD_JSON_VAR" > "$RUNNER_TEMP/cloud.json"
+
+      - name: Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SEGUE_NOTARY_PROFILE: segue-notary
+          SEGUE_CLOUD_JSON: ${{ runner.temp }}/cloud.json
+          SEGUE_CLOUD_URL: ${{ vars.SEGUE_CLOUD_URL }}
+          SEGUE_OPS_TOKEN: ${{ secrets.SEGUE_OPS_TOKEN }}
+          SEGUE_OPS_KEY_PKCS8: ${{ secrets.SEGUE_RELEASE_KEY_PKCS8 }}
+        run: |
+          args=(--version "$VERSION" --build "$BUILD" --minimum-build "$MINIMUM_BUILD"
+                --core-repo "$GITHUB_WORKSPACE/.segue-core" --out "$RUNNER_TEMP/segue-release")
+          if [[ "$DRY_RUN" == "true" ]]; then
+            args+=(--dry-run)
+          elif [[ -z "$SEGUE_OPS_TOKEN" || -z "$SEGUE_OPS_KEY_PKCS8" ]]; then
+            echo "::notice::SEGUE_OPS_TOKEN or SEGUE_RELEASE_KEY_PKCS8 is not set: uploading without publishing to the feed."
+            args+=(--no-publish)
+          fi
+          bash apps/macos/scripts/release-macos.sh "${args[@]}"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: segue-macos-${{ env.VERSION }}-${{ env.BUILD }}${{ env.DRY_RUN == 'true' && '-dry-run' || '' }}
+          path: |
+            ${{ runner.temp }}/segue-release/*.dmg
+            ${{ runner.temp }}/segue-release/*.zip
+            ${{ runner.temp }}/segue-release/release.json
+            ${{ runner.temp }}/segue-release/SHA256SUMS
+          if-no-files-found: ignore
+          retention-days: 14
+      - name: Remove the release keychain
+        if: always() && env.DRY_RUN != 'true'
+        run: |
+          security default-keychain -d user -s login.keychain-db || true
+          security delete-keychain "$RUNNER_TEMP/segue-release.keychain-db" || true
