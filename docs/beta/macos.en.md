@@ -86,6 +86,8 @@ Common cases:
 
 If a local proxy or DNS setting points at a port nothing listens on, every app goes offline. This happens when a proxy app quits without undoing its settings. The panel names the port and offers **关闭失效代理/DNS** (Turn off broken proxy/DNS). You decide whether to press it. Segue never touches the settings of a proxy app that is running, such as Clash Verge.
 
+If another VPN or proxy app is taking over the network (for example Clash Verge in TUN or system-proxy mode), the panel names the program and what it holds in red, such as "Clash Verge 正在接管网络" (Clash Verge is taking over the network), and says what to do: quit or pause it, or turn off its TUN or system-proxy mode, then connect Segue again.
+
 ## 5. Update Segue
 
 Segue checks for a new version each time it starts and every 6 hours after that. It never updates on its own: you always click the button.

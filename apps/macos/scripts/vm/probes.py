@@ -771,6 +771,62 @@ def cmd_dns_restore(argv):
     return 0
 
 
+def cmd_utun(argv):
+    """Open a utun the way a TUN-mode proxy does and hold it.
+
+    Writes the interface name to argv[0] and sleeps until killed; the
+    utun disappears with the process. The conflicts row routes a public
+    /8 through it to stand in for Clash's TUN mode.
+    """
+    out_path = argv[0]
+    sock = socket.socket(socket.PF_SYSTEM, socket.SOCK_DGRAM, socket.SYSPROTO_CONTROL)
+    # A bare name looks up the control id and lets the kernel pick the unit.
+    sock.connect("com.apple.net.utun_control")
+    name = sock.getsockopt(socket.SYSPROTO_CONTROL, 2, 16).split(b"\0", 1)[0].decode("ascii")
+    with open(out_path, "w", encoding="utf-8") as handle:
+        handle.write(name + "\n")
+    while True:
+        time.sleep(3600)
+
+
+def cmd_primary_service(argv):
+    """The network service name of the interface holding the default route."""
+    route = subprocess.run(["/sbin/route", "-n", "get", "default"], check=False, capture_output=True, text=True)
+    iface = ""
+    for line in route.stdout.splitlines():
+        if line.strip().startswith("interface:"):
+            iface = line.split(":", 1)[1].strip()
+    order = subprocess.run(
+        ["/usr/sbin/networksetup", "-listnetworkserviceorder"], check=False, capture_output=True, text=True
+    )
+    name = ""
+    for line in order.stdout.splitlines():
+        line = line.strip()
+        if line.startswith("(") and ")" in line and line[1:line.index(")")].isdigit():
+            name = line[line.index(")") + 1:].strip()
+        elif "Device: %s)" % iface in line and iface and name and not name.startswith("*"):
+            print(name)
+            return 0
+    return 1
+
+
+def cmd_conflicts(argv):
+    """`kind owner detail` lines from a helper status_read reply on stdin."""
+    try:
+        obj = json.loads(sys.stdin.read().strip())
+    except ValueError:
+        print("conflicts=unreadable")
+        return 0
+    items = (obj.get("status") or {}).get("conflicts")
+    if items is None:
+        print("conflicts=absent")
+        return 0
+    print("conflicts=%d" % len(items))
+    for item in items:
+        print("conflict kind=%s owner=%s detail=%s" % (item.get("kind"), item.get("owner") or "-", item.get("detail")))
+    return 0
+
+
 def main(argv):
     if len(argv) < 2:
         return 2
@@ -793,6 +849,9 @@ def main(argv):
         "dns-save": (1, cmd_dns_save),
         "dns-match": (1, cmd_dns_match),
         "dns-restore": (1, cmd_dns_restore),
+        "utun": (1, cmd_utun),
+        "primary-service": (0, cmd_primary_service),
+        "conflicts": (0, cmd_conflicts),
     }
     if command not in commands:
         return 2

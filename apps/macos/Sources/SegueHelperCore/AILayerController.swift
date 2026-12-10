@@ -186,6 +186,13 @@ public final class AILayerController {
         return aiListError
     }
 
+    /// The suffixes Segue writes resolver files for, from the last list read.
+    func lockedSuffixes() -> [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        return list.suffixes
+    }
+
     /// Production wiring. Talks to pfctl and the real
     /// filesystem. Tests must not call this.
     public static func live(kernel: KernelSupervising, paths: HelperPaths) -> AILayerController {

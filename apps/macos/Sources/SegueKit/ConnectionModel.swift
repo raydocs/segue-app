@@ -97,6 +97,8 @@ public final class ConnectionModel: ObservableObject {
     @Published public private(set) var helperLastError: String?
     @Published public private(set) var aiListError: String?
     @Published public private(set) var loopbackStatus: LoopbackSettingsStatus?
+    /// Other programs' network takeovers from the last helper read-back.
+    @Published public private(set) var conflicts: [NetworkConflict]
 
     nonisolated public static let defaultSystemLogsFolder = URL(
         fileURLWithPath: "/Library/Logs/Segue",
@@ -204,6 +206,7 @@ public final class ConnectionModel: ObservableObject {
         helperLastError = nil
         aiListError = nil
         loopbackStatus = nil
+        conflicts = []
         if startsPolling {
             restartPolling(refreshNow: true)
         }
@@ -256,7 +259,8 @@ public final class ConnectionModel: ObservableObject {
             kind: "connect",
             code: cause.code,
             outcome: "failure",
-            durationMs: Int(Date().timeIntervalSince(started) * 1000)
+            durationMs: Int(Date().timeIntervalSince(started) * 1000),
+            attrs: conflictAttrs()
         ))
     }
 
@@ -273,9 +277,17 @@ public final class ConnectionModel: ObservableObject {
                 kind: "connect",
                 code: latestHelper?.kernel?.state ?? latestKernel?.posture.rawValue ?? "no_readback",
                 outcome: "timeout",
-                durationMs: Int(elapsed * 1000)
+                durationMs: Int(elapsed * 1000),
+                attrs: conflictAttrs()
             ))
         }
+    }
+
+    /// The first conflict's kind, so a failed or slow connect says what was
+    /// in the way. The kind only: no program name, interface or port.
+    private func conflictAttrs() -> [String: TelemetryValue] {
+        guard let first = conflicts.first else { return [:] }
+        return ["reason": .token("conflict_" + first.kind)]
     }
 
     /// The health sample the reporter sends every 30 minutes.
@@ -532,6 +544,56 @@ public final class ConnectionModel: ObservableObject {
         }
         guard !items.isEmpty else { return nil }
         return "检测到无进程监听的本地设置（\(items.joined(separator: "、"))），会导致所有应用无法正常联网。"
+    }
+
+    // MARK: - Other VPNs and proxies
+
+    /// One Chinese line per conflict, naming the program when the helper
+    /// could and saying what to turn off. Nil when nothing is in the way.
+    public var conflictDescription: String? {
+        Self.conflictDescription(conflicts)
+    }
+
+    nonisolated public static func conflictDescription(_ conflicts: [NetworkConflict]) -> String? {
+        var lines: [String] = []
+        for conflict in conflicts {
+            let line = conflictLine(conflict)
+            if !lines.contains(line) { lines.append(line) }
+        }
+        guard !lines.isEmpty else { return nil }
+        return lines.prefix(4).joined(separator: "\n")
+    }
+
+    nonisolated static func conflictLine(_ conflict: NetworkConflict) -> String {
+        let owner = conflict.owner.flatMap { $0.isEmpty ? nil : $0 }
+        let who = owner ?? "另一个 VPN 或代理程序"
+        switch conflict.kind {
+        case NetworkConflict.tunRoute:
+            return "\(who) 正在接管网络（\(conflict.detail) 占用了默认路由）。请退出或暂停它，或关闭它的 TUN／增强模式，然后再连接 Segue。"
+        case NetworkConflict.vpnService:
+            return "VPN「\(conflict.detail)」已连接，会和 Segue 抢网络。请在「系统设置 → VPN」中断开它，然后再连接 Segue。"
+        case NetworkConflict.systemProxy:
+            return "\(who) 正在接管网络（系统代理 \(conflict.detail)）。请关闭它的「系统代理」模式或退出它。"
+        case NetworkConflict.pacProxy:
+            return "\(who) 正在接管网络（自动代理 PAC \(conflict.detail)）。请关闭它的「系统代理」模式或退出它。"
+        case NetworkConflict.dnsOverride:
+            return "\(who) 改写了系统 DNS（\(conflict.detail)）。请关闭它的 DNS 接管或 TUN 模式，或退出它。"
+        case NetworkConflict.resolverFile:
+            return "\(who) 接管了 \(conflict.detail) 的域名解析，Segue 无法启用 AI 锁。请退出它或关闭它的 DNS 接管，然后重新连接。"
+        default:
+            return "\(who) 正在接管网络。请退出或暂停它，然后再连接 Segue。"
+        }
+    }
+
+    /// The reason for a helper failure code another program can cause.
+    /// Nil for codes that are Segue's own.
+    nonisolated public static func conflictFailureMessage(code: String, conflicts: [NetworkConflict]) -> String? {
+        let head = code.split(separator: " ", maxSplits: 1).first.map(String.init) ?? code
+        guard head == "resolver_file_foreign" else { return nil }
+        if let line = conflictDescription(conflicts.filter { $0.kind == NetworkConflict.resolverFile }) {
+            return line
+        }
+        return "另一个程序接管了 AI 域名的解析（/etc/resolver），Segue 无法启用 AI 锁。请退出其他 VPN 或代理程序，或关闭它的 DNS 接管，然后重新连接。（resolver_file_foreign）"
     }
 
     @discardableResult
@@ -892,6 +954,18 @@ public final class ConnectionModel: ObservableObject {
                 attrs: ["source": .token("helper_status")]
             ))
         }
+        // One event per conflict kind when it appears. Only the kind is
+        // sent; the program name and what it holds stay on this Mac.
+        let oldKinds = Set((old?.conflicts ?? []).map(\.kind))
+        var sent: Set<String> = []
+        for conflict in new.conflicts ?? [] where !oldKinds.contains(conflict.kind) {
+            guard sent.insert(conflict.kind).inserted else { continue }
+            telemetry.record(TelemetryEvent(
+                kind: "error",
+                code: "conflict_" + conflict.kind,
+                attrs: ["source": .token("conflict_scan"), "armed": .bool(new.armed)]
+            ))
+        }
     }
 
     private func remember() {
@@ -928,6 +1002,7 @@ public final class ConnectionModel: ObservableObject {
         helperLastError = latestHelper?.lastError
         aiListError = latestHelper?.aiListError
         loopbackStatus = latestHelper?.loopback
+        conflicts = latestHelper?.conflicts ?? []
         // A read-back that makes Restore impossible closes an open
         // confirmation; confirming would only send a refused request.
         if restoreNeedsConfirmation && !canRestoreNetwork {

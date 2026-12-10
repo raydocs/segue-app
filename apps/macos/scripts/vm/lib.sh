@@ -28,6 +28,11 @@ UNLISTED_PORT=443
 LEAK_HOST=203.0.113.10
 LEAK_PORT=443
 LOOPBACK_PORT=18099
+# Stand-in for another program's live system proxy (the conflicts row).
+CONFLICT_PROXY_PORT=18097
+# A public /8 the conflicts row routes through a second utun, the way a
+# TUN-mode proxy splits the default route. Unannounced space.
+CONFLICT_NET=11.0.0.0/8
 ANCHOR=com.apple/segue.ailock
 # Stock pf.conf calls every com.apple child through this wildcard. The
 # helper never edits or reloads pf.conf.
@@ -221,6 +226,7 @@ skip_pending() {
     kill-helper \
     restore-via-release-daemon \
     expected-leak-doh-quic \
+    other-vpn-conflicts \
     reboot-armed \
     reboot-clear
   do
@@ -2283,6 +2289,98 @@ ${rules}"
   fi
 }
 
+conflict_scan() {
+  /usr/bin/python3 "$PROBES" helper /var/run/segue/service.sock '{"version":1,"kind":"status_read"}' 2>/dev/null \
+    | /usr/bin/python3 "$PROBES" conflicts
+}
+
+conflicts_seen() {
+  local scan
+  scan=$(conflict_scan)
+  printf '%s\n' "$scan" > "${WORK}/state/conflicts.txt"
+  printf '%s\n' "$scan" | grep -q "kind=tun_route .*detail=${1}\$" \
+    && printf '%s\n' "$scan" | grep -q "kind=system_proxy owner=[^-].*:${CONFLICT_PROXY_PORT}\$"
+}
+
+conflicts_clear() {
+  local scan
+  scan=$(conflict_scan)
+  printf '%s\n' "$scan" > "${WORK}/state/conflicts-after.txt"
+  ! printf '%s\n' "$scan" | grep -q "kind=tun_route .*detail=${1}\$" \
+    && ! printf '%s\n' "$scan" | grep -q ":${CONFLICT_PROXY_PORT}\$"
+}
+
+conflict_undo() {
+  local service="$1"
+  if [[ -n "$service" ]]; then
+    /usr/sbin/networksetup -setwebproxystate "$service" off >/dev/null 2>&1 || true
+  fi
+  /sbin/route -n delete -net "$CONFLICT_NET" >/dev/null 2>&1 || true
+  kill_pidfile "${WORK}/state/conflict-utun.pid" probes.py
+  kill_pidfile "${WORK}/state/conflict-proxy.pid" probes.py
+  rm -f "${WORK}/state/conflict-service"
+}
+
+# Another VPN or proxy in the way: a second utun holding a public /8 and a
+# live system web proxy, both opened by a probe process the way Clash's TUN
+# and system-proxy modes do. The helper must name both in status_read (the
+# owner of the proxy listener is read from lsof), leave the proxy setting
+# alone (it is live, not dead), and drop both once they are gone. Blocking
+# WFP sublayers are Windows-only (segue-matrix.ps1).
+row_conflicts() {
+  local name=other-vpn-conflicts service utun evidence
+  if dry; then
+    plan /usr/bin/python3 "$PROBES" utun "${WORK}/state/conflict-utun"
+    priv /sbin/ifconfig '<utunN>' inet 198.18.250.1 198.18.250.2 up
+    priv /sbin/route -n add -net "$CONFLICT_NET" -interface '<utunN>'
+    plan /usr/bin/python3 "$PROBES" serve 127.0.0.1 "$CONFLICT_PROXY_PORT" proxy-ok
+    priv /usr/sbin/networksetup -setwebproxy '<primary-service>' 127.0.0.1 "$CONFLICT_PROXY_PORT"
+    plan /usr/bin/python3 "$PROBES" helper /var/run/segue/service.sock '<status_read: conflicts>'
+    record "$name" DRY-RUN "PASS when status_read lists conflict kind=tun_route detail=<utunN> and kind=system_proxy with an owner for 127.0.0.1:${CONFLICT_PROXY_PORT}, the web proxy is still enabled after the scan (a live listener is never turned off), and both conflicts are gone after the utun closes and the proxy is turned off."
+    return 0
+  fi
+  service=$(/usr/bin/python3 "$PROBES" primary-service 2>/dev/null || true)
+  if [[ -z "$service" ]]; then
+    record "$name" FAIL "no network service holds the default route"
+    return 0
+  fi
+  printf '%s\n' "$service" > "${WORK}/state/conflict-service"
+  rm -f "${WORK}/state/conflict-utun"
+  start_bg "${WORK}/state/conflict-utun.pid" /usr/bin/python3 "$PROBES" utun "${WORK}/state/conflict-utun"
+  wait_until 5 test -s "${WORK}/state/conflict-utun" || true
+  utun=$(cat "${WORK}/state/conflict-utun" 2>/dev/null || true)
+  if [[ -z "$utun" ]]; then
+    conflict_undo "$service"
+    record "$name" FAIL "could not open a second utun
+$(tail -5 "${WORK}/logs/conflict-utun.pid.log" 2>/dev/null)"
+    return 0
+  fi
+  /sbin/ifconfig "$utun" inet 198.18.250.1 198.18.250.2 up >/dev/null 2>&1 || true
+  /sbin/route -n add -net "$CONFLICT_NET" -interface "$utun" >/dev/null 2>&1 || true
+  start_bg "${WORK}/state/conflict-proxy.pid" /usr/bin/python3 "$PROBES" serve 127.0.0.1 "$CONFLICT_PROXY_PORT" proxy-ok
+  sleep 0.5
+  /usr/sbin/networksetup -setwebproxy "$service" 127.0.0.1 "$CONFLICT_PROXY_PORT" >/dev/null 2>&1 || true
+  # The helper caches a scan for 10 s.
+  local seen_ok=no still_on cleared=no routes
+  routes=$(/usr/sbin/netstat -rn -f inet | grep -E "^11 |^11/8" || true)
+  if wait_until 20 conflicts_seen "$utun"; then seen_ok=yes; fi
+  still_on=$(/usr/sbin/networksetup -getwebproxy "$service" 2>/dev/null | grep '^Enabled' || true)
+  conflict_undo "$service"
+  if wait_until 20 conflicts_clear "$utun"; then cleared=yes; fi
+  evidence="service:${service} utun:${utun}
+route:${routes}
+seen:${seen_ok} proxy-after-scan:${still_on} cleared:${cleared}
+--- scan while present ---
+$(cat "${WORK}/state/conflicts.txt" 2>/dev/null)
+--- scan after ---
+$(cat "${WORK}/state/conflicts-after.txt" 2>/dev/null)"
+  if [[ "$seen_ok" == yes && "$still_on" == "Enabled: Yes" && "$cleared" == yes ]]; then
+    record "$name" PASS "$evidence"
+  else
+    record "$name" FAIL "$evidence"
+  fi
+}
+
 request_reboot() {
   cat <<EOF
 REBOOT_REQUEST expect=${1}
@@ -2476,6 +2574,7 @@ $(log_tail "$HELPER_ERR_LOG")"
   run_row kill-helper row_kill_helper
   # Leak while the anchor is still armed. Restore flushes it.
   run_row expected-leak-doh-quic row_leak
+  run_row other-vpn-conflicts row_conflicts
   run_row restore-via-release-daemon row_restore
   # Cleanup is unconditional: it is the EXIT trap in the entry script, and
   # nothing above returns past a failure.
@@ -2530,6 +2629,9 @@ cleanup() {
   kill_pidfile "${WORK}/state/loopback.pid" probes.py
   kill_pidfile "${WORK}/state/leak-tcp.pid" probes.py
   kill_pidfile "${WORK}/state/leak-udp.pid" probes.py
+  if [[ -f "${WORK}/state/conflict-service" ]]; then
+    conflict_undo "$(cat "${WORK}/state/conflict-service")"
+  fi
   if [[ -n "${APP_SRC:-}" && -f "${APP_SRC}/apps/macos/scripts/install-helper.sh" ]]; then
     /bin/bash "${APP_SRC}/apps/macos/scripts/install-helper.sh" --uninstall >/dev/null 2>&1 || true
   else

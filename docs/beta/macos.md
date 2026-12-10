@@ -84,6 +84,8 @@ sudo "/Applications/Segue.app/Contents/Resources/install-helper.sh" --apply
 
 如果系统里留着一个没人监听的本地代理或 DNS（例如某个代理软件退出时没有还原设置），所有 App 都会上不了网。这时面板会说明是哪个端口，并提供 **关闭失效代理/DNS** 按钮，由你决定是否关闭。正在运行的代理软件（例如 Clash Verge）的设置，Segue 不会动。
 
+如果另一个 VPN 或代理软件（例如 Clash Verge 的 TUN 或系统代理模式）正在接管网络，面板会用红字写出是哪个程序、占了什么，例如“Clash Verge 正在接管网络”，并告诉你该关掉什么：退出或暂停它，或关闭它的 TUN／系统代理模式，然后再连接 Segue。
+
 ## 5. 更新 Segue
 
 Segue 在每次启动时、以及之后每 6 小时，自动检查有没有新版本。它不会偷偷更新，每次都要你点按钮。

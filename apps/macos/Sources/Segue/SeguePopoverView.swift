@@ -126,6 +126,9 @@ struct SeguePopoverView: View {
             if shouldShowAlertBanner {
                 alertBanner
             }
+            if let conflict = model.conflictDescription, !helperUnavailable {
+                conflictBanner(conflict)
+            }
             if model.deadLoopbackDescription != nil, !helperUnavailable {
                 deadLoopbackBanner
             }
@@ -830,6 +833,10 @@ struct SeguePopoverView: View {
         if let aiListError = model.aiListError, !aiListError.isEmpty {
             return "AI 名单异常：\(aiListError)"
         }
+        if let helperErr = model.helperLastError,
+           let reason = ConnectionModel.conflictFailureMessage(code: helperErr, conflicts: model.conflicts) {
+            return reason
+        }
         if model.aiLayerMode == AILayerState.degraded {
             if let helperErr = model.helperLastError, !helperErr.isEmpty {
                 return "AI 护盾降级（\(helperErr)），请恢复网络或导出诊断包。"
@@ -1071,6 +1078,22 @@ struct SeguePopoverView: View {
         .padding(.horizontal, 14)
         .padding(.vertical, 9)
         .background(surfaceFill)
+    }
+
+    /// Another VPN or proxy is in the way. Read-only: Segue never changes
+    /// the other program's settings, so the banner says what to turn off.
+    private func conflictBanner(_ text: String) -> some View {
+        Text(text)
+            .font(.system(size: 11.5))
+            .foregroundStyle(model.showsConnected ? warningColor : dangerColor)
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 9)
+            .background(surfaceFill)
+            .overlay(alignment: .bottom) {
+                Rectangle().fill(hairlineColor).frame(height: 1)
+            }
     }
 
     private var deadLoopbackBanner: some View {
