@@ -37,38 +37,92 @@ Written fresh in Rust on `crates/segue-helper`; no Tono code.
 
 ## Trying it on the test machine
 
-As Administrator, from the build folder that holds both executables,
-`segue-kernel.exe` and `ai-lock.txt`:
+Run as Administrator. Keep `SegueService.exe`, `SegueRelease.exe`,
+`segue-kernel.exe`, `wintun.dll` (0.14.1), and `ai-lock.txt` together in the
+install folder (for example `%ProgramFiles%\Segue\bin\dev\`), and place the
+client `Segue.exe` in `%ProgramFiles%\Segue\app\dev\`.
 
+1. **Fetch and verify `wintun.dll` 0.14.1.** `segue-wintun` loads `wintun.dll`
+   from the executable's directory or `System32` only (never `PATH`), so copy
+   `wintun\bin\amd64\wintun.dll` next to `segue-kernel.exe` in every run dir:
+
+```powershell
+Invoke-WebRequest https://www.wintun.net/builds/wintun-0.14.1.zip -OutFile wintun-0.14.1.zip -UseBasicParsing
+# Expected SHA-256: 07C256185D6EE3652E09FA55C0B673E2624B565E02C4B9091C79CA7D2F24EF51
+(Get-FileHash wintun-0.14.1.zip).Hash
+Expand-Archive -Force wintun-0.14.1.zip wintun-0.14.1
 ```
-SegueService.exe install --dev
-sc start SegueRelease
-sc start SegueService
+
+2. **Create and trust a machine-wide dev Authenticode cert (once).** Both
+   services run as `LocalSystem` and check `WinVerifyTrust` + matching leaf
+   publisher on every pipe caller and before spawning `segue-kernel.exe`:
+
+```powershell
+$cert = New-SelfSignedCertificate -Type CodeSigningCert `
+  -Subject 'CN=Segue Dev Test, O=Segue Lab' `
+  -CertStoreLocation Cert:\LocalMachine\My `
+  -KeyAlgorithm RSA -KeyLength 3072 -HashAlgorithm SHA256 `
+  -NotAfter (Get-Date).AddDays(60)
+Export-Certificate -Cert $cert -FilePath "$env:TEMP\segue-dev-test.cer" | Out-Null
+Import-Certificate -FilePath "$env:TEMP\segue-dev-test.cer" -CertStoreLocation Cert:\LocalMachine\Root | Out-Null
+Import-Certificate -FilePath "$env:TEMP\segue-dev-test.cer" -CertStoreLocation Cert:\LocalMachine\TrustedPublisher | Out-Null
 ```
 
-`install` registers both services (LocalSystem, auto start, depends on BFE,
-restart after 5/10/30 s), sets `%ProgramData%\Segue` to SYSTEM and
-Administrators only, and writes `allowed-sid` with the current user.
-`%ProgramData%\Segue\current` (the build folder name under
-`%ProgramFiles%\Segue\app`) is written by `segue-update` in W4; write it by
-hand until then. Every executable must carry the same Authenticode publisher
-(dev builds: the test certificate), or the pipe refuses every caller and the
-service refuses to start the kernel.
+3. **Stop both services before replacing or signing binaries**, then sign all
+   four `.exe`s with Windows SDK `signtool.exe` (not on `PATH`):
 
-## Waiting on the Windows machine
+```powershell
+sc.exe stop SegueService | Out-Null
+sc.exe stop SegueRelease | Out-Null
+Start-Sleep 4
+$signtool = (Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe' | Sort-Object FullName | Select-Object -Last 1).FullName
+& $signtool sign /q /sm /s My /sha1 $cert.Thumbprint /fd SHA256 `
+  "$env:ProgramFiles\Segue\bin\dev\SegueService.exe" `
+  "$env:ProgramFiles\Segue\bin\dev\SegueRelease.exe" `
+  "$env:ProgramFiles\Segue\bin\dev\segue-kernel.exe" `
+  "$env:ProgramFiles\Segue\app\dev\Segue.exe"
+```
 
-These rows have run only against the fakes in `tests/scenarios.rs`:
+4. **Install in `--dev` mode, write `current`, and start both services:**
 
-- armed: filters enumerate as the expected set, armed names resolve to the
-  empty answer, ordinary traffic and DNS untouched;
-- kill the kernel: permit gone, names back on the guard, AI CIDRs dropped;
-- kill the service: kernel dies with the job, names fail fast on the closed
-  guard address, SCM restarts the service in 5 s and it converges;
-- reboot armed (held from the first packet) and reboot clear (nothing held);
-- Restore network with the service wedged.
+```powershell
+& "$env:ProgramFiles\Segue\bin\dev\SegueService.exe" install --dev
+[IO.File]::WriteAllText("$env:ProgramData\Segue\current", "dev`r`n")
+sc.exe start SegueRelease
+sc.exe start SegueService
+```
 
-Also to confirm there: the sublayer weight, the loopback flag condition, ICMP
-type matched through the local-port field, boot-time filters naming Segue's
-provider, enumeration with `INCLUDE_BOOTTIME`, NRPT changes taking effect
-without a DNS Client restart, Group Policy NRPT overriding local rules, and
-no DoH upgrade for loopback NRPT servers.
+`install --dev` registers both services (LocalSystem, auto start, depends on
+BFE, restart after 5/10/30 s; `--dev` enables `kernel_pause`), locks down
+`%ProgramData%\Segue` to SYSTEM and Administrators, and writes `allowed-sid`
+with the current user. `%ProgramData%\Segue\current` (the build folder name
+under `%ProgramFiles%\Segue\app`) is owned by `segue-update` in W4; write it
+with `[IO.File]::WriteAllText` until then so PowerShell 5.1 does not add a
+UTF-16 BOM.
+
+**Windows test gotchas:**
+
+- PowerShell 5.1 `>` writes UTF-16 LE with BOM. Run key, bundle, and ticket
+  generators through `cmd /c "... > file"` or write files with
+  `[IO.File]::WriteAllText($absPath, $text)`.
+- Test NRPT with `Clear-DnsClientCache` followed by `Resolve-DnsName <name>`
+  (no `-Server`), `[Net.Dns]::GetHostAddresses()`, or `curl.exe`. `nslookup`
+  bypasses the Windows DNS Client and NRPT.
+- `netsh wfp show state file=<path>` emits multiple XML root elements; truncate
+  at `</wfpstate>` before parsing as XML. For live allow/block verdicts, enable
+  `auditpol /set /subcategory:"Filtering Platform Connection" /success:enable /failure:enable`
+  and match Security Event IDs 5156/5157 `FilterRTID` against `filterId`.
+
+## Verified and remaining on Windows
+
+Verified on a real Windows machine (Instabox, 2026-12-09): armed steady state
+(WFP filter set, sublayer weight, loopback/ICMP/boot-time filters, empty
+NOERROR with RA set, ordinary traffic direct), kill kernel (permit gone, names
+on guard, AI CIDRs dropped, restart recovery), kill service (job closes kernel,
+SCM restarts and converges), reboot armed and reboot clear, Restore network
+with `SegueService` suspended, NRPT updates taking effect without restarting
+`Dnscache`, and no DoH upgrade for loopback NRPT servers.
+
+Still to confirm on Windows: Group Policy NRPT overriding local rules
+(`nrpt_overridden_by_policy`), installer/update rows (W4), Tono migration rows
+(W6), and the automated VM matrix (W7).

@@ -345,9 +345,9 @@ The matrix is the Mac's table with Windows commands:
 
 ## 7. Stages
 
-Lanes branch from `feat/segue-rebuild` into `feat/segue-windows`, so the Mac
-PR never carries Windows files. No lane touches `apps/macos`. Sizes are one
-person, estimated.
+Lanes branch from `feat/segue-windows` (whose macOS rebuild base is now on
+`main`), so Windows work integrates on `feat/segue-windows` before landing on
+`main`. No lane touches `apps/macos`. Sizes are one person, estimated.
 
 | Lane | Files | Starts | Done when | Size |
 | --- | --- | --- | --- | --- |
