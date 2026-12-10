@@ -3,6 +3,9 @@ import Foundation
 import SegueHelperCore
 import SegueReleaseCore
 
+// launchd never trims the log files it opens for us (DaemonLogRotation).
+DaemonLogRotation.rotateStandardStreams()
+
 do {
     try runReleaseDaemon()
 } catch {

@@ -63,4 +63,32 @@ final class FoundationProcessLauncherTests: XCTestCase {
         XCTAssertTrue(proc.waitUntilExited(timeout: 5))
         XCTAssertFalse(proc.isRunning)
     }
+
+    /// A daemon's launchd log rotates at start: stdout and stderr on one
+    /// full file rotate it once, both move to a fresh file with the old
+    /// mode, and a file below the cap stays where it is.
+    func testDaemonStreamsRotateAFullLaunchdLogOnce() throws {
+        let root = try temporaryDirectory("segue-daemon-log")
+        let full = root.appendingPathComponent("core-helper.err.log")
+        let small = root.appendingPathComponent("release.err.log")
+        try Data(repeating: 0x61, count: 64).write(to: full)
+        try Data("kept\n".utf8).write(to: small)
+        chmod(full.path, 0o644)
+        let out = open(full.path, O_WRONLY | O_APPEND)
+        let err = dup(out)
+        let other = open(small.path, O_WRONLY | O_APPEND)
+        defer { close(out); close(err); close(other) }
+
+        DaemonLogRotation.rotateStandardStreams([out, err, other], rotateBytes: 64)
+        _ = "out\n".withCString { write(out, $0, 4) }
+        _ = "err\n".withCString { write(err, $0, 4) }
+        _ = "new\n".withCString { write(other, $0, 4) }
+
+        XCTAssertEqual(try String(contentsOf: full, encoding: .utf8), "out\nerr\n")
+        XCTAssertEqual(try posixMode(at: full), 0o644)
+        XCTAssertEqual(try Data(contentsOf: root.appendingPathComponent("core-helper.err.log.1")).count, 64)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: full.path + ".1.1"))
+        XCTAssertEqual(try String(contentsOf: small, encoding: .utf8), "kept\nnew\n")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: small.path + ".1"))
+    }
 }

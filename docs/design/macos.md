@@ -545,7 +545,10 @@ only thing the app writes, and the helper accepts only that path
 **Logs.** launchd writes each daemon's stdout and stderr to
 `/Library/Logs/Segue/<daemon>.{out,err}.log` (for example
 `core-helper.err.log`), never `/dev/null` (rule 5). The kernel log stays
-under the state directory. Log rotation is a later task. The kernel JSON
+under the state directory. Each daemon rotates its own launchd log at
+start: a file of 1 MiB or more moves to `<name>.1`, replacing the previous
+backup, so a crash-looping daemon cannot grow it without bound. The kernel's
+stdout and stderr capture files rotate the same way at each launch. The kernel JSON
 and tickets are never written (the FFI plan's rule,
 `docs/design/ffi-kernel-embedding.md` §3.4; the kernel's `Debug` for tickets
 already redacts). Export is a zip the user asks for: those two logs, the
