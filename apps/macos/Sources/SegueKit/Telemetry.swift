@@ -489,7 +489,8 @@ public struct TelemetryScanner: Sendable {
                 ))
             }
         }
-        defaults.set(Array(seen).sorted().suffix(500), forKey: Self.seenCrashesKey)
+        // An ArraySlice is not a property-list type: UserDefaults would throw.
+        defaults.set(Array(Array(seen).sorted().suffix(500)), forKey: Self.seenCrashesKey)
         return out
     }
 
