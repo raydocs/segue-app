@@ -67,7 +67,7 @@ function Launch([string] $name, [string] $exe, [string[]] $argv) {
         $times += $sw.ElapsedMilliseconds
         if ($i -lt 2) { KillTree $p.Id }
     }
-    "$name launch-to-window ms: $($times -join ', ')" | Tee-Object -Append "$Out/summary.txt"
+    "$name launch-to-window ms: $($times -join ', ')" | Tee-Object -Append "$Out/summary.txt" | Out-Host
     $p
 }
 
@@ -91,6 +91,22 @@ foreach ($t in 9, 19, 29, 39, 49) {
 $p.WaitForExit(30000) | Out-Null
 "gpui self-reported phases (name, ms since start, private bytes, open-to-first-render ms):" | Tee-Object -Append "$Out/summary.txt"
 Get-Content $log | Tee-Object -Append "$Out/summary.txt"
+
+# Tauri Segue.exe: the native window appears before its page; also time how
+# long until the msedgewebview2.exe renderer exists.
+$webview = @()
+for ($i = 0; $i -lt 3; $i++) {
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    $q = Start-Process $Tauri -PassThru
+    while ($sw.ElapsedMilliseconds -lt 30000) {
+        $kids = @(Get-CimInstance Win32_Process -Filter "Name='msedgewebview2.exe'" | Where-Object { (Tree $q.Id) -contains [int]$_.ProcessId })
+        if ($kids | Where-Object { $_.CommandLine -match '--type=renderer' }) { break }
+        Start-Sleep -Milliseconds 20
+    }
+    $webview += $sw.ElapsedMilliseconds
+    KillTree $q.Id
+}
+"tauri launch-to-webview-renderer ms: $($webview -join ', ')" | Tee-Object -Append "$Out/summary.txt" | Out-Host
 
 # Tauri Segue.exe: visible, idle CPU, screenshot, then hidden (WM_CLOSE hides it).
 $p = Launch "tauri" $Tauri $null
