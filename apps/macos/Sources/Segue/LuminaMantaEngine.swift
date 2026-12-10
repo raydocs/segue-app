@@ -411,65 +411,76 @@ enum LuminaMantaEngine {
         let lx = 0.32, ly = 0.78, lz = 0.54
         let hx = 0.18, hy = 0.44, hz = 0.88
 
-        context.drawLayer { layer in
+        func drawQuad(_ q: Quad, in layer: inout GraphicsContext) {
+            let ax = q.p10.x - q.p01.x
+            let ay = q.p10.y - q.p01.y
+            let az = q.p10.z - q.p01.z
+            let bx = q.p11.x - q.p00.x
+            let by = q.p11.y - q.p00.y
+            let bz = q.p11.z - q.p00.z
+
+            var nx = ay * bz - az * by
+            var ny = az * bx - ax * bz
+            var nz = ax * by - ay * bx
+            let lenSq: Double = nx * nx + ny * ny + nz * nz
+            let len: Double = sqrt(lenSq)
+            if len > 1e-6 {
+                nx /= len
+                ny /= len
+                nz /= len
+            }
+
+            let underside = nz < 0
+            if underside {
+                nx = -nx
+                ny = -ny
+                nz = -nz
+            }
+
+            let dotL: Double = nx * lx + ny * ly + nz * lz
+            let dotH: Double = nx * hx + ny * hy + nz * hz
+            let ndotl = clamp(dotL, 0, 1)
+            let ndoth = clamp(dotH, 0, 1)
+            let fresnel = pow(1.0 - clamp(nz, 0, 1), 1.82)
+            let aAvg = (q.p00.a + q.p11.a) * 0.5
+
+            var col = mat.shadow.mixed(with: mat.mid, t: smoothstep(0.04, 0.74, ndotl))
+            col = col.mixed(with: mat.bright, t: smoothstep(0.52, 0.98, ndotl) * 0.76)
+            if underside {
+                col = col.mixed(with: mat.under, t: 0.44)
+            }
+
+            let iridAngleA: Double = aAvg * 3.3 + nx * 2.6
+            let iridAngleB: Double = ny * 1.8 + effT * 0.8
+            let iridPhase: Double = 0.5 + 0.5 * sin(iridAngleA + iridAngleB)
+            let iridTone = mat.iridA.mixed(with: mat.iridB, t: iridPhase)
+            let iridEdge: Double = smoothstep(0.30, 0.96, aAvg) * 0.28
+            let iridAmt = clamp(fresnel * 0.64 + iridEdge, 0, 0.78)
+            col = col.mixed(with: iridTone, t: iridAmt)
+            col = col.mixed(with: mat.rim, t: fresnel * 0.52)
+
+            let specScale: Double = underside ? 0.35 : 0.88
+            let specAmt = clamp(pow(ndoth, 20.0) * specScale, 0, 0.94)
+            col = col.mixed(with: mat.spec, t: specAmt)
+
+            let depthDim = clamp((q.zAvg + 1.15) / 2.3, 0.80, 1.0)
+            let fillColor = col.scaled(depthDim).swiftColor(opacity: 1.0)
+
+            var quadPath = Path()
+            quadPath.move(to: CGPoint(x: q.p00.sx, y: q.p00.sy))
+            quadPath.addLine(to: CGPoint(x: q.p10.sx, y: q.p10.sy))
+            quadPath.addLine(to: CGPoint(x: q.p11.sx, y: q.p11.sy))
+            quadPath.addLine(to: CGPoint(x: q.p01.sx, y: q.p01.sy))
+            quadPath.closeSubpath()
+
+            layer.fill(quadPath, with: .color(fillColor))
+            layer.stroke(quadPath, with: .color(fillColor), style: StrokeStyle(lineWidth: 0.85, lineJoin: .round))
+        }
+
+        context.drawLayer { (layer: inout GraphicsContext) -> Void in
             layer.opacity = resting ? 0.78 : 0.90
             for q in quads {
-                let ax = q.p10.x - q.p01.x
-                let ay = q.p10.y - q.p01.y
-                let az = q.p10.z - q.p01.z
-                let bx = q.p11.x - q.p00.x
-                let by = q.p11.y - q.p00.y
-                let bz = q.p11.z - q.p00.z
-
-                var nx = ay * bz - az * by
-                var ny = az * bx - ax * bz
-                var nz = ax * by - ay * bx
-                let len = sqrt(nx * nx + ny * ny + nz * nz)
-                if len > 1e-6 {
-                    nx /= len
-                    ny /= len
-                    nz /= len
-                }
-
-                let underside = nz < 0
-                if underside {
-                    nx = -nx
-                    ny = -ny
-                    nz = -nz
-                }
-
-                let ndotl = clamp(nx * lx + ny * ly + nz * lz, 0, 1)
-                let ndoth = clamp(nx * hx + ny * hy + nz * hz, 0, 1)
-                let fresnel = pow(1.0 - clamp(nz, 0, 1), 1.82)
-                let aAvg = (q.p00.a + q.p11.a) * 0.5
-
-                var col = mat.shadow.mixed(with: mat.mid, t: smoothstep(0.04, 0.74, ndotl))
-                col = col.mixed(with: mat.bright, t: smoothstep(0.52, 0.98, ndotl) * 0.76)
-                if underside {
-                    col = col.mixed(with: mat.under, t: 0.44)
-                }
-
-                let iridPhase = 0.5 + 0.5 * sin(aAvg * 3.3 + nx * 2.6 + ny * 1.8 + effT * 0.8)
-                let iridTone = mat.iridA.mixed(with: mat.iridB, t: iridPhase)
-                let iridAmt = clamp(fresnel * 0.64 + smoothstep(0.30, 0.96, aAvg) * 0.28, 0, 0.78)
-                col = col.mixed(with: iridTone, t: iridAmt)
-                col = col.mixed(with: mat.rim, t: fresnel * 0.52)
-
-                let specAmt = clamp(pow(ndoth, 20.0) * (underside ? 0.35 : 0.88), 0, 0.94)
-                col = col.mixed(with: mat.spec, t: specAmt)
-
-                let depthDim = clamp((q.zAvg + 1.15) / 2.3, 0.80, 1.0)
-                let fillColor = col.scaled(depthDim).swiftColor(opacity: 1.0)
-
-                var quadPath = Path()
-                quadPath.move(to: CGPoint(x: q.p00.sx, y: q.p00.sy))
-                quadPath.addLine(to: CGPoint(x: q.p10.sx, y: q.p10.sy))
-                quadPath.addLine(to: CGPoint(x: q.p11.sx, y: q.p11.sy))
-                quadPath.addLine(to: CGPoint(x: q.p01.sx, y: q.p01.sy))
-                quadPath.closeSubpath()
-
-                layer.fill(quadPath, with: .color(fillColor))
-                layer.stroke(quadPath, with: .color(fillColor), style: StrokeStyle(lineWidth: 0.85, lineJoin: .round))
+                drawQuad(q, in: &layer)
             }
         }
 

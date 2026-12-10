@@ -196,10 +196,16 @@ enum ZipStore {
             [.year, .month, .day, .hour, .minute, .second],
             from: date
         )
-        let year = max(0, min(127, (parts.year ?? 1980) - 1980))
-        let time = UInt16((parts.hour ?? 0) << 11 | (parts.minute ?? 0) << 5 | (parts.second ?? 0) / 2)
-        let day = UInt16(year << 9 | (parts.month ?? 1) << 5 | (parts.day ?? 1))
-        return (time, day)
+        let rawYear: Int = parts.year ?? 1980
+        let year: Int = max(0, min(127, rawYear - 1980))
+        let hour: Int = max(0, min(23, parts.hour ?? 0))
+        let minute: Int = max(0, min(59, parts.minute ?? 0))
+        let second: Int = max(0, min(59, parts.second ?? 0))
+        let month: Int = max(1, min(12, parts.month ?? 1))
+        let monthDay: Int = max(1, min(31, parts.day ?? 1))
+        let timeBits: Int = (hour << 11) | (minute << 5) | (second / 2)
+        let dayBits: Int = (year << 9) | (month << 5) | monthDay
+        return (UInt16(timeBits), UInt16(dayBits))
     }
 
     private static func appendUInt16(_ value: UInt16, to data: inout Data) {
