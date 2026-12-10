@@ -20,9 +20,12 @@ public enum DiagnosticsRedactor {
         for secret in secretsLongest where secret.count >= 8 {
             out = out.replacingOccurrences(of: secret, with: "<redacted>")
         }
+        out = redactPrivateKeys(out)
         out = redactKeyedSecrets(out)
+        out = redactKeyValueSecrets(out)
         out = redactBearer(out)
         out = redactTickets(out)
+        out = redactJWTs(out)
         out = redactHome(out, home: home)
         let peers = peerAddresses.sorted { $0.count > $1.count }
         for peer in peers where peer.count >= 3 && (peer.contains(".") || peer.contains(":")) {
@@ -88,11 +91,26 @@ public enum DiagnosticsRedactor {
         }
     }
 
+    private static func redactPrivateKeys(_ text: String) -> String {
+        let pattern = #"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"#
+        return replace(text, pattern: pattern) { _, _ in
+            "<redacted-key>"
+        }
+    }
+
     private static func redactKeyedSecrets(_ text: String) -> String {
-        let pattern = #"(?i)"(token|authorization|proxy_authorization|refreshToken|accessToken|ticket|deviceTicket|refresh_token|access_token|device_ticket)"\s*:\s*"(?:\\.|[^"\\])*""#
+        let pattern = #"(?i)"(token|authorization|proxy_authorization|refreshToken|accessToken|ticket|deviceTicket|refresh_token|access_token|device_ticket|password|obfs_password|auth_str|secret|private_key|privateKey|secret_key|secretKey|api_key|apiKey|psk|signing_key|signingKey)"\s*:\s*"(?:\\.|[^"\\])*""#
         return replace(text, pattern: pattern) { match, source in
             let key = source.substring(with: match.range(at: 1))
             return "\"\(key)\":\"<redacted>\""
+        }
+    }
+
+    private static func redactKeyValueSecrets(_ text: String) -> String {
+        let pattern = #"(?i)\b(token|access_token|refresh_token|ticket|device_ticket|password|obfs_password|auth_str|secret|private_key|secret_key|api_key|psk|signing_key)\s*=\s*(?!<redacted)([^\s"',;}\]]+)"#
+        return replace(text, pattern: pattern) { match, source in
+            let key = source.substring(with: match.range(at: 1))
+            return "\(key)=<redacted>"
         }
     }
 
@@ -107,6 +125,13 @@ public enum DiagnosticsRedactor {
         let pattern = #"SGT1\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+"#
         return replace(text, pattern: pattern) { _, _ in
             "<redacted-ticket>"
+        }
+    }
+
+    private static func redactJWTs(_ text: String) -> String {
+        let pattern = #"\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b"#
+        return replace(text, pattern: pattern) { _, _ in
+            "<redacted>"
         }
     }
 

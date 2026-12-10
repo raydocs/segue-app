@@ -51,6 +51,27 @@ final class RestoreNetworkTests: XCTestCase {
         XCTAssertEqual(parts.model.notice, ConnectionModel.networkRestoredNotice)
     }
 
+    /// The same poll must not hide a failed fallback either: the user
+    /// confirmed Restore and has to see that it did not happen.
+    func testPollDuringStalledDisarmStillShowsAFailedFallback() async throws {
+        final class Box: @unchecked Sendable { var model: ConnectionModel? }
+        let box = Box()
+        let parts = try await makeParts(
+            helperDisarm: { _ in
+                await box.model?.pollRefresh()
+                try await Task.sleep(nanoseconds: 5_000_000_000)
+                return Self.disarmedHelper
+            },
+            releaseHandler: { throw ReleaseClientError.transport }
+        )
+        box.model = parts.model
+        await parts.model.confirmRestoreAfterAsking()
+
+        XCTAssertEqual(parts.release.restoreCalls, 1)
+        XCTAssertNil(parts.model.notice)
+        XCTAssertEqual(parts.model.lastError, "Couldn't reach the release daemon on this Mac.")
+    }
+
     func testAnsweringHelperMeansNoReleaseDaemon() async throws {
         let parts = try await makeParts(helperDisarm: { _ in Self.disarmedHelper })
         await parts.model.confirmRestoreAfterAsking()
@@ -82,6 +103,59 @@ final class RestoreNetworkTests: XCTestCase {
         XCTAssertEqual(parts.model.notice, ConnectionModel.networkRestoredNotice)
     }
 
+    /// Intent cleared but the helper could not release the layer: the
+    /// release daemon finishes the job.
+    func testHelperReleaseFailureFallsBack() async throws {
+        let parts = try await makeParts(helperDisarm: { _ in
+            throw HelperClientError.rejected(code: "release_failed")
+        })
+        await parts.model.confirmRestoreAfterAsking()
+        XCTAssertEqual(parts.release.restoreCalls, 1)
+        XCTAssertEqual(parts.model.notice, ConnectionModel.networkRestoredNotice)
+    }
+
+    /// A failed Restore stays on screen through a later successful poll.
+    func testLaterPollKeepsAFailedRestoreError() async throws {
+        let parts = try await makeParts(
+            helperDisarm: { _ in throw HelperClientError.transport },
+            releaseHandler: { throw ReleaseClientError.transport }
+        )
+        await parts.model.confirmRestoreAfterAsking()
+        await parts.model.pollRefresh()
+        XCTAssertEqual(parts.model.lastError, "Couldn't reach the release daemon on this Mac.")
+    }
+
+    /// A failed Restore stays on screen through a later failed poll too.
+    func testLaterFailedPollKeepsAFailedRestoreError() async throws {
+        let parts = try await makeParts(
+            helperDisarm: { _ in throw HelperClientError.transport },
+            releaseHandler: { throw ReleaseClientError.transport }
+        )
+        await parts.model.confirmRestoreAfterAsking()
+        parts.helper.statusHandler = { throw HelperClientError.notInstalled }
+        await parts.model.pollRefresh()
+        XCTAssertEqual(parts.model.lastError, "Couldn't reach the release daemon on this Mac.")
+        parts.helper.statusHandler = { throw HelperClientError.transport }
+        await parts.model.pollRefresh()
+        XCTAssertEqual(parts.model.lastError, "Couldn't reach the release daemon on this Mac.")
+    }
+
+    /// A disarm computed before a reconnect is refused as stale; the app
+    /// re-reads the generation and sends it once more.
+    func testStaleDisarmIsRetriedWithTheCurrentGeneration() async throws {
+        final class Count: @unchecked Sendable { var gens: [UInt64] = [] }
+        let count = Count()
+        let parts = try await makeParts(helperDisarm: { intent in
+            count.gens.append(intent.generation)
+            if count.gens.count == 1 { throw HelperClientError.rejected(code: "stale_generation") }
+            return Self.disarmedHelper
+        })
+        await parts.model.confirmRestoreAfterAsking()
+        XCTAssertEqual(count.gens.count, 2)
+        XCTAssertEqual(parts.release.restoreCalls, 0)
+        XCTAssertNil(parts.model.lastError)
+    }
+
     func testDefinitiveRefusalDoesNotFallBack() async throws {
         let parts = try await makeParts(helperDisarm: { _ in
             throw HelperClientError.unauthorized
@@ -91,6 +165,43 @@ final class RestoreNetworkTests: XCTestCase {
         XCTAssertEqual(parts.release.restoreCalls, 0)
         XCTAssertEqual(parts.model.helperAvailability, .unauthorized)
         XCTAssertNil(parts.model.notice)
+        // Restore cannot succeed now, so it is not offered again (rule 6).
+        XCTAssertFalse(parts.model.canRestoreNetwork)
+        parts.model.requestRestoreNetwork()
+        XCTAssertFalse(parts.model.restoreNeedsConfirmation)
+    }
+
+    /// With the helper missing only the release daemon could restore. When
+    /// its socket is gone too, Restore cannot finish and is not offered.
+    func testRestoreIsNotOfferedWhenNeitherDaemonIsInstalled() async throws {
+        let parts = try await makeParts(helperDisarm: { _ in throw HelperClientError.notInstalled })
+        parts.helper.statusHandler = { throw HelperClientError.notInstalled }
+        parts.release.isInstalled = false
+        await parts.model.pollRefresh()
+
+        XCTAssertEqual(parts.model.helperAvailability, .notInstalled)
+        XCTAssertFalse(parts.model.canRestoreNetwork)
+        parts.model.requestRestoreNetwork()
+        XCTAssertFalse(parts.model.restoreNeedsConfirmation)
+        // The release daemon alone can still do it.
+        parts.release.isInstalled = true
+        XCTAssertTrue(parts.model.canRestoreNetwork)
+    }
+
+    /// A poll that finds the helper refusing this app closes an open
+    /// confirmation: confirming would only send a request it refuses.
+    func testConfirmationClosesWhenAPollTurnsUnauthorized() async throws {
+        let parts = try await makeParts(helperDisarm: { _ in Self.disarmedHelper })
+        parts.model.requestRestoreNetwork()
+        XCTAssertTrue(parts.model.restoreNeedsConfirmation)
+        parts.helper.statusHandler = { throw HelperClientError.unauthorized }
+        await parts.model.pollRefresh()
+
+        XCTAssertEqual(parts.model.helperAvailability, .unauthorized)
+        XCTAssertFalse(parts.model.restoreNeedsConfirmation)
+        await parts.model.confirmRestoreNetwork()
+        XCTAssertEqual(parts.helper.disarmIntents.count, 0)
+        XCTAssertEqual(parts.release.restoreCalls, 0)
     }
 
     func testFailedReleaseSurfacesItsOwnError() async throws {
@@ -285,6 +396,7 @@ private final class FakeRelease: ReleaseControlling, @unchecked Sendable {
         failures: [],
         outcome: ReleaseOutcome.restored
     ) }
+    var isInstalled = true
     private let lock = NSLock()
     private var calls = 0
 

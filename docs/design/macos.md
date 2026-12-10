@@ -137,25 +137,37 @@ the kernel the whole time the user is connected.
 Two different layers, both owned by the helper, neither of them
 `block drop all`:
 
-1. **PF anchor `segue.ailock`.** `/etc/pf.conf` gets the anchor declaration
-   only, never `load anchor "…" from`, for the same reason as Tono: Apple's
-   `pfctl` loads that file at boot, including Safe Mode, and this daemon does
-   not run there (`KillSwitchPF.swift:709-726`,
-   `docs/decisions/034-2026-09-30-pf-conf-does-not-load-rules-at-boot.md`).
-   While intent is armed the helper loads the child in one `pfctl -f`
-   transaction (`kernelMainConfiguration` in the same file). The declaration
-   does nothing until pfctl reads the file, so on every arm the helper checks
-   that the live main ruleset calls `segue.ailock` and reloads `pf.conf` when
-   it does not. It holds a `pfctl -E` reference while armed (`pf.reference`,
-   §4) and releases it with `pfctl -X` on disarm. On a Mac that never ran PF,
+1. **PF anchor `com.apple/segue.ailock`.** Stock `/etc/pf.conf` already
+   calls every `com.apple` child through `anchor "com.apple/*"`, so Segue
+   never edits or reloads `pf.conf`. A reload replaces the main ruleset and
+   drops anchors other products loaded at runtime (a VPN's top-level anchor
+   was lost this way on a test Mac). Nothing Segue owns is loaded at boot,
+   including Safe Mode, where this daemon does not run
+   (`docs/decisions/034-2026-09-30-pf-conf-does-not-load-rules-at-boot.md`).
+   While intent is armed the helper loads the child in one `pfctl -f -`
+   transaction. On every arm it checks that the live main ruleset still calls
+   `com.apple/*`; if someone replaced Apple's ruleset, the arm reports
+   `pf_hook_rejected` instead of reloading. It holds a `pfctl -E` reference
+   while armed (`pf.reference`,
+   §4) and releases it with `pfctl -X` on disarm. The record lists every
+   token that may still be held, newest last; a token leaves it only once
+   `pfctl -X` succeeds or `pfctl -s References` no longer lists it, so an
+   interrupted release is retried by the next disarm or Restore. On a Mac that never ran PF,
    loaded rules would otherwise match nothing. A CIDR new to the anchor has
    its states killed (`pfctl -k 0.0.0.0/0 -k <cidr>`), never `-F states`. The
-   steady-state skip lasts at most 30 s and only while the resolver files on
-   disk match; after that the arm re-proves the hook, the live anchor and the
-   PF state, so a flushed anchor or deleted file is repaired. Rules, in order:
-   pass on `lo0`, pass on the current utun if one exists, then
-   `block drop out quick` to each AI CIDR, with its own `label` so pfctl
-   cannot collapse rules (`HelperProtocolVersion.swift:52-63` is the bug that
+   steady-state skip lasts at most 5 s and only while the resolver files on
+   disk match; after that the arm re-proves the parent call, the live anchor and the
+   PF state, so a flushed anchor or deleted file is repaired. The anchor
+   counts as held only when PF is enabled, the main ruleset calls
+   `com.apple/*`, the live rules block every listed CIDR, and every CIDR's
+   state kill succeeded; a status that is armed but not held shows the menu
+   as degraded. Rules, per CIDR: `pass out quick on lo0` to that CIDR with
+   `no state` (label `segue-ai-lo-N`; a stateful pass matches only the SYN,
+   so the SYN-ACK of a lo0 flow inside the prefix would hit the block), then `block drop out quick` to it, scoped
+   `on ! <utun>` when a tunnel is up (label `segue-ai-N`). There is no
+   unconditional pass on `lo0` or the utun, because a `quick` pass there
+   would also pass traffic another product's later anchor meant to block.
+   Each rule has its own `label` so pfctl cannot collapse rules (`HelperProtocolVersion.swift:52-63` is the bug that
    taught that). No `user` match: the kernel reaches the IDC exit by IP, never
    by dialling an AI address (`renderAIHomeRules`, `KillSwitchPF.swift:625-649`).
    The CIDR list is the kernel's list: the 3 CIDRs in segue-core's
@@ -174,8 +186,16 @@ Two different layers, both owned by the helper, neither of them
    - A resolver file without Segue's marker belongs to someone else (Tono,
      a VPN, MDM). The helper neither overwrites nor removes it, and reports
      `resolver_file_foreign`; that name is not held. If the guard listener
-     cannot bind its port, the files are not pointed at it
-     (`guard_port_taken`), because another listener there could answer.
+     cannot bind its port, another listener there could answer, so Segue's
+     own files are rewritten to `nameserver 127.0.0.2` (loopback, nothing
+     listens; a TEST-NET address such as `192.0.2.1` routes out the
+     default gateway and leaves the Mac) and armed lookups time out
+     (`guard_port_taken`). A failed rewrite is an error, not ignored. The next
+     converge points them back at the guard once the port is free.
+   - The helper's watchdog timer re-converges an armed layer every 5 s, so a
+     flushed anchor or a deleted resolver file is repaired without a client
+     reading status. The anchor counts as loaded only when its live rules
+     block every listed CIDR, and `held` needs both the anchor and the names.
    - While intent is armed, every suffix has an `/etc/resolver/<suffix>` file
      (`resolver(5)`): `nameserver 127.0.0.1` and `port <n>`. Armed names take
      that listener; other names never see it. The built-in list is the
@@ -240,8 +260,17 @@ path; `docs/research/tono-and-segue-app-suite.md` §6 item 12). The
 kernel being down is not a reason to clear intent.
 
 **Disarm.** Only an explicit user action: Disconnect, or Restore network.
-The helper clears intent, deletes its marked resolver files, then
-flushes the anchor. A lost disarm reply is not a release; the app shows the helper's
+The helper clears intent, deletes every resolver file carrying its marker
+(not only the current list's, so a dropped suffix or a list still empty
+after a restart is covered; an unreadable file fails the release), then
+flushes the anchor and releases its PF token. Arm and disarm carry a
+generation: arm stores one above the last, and a disarm older than the
+stored generation while armed is refused with `stale_generation`, so a
+delayed Disconnect cannot undo a newer Connect (the app rereads the
+generation and retries once). If the release does not finish, the helper
+keeps it pending, retries it, stops the kernel and answers
+`release_failed`; the app then falls back to Restore network, and a failed
+Restore stays on screen until the next user action. A lost disarm reply is not a release; the app shows the helper's
 read-back. Restore network is the release daemon (§3), so a stuck helper
 cannot trap the user. Names are released before the anchor is flushed.
 
@@ -355,13 +384,66 @@ legacy `/Library/PrivilegedHelperTools/segue-*` files it finds. It verifies
 each staged binary with `codesign --verify --strict` before the swap,
 treats the same complete build as a no-op only when the installed files
 match the app's byte for byte, and refuses a lower build (exit 3). One
-installer runs at a time (a lock under `Application Support/Segue`). A
+installer runs at a time (`flock` on `Application Support/Segue/.install.lock`,
+which the kernel drops when the holder dies, so there is no stale lock). A
 same-build repair points `current` at the staged copy before it replaces the
-build directory, so `current` never dangles. A release installer
+build directory, so `current` never dangles; `.stage.<build>.<pid>` still
+counts as `<build>` for the downgrade check. A release installer
 (`DEV_FLAGS=0`) installs only from inside a signed `Segue.app`: it refuses
-`--build` and the source overrides, requires a Developer ID team on the app,
-and checks the app and every staged binary against that team
-(`anchor apple generic and certificate leaf[subject.OU] = "<team>"`). It clears extended attributes from the staged binaries and the
+`--build` and the source overrides, copies the app into a root-owned
+temporary directory, verifies that copy against Segue's pinned publisher
+(team `YY57758GS7`, identifier `com.raydocs.segue`, a Developer ID
+Application leaf), and installs every binary, plist and `ai-lock.txt` from
+the verified copy. The team is never read from the app being installed. An
+`ai-lock.extra.txt` that an older build kept in `bin/<build>/` moves beside
+the intent, on apply and on uninstall, before `bin/` is touched; uninstall
+keeps it while the intent or policy remain. The installer works in a fresh
+root-owned 0700 directory under `/private/tmp`, signals only a
+`segue-kernel` whose path is under `Application Support/Segue/bin/`, keeps
+any PF token it cannot prove released, flushes the pre-`com.apple`
+top-level `segue.ailock` anchor, and clears the old mkdir lock directory if
+its owner is gone. A packaged `ai-lock.txt` must carry the product floor
+(every entry of segue-core main's built-in list, in
+`apps/macos/scripts/ai-lock.floor.txt`); `package-macos.sh` (whole-line,
+fixed-string match) and the app refuse a list without it. The installer
+keeps a PF token unless `pfctl -X` succeeded or a References read no
+longer lists it. The menu installs through that same script, not a second
+installer: `BundledHelperInstaller` runs the app's own
+`Contents/Resources/install-helper.sh --apply --uid <uid>` with `osascript`
+`do shell script … with administrator privileges`, which shows the system
+password prompt, and reads the script's exit status (0, 3, or a failure line).
+The script runs as root and its publisher check starts only after
+elevation, so it cannot vouch for itself: the app offers the button only
+when the script, after resolving symlinks, and every directory above it
+are owned by root and writable by neither group nor others
+(`BundledHelperInstaller.onlyRootCanModify`, checked at launch and again
+at the click), and the root shell starts with a fixed `PATH` and nothing
+else from the user's environment. A copy a tester dragged to
+`/Applications` is owned by that user (and `/Applications` is
+admin-group writable), so it offers no button; the popover tells the
+tester to run `sudo …/install-helper.sh --apply` in Terminal instead,
+which is the same installer and keeps the team pin, the verified copy,
+the lock and the downgrade floor. An OS-verified entry point
+(`SMAppService` or a signed root-owned launcher) would bring the in-app
+button back for every copy; it is not built yet.
+The popover offers Install when the helper socket is missing and Repair
+when the helper refuses the app or speaks another protocol version, and
+the diagnostics card offers Repair under the same rule
+(`HelperInstallModel.canInstall(helper:)`, a complete same build is a
+no-op). Rule 6 hides the button after exit 3 until a read-back finds no
+helper at all, and after a completed install that the helper still
+refuses or speaks another version to, because running it again changes
+nothing. An app without the bundled script (`swift run`) offers no
+button. Restore network with the helper missing is offered only while
+the release daemon's socket exists, and a read-back that makes Restore
+impossible closes an open confirmation.
+Manual testers run `install-helper.sh` as root only from a
+copy no other user can write (the one inside `/Applications/Segue.app`, or
+their own checkout): its checks run after elevation and cannot vouch for
+the script itself. A release
+`package-macos.sh` requires `--ai-lock` and `--cloud-json`, and a packaged
+app with either file missing neither falls back to the user's `cloud.json`
+nor admits a policy against an empty AI list. It clears extended attributes from the staged binaries and the
 plists it writes, because files copied out of a downloaded DMG carry
 `com.apple.quarantine` and launchd refuses a quarantined plist
 (`Bootstrap failed: 5: Input/output error`).
@@ -451,6 +533,8 @@ next status read-back says it can succeed.
 | `internal` | failed with no code of its own | export diagnostics |
 | `dev_verb_refused` | `kernel_pause` on a production helper | none |
 | `intent_write_failed` | arm or disarm could not persist intent; nothing changed | retry, then Restore network |
+| `stale_generation` | disarm is older than the stored arm | read status, then disarm again |
+| `release_failed` | disarm could not finish the release; it stays pending and is retried | Restore network |
 | `bundle_not_configured` | helper has no bundle directory | repair the helper install |
 | `bundle_kernel_config_invalid` | kernel config empty, too large, or not a JSON object | sync the bootstrap again |
 | `bundle_policy_invalid` | policy bundle empty, too large, or not a JSON object | sync the bootstrap again |
@@ -543,15 +627,15 @@ reinstalling the current build always works (rule 7); the app compares
 `Release::update_available` and `Release::forced`. Updates install when the
 user clicks; automatic install waits until the updater has run for a month.
 
-## 5. Tests on the Mac mini
+## 5. Tests on macOS CI and throwaway VMs
 
-The runner is non-root, macOS 27, Xcode 27.2. It does not install a
-LaunchDaemon, does not load a system extension, and does not call `pfctl`.
-Rust tests stay on the existing Linux CI. The `apple:` job already runs on
-this mini (`segue-macos` in `.github/workflows/ci.yml`, the XCFramework and
-Swift package tests). App tests are another step on that job, not a new
-runner. The job is not ephemeral and its work dir is on the external disk;
-a test that touches `/etc`, `pfctl` or launchd does not belong there.
+Automated PR checks run on GitHub-hosted `macos-26` (the `macos` job in
+`.github/workflows/ci.yml`), with `macos-xcode27` on the owner's Mac mini
+available on demand (`workflow_dispatch` with `run_xcode27=true`). Neither CI
+runner installs a LaunchDaemon, loads a system extension, or calls `pfctl`.
+Rust and cloud tests run on Linux/hosted CI. The self-hosted Mac mini is not
+ephemeral and its work dir is on the external disk; a test that touches `/etc`,
+`pfctl` or launchd does not belong there.
 
 **On the mini, every PR:**
 
@@ -591,14 +675,21 @@ vendor networks:
 | Tono migration: clean, armed, stuck ledger, foreign loopback proxy (§8) | ends online; Tono's ledger byte-identical; no Tono label loaded |
 | Hard-coded DoH and QUIC to an unlisted IP | **expected leak**, asserted so nobody "fixes" the test by claiming the lock |
 
+The same VM runs the app end to end (`apps/macos/scripts/vm-app-e2e.sh`,
+rows in `apps/macos/scripts/vm/README.md`). It installs the ad-hoc DMG and
+presses the popover's own buttons for Connect, Disconnect, Quit and Restore
+with the helper paused. It then checks intent, resolver files, the anchor
+and the kernel. It also checks that the production peer requirement refuses
+an app without Segue's Developer ID; the other rows relax only the anchor
+and team clauses.
+
 Sleep, Safe Mode and a real notarized signature are manual on that VM, once,
 before a beta is handed out. They are not CI.
 
 ## 6. Stages
 
-Each stage is one PR into `feat/segue-rebuild`. Stages 1 to 3 run in
-parallel lanes and do not touch each other's files. Stages 4 to 6 wait for
-them. Sizes are one person, estimated.
+Stages 1 to 3 landed via `feat/segue-rebuild` into `main`; follow-up stages
+land as PRs into `main`. Sizes are one person, estimated.
 
 | | What | Done when | Size |
 | --- | --- | --- | --- |

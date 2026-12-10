@@ -891,6 +891,27 @@ function isUsableHttpsUrl(raw: string): boolean {
   const hostPart = authority.startsWith('[')
     ? authority.slice(0, authority.indexOf(']') + 1)
     : (authority.split(':', 1)[0] ?? '');
+  // An explicit port must be a real one: `:0`, `:00` or `:` are refused
+  // (the client would have nothing to connect to).
+  const portPart = authority.slice(hostPart.length);
+  if (portPart !== '') {
+    const port = portPart.slice(1);
+    if (!portPart.startsWith(':') || !/^[1-9][0-9]{0,4}$/.test(port) || Number(port) > 65535) {
+      return false;
+    }
+  }
+  // Same host grammar as the Rust client (`release.rs`): letters, digits
+  // and inner hyphens per label, or a bracketed IPv6 literal. A host the
+  // client would refuse must not become the highest published release.
+  if (!hostPart.startsWith('[')) {
+    const labels = hostPart.split('.');
+    if (
+      hostPart.length > 253 ||
+      !labels.every((l) => /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$/.test(l))
+    ) {
+      return false;
+    }
+  }
   return (
     parsed.protocol === 'https:' &&
     parsed.username === '' &&

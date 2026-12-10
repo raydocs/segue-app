@@ -1,5 +1,6 @@
 import Combine
 import Foundation
+import SegueHelperProtocol
 
 /// How the helper socket looked on the last definitive reply.
 public enum HelperAvailability: Equatable, Sendable {
@@ -42,7 +43,7 @@ public final class ConnectionModel: ObservableObject {
     public static let notFullyConnectedLine = "Not fully connected."
     public static let helperNotInstalledLine = "Helper not installed."
     public static let helperInstallInstructions =
-        "The Segue helper is not installed. Install it from the Segue disk image, then open this menu again. This app does not install the helper itself."
+        "The Segue helper is not installed. Use Install below, or without it run Contents/Resources/install-helper.sh --apply with sudo."
     public static let versionMismatchLine = "Helper version mismatch."
     public static let unauthorizedLine = "The helper refused this app."
     public static let unauthorizedReason = "The helper did not accept this app."
@@ -72,6 +73,12 @@ public final class ConnectionModel: ObservableObject {
     @Published public private(set) var policyValid: Bool
     @Published public private(set) var helperArmed: Bool
     @Published public private(set) var helperHeld: Bool
+
+    /// Armed, but the helper cannot prove the anchor and the names are both
+    /// in place. The menu must not show connected or guarding then.
+    public var holdUnproved: Bool {
+        helperAvailability == .ready && helperArmed && !helperHeld
+    }
     @Published public private(set) var aiLayerMode: String?
     @Published public private(set) var dnsMode: String?
     @Published public private(set) var tunInterface: String?
@@ -88,6 +95,15 @@ public final class ConnectionModel: ObservableObject {
     @Published public private(set) var helperLastError: String?
     @Published public private(set) var aiListError: String?
 
+    nonisolated public static let defaultSystemLogsFolder = URL(
+        fileURLWithPath: "/Library/Logs/Segue",
+        isDirectory: true
+    )
+    nonisolated public static let defaultSystemSupportFolder = URL(
+        fileURLWithPath: "/Library/Application Support/Segue",
+        isDirectory: true
+    )
+
     public let configFolder: URL
 
     private let client: any ControlClient
@@ -97,6 +113,9 @@ public final class ConnectionModel: ObservableObject {
     private let clock: (any PollClock)?
     private let fileManager: FileManager
     private let homePath: String
+    private let systemLogsFolder: URL
+    private let systemSupportFolder: URL
+    private let appBundle: Bundle
     private var latestKernel: KernelStatus?
     private var latestHelper: HelperStatus?
     private var mismatchedVersion: Int?
@@ -104,6 +123,8 @@ public final class ConnectionModel: ObservableObject {
     private var menuOpen = false
     private var closedSteps = 0
     private var readSerial = 0
+    /// A confirmed Restore failed. Polls keep its error on screen.
+    private var restoreFailed = false
     private var pollGeneration = 0
     private var pollTask: Task<Void, Never>?
     private var pollingStopped = false
@@ -123,7 +144,10 @@ public final class ConnectionModel: ObservableObject {
         release: (any ReleaseControlling)? = nil,
         restoreHelperTimeout: TimeInterval = RestoreNetworkTiming.helperTimeout,
         clock: (any PollClock)? = nil,
-        startsPolling: Bool = false
+        startsPolling: Bool = false,
+        systemLogsFolder: URL = ConnectionModel.defaultSystemLogsFolder,
+        systemSupportFolder: URL = ConnectionModel.defaultSystemSupportFolder,
+        appBundle: Bundle = .main
     ) {
         self.client = client
         self.helper = helper
@@ -133,6 +157,9 @@ public final class ConnectionModel: ObservableObject {
         self.configFolder = configFolder
         self.fileManager = fileManager
         self.homePath = homePath ?? fileManager.homeDirectoryForCurrentUser.path
+        self.systemLogsFolder = systemLogsFolder
+        self.systemSupportFolder = systemSupportFolder
+        self.appBundle = appBundle
         statusLine = Self.noStatusYet
         reasonText = ""
         showsConnected = false
@@ -246,8 +273,27 @@ public final class ConnectionModel: ObservableObject {
         }
     }
 
+    /// Whether Restore network can succeed from here (rule 6). A helper that
+    /// refused this app or speaks another protocol refuses the disarm, and
+    /// the release daemon is not asked then (`releaseShouldTakeOver`): it
+    /// checks peers the same way. A missing helper still falls back to it,
+    /// but only while the release daemon's socket is there.
+    public var canRestoreNetwork: Bool {
+        switch helperAvailability {
+        case .unauthorized, .versionMismatch:
+            return false
+        case .notInstalled:
+            return release?.isInstalled == true
+        case .unknown, .ready:
+            return true
+        }
+    }
+
     /// Shows the confirm step. Does not disarm.
     public func requestRestoreNetwork() {
+        guard canRestoreNetwork else {
+            return
+        }
         restoreNeedsConfirmation = true
     }
 
@@ -320,14 +366,15 @@ public final class ConnectionModel: ObservableObject {
             to: directory,
             now: now,
             home: homePath,
-            secrets: secrets,
+            secrets: secrets + localControlSecrets(),
             peerAddresses: peerAddresses,
             fileManager: fileManager
         )
     }
 
-    /// Zip of the current read-back, the recent read-backs, and logs.
-    /// Home paths, bearer tokens, and utun peer addresses are redacted.
+    /// Zip of the current read-back (with versions), recent read-backs,
+    /// daemon last-failure records, and daemon/kernel/user logs.
+    /// Home paths, tokens, keys, tickets, and utun peer addresses are redacted.
     @discardableResult
     public func exportDiagnosticsZip(
         to directory: URL,
@@ -344,13 +391,16 @@ public final class ConnectionModel: ObservableObject {
             ("status.json", status),
             ("readbacks.json", history),
         ]
-        var seen: Set<String> = []
-        for log in configLogs() + logs {
-            let name = "logs/" + ZipStore.safeLogName(log.name)
-            if seen.contains(name) {
-                continue
-            }
-            seen.insert(name)
+        for failure in systemLastFailures() {
+            let name = "last-failures/" + ZipStore.safeLogName(failure.name)
+            files.append((name, Data(failure.body.utf8)))
+        }
+        var seenLogCounts: [String: Int] = [:]
+        for log in collectedLogs() + logs {
+            let safe = ZipStore.safeLogName(log.name)
+            let count = seenLogCounts[safe, default: 0]
+            seenLogCounts[safe] = count + 1
+            let name = count == 0 ? "logs/\(safe)" : "logs/\(count + 1)-\(safe)"
             files.append((name, Data(log.body.utf8)))
         }
         return try DiagnosticsArchive.write(
@@ -358,7 +408,7 @@ public final class ConnectionModel: ObservableObject {
             to: directory,
             now: now,
             home: homePath,
-            secrets: secrets,
+            secrets: secrets + localControlSecrets(),
             peerAddresses: peerAddresses,
             fileManager: fileManager
         )
@@ -390,9 +440,7 @@ public final class ConnectionModel: ObservableObject {
         let serial = beginRead()
         do {
             if let helper {
-                let generation = (latestHelper?.generation ?? 0) + 1
-                let intent = DisarmIntent(generation: generation, intent: reason)
-                let status = try await helper.disarm(intent)
+                let status = try await sendDisarm(helper, reason: reason)
                 guard serial == readSerial else {
                     return false
                 }
@@ -434,10 +482,11 @@ public final class ConnectionModel: ObservableObject {
             apply(kernel: kernel)
             lastError = nil
         } catch {
-            guard serial == readSerial else {
-                return
-            }
+            // The user confirmed Restore. A poll that bumped the serial
+            // while it ran, or a later successful poll, must not hide that
+            // it failed; the next user action clears it.
             note(error)
+            restoreFailed = true
         }
     }
 
@@ -447,11 +496,10 @@ public final class ConnectionModel: ObservableObject {
             try await restoreViaRelease(serial: serial)
             return
         }
-        let generation = (latestHelper?.generation ?? 0) + 1
-        let intent = DisarmIntent(generation: generation, intent: .userDisconnect)
+        let known = latestHelper?.generation ?? 0
         do {
             let status = try await RestoreRace.withTimeout(seconds: restoreHelperTimeout) {
-                try await helper.disarm(intent)
+                try await Self.disarmFresh(helper, reason: .userDisconnect, known: known)
             }
             guard serial == readSerial else {
                 return
@@ -464,7 +512,6 @@ public final class ConnectionModel: ObservableObject {
             // helper stalled only means a newer read; it must not cancel the
             // fallback. The serial still guards what is shown afterwards.
             guard release != nil, Self.releaseShouldTakeOver(error) else {
-                guard serial == readSerial else { return }
                 throw error
             }
             try await restoreViaRelease(serial: serial)
@@ -485,6 +532,29 @@ public final class ConnectionModel: ObservableObject {
             : Self.networkPartiallyRestoredNotice)
     }
 
+    private func sendDisarm(_ helper: any HelperControlling, reason: DisarmReason) async throws
+        -> HelperStatus
+    {
+        try await Self.disarmFresh(helper, reason: reason, known: latestHelper?.generation ?? 0)
+    }
+
+    /// A disarm names the armed generation it is releasing. The helper
+    /// refuses one older than its stored arm, so a disarm computed before a
+    /// reconnect cannot undo it. The user asked for this one just now: read
+    /// the current generation and send it once more.
+    nonisolated private static func disarmFresh(
+        _ helper: any HelperControlling,
+        reason: DisarmReason,
+        known: UInt64
+    ) async throws -> HelperStatus {
+        do {
+            return try await helper.disarm(DisarmIntent(generation: known, intent: reason))
+        } catch HelperClientError.rejected(code: HelperErrorCode.staleGeneration) {
+            let fresh = try await helper.readStatus()
+            return try await helper.disarm(DisarmIntent(generation: fresh.generation, intent: reason))
+        }
+    }
+
     /// The release daemon takes over only when the helper gave no answer:
     /// it timed out, its socket is dead, or it is not installed at all (it
     /// may have left the machine locked behind it). A definitive refusal —
@@ -500,6 +570,9 @@ public final class ConnectionModel: ObservableObject {
         switch helperError {
         case .transport, .notInstalled:
             return true
+        case .rejected(code: HelperErrorCode.releaseFailed):
+            // Intent is clear but the helper could not release the layer.
+            return true
         case .versionMismatch, .unauthorized, .malformed, .rejected:
             return false
         }
@@ -511,6 +584,7 @@ public final class ConnectionModel: ObservableObject {
         }
         isBusy = true
         notice = nil
+        restoreFailed = false
         return true
     }
 
@@ -548,7 +622,7 @@ public final class ConnectionModel: ObservableObject {
         guard serial == readSerial else {
             return
         }
-        if helperOK && kernelOK {
+        if helperOK && kernelOK && !restoreFailed {
             lastError = nil
         }
     }
@@ -666,6 +740,11 @@ public final class ConnectionModel: ObservableObject {
         helperKernelLastStderr = latestHelper?.kernel?.lastStderr
         helperLastError = latestHelper?.lastError
         aiListError = latestHelper?.aiListError
+        // A read-back that makes Restore impossible closes an open
+        // confirmation; confirming would only send a refused request.
+        if restoreNeedsConfirmation && !canRestoreNetwork {
+            restoreNeedsConfirmation = false
+        }
 
         let utunUp = !(latestHelper?.tunInterface ?? "").isEmpty
         let armed = latestHelper?.armed == true
@@ -762,8 +841,13 @@ public final class ConnectionModel: ObservableObject {
     }
 
     private func note(_ error: Error) {
+        // Every user action resets `restoreFailed` in `begin()`, so while it
+        // is set the error comes from a background poll. That poll may update
+        // what it learned about the helper, but must not replace or clear the
+        // failed Restore the user has to see.
+        let keepError = restoreFailed
         guard let helperError = error as? HelperClientError else {
-            lastError = Self.userMessage(for: error)
+            if !keepError { lastError = Self.userMessage(for: error) }
             return
         }
         switch helperError {
@@ -771,24 +855,26 @@ public final class ConnectionModel: ObservableObject {
             helperAvailability = .notInstalled
             mismatchedVersion = nil
             latestHelper = nil
-            lastError = nil
+            if !keepError { lastError = nil }
             recompute()
         case let .versionMismatch(version):
             helperAvailability = .versionMismatch
             mismatchedVersion = version
             latestHelper = nil
-            lastError = nil
+            if !keepError { lastError = nil }
             recompute()
         case .unauthorized:
             helperAvailability = .unauthorized
             mismatchedVersion = nil
             latestHelper = nil
-            lastError = nil
+            if !keepError { lastError = nil }
             recompute()
         case .malformed, .rejected, .transport:
-            lastError = Self.userMessage(for: error)
+            if !keepError { lastError = Self.userMessage(for: error) }
         }
     }
+
+    private static let maxLastFailureBytes = 64 * 1024
 
     private func makeDocument(now: Date) -> DiagnosticsDocument {
         DiagnosticsDocument(
@@ -799,35 +885,110 @@ public final class ConnectionModel: ObservableObject {
             configFolder: configFolder.path,
             kernel: latestKernel,
             helper: latestHelper,
-            lastError: lastError
+            lastError: lastError,
+            versions: makeVersions()
         )
     }
 
-    private func configLogs() -> [DiagnosticsLog] {
-        var isDirectory: ObjCBool = false
-        guard fileManager.fileExists(atPath: configFolder.path, isDirectory: &isDirectory),
-              isDirectory.boolValue,
-              let names = try? fileManager.contentsOfDirectory(atPath: configFolder.path)
+    private func makeVersions() -> DiagnosticsVersions {
+        let appVersion = appBundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
+        let appBuild = appBundle.object(forInfoDictionaryKey: "CFBundleVersion") as? String
+        let currentLink = systemSupportFolder
+            .appendingPathComponent("bin", isDirectory: true)
+            .appendingPathComponent("current")
+            .path
+        let installedHelperBuild = (try? fileManager.destinationOfSymbolicLink(atPath: currentLink))
+            .map { ($0 as NSString).lastPathComponent }
+            .flatMap { $0.isEmpty ? nil : $0 }
+        return DiagnosticsVersions(
+            appVersion: appVersion,
+            appBuild: appBuild,
+            installedHelperBuild: installedHelperBuild,
+            helperProtocolVersion: HelperProtocolVersion.current,
+            osVersion: ProcessInfo.processInfo.operatingSystemVersionString
+        )
+    }
+
+    private func localControlSecrets() -> [String] {
+        let tokenURL = configFolder.appendingPathComponent(SeguePaths.tokenFileName)
+        guard let data = try? Data(contentsOf: tokenURL),
+              let parsed = try? JSONDecoder().decode(ControlTokenFile.self, from: data),
+              parsed.token.count >= 8
         else {
             return []
         }
-        var logs: [DiagnosticsLog] = []
-        for name in names where name.hasSuffix(".log") {
-            let url = configFolder.appendingPathComponent(name)
+        return [parsed.token]
+    }
+
+    private func collectedLogs() -> [DiagnosticsLog] {
+        var directories: [URL] = []
+        var seenDirs: Set<String> = []
+        for folder in [systemLogsFolder, systemSupportFolder, configFolder] {
+            let key = folder.standardizedFileURL.path
+            if seenDirs.insert(key).inserted {
+                directories.append(folder)
+            }
+        }
+        return directories.flatMap { directoryFiles(in: $0, maxBytes: DiagnosticsArchive.maxLogBytes) { name in
+            name.hasSuffix(".log")
+        } }
+    }
+
+    private func systemLastFailures() -> [DiagnosticsLog] {
+        directoryFiles(in: systemSupportFolder, maxBytes: Self.maxLastFailureBytes) { name in
+            name.hasSuffix(".last-failure.json")
+        }
+    }
+
+    private func directoryFiles(
+        in folder: URL,
+        maxBytes: Int,
+        matching predicate: (String) -> Bool
+    ) -> [DiagnosticsLog] {
+        var isDirectory: ObjCBool = false
+        guard fileManager.fileExists(atPath: folder.path, isDirectory: &isDirectory),
+              isDirectory.boolValue,
+              let names = try? fileManager.contentsOfDirectory(atPath: folder.path)
+        else {
+            return []
+        }
+        var items: [DiagnosticsLog] = []
+        for name in names.sorted() where predicate(name) {
+            let url = folder.appendingPathComponent(name)
             guard let values = try? url.resourceValues(forKeys: [
-                .isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey,
+                .isRegularFileKey, .isSymbolicLinkKey,
             ]),
                   values.isSymbolicLink != true,
                   values.isRegularFile == true,
-                  let size = values.fileSize,
-                  size <= DiagnosticsArchive.maxLogBytes,
-                  let data = try? Data(contentsOf: url)
+                  let body = Self.readBoundedText(at: url, maxBytes: maxBytes)
             else {
                 continue
             }
-            logs.append(DiagnosticsLog(name: name, body: String(decoding: data, as: UTF8.self)))
+            items.append(DiagnosticsLog(name: name, body: body))
         }
-        return logs
+        return items
+    }
+
+    private static func readBoundedText(at url: URL, maxBytes: Int) -> String? {
+        guard let handle = try? FileHandle(forReadingFrom: url) else {
+            return nil
+        }
+        defer { try? handle.close() }
+        let end = (try? handle.seekToEnd()) ?? 0
+        let limit = UInt64(maxBytes)
+        let offset = end > limit ? end - limit : 0
+        guard (try? handle.seek(toOffset: offset)) != nil else {
+            return nil
+        }
+        let data = (try? handle.read(upToCount: maxBytes)) ?? Data()
+        if offset > 0 {
+            var start = data.startIndex
+            while start < data.endIndex && (data[start] & 0b1100_0000) == 0b1000_0000 {
+                start = data.index(after: start)
+            }
+            return String(decoding: data[start...], as: UTF8.self)
+        }
+        return String(decoding: data, as: UTF8.self)
     }
 
     private func restartPolling(refreshNow: Bool) {

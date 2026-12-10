@@ -131,6 +131,11 @@ public struct CloudConfiguration: Codable, Equatable, Sendable {
         if let bundleURL = bundle?.url(forResource: "cloud", withExtension: "json") {
             return decodeOptional(at: bundleURL, fileManager: fileManager)
         }
+        // A packaged Segue.app without its sealed copy is broken, not a dev
+        // build: no configuration at all rather than the user's keys.
+        if let bundle, bundle.isPackagedApp {
+            return nil
+        }
         return decodeOptional(at: configFolder.appendingPathComponent(fileName), fileManager: fileManager)
     }
 
@@ -469,5 +474,13 @@ public enum CloudAPIError: Error, Equatable, Sendable, CustomDebugStringConverti
         case .transport:
             return "CloudAPIError.transport"
         }
+    }
+}
+
+extension Bundle {
+    /// A real `.app` bundle (what testers and users run), as opposed to
+    /// `swift run`, a test bundle, or a bare executable.
+    var isPackagedApp: Bool {
+        bundleURL.pathExtension == "app"
     }
 }

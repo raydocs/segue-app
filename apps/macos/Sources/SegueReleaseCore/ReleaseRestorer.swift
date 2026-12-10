@@ -17,6 +17,7 @@ enum ReleaseFailure {
     static let dnsRestore = "dns_restore_failed"
     static let snapshotRemove = "dns_snapshot_remove_failed"
     static let intentWrite = "intent_write_failed"
+    static let pfReference = "pf_reference_release_failed"
 
     static func label(_ name: String, _ detail: String) -> String {
         "\(name):\(detail)"
@@ -92,6 +93,7 @@ public final class ReleaseRestorer {
             failures.append(ReleaseFailure.kernelStop)
         }
         flushAnchorIfNeeded(&failures)
+        releasePFReference(&failures)
         let removed = removeMarkedResolverFiles(&failures)
         let dns = restoreSnapshot(&failures)
         let intentCleared = clearIntent(&failures)
@@ -126,9 +128,26 @@ public final class ReleaseRestorer {
 
     // MARK: - anchor
 
-    /// Flush `segue.ailock` if it is loaded. An unreadable anchor still
+    /// Flush `com.apple/segue.ailock` if it is loaded. An unreadable anchor still
     /// counts as a failure: "clean" must be proved, not assumed.
     private func flushAnchorIfNeeded(_ failures: inout [String]) {
+        // Builds before the com.apple child used a top-level anchor of this
+        // name. The installer retires it on upgrade; flush it here too in
+        // case an upgrade was interrupted. Best effort, and only when it
+        // still has rules: pfctl refuses an anchor that was never created,
+        // and a clean Mac must see no flush at all.
+        if let legacy = try? commands.run(
+            program: SystemPrograms.pfctl,
+            arguments: ["-a", PFAnchorRenderer.legacyAnchorName, "-sr"],
+            standardInput: nil
+        ), legacy.status == 0,
+           !legacy.stdout.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            _ = try? commands.run(
+                program: SystemPrograms.pfctl,
+                arguments: ["-a", PFAnchorRenderer.legacyAnchorName, "-F", "all"],
+                standardInput: nil
+            )
+        }
         guard let loaded = anchorIsLoaded() else {
             failures.append(ReleaseFailure.anchorRead)
             return
@@ -154,10 +173,8 @@ public final class ReleaseRestorer {
     }
 
     private func anchorIsLoaded() -> Bool? {
-        // Flushing rules does not drop the name from `pfctl -s Anchors`:
-        // the pf.conf line `anchor "segue.ailock"` keeps it listed. That
-        // made every real restore `partial` with an empty failure list.
-        // Loaded means the anchor still has rules.
+        // Flushing rules does not always drop the name from
+        // `pfctl -s Anchors`. Loaded means the anchor still has rules.
         guard let output = try? runChecked(
             program: SystemPrograms.pfctl,
             arguments: ["-a", PFAnchorRenderer.anchorName, "-sr"],
@@ -166,6 +183,52 @@ public final class ReleaseRestorer {
             return nil
         }
         return SystemText.anchorHasRules(output.stdout)
+    }
+
+    // MARK: - PF reference
+
+    /// Release every `pfctl -E` token the helper recorded in `pf.reference`
+    /// (beside the intent file, one per line). A token leaves the record only
+    /// once it is proved gone: `-X` succeeded, or References no longer lists
+    /// it. An unreadable or malformed record is a failure and stays: it may
+    /// be the only handle on a token that keeps PF enabled.
+    private func releasePFReference(_ failures: inout [String]) {
+        let path = URL(fileURLWithPath: paths.intentPath)
+            .deletingLastPathComponent()
+            .appendingPathComponent("pf.reference")
+            .path
+        guard commands.fileExists(path) else { return }
+        guard let text = try? commands.readTextFile(path) else {
+            failures.append(ReleaseFailure.pfReference)
+            return
+        }
+        let lines = text.split(whereSeparator: \.isNewline)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+        guard lines.allSatisfy({ $0.allSatisfy(\.isNumber) }) else {
+            failures.append(ReleaseFailure.pfReference)
+            return
+        }
+        let remaining = lines.filter { token in
+            let released = (try? commands.run(
+                program: SystemPrograms.pfctl, arguments: ["-X", token], standardInput: nil
+            ))?.status == 0
+            if released { return false }
+            let listed = (try? runChecked(
+                program: SystemPrograms.pfctl, arguments: ["-s", "References"], standardInput: nil
+            )).map { SystemText.listsPFToken($0.stdout, token: token) }
+            return listed != false
+        }
+        do {
+            if remaining.isEmpty {
+                try commands.removeFile(path)
+            } else {
+                failures.append(ReleaseFailure.pfReference)
+                try commands.writeTextFile(path, remaining.joined(separator: "\n") + "\n")
+            }
+        } catch {
+            failures.append(ReleaseFailure.pfReference)
+        }
     }
 
     // MARK: - resolver files
@@ -314,9 +377,17 @@ public final class ReleaseRestorer {
 
     /// Clear the persisted arm bit so a helper restart does not re-arm. The
     /// reply says what is on disk now, not what the write intended.
+    ///
+    /// A missing or unreadable file is written as disarmed too. A paused
+    /// helper still holding armed intent in memory only gives it up when it
+    /// reads a disarmed record; "no file" would let it re-arm on resume.
+    /// With no Segue directory at all there is no helper to read it.
     private func clearIntent(_ failures: inout [String]) -> Bool {
-        let store = IntentStore(fileURL: URL(fileURLWithPath: paths.intentPath))
-        if let stored = try? store.load(), stored.armed {
+        let url = URL(fileURLWithPath: paths.intentPath)
+        let store = IntentStore(fileURL: url)
+        let directory = url.deletingLastPathComponent().path
+        if (try? store.load())?.armed != false {
+            guard FileManager.default.fileExists(atPath: directory) else { return true }
             do {
                 try store.save(.disarmed)
             } catch {
@@ -324,8 +395,8 @@ public final class ReleaseRestorer {
             }
         }
         guard let stored = try? store.load() else {
-            // No file is a clear intent.
-            return true
+            failures.append(ReleaseFailure.intentWrite)
+            return false
         }
         return !stored.armed
     }
@@ -363,10 +434,16 @@ enum ReleaseKernelStop {
 
     static func stop(
         pidPath: String,
-        probe: (Int32, String) -> Bool = KernelSupervisor.probeExternalProcess,
+        probe: (Int32, String) -> Bool = {
+            KernelSupervisor.probeInstalledProcess(
+                pid: $0, name: $1, pathPrefix: KernelSupervisor.installedBinPrefix
+            )
+        },
         signal: (Int32, Int32) -> Int32 = { Darwin.kill($0, $1) },
         sleep: (TimeInterval) -> Void = { Thread.sleep(forTimeInterval: $0) },
-        scan: () -> [Int32] = { KernelSupervisor.livePIDs(named: processName) }
+        scan: () -> [Int32]? = {
+            KernelSupervisor.livePIDs(named: processName, pathPrefix: KernelSupervisor.installedBinPrefix)
+        }
     ) -> Bool {
         var targets: [Int32] = []
         if let pid = readPIDFile(pidPath), probe(pid, processName) {
@@ -374,11 +451,14 @@ enum ReleaseKernelStop {
         }
         // A missing or stale PID file does not prove there is no kernel: the
         // supervisor may have failed to write it. Any live `segue-kernel`
-        // still owns the utun routes, so it is stopped too.
-        for pid in scan() where !targets.contains(pid) {
+        // running from Segue's install directory still owns the utun routes,
+        // so it is stopped too. A process table that cannot be read proves
+        // nothing, so the stop is not reported clean.
+        let scanned = scan()
+        for pid in scanned ?? [] where !targets.contains(pid) {
             targets.append(pid)
         }
-        var allGone = true
+        var allGone = scanned != nil
         for pid in targets where !stopOne(pid, probe: probe, signal: signal, sleep: sleep) {
             allGone = false
         }

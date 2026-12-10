@@ -13,6 +13,7 @@ struct SegueApp: App {
     @StateObject private var model: ConnectionModel
     @StateObject private var account: AccountSessionModel
     @StateObject private var iconStore: MenuBarIconStore
+    @StateObject private var installer: HelperInstallModel
 
     init() {
         let folder = SeguePaths.userConfigFolder()
@@ -42,16 +43,20 @@ struct SegueApp: App {
             configFolder: folder
         )
         let iconStore = MenuBarIconStore(model: model)
+        let installer = HelperInstallModel(installer: BundledHelperInstaller.inBundle()) { [model] in
+            await model.refresh()
+        }
         _model = StateObject(wrappedValue: model)
         _account = StateObject(wrappedValue: account)
         _iconStore = StateObject(wrappedValue: iconStore)
+        _installer = StateObject(wrappedValue: installer)
         RuntimeKeepAlive.hold(SystemEventBridge(model: model))
         NSApplication.shared.setActivationPolicy(.accessory)
     }
 
     var body: some Scene {
         MenuBarExtra {
-            SeguePopoverView(model: model, account: account)
+            SeguePopoverView(model: model, account: account, installer: installer)
         } label: {
             Image(nsImage: iconStore.image)
                 .accessibilityLabel("Segue")

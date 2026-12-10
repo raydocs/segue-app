@@ -76,6 +76,12 @@ private struct CloudErrorEnvelope: Decodable {
 
 public final class LiveCloudClient: CloudControlling, @unchecked Sendable {
     public static let maxResponseBytes = 10 * 1024 * 1024
+    /// Connect, first-byte, and per-chunk idle timeout for each endpoint attempt.
+    /// A silently dropped endpoint fails over after this window while
+    /// `resourceTimeout` keeps a longer overall budget once bytes are flowing.
+    public static let requestTimeout: TimeInterval = 6
+    /// Overall wall-clock transfer budget for a single endpoint attempt.
+    public static let resourceTimeout: TimeInterval = 60
 
     public let configuration: CloudConfiguration
     public let session: URLSession
@@ -91,47 +97,67 @@ public final class LiveCloudClient: CloudControlling, @unchecked Sendable {
         configuration: CloudConfiguration,
         session: URLSession? = nil,
         proxiedSessionFactory: (@Sendable (CloudProxyEndpoint) -> URLSession)? = nil,
+        requestTimeout: TimeInterval = LiveCloudClient.requestTimeout,
+        resourceTimeout: TimeInterval = LiveCloudClient.resourceTimeout,
         clientVersion: String = "0.1.0"
     ) {
         self.configuration = configuration
-        self.session = session ?? Self.makeSession()
-        self.proxiedSessionFactory = proxiedSessionFactory ?? { Self.makeProxiedSession(proxy: $0) }
+        self.session = session ?? Self.makeSession(
+            requestTimeout: requestTimeout,
+            resourceTimeout: resourceTimeout
+        )
+        self.proxiedSessionFactory = proxiedSessionFactory ?? {
+            Self.makeProxiedSession(
+                proxy: $0,
+                requestTimeout: requestTimeout,
+                resourceTimeout: resourceTimeout
+            )
+        }
         self.clientVersion = clientVersion
     }
 
-    public static func makeSession() -> URLSession {
-        let config = URLSessionConfiguration.ephemeral
-        config.httpCookieAcceptPolicy = .never
-        config.httpShouldSetCookies = false
-        config.httpCookieStorage = nil
-        config.urlCache = nil
-        config.requestCachePolicy = .reloadIgnoringLocalCacheData
-        config.timeoutIntervalForRequest = 30
-        config.timeoutIntervalForResource = 60
-        config.waitsForConnectivity = false
-        config.connectionProxyDictionary = [:]
-        return URLSession(
-            configuration: config,
-            delegate: CloudRefuseRedirects(),
-            delegateQueue: nil
+    public static func makeSession(
+        requestTimeout: TimeInterval = LiveCloudClient.requestTimeout,
+        resourceTimeout: TimeInterval = LiveCloudClient.resourceTimeout
+    ) -> URLSession {
+        makeSession(
+            proxyDictionary: [:],
+            requestTimeout: requestTimeout,
+            resourceTimeout: resourceTimeout
         )
     }
 
-    public static func makeProxiedSession(proxy: CloudProxyEndpoint) -> URLSession {
+    public static func makeProxiedSession(
+        proxy: CloudProxyEndpoint,
+        requestTimeout: TimeInterval = LiveCloudClient.requestTimeout,
+        resourceTimeout: TimeInterval = LiveCloudClient.resourceTimeout
+    ) -> URLSession {
+        makeSession(
+            proxyDictionary: [
+                kCFNetworkProxiesSOCKSEnable as String: 1,
+                kCFNetworkProxiesSOCKSProxy as String: proxy.host,
+                kCFNetworkProxiesSOCKSPort as String: proxy.port,
+            ],
+            requestTimeout: requestTimeout,
+            resourceTimeout: resourceTimeout
+        )
+    }
+
+    private static func makeSession(
+        proxyDictionary: [AnyHashable: Any],
+        requestTimeout: TimeInterval,
+        resourceTimeout: TimeInterval
+    ) -> URLSession {
         let config = URLSessionConfiguration.ephemeral
         config.httpCookieAcceptPolicy = .never
         config.httpShouldSetCookies = false
         config.httpCookieStorage = nil
         config.urlCache = nil
         config.requestCachePolicy = .reloadIgnoringLocalCacheData
-        config.timeoutIntervalForRequest = 30
-        config.timeoutIntervalForResource = 60
+        config.timeoutIntervalForRequest = requestTimeout
+        config.timeoutIntervalForResource = resourceTimeout
         config.waitsForConnectivity = false
-        config.connectionProxyDictionary = [
-            kCFNetworkProxiesSOCKSEnable as String: 1,
-            kCFNetworkProxiesSOCKSProxy as String: proxy.host,
-            kCFNetworkProxiesSOCKSPort as String: proxy.port,
-        ]
+        config.connectionProxyDictionary = proxyDictionary
         return URLSession(
             configuration: config,
             delegate: CloudRefuseRedirects(),

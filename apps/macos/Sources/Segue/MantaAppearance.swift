@@ -86,7 +86,7 @@ enum MantaVisualState: Equatable, Sendable {
         if model.isRevoked {
             return .error
         }
-        if model.aiLayerMode == AILayerState.degraded || model.aiListError != nil {
+        if model.aiLayerMode == AILayerState.degraded || model.aiListError != nil || model.holdUnproved {
             return .error
         }
         if model.showsConnected {

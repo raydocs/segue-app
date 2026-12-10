@@ -334,3 +334,75 @@ extension AILockList {
         a == b || a.hasSuffix("." + b) || b.hasSuffix("." + a)
     }
 }
+
+extension AILockList {
+    /// The names and prefixes segue-core's `ai-lock.txt` must always carry:
+    /// its whole built-in list at core main (`apps/macos/scripts/ai-lock.floor.txt`,
+    /// which packaging reads; a test keeps the two equal). Packaging,
+    /// admission and the VM matrix check a shipped list against this, so a
+    /// truncated list cannot pass by being its own reference.
+    public static let productFloorSuffixes = [
+        "anthropic.com",
+        "claude.ai",
+        "claude.com",
+        "claudeusercontent.com",
+        "claudemcpcontent.com",
+        "anthropic.ai",
+        "claude.app",
+        "claude.site",
+        "clau.de",
+        "claudestudio.com",
+        "claudemcpclient.com",
+        "openai.com",
+        "chatgpt.com",
+        "oaistatic.com",
+        "oaiusercontent.com",
+        "o33249.ingest.us.sentry.io",
+        "cursor.sh",
+        "cursor.com",
+        "cursor-cdn.com",
+        "cursorapi.com",
+        "cursorvm.com",
+        "anysphere-binaries.s3.us-east-1.amazonaws.com",
+        "agent-stores.s3.us-east-1.amazonaws.com",
+        "agent-stores.s3.amazonaws.com",
+        "cursor.blob.core.windows.net",
+        "accounts.spacex.ai",
+        "spacexsi.com",
+        "x.ai",
+        "grok.com",
+        "grokusercontent.com",
+        "grokipedia.com",
+        "grok.x.com",
+        "perplexity.ai",
+        "perplexity.com",
+        "pplx.ai",
+        "dashscope-intl.aliyuncs.com",
+        "dashscope-us.aliyuncs.com",
+        "maas.aliyuncs.com",
+        "githubcopilot.com",
+        "copilot-proxy.githubusercontent.com",
+        "origin-tracker.githubusercontent.com",
+        "copilot-telemetry.githubusercontent.com",
+        "copilot-reports.github.com",
+        "production-copilot-host.webpubsub.azure.com",
+        "production-copilot-host-centralus.webpubsub.azure.com",
+        "production-copilot-host-centralus-02.webpubsub.azure.com",
+        "production-copilot-host-eastasia.webpubsub.azure.com",
+        "production-copilot-host-austriaeast.webpubsub.azure.com",
+        "production-copilot-host-westus.webpubsub.azure.com",
+        "production-copilot-host-westus3.webpubsub.azure.com",
+        "gemini.google.com",
+        "aistudio.google.com",
+        "codeassist.google.com",
+        "generativelanguage.googleapis.com",
+        "cloudcode-pa.googleapis.com",
+    ]
+    public static let productFloorCIDRs = ["160.79.104.0/23", "153.61.224.0/22", "2607:6bc0::/48"]
+
+    public var carriesProductFloor: Bool {
+        let cidrTexts = Set(cidrs.map(\.text))
+        return Self.productFloorSuffixes.allSatisfy(suffixes.contains)
+            && Self.productFloorCIDRs.allSatisfy(cidrTexts.contains)
+    }
+}

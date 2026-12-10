@@ -66,7 +66,8 @@ function usage(): string {
     '  list-home-lines --url <base>',
     '  put-ai-list --url <base> --file <ai-list.json>',
     '  publish-catalog --url <base> --file <catalog.json> [--key-id 1] [--key-file <pkcs8.b64>]',
-    '  publish-policy --url <base> --file <policy-preview.json> [--key-id 1] [--key-file <pkcs8.b64>]',
+    '  publish-policy --url <base> --file <policy-preview.json> [--key-id 1] [--key-file <pkcs8.b64>] [--approve-server-additions <entry,entry,...>]',
+    '    (policy-preview.json must set version; server-added AI entries must be listed exactly in --approve-server-additions)',
     '  publish-release --url <base> --file <release.json> [--key-id 1] [--key-file <pkcs8.b64>]  (release.json: build, version, url, sha256, minimumBuild)',
     '  revoke-device --url <base> --device-id <n>',
     'Env vars: SEGUE_OPS_TOKEN (or --token-file), SEGUE_OPS_KEY_PKCS8 (or --key-file)',
@@ -183,6 +184,9 @@ export async function runOpsCli(argv: string[]): Promise<string> {
       pkcs8Base64,
       keyId,
       preview,
+      approveServerAdditions: flags['approve-server-additions']
+        ? flags['approve-server-additions'].split(',').map((x) => x.trim()).filter((x) => x.length > 0)
+        : undefined,
     });
     return JSON.stringify(res);
   }

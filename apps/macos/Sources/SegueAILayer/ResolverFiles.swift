@@ -37,6 +37,25 @@ public enum ResolverFiles {
         return files
     }
 
+    /// A loopback address macOS does not configure: lookups sent here stay
+    /// on `lo0` and time out, and no process can bind it without root
+    /// adding an alias. A suffix pointed here fails closed when the guard
+    /// port is owned by someone else. (TEST-NET `192.0.2.1` is routed out
+    /// the default gateway, so a query to it leaves the machine.)
+    public static let sinkholeNameserver = "127.0.0.2"
+
+    /// The same files, pointed at the sinkhole instead of a loopback port.
+    public static func renderClosed(suffixes: [String]) throws -> [String: String] {
+        var files: [String: String] = [:]
+        for raw in suffixes {
+            guard let suffix = AILockSuffix.normalize(raw) else {
+                throw ResolverFileError.invalidSuffix(raw)
+            }
+            files[suffix] = marker + "\nnameserver \(sinkholeNameserver)\n"
+        }
+        return files
+    }
+
     /// true when this lock (or the helper) wrote the file. The marker must be
     /// the first line; a file that only mentions the marker elsewhere is not
     /// ours.
