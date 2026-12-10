@@ -166,6 +166,13 @@ final class NetworkConflictsTests: XCTestCase {
         XCTAssertFalse(NetworkConflictScanner.isFakeIP("198.20.0.1"))
         XCTAssertEqual(NetworkConflictScanner.programName("/Applications/ClashX Pro.app/Contents/MacOS/ClashX Pro"), "ClashX Pro")
         XCTAssertEqual(NetworkConflictScanner.programName("/opt/homebrew/bin/mihomo"), "mihomo")
+        XCTAssertEqual(NetworkConflictScanner.programName("/Library/PrivilegedHelperTools/com.nssurge.surge-mac.helper"), "Surge")
+        XCTAssertEqual(NetworkConflictScanner.programName("/Library/PrivilegedHelperTools/io.github.clash-verge-rev.clash-verge-rev.service"), "Clash Verge")
+        XCTAssertEqual(NetworkConflictScanner.programName("/Library/SystemExtensions/0A1B/ws.stash.app.mac.tunnel.systemextension/Contents/MacOS/ws.stash.app.mac.tunnel"), "Stash")
+        XCTAssertEqual(NetworkConflictScanner.programName("/Users/example/Downloads/sing-box-1.12/sing-box"), "sing-box")
+        XCTAssertEqual(NetworkConflictScanner.programName("/Users/example/.config/v2rayN/bin/xray/xray"), "v2rayN")
+        XCTAssertEqual(NetworkConflictScanner.knownApp("clash-mihomo"), nil)
+        XCTAssertEqual(NetworkConflictScanner.knownApp("FlClashCore"), "FlClash")
         XCTAssertNil(NetworkConflictScanner.parseAutoProxy("URL: http://127.0.0.1:33331/pac\nEnabled: No\n"))
     }
 }
