@@ -45,7 +45,7 @@ let package = Package(
         ),
         .testTarget(
             name: "SegueHelperCoreTests",
-            dependencies: ["SegueHelperCore", "SegueAILayer"]
+            dependencies: ["SegueHelperCore", "SegueHelperProtocol", "SegueAILayer"]
         ),
         // AI lock layer (stage 2 groundwork) — pure rendering and answering,
         // no side effects. Own block so concurrent helper work merges cleanly.

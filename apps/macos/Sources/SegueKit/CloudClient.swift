@@ -270,6 +270,19 @@ public final class LiveCloudClient: CloudControlling, @unchecked Sendable {
         )
     }
 
+    /// `GET /api/v1/release`: the signed macOS release feed. No sign-in, so
+    /// an update stays reachable after a session expires (design §4).
+    public func fetchReleaseEnvelope() async throws -> SignedEnvelopeDTO {
+        let (decoded, _) = try await perform(
+            method: "GET",
+            path: "/api/v1/release",
+            bearerToken: nil,
+            body: nil,
+            as: SignedEnvelopeDTO.self
+        )
+        return decoded
+    }
+
     public func fetchMe(accessToken: String) async throws -> MeResponse {
         let (decoded, _) = try await perform(
             method: "GET",

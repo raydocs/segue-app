@@ -1,0 +1,268 @@
+import CryptoKit
+import Foundation
+import SegueHelperProtocol
+import XCTest
+
+@testable import SegueKit
+
+/// `crates/segue-client/vectors/cloud/keys.json` policy key: the cloud signs
+/// the release feed with it under `segue-release-v1\0`.
+private let contractPolicyKey = CloudTrustedKey(
+    keyId: 1,
+    publicKey: "DZO8PJK9lZ4Zh+8P8rdS3T8qz5JKxjil41/0nc2dfLY="
+)
+
+final class ReleaseFeedAdmissionTests: XCTestCase {
+    func testAdmitsTheCloudContractVector() throws {
+        let envelope = try JSONDecoder().decode(
+            SignedEnvelopeDTO.self,
+            from: Fixtures.data(named: "release-envelope")
+        )
+        let release = try ReleaseFeedAdmission.admit(envelope, keys: [contractPolicyKey])
+        XCTAssertEqual(release.build, 42)
+        XCTAssertEqual(release.minimumBuild, 40)
+        XCTAssertEqual(release.version, "0.2.0")
+        XCTAssertEqual(release.url.absoluteString, "https://downloads.example.test/Segue-42.zip")
+        XCTAssertTrue(release.updateAvailable(installedBuild: 41))
+        XCTAssertFalse(release.updateAvailable(installedBuild: 42))
+        XCTAssertTrue(release.forced(installedBuild: 39))
+        XCTAssertFalse(release.forced(installedBuild: 40))
+    }
+
+    func testRefusesAPolicySignatureAndUnknownKeys() throws {
+        let key = Curve25519.Signing.PrivateKey()
+        let body = canonicalBody()
+        let policySigned = try sign(body, context: "segue-policy-v1\0", key: key)
+        XCTAssertThrowsError(try ReleaseFeedAdmission.admit(policySigned, keys: [trusted(key)])) {
+            XCTAssertEqual($0 as? ReleaseFeedError, .badSignature)
+        }
+        let releaseSigned = try sign(body, context: "segue-release-v1\0", key: key)
+        XCTAssertNoThrow(try ReleaseFeedAdmission.admit(releaseSigned, keys: [trusted(key)]))
+        XCTAssertThrowsError(try ReleaseFeedAdmission.admit(releaseSigned, keys: [contractPolicyKey])) {
+            XCTAssertEqual($0 as? ReleaseFeedError, .badSignature)
+        }
+        let otherID = CloudTrustedKey(keyId: 9, publicKey: trusted(key).publicKey)
+        XCTAssertThrowsError(try ReleaseFeedAdmission.admit(releaseSigned, keys: [otherID])) {
+            XCTAssertEqual($0 as? ReleaseFeedError, .unknownKey)
+        }
+    }
+
+    func testRefusesBodiesSegueClientRefuses() throws {
+        let key = Curve25519.Signing.PrivateKey()
+        let sha = String(repeating: "ab", count: 32)
+        let bad = [
+            // Not canonical: a space after the first colon.
+            #"{"build": 42,"minimumBuild":40,"sha256":"\#(sha)","url":"https://d.example.test/S.zip","version":"0.2.0"}"#,
+            #"{"build":42,"extra":1,"minimumBuild":40,"sha256":"\#(sha)","url":"https://d.example.test/S.zip","version":"0.2.0"}"#,
+            #"{"build":42,"minimumBuild":40,"sha256":"\#(sha)","url":"http://d.example.test/S.zip","version":"0.2.0"}"#,
+            #"{"build":42,"minimumBuild":40,"sha256":"\#(sha)","url":"https://user@d.example.test/S.zip","version":"0.2.0"}"#,
+            #"{"build":42,"minimumBuild":40,"sha256":"\#(sha)","url":"https://d.example.test:99999/S.zip","version":"0.2.0"}"#,
+            #"{"build":42,"minimumBuild":40,"sha256":"\#(sha.uppercased())","url":"https://d.example.test/S.zip","version":"0.2.0"}"#,
+            #"{"build":42,"minimumBuild":43,"sha256":"\#(sha)","url":"https://d.example.test/S.zip","version":"0.2.0"}"#,
+            #"{"build":0,"minimumBuild":0,"sha256":"\#(sha)","url":"https://d.example.test/S.zip","version":"0.2.0"}"#,
+            #"{"build":42,"minimumBuild":40,"sha256":"\#(sha)","url":"https://d.example.test/S.zip","version":""}"#,
+        ]
+        for body in bad {
+            let envelope = try sign(body, context: "segue-release-v1\0", key: key)
+            XCTAssertThrowsError(try ReleaseFeedAdmission.admit(envelope, keys: [trusted(key)]), body) {
+                XCTAssertEqual($0 as? ReleaseFeedError, .malformed, body)
+            }
+        }
+        let good = #"{"build":42,"minimumBuild":40,"sha256":"\#(sha)","url":"https://[2001:db8::1]:8443/S.zip","version":"0.2.0"}"#
+        XCTAssertNoThrow(try ReleaseFeedAdmission.admit(sign(good, context: "segue-release-v1\0", key: key), keys: [trusted(key)]))
+    }
+}
+
+/// Real `codesign`, `ditto` and `renamex_np` on throwaway ad-hoc bundles.
+final class AppUpdaterTests: XCTestCase {
+    private var root: URL!
+
+    override func setUpWithError() throws {
+        root = try temporaryDirectory("app-updater")
+    }
+
+    override func tearDownWithError() throws {
+        StubURLProtocol.setHandler(nil)
+        try? FileManager.default.removeItem(at: root)
+    }
+
+    func testAppliesAVerifiedNewerBuildAndQueuesTheDaemonInstall() async throws {
+        let app = try makeApp(build: 1, in: root.appendingPathComponent("Applications"))
+        let zip = try zipApp(build: 2)
+        let updater = makeUpdater(app: app, requirement: #"identifier "com.raydocs.segue""#)
+        serve(zip)
+
+        try await updater.apply(release(build: 2, zip: zip))
+
+        XCTAssertEqual(bundleBuild(app), "2")
+        XCTAssertEqual(bundleBuild(root.appendingPathComponent("work/previous/Segue.app")), "1")
+        let leftovers = try FileManager.default.contentsOfDirectory(atPath: app.deletingLastPathComponent().path)
+        XCTAssertEqual(leftovers, ["Segue.app"])
+        XCTAssertFalse(updater.takePendingHelperInstall(), "build 1 must not run build 2's follow-up")
+        let relaunched = makeUpdater(app: app, requirement: "", installedBuild: 2)
+        XCTAssertTrue(relaunched.takePendingHelperInstall())
+        XCTAssertFalse(relaunched.takePendingHelperInstall(), "the follow-up runs once")
+    }
+
+    func testLeavesTheAppAloneWhenTheDownloadFailsAChecks() async throws {
+        let app = try makeApp(build: 1, in: root.appendingPathComponent("Applications"))
+        let zip = try zipApp(build: 2)
+        serve(zip)
+
+        var wrongDigest = release(build: 2, zip: zip)
+        wrongDigest.sha256 = String(repeating: "0", count: 64)
+        await assertRefused(makeUpdater(app: app, requirement: #"identifier "com.raydocs.segue""#), wrongDigest, .digestMismatch)
+
+        // An ad-hoc bundle never passes Segue's Developer ID publisher pin.
+        let publisher = makeUpdater(app: app, requirement: SeguePublisherSigning.requirement)
+        do {
+            try await publisher.apply(release(build: 2, zip: zip))
+            XCTFail("an ad-hoc bundle passed the publisher requirement")
+        } catch let AppUpdateError.signature(status) {
+            XCTAssertNotEqual(status, 0)
+        }
+
+        // The feed says 3 but the zip holds build 2.
+        await assertRefused(
+            makeUpdater(app: app, requirement: #"identifier "com.raydocs.segue""#),
+            release(build: 3, zip: zip),
+            .wrongBundle("CFBundleVersion is not the feed's build 3")
+        )
+        // Same build again is not an update.
+        await assertRefused(
+            makeUpdater(app: app, requirement: #"identifier "com.raydocs.segue""#, installedBuild: 2),
+            release(build: 2, zip: zip),
+            .notNewer
+        )
+
+        XCTAssertEqual(bundleBuild(app), "1")
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: app.deletingLastPathComponent().path), ["Segue.app"])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: root.appendingPathComponent("work/pending-helper-install").path))
+    }
+
+    func testModelWaitsForAnInFlightTonoUpdate() async throws {
+        let app = try makeApp(build: 1, in: root.appendingPathComponent("Applications"))
+        let zip = try zipApp(build: 2)
+        serve(zip)
+        let key = Curve25519.Signing.PrivateKey()
+        let digest = SHA256.hash(data: try Data(contentsOf: zip)).map { String(format: "%02x", $0) }.joined()
+        let body = #"{"build":2,"minimumBuild":2,"sha256":"\#(digest)","url":"https://downloads.example.test/Segue-2.zip","version":"0.2.0"}"#
+        let feed = FixedFeed(envelope: try sign(body, context: "segue-release-v1\0", key: key))
+        var relaunched: URL?
+        let model = await AppUpdateModel(
+            updater: makeUpdater(app: app, requirement: #"identifier "com.raydocs.segue""#),
+            feed: feed,
+            keys: [trusted(key)],
+            relaunch: { relaunched = $0 }
+        )
+        await model.check()
+        let forced = await model.isForced
+        XCTAssertTrue(forced)
+
+        await model.install(tonoUpdateRunning: true)
+        let blocked = await model.phase
+        XCTAssertEqual(blocked, .failed("Tono 正在完成更新，完成后再更新 Segue。"))
+        XCTAssertEqual(bundleBuild(app), "1")
+
+        await model.install(tonoUpdateRunning: false)
+        XCTAssertEqual(relaunched, app)
+        XCTAssertEqual(bundleBuild(app), "2")
+    }
+
+    // MARK: - helpers
+
+    private func makeUpdater(app: URL, requirement: String, installedBuild: UInt64 = 1) -> AppUpdater {
+        AppUpdater(
+            appURL: app,
+            workDirectory: root.appendingPathComponent("work"),
+            requirement: requirement,
+            installedBuild: installedBuild,
+            bundleIdentifier: "com.raydocs.segue",
+            session: stubSession()
+        )
+    }
+
+    private func assertRefused(_ updater: AppUpdater, _ release: ReleaseInfo, _ expected: AppUpdateError) async {
+        do {
+            try await updater.apply(release)
+            XCTFail("expected \(expected)")
+        } catch {
+            XCTAssertEqual(error as? AppUpdateError, expected)
+        }
+    }
+
+    private func release(build: UInt64, zip: URL) -> ReleaseInfo {
+        let digest = SHA256.hash(data: (try? Data(contentsOf: zip)) ?? Data())
+            .map { String(format: "%02x", $0) }.joined()
+        return ReleaseInfo(
+            build: build,
+            version: "0.\(build).0",
+            url: URL(string: "https://downloads.example.test/Segue-\(build).zip")!,
+            sha256: digest,
+            minimumBuild: 1
+        )
+    }
+
+    private func serve(_ zip: URL) {
+        let data = (try? Data(contentsOf: zip)) ?? Data()
+        StubURLProtocol.setHandler { _ in (200, data) }
+    }
+
+    private func makeApp(build: Int, in directory: URL) throws -> URL {
+        let app = directory.appendingPathComponent("Segue.app", isDirectory: true)
+        let macOS = app.appendingPathComponent("Contents/MacOS", isDirectory: true)
+        try FileManager.default.createDirectory(at: macOS, withIntermediateDirectories: true)
+        let plist: [String: Any] = [
+            "CFBundleIdentifier": "com.raydocs.segue",
+            "CFBundleExecutable": "Segue",
+            "CFBundlePackageType": "APPL",
+            "CFBundleShortVersionString": "0.\(build).0",
+            "CFBundleVersion": String(build),
+        ]
+        try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
+            .write(to: app.appendingPathComponent("Contents/Info.plist"))
+        try FileManager.default.copyItem(atPath: "/usr/bin/true", toPath: macOS.appendingPathComponent("Segue").path)
+        XCTAssertEqual(try run("/usr/bin/codesign", ["--force", "--sign", "-", app.path]), 0)
+        return app
+    }
+
+    private func zipApp(build: Int) throws -> URL {
+        let source = root.appendingPathComponent("build-\(build)", isDirectory: true)
+        let app = try makeApp(build: build, in: source)
+        let zip = root.appendingPathComponent("Segue-\(build).zip")
+        XCTAssertEqual(try run("/usr/bin/ditto", ["-c", "-k", "--sequesterRsrc", "--keepParent", app.path, zip.path]), 0)
+        return zip
+    }
+
+    private func bundleBuild(_ app: URL) -> String? {
+        NSDictionary(contentsOf: app.appendingPathComponent("Contents/Info.plist"))?["CFBundleVersion"] as? String
+    }
+
+    private func run(_ executable: String, _ arguments: [String]) throws -> Int32 {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: executable)
+        process.arguments = arguments
+        try process.run()
+        process.waitUntilExit()
+        return process.terminationStatus
+    }
+}
+
+private struct FixedFeed: ReleaseFeedFetching {
+    let envelope: SignedEnvelopeDTO
+    func fetchReleaseEnvelope() async throws -> SignedEnvelopeDTO { envelope }
+}
+
+private func canonicalBody() -> String {
+    #"{"build":42,"minimumBuild":40,"sha256":"\#(String(repeating: "ab", count: 32))","url":"https://downloads.example.test/Segue-42.zip","version":"0.2.0"}"#
+}
+
+private func trusted(_ key: Curve25519.Signing.PrivateKey) -> CloudTrustedKey {
+    CloudTrustedKey(keyId: 1, publicKey: key.publicKey.rawRepresentation.base64EncodedString())
+}
+
+private func sign(_ body: String, context: String, key: Curve25519.Signing.PrivateKey) throws -> SignedEnvelopeDTO {
+    let bytes = Data(body.utf8)
+    let sig = try key.signature(for: Data(context.utf8) + bytes)
+    return SignedEnvelopeDTO(keyId: 1, body: bytes.base64EncodedString(), sig: sig.base64EncodedString())
+}

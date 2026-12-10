@@ -615,6 +615,45 @@ from Swift or `/usr/bin/perl -e 'rename(...)'`. Never `mv -fh`: on macOS
 in about 4,800 reads under load. `rename(2)` showed none in 6,817. The
 installer, `segue-update` and the rollback path all use the same swap.
 
+**What ships now (beta).** The app updates itself and then moves the
+daemons through the same `segue-installer` path as Install and Repair (§3),
+so there is no `update_stage` verb and no separate root updater yet:
+
+1. `AppUpdateModel` reads the release feed at launch and every 6 hours,
+   verifies it with `ReleaseFeedAdmission` (the Swift mirror of
+   `admit_release`, checked against the cloud contract vector), and shows
+   "更新并重启" when the feed's build is above the running app's
+   `CFBundleVersion`, with a stronger notice below `minimumBuild`.
+2. On click, unless a Tono update is in flight (`updateRunning`, §8.2),
+   `AppUpdater` downloads `url` into `~/Library/Caches/Segue/updates/<build>/`,
+   checks the sha256, unpacks it with `ditto`, requires exactly one app with
+   bundle id `com.raydocs.segue` and `CFBundleVersion` equal to the feed's
+   build, and checks its static signature
+   (`kSecCSCheckAllArchitectures | kSecCSCheckNestedCode | kSecCSStrictValidate`)
+   against `SeguePublisherSigning.requirement`. An ad-hoc or relaxed test
+   build updates only when launched with `SEGUE_UPDATE_REQUIREMENT`;
+   otherwise it never offers an update.
+3. It copies the app beside the installed one, checks that copy again, and
+   swaps them with one `renamex_np(RENAME_SWAP)`, so the app path always
+   holds a whole app. The old bundle moves to `updates/previous/`. It writes
+   `updates/pending-helper-install` and relaunches.
+4. The relaunched build, and only that build, consumes the marker and runs
+   the in-app install: `segue-installer` verifies a root-owned copy against
+   team `YY57758GS7`, and `install-helper.sh --apply` takes `.install.lock`,
+   refuses a lower build (exit 3), settles Tono, and swaps `bin/current`.
+   `SMAppServiceHelperInstaller` re-registers the daemon when the changed
+   bundle makes BTM's checksum stale.
+
+A failed check leaves the installed app untouched. The app cannot roll
+itself back after a swap; reinstalling from the DMG always works. Publish a
+build with `package-macos.sh --zip Segue-<build>.zip`, upload the zip,
+`shasum -a 256` it, and `pnpm ops publish-release --file release.json`.
+The Windows feed (`/api/v1/release/windows`, on `feat/segue-windows`) uses
+the same envelope, context and keys, so one ops key publishes both.
+
+**Later (stage 5).** A root `segue-update` replaces steps 3 and 4 with
+health-checked rollback:
+
 1. The app reads the release feed, downloads `Segue-<build>.zip` to the
    user's cache, and sends its path to the helper with `update_stage`.
 2. The helper copies the zip into root-owned `update/<build>/`. It checks
@@ -660,8 +699,9 @@ without credentials, a lowercase hex sha256 and `minimumBuild <= build`.
 `segue-client` verifies it with `admit_release`, which keeps no floor, so
 reinstalling the current build always works (rule 7); the app compares
 `build` and `minimumBuild` with the installed build through
-`Release::update_available` and `Release::forced`. Updates install when the
-user clicks; automatic install waits until the updater has run for a month.
+`Release::update_available` and `Release::forced`. The macOS app applies the
+same checks in `ReleaseFeedAdmission`. Updates install when the user clicks;
+automatic install waits until the updater has run for a month.
 
 ## 5. Tests on macOS CI and throwaway VMs
 

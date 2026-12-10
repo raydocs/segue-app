@@ -1,6 +1,7 @@
 import Darwin
 import Foundation
 import Security
+import SegueHelperProtocol
 import XCTest
 
 @testable import SegueHelperCore

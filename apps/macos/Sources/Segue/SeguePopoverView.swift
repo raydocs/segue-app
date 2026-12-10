@@ -8,6 +8,7 @@ struct SeguePopoverView: View {
     @ObservedObject var model: ConnectionModel
     @ObservedObject var account: AccountSessionModel
     @ObservedObject var installer: HelperInstallModel
+    @ObservedObject var updates: AppUpdateModel
     @AppStorage("segue.materialTheme") private var materialThemeRaw: String = MantaMaterialTheme.pearl.rawValue
     @AppStorage("segue.calmMotion") private var calmMotion: Bool = false
 
@@ -122,6 +123,9 @@ struct SeguePopoverView: View {
             }
             if shouldShowTonoMigrationBanner {
                 tonoMigrationBanner
+            }
+            if let release = updates.available {
+                updateBanner(release)
             }
             if model.restoreNeedsConfirmation {
                 restoreConfirmBanner
@@ -916,6 +920,42 @@ struct SeguePopoverView: View {
         guard let handoff = model.tonoHandoffErrorText else { return nil }
         if visibleError == handoff { return nil }
         return handoff
+    }
+
+    private func updateBanner(_ release: ReleaseInfo) -> some View {
+        VStack(alignment: .leading, spacing: 7) {
+            Text(
+                updates.isForced
+                    ? "当前版本已停止支持，请更新到 Segue \(release.version)。"
+                    : "Segue \(release.version) 可以更新了。"
+            )
+            .font(.system(size: 11.5, weight: .medium))
+            .foregroundStyle(updates.isForced ? warningColor : material.accent)
+            .fixedSize(horizontal: false, vertical: true)
+            if case let .failed(message) = updates.phase {
+                Text(message)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(dangerColor)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Button(updates.phase == .installing ? "正在更新…" : "更新并重启") {
+                let tonoUpdating = model.tonoStatus?.updateRunning == true
+                Task { await updates.install(tonoUpdateRunning: tonoUpdating) }
+            }
+            .buttonStyle(
+                SegueSecondaryButtonStyle(
+                    fill: material.selectedBackground,
+                    hairline: material.selectedBorder,
+                    foreground: material.chipForeground
+                )
+            )
+            .disabled(updates.phase == .installing || installer.isInstalling || model.isBusy)
+            .help("下载并校验签名后替换 Segue.app，重启后自动更新保护服务；连接状态不变")
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 9)
+        .background(surfaceFill)
     }
 
     private var shouldShowTonoMigrationBanner: Bool {
