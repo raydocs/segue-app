@@ -75,7 +75,11 @@ jobs:
           if ([int64]$env:MINIMUM_BUILD -lt 1 -or [int64]$env:MINIMUM_BUILD -gt [int64]$env:BUILD) { throw "minimum_build must be between 1 and build" }
           if ($env:DRY_RUN -ne "true") {
             if ("${{ github.ref }}" -ne "refs/heads/feat/segue-windows") { throw "Windows releases ship from feat/segue-windows, not ${{ github.ref }}" }
-            if ("${{ vars.WINDOWS_ARTIFACT_SIGNING_ENABLED }}" -ne "true") { throw "vars.WINDOWS_ARTIFACT_SIGNING_ENABLED is not true; Azure Artifact Signing is not set up (see RELEASE.md)" }
+            # Not WINDOWS_ARTIFACT_SIGNING_ENABLED: that flag also moves CI's
+            # windows-installer job to Azure, which needs a real kernel there.
+            foreach ($v in @("${{ vars.AZURE_CLIENT_ID }}", "${{ vars.AZURE_TENANT_ID }}", "${{ vars.AZURE_SUBSCRIPTION_ID }}", "${{ vars.AZURE_SIGNING_ENDPOINT }}", "${{ vars.AZURE_SIGNING_ACCOUNT }}", "${{ vars.AZURE_SIGNING_CERT_PROFILE }}")) {
+              if ([string]::IsNullOrWhiteSpace($v)) { throw "Azure Artifact Signing variables are not all set (see RELEASE.md)" }
+            }
           }
           "core=$(git -C .segue-core rev-parse HEAD)"
       - name: Install the pinned toolchain
