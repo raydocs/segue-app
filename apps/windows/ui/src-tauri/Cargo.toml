@@ -29,6 +29,17 @@ tauri = { version = "2", features = ["tray-icon"] }
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "sync", "time"] }
 uuid = { version = "1", features = ["v4"] }
 
+[target.'cfg(windows)'.dependencies.windows-sys]
+version = "0.101"
+features = [
+    "Win32_Foundation",
+    "Win32_Networking_WinInet",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Registry",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+]
+
 [dev-dependencies]
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "sync", "time", "test-util"] }
 

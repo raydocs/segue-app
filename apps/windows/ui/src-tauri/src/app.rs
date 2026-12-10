@@ -12,8 +12,12 @@ use crate::account::{Account, AccountView, SignOut};
 use crate::model::{refusal_copy, ClientError, Model, View};
 use crate::pipe::{PipeError, Transport, RELEASE_PIPE, SERVICE_PIPE};
 use crate::protocol::{
-    release, ArmIntent, DisarmIntent, DisarmReason, Envelope, HelperStatus, Kind, ProtocolError,
+    release, ArmIntent, DisarmIntent, DisarmReason, Envelope, ErrorBody, HelperStatus, Kind,
+    ProtocolError,
 };
+#[cfg(test)]
+use crate::tono::FakeUserEnv;
+use crate::tono::UserEnv;
 
 /// How long Restore waits for the service before going to SegueRelease,
 /// the same 3 s as the macOS menu.
@@ -22,6 +26,7 @@ pub const RESTORE_SERVICE_TIMEOUT: Duration = Duration::from_secs(3);
 pub struct App {
     model: Mutex<Model>,
     transport: Transport,
+    env: Arc<dyn UserEnv>,
     account: Arc<Account>,
 }
 
@@ -34,10 +39,22 @@ pub struct Screen {
 }
 
 impl App {
-    pub fn new(transport: Transport, account: Account) -> Self {
-        Self {
-            model: Mutex::new(Model::default()),
+    #[cfg(test)]
+    pub fn new(transport: Transport) -> Self {
+        Self::with_env(
             transport,
+            Arc::new(FakeUserEnv::from_scenario("off")),
+            Account::unconfigured(),
+        )
+    }
+
+    pub fn with_env(transport: Transport, env: Arc<dyn UserEnv>, account: Account) -> Self {
+        let mut model = Model::default();
+        model.set_local(env.survey());
+        Self {
+            model: Mutex::new(model),
+            transport,
+            env,
             account: Arc::new(account),
         }
     }
@@ -67,7 +84,9 @@ impl App {
             return self.view();
         };
         let result = self.service(Envelope::status_read()).await;
+        let local = self.env.survey();
         let mut m = self.model();
+        m.set_local(local);
         m.settle_poll(serial, result);
         m.view()
     }
@@ -97,9 +116,11 @@ impl App {
         let result = self
             .service(Envelope::arm(ArmIntent::user_connect(generation)))
             .await;
+        let local = self.env.survey();
         let mut m = self.model();
         m.connect_in_flight = false;
         m.busy = false;
+        m.set_local(local);
         m.settle_action(serial, result);
         m.view()
     }
@@ -119,9 +140,41 @@ impl App {
         };
         let disarm = DisarmIntent::new(generation, reason);
         let result = self.service(Envelope::disarm(disarm)).await;
+        let local = self.env.survey();
         let mut m = self.model();
         m.busy = false;
+        m.set_local(local);
         m.settle_action(serial, result);
+        m.view()
+    }
+
+    /// Turns off a dead loopback WinINet proxy on the user's click. A live
+    /// loopback listener (such as Clash Verge) is left untouched.
+    pub async fn clear_dead_proxy(&self) -> View {
+        if !self.model().begin() {
+            return self.view();
+        }
+        let outcome = self.env.clear_dead_proxy();
+        let local = self.env.survey();
+        let mut m = self.model();
+        m.busy = false;
+        m.set_local(local);
+        m.apply_clear_proxy(outcome);
+        m.view()
+    }
+
+    /// Launches Tono's registered uninstaller on the user's click.
+    /// `%ProgramData%\Tono` stays untouched.
+    pub async fn uninstall_tono(&self) -> View {
+        if !self.model().begin() {
+            return self.view();
+        }
+        let outcome = self.env.launch_tono_uninstaller();
+        let local = self.env.survey();
+        let mut m = self.model();
+        m.busy = false;
+        m.set_local(local);
+        m.apply_tono_uninstall(outcome);
         m.view()
     }
 
@@ -248,7 +301,7 @@ impl App {
                     }
                     Err(error) => {
                         self.account.note(match error {
-                            ClientError::Rejected(code) => refusal_copy(&code),
+                            ClientError::Rejected { code, .. } => refusal_copy(&code),
                             ClientError::NotInstalled => {
                                 "配置已下载，但保护服务未安装。".to_owned()
                             }
@@ -292,7 +345,10 @@ impl App {
         let reply = Envelope::decode(&reply).map_err(protocol_error)?;
         match reply.kind {
             Kind::Status => reply.status.ok_or(ClientError::Malformed),
-            Kind::Error => Err(refusal(reply.error.map(|e| e.code).unwrap_or_default())),
+            Kind::Error => Err(refusal(reply.error.unwrap_or(ErrorBody {
+                code: String::new(),
+                message: String::new(),
+            }))),
             _ => Err(ClientError::Malformed),
         }
     }
@@ -306,7 +362,10 @@ impl App {
         let reply = release::Envelope::decode(&reply).map_err(protocol_error)?;
         match reply.kind {
             release::Kind::Report => reply.report.ok_or(ClientError::Malformed),
-            release::Kind::Error => Err(refusal(reply.error.map(|e| e.code).unwrap_or_default())),
+            release::Kind::Error => Err(refusal(reply.error.unwrap_or(ErrorBody {
+                code: String::new(),
+                message: String::new(),
+            }))),
             release::Kind::Restore => Err(ClientError::Malformed),
         }
     }
@@ -328,12 +387,15 @@ fn protocol_error(error: ProtocolError) -> ClientError {
     }
 }
 
-fn refusal(code: String) -> ClientError {
-    match code.as_str() {
+fn refusal(error: ErrorBody) -> ClientError {
+    match error.code.as_str() {
         "unauthorized" => ClientError::Unauthorized,
         "unsupported_version" => ClientError::VersionMismatch(None),
         "malformed" => ClientError::Malformed,
-        _ => ClientError::Rejected(code),
+        _ => ClientError::Rejected {
+            code: error.code,
+            message: error.message,
+        },
     }
 }
 
@@ -348,10 +410,7 @@ mod tests {
     use crate::model::RESTORED_NOTICE;
 
     fn app(scenario: &str) -> App {
-        App::new(
-            Transport::Fake(Arc::new(FakeService::new(scenario))),
-            Account::unconfigured(),
-        )
+        App::new(Transport::Fake(Arc::new(FakeService::new(scenario))))
     }
 
     #[tokio::test(start_paused = true)]
@@ -445,8 +504,9 @@ mod tests {
     fn signed_in_app(scenario: &str) -> (App, Arc<FakeService>) {
         let fake = Arc::new(FakeService::new(scenario));
         let cloud = crate::account::test_cloud::TestCloud::new();
-        let app = App::new(
+        let app = App::with_env(
             Transport::Fake(Arc::clone(&fake)),
+            Arc::new(FakeUserEnv::from_scenario("off")),
             crate::account::test_cloud::account(&cloud),
         );
         (app, fake)
@@ -526,5 +586,89 @@ mod tests {
             .error
             .unwrap()
             .contains("exit_select_failed"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dead_proxy_and_tono_uninstall_run_on_click_and_tell_users_to_sign_up() {
+        let env = Arc::new(FakeUserEnv::from_scenario("off"));
+        env.set_proxy(true, "127.0.0.1:7890", &[]);
+        env.set_tono_uninstallable(true, None);
+        let ui = App::with_env(
+            Transport::Fake(Arc::new(FakeService::new("off,tono_dns_leftover"))),
+            env.clone(),
+            Account::unconfigured(),
+        );
+        let view = ui.refresh().await;
+        let mig = view.migration.expect("migration banner");
+        assert!(mig.offer_clear_proxy);
+        assert!(mig.dead_proxy.unwrap().contains("127.0.0.1:7890"));
+        assert!(mig.offer_uninstall_tono);
+        let prompt = mig.tono_prompt.unwrap();
+        assert!(
+            prompt.contains("不会导入") && prompt.contains("注册新的 Segue 账户"),
+            "{prompt}"
+        );
+        assert!(
+            view.health
+                .iter()
+                .any(|h| h.label == "Tono 遗留 DNS 快照" && h.value.contains("protected-dns.json")),
+            "diagnostics report un-restored Tono DNS captures"
+        );
+
+        let after_proxy = ui.clear_dead_proxy().await;
+        assert!(!env.proxy_enabled());
+        assert!(after_proxy
+            .alert
+            .and_then(|a| a.notice)
+            .unwrap()
+            .contains("127.0.0.1:7890"));
+        assert!(
+            !after_proxy.migration.as_ref().unwrap().offer_clear_proxy,
+            "dead proxy prompt gone, Tono uninstall prompt still standing"
+        );
+        assert!(after_proxy.migration.unwrap().offer_uninstall_tono);
+
+        // A live loopback listener (Clash Verge) shows no dead-proxy button and stays enabled.
+        env.set_proxy(true, "127.0.0.1:7897", &[7897]);
+        let live_view = ui.refresh().await;
+        assert!(!live_view.migration.unwrap().offer_clear_proxy);
+        ui.clear_dead_proxy().await;
+        assert!(env.proxy_enabled());
+
+        let after_uninstall = ui.uninstall_tono().await;
+        assert_eq!(env.uninstaller_launches(), 1);
+        let notice = after_uninstall.alert.and_then(|a| a.notice).unwrap();
+        assert!(notice.contains("注册新的 Segue 账户"), "{notice}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn tono_update_in_flight_and_handoff_refusal_show_exact_reasons() {
+        let updating = app("tono_updating");
+        let polled = updating.refresh().await;
+        let mig = polled.migration.expect("in-flight migration banner");
+        assert!(mig.update_in_flight.unwrap().contains("正在完成更新"));
+        assert!(
+            !mig.offer_uninstall_tono,
+            "do not offer uninstall mid-update"
+        );
+
+        let refused = updating.connect().await;
+        let err = refused.alert.unwrap().error.unwrap();
+        assert!(
+            err.contains("正在完成更新")
+                && err.contains("注册新的 Segue 账户")
+                && err.ends_with("（tono_active）"),
+            "{err}"
+        );
+
+        let handoff_refused = app("tono_refused:TONO_WFP_ENGINE_WEDGED");
+        handoff_refused.refresh().await;
+        let view = handoff_refused.connect().await;
+        let alert = view.alert.unwrap();
+        assert!(alert.error.unwrap().ends_with("（tono_active）"));
+        assert_eq!(
+            alert.detail.as_deref(),
+            Some("Tono 返回原因：TONO_WFP_ENGINE_WEDGED")
+        );
     }
 }

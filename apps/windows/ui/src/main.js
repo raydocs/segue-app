@@ -51,6 +51,19 @@ function render(view) {
     for (const id of ["reconnect", "recheck", "alert-restore"]) $(id).disabled = view.busy;
   }
 
+  const mig = view.migration;
+  $("migration").hidden = !mig;
+  if (mig) {
+    setText("mig-update", mig.update_in_flight);
+    $("mig-proxy-row").hidden = !mig.dead_proxy;
+    $("mig-proxy").textContent = mig.dead_proxy ?? "";
+    $("clear-proxy").hidden = !mig.offer_clear_proxy;
+    $("mig-tono-row").hidden = !mig.tono_prompt;
+    $("mig-tono").textContent = mig.tono_prompt ?? "";
+    $("uninstall-tono").hidden = !mig.offer_uninstall_tono;
+    for (const id of ["clear-proxy", "uninstall-tono"]) $(id).disabled = view.busy;
+  }
+
   $("confirm").hidden = !view.restore_confirm;
   for (const id of ["confirm-restore", "cancel-restore"]) $(id).disabled = view.busy;
   $("restore").disabled = view.restore_disabled;
@@ -171,6 +184,8 @@ $("alert-restore").addEventListener("click", () => run("request_restore"));
 $("restore").addEventListener("click", () => run("request_restore"));
 $("confirm-restore").addEventListener("click", () => run("confirm_restore"));
 $("cancel-restore").addEventListener("click", () => run("cancel_restore"));
+$("clear-proxy").addEventListener("click", () => run("clear_dead_proxy"));
+$("uninstall-tono").addEventListener("click", () => run("uninstall_tono"));
 $("quit").addEventListener("click", () => {
   if (quitArmed) {
     invoke("quit");

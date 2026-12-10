@@ -12,6 +12,7 @@ mod icon;
 mod model;
 mod pipe;
 mod protocol;
+mod tono;
 
 use std::sync::Arc;
 
@@ -130,6 +131,16 @@ fn account() -> Account {
     )
 }
 
+#[tauri::command]
+async fn clear_dead_proxy(app: Shared<'_>) -> Result<Screen, ()> {
+    Ok(app.screen(app.clear_dead_proxy().await))
+}
+
+#[tauri::command]
+async fn uninstall_tono(app: Shared<'_>) -> Result<Screen, ()> {
+    Ok(app.screen(app.uninstall_tono().await))
+}
+
 /// Quits the tray app only. Protection stays as the service holds it.
 #[tauri::command]
 fn quit(handle: AppHandle) {
@@ -159,7 +170,11 @@ fn toggle_window(handle: &AppHandle) {
 
 fn main() {
     tauri::Builder::default()
-        .manage(Arc::new(App::new(pipe::Transport::from_env(), account())))
+        .manage(Arc::new(App::with_env(
+            pipe::Transport::from_env(),
+            tono::from_env(),
+            account(),
+        )))
         .invoke_handler(tauri::generate_handler![
             view,
             refresh,
@@ -174,6 +189,8 @@ fn main() {
             sign_in_cancel,
             sync,
             sign_out,
+            clear_dead_proxy,
+            uninstall_tono,
             quit
         ])
         .setup(|app| {
