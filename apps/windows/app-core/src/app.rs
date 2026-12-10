@@ -4,7 +4,7 @@
 //! across a pipe round trip, and cloud calls run on the blocking pool.
 
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
 use serde::Serialize;
@@ -42,7 +42,8 @@ pub struct App {
     transport: Transport,
     env: Arc<dyn UserEnv>,
     account: Arc<Account>,
-    updater: Option<Arc<Updater>>,
+    /// Set once its signature check has run, off the window's path.
+    updater: OnceLock<Arc<Updater>>,
     telemetry: Arc<Telemetry>,
     /// From the service's last `diagnostics_read`.
     service_build: Mutex<Option<String>>,
@@ -76,7 +77,7 @@ impl App {
             transport,
             env,
             account: Arc::new(account),
-            updater: None,
+            updater: OnceLock::new(),
             telemetry: Arc::new(Telemetry::new(None)),
             service_build: Mutex::new(None),
         }
@@ -147,23 +148,25 @@ impl App {
         .unwrap_or(0)
     }
 
-    pub fn with_updater(mut self, updater: Option<Updater>) -> Self {
-        self.updater = updater.map(Arc::new);
-        self
+    /// The release feed reader, once it exists; later calls change nothing.
+    pub fn set_updater(&self, updater: Option<Updater>) {
+        if let Some(updater) = updater {
+            let _ = self.updater.set(Arc::new(updater));
+        }
     }
 
     pub fn screen(&self, view: View) -> Screen {
         Screen {
             view,
             account: self.account.view(),
-            update: self.updater.as_ref().and_then(|u| u.view()),
+            update: self.updater.get().and_then(|u| u.view()),
         }
     }
 
     /// Reads the release feed (at launch and every 6 hours), then downloads
     /// and verifies a newer build in the background so the click only swaps.
     pub async fn check_update(&self) {
-        let Some(updater) = self.updater.clone() else {
+        let Some(updater) = self.updater.get().cloned() else {
             return;
         };
         let ready = tokio::task::spawn_blocking(move || {
@@ -197,7 +200,7 @@ impl App {
     /// the services. Returns whether the new build is running and this
     /// process should quit.
     pub async fn install_update(&self) -> bool {
-        let Some(updater) = self.updater.clone() else {
+        let Some(updater) = self.updater.get().cloned() else {
             return false;
         };
         if !self.model().begin() {
