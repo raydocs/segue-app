@@ -1066,6 +1066,7 @@ describe('segue-cloud Worker e2e', () => {
     ]);
 
     // The Windows feed is independent and leaves the macOS feed untouched.
+    const macBeforeWin = await (await h.req('GET', '/api/v1/release')).json();
     const emptyWindows = await h.req('GET', '/api/v1/release/windows');
     expect(emptyWindows.status).toBe(404);
 
@@ -1089,10 +1090,10 @@ describe('segue-cloud Worker e2e', () => {
     expect(servedWin1.status).toBe(200);
     expect(await servedWin1.json()).toEqual(winEnv1);
 
-    // macOS still serves build 42 unchanged.
+    // macOS still serves its latest published build unchanged.
     const macStill = await h.req('GET', '/api/v1/release');
     expect(macStill.status).toBe(200);
-    expect(await macStill.json()).toEqual(envelope);
+    expect(await macStill.json()).toEqual(macBeforeWin);
 
     const winEnv3 = await sign({ ...winRelease, build: 3, minimumBuild: 2 });
     expect(await putWindows(winEnv3)).toEqual([200, false]);
