@@ -17,7 +17,7 @@ mod telemetry;
 mod tono;
 mod update;
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use tauri::image::Image;
 use tauri::menu::{Menu, MenuItem};
@@ -202,25 +202,99 @@ fn app_icon() -> Image<'static> {
     Image::new_owned(icon::rgba(32), 32, 32)
 }
 
+/// Whether the window shows, and the newest screen from the status feed.
+/// A hidden window's WebView2 is suspended and any script call would wake
+/// it, so while hidden the feed only keeps the newest screen, which the
+/// page gets the moment the window shows again.
+struct WindowState(Mutex<(bool, Option<serde_json::Value>)>);
+
+/// Sends `screen` to the page now if the window shows, else keeps it.
+fn publish_screen(handle: &AppHandle, screen: serde_json::Value) {
+    let state = handle.state::<WindowState>();
+    let mut guard = state.0.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.0 {
+        let _ = handle.emit("screen", &screen);
+    }
+    guard.1 = Some(screen);
+}
+
 fn show_window(handle: &AppHandle) {
     if let Some(window) = handle.get_webview_window("main") {
+        // Visible again resumes the suspended WebView2 and restores its
+        // normal memory target.
+        #[cfg(windows)]
+        let _ = window.with_webview(|webview| set_webview_active(&webview, true));
+        {
+            let state = handle.state::<WindowState>();
+            let mut guard = state.0.lock().unwrap_or_else(|e| e.into_inner());
+            guard.0 = true;
+            if let Some(screen) = &guard.1 {
+                let _ = handle.emit("screen", screen);
+            }
+        }
         let _ = window.show();
         let _ = window.unminimize();
         let _ = window.set_focus();
     }
 }
 
+/// Hides the window and suspends its WebView2: the page keeps its DOM, so
+/// it shows again at once, but its renderer stops running and trims memory.
+fn hide_window(window: &tauri::WebviewWindow) {
+    {
+        let state = window.state::<WindowState>();
+        state.0.lock().unwrap_or_else(|e| e.into_inner()).0 = false;
+    }
+    let _ = window.hide();
+    #[cfg(windows)]
+    let _ = window.with_webview(|webview| set_webview_active(&webview, false));
+}
+
+/// WebView2 suspends only a webview whose controller is not visible, so the
+/// order is: hide the window, `IsVisible` false, then `TrySuspend`.
+#[cfg(windows)]
+fn set_webview_active(webview: &tauri::webview::PlatformWebview, active: bool) {
+    use webview2_com::Microsoft::Web::WebView2::Win32::{
+        ICoreWebView2_19, ICoreWebView2_3, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW,
+        COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
+    };
+    use windows_core::Interface;
+    let controller = webview.controller();
+    // SAFETY: COM calls on the WebView2 controller and webview Tauri hands
+    // to `with_webview`, made on the thread that owns them.
+    unsafe {
+        let _ = controller.SetIsVisible(active);
+        let Ok(core) = controller.CoreWebView2() else {
+            return;
+        };
+        if let Ok(core) = core.cast::<ICoreWebView2_19>() {
+            let _ = core.SetMemoryUsageTargetLevel(if active {
+                COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL
+            } else {
+                COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW
+            });
+        }
+        if !active {
+            if let Ok(core) = core.cast::<ICoreWebView2_3>() {
+                let done =
+                    webview2_com::TrySuspendCompletedHandler::create(Box::new(|_, _| Ok(())));
+                let _ = core.TrySuspend(&done);
+            }
+        }
+    }
+}
+
 fn toggle_window(handle: &AppHandle) {
     match handle.get_webview_window("main") {
-        Some(window) if window.is_visible().unwrap_or(false) => {
-            let _ = window.hide();
-        }
+        Some(window) if window.is_visible().unwrap_or(false) => hide_window(&window),
         _ => show_window(handle),
     }
 }
 
 fn main() {
     tauri::Builder::default()
+        // tauri.conf.json opens the window at launch.
+        .manage(WindowState(Mutex::new((true, None))))
         .manage(Arc::new(
             App::with_env(pipe::Transport::from_env(), tono::from_env(), account())
                 .with_updater(updater())
@@ -261,7 +335,7 @@ fn main() {
                 loop {
                     let (view, digest) = status.wait_status(&since).await;
                     if let Ok(screen) = serde_json::to_value(status.screen(view)) {
-                        let _ = handle.emit("screen", screen);
+                        publish_screen(&handle, screen);
                     }
                     match digest {
                         Some(digest) if digest != since => since = digest,
@@ -333,7 +407,9 @@ fn main() {
             // Closing the window keeps the tray app running.
             if let WindowEvent::CloseRequested { api, .. } = event {
                 api.prevent_close();
-                let _ = window.hide();
+                if let Some(window) = window.app_handle().get_webview_window(window.label()) {
+                    hide_window(&window);
+                }
             }
         })
         .run(tauri::generate_context!())

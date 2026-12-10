@@ -58,3 +58,6 @@ tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "sync", "
 # Authenticode publisher checks for downloaded updates.
 segue-service = { path = "../../service" }
 keyring = { version = "3", features = ["windows-native"] }
+# Suspend the hidden window's WebView2 (the versions Tauri already uses).
+webview2-com = "0.39"
+windows-core = "0.62"
