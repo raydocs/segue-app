@@ -654,27 +654,11 @@ fn field(value: Signal<String>, placeholder: &'static str) -> nsh_core::element:
     // The composition that just ended, until the next turn: a blur in the
     // same turn means the focus move committed it.
     let just_ended = stored(None::<String>);
-    // Tab while composing stays in the field, as in Windows' own dialogs:
-    // NSH would move the focus, and the IME then commits the raw pinyin.
-    let held = signal(false);
-    effect(move || {
-        if held.get() {
-            let always = KeyOptions {
-                when: nsh_core::keymap::When::Always,
-                ..KeyOptions::default()
-            };
-            on_key_with("tab", always, |_| {});
-            on_key_with("shift+tab", always, |_| {});
-        }
-    });
     input()
         .value(move || value.get())
         .on_change(move |t: &str| value.set(t.to_owned()))
         .on_composition_change(move |c: &Composition| {
             let was = composing.replace(c.composing);
-            if held.get_untracked() != c.composing {
-                held.set(c.composing);
-            }
             if c.composing && !was {
                 before.replace(value.get_untracked());
             } else if !c.composing && was {
@@ -686,7 +670,6 @@ fn field(value: Signal<String>, placeholder: &'static str) -> nsh_core::element:
         })
         .on_focus(crate::ime::field_focused)
         .on_blur(move || {
-            held.set(false);
             if composing.replace(false) {
                 value.set(before.with(|b| b.clone()));
             } else if let Some(b) = just_ended.replace(None) {
