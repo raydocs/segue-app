@@ -237,6 +237,7 @@ pub fn adapter_owner(description: &str, alias: &str) -> Option<String> {
         || name.to_ascii_lowercase().starts_with("wintun")
         || name.to_ascii_lowercase().starts_with("tap-windows");
     let chosen = if generic { alias.trim() } else { name };
+    let chosen = known_app(chosen).unwrap_or(chosen);
     (!chosen.is_empty()).then(|| chosen.to_owned())
 }
 
@@ -315,13 +316,91 @@ pub fn dns_conflicts(
 
 // ---- Owners ----------------------------------------------------------------
 
-/// What to call a program from its executable path: the folder right under
+/// Proxy and VPN apps by a name their files carry, folded as [`fold`]
+/// does, with the name people know them by. Many apps ship the same engine
+/// (mihomo, sing-box, Xray), so the app is found from the folder or bundle
+/// it runs from, not from the engine. Kept in step with
+/// `NetworkConflictScanner.knownApps` in the macOS helper.
+pub const KNOWN_APPS: &[(&str, &str)] = &[
+    ("clash verge", "Clash Verge"),
+    ("verge mihomo", "Clash Verge"),
+    ("io github clash verge rev", "Clash Verge"),
+    ("clash party", "Clash Party"),
+    ("mihomo party", "Clash Party"),
+    ("sparkle", "Sparkle"),
+    ("flclash", "FlClash"),
+    ("bettbox", "Bettbox"),
+    ("clash nyanpasu", "Clash Nyanpasu"),
+    ("clash for windows", "Clash for Windows"),
+    ("clashx meta", "ClashX Meta"),
+    ("com metacubex clashx", "ClashX Meta"),
+    ("clashx", "ClashX"),
+    ("com west2online clashx", "ClashX"),
+    ("clash mi", "Clash Mi"),
+    ("gui for clash", "GUI.for.Clash"),
+    ("gui for singbox", "GUI.for.SingBox"),
+    ("v2rayn", "v2rayN"),
+    ("v2rayu", "V2rayU"),
+    ("nekoray", "NekoRay"),
+    ("nekobox", "NekoBox"),
+    ("throne", "Throne"),
+    ("hiddify", "Hiddify"),
+    ("karing", "Karing"),
+    ("shadowsocks", "Shadowsocks"),
+    ("netch", "Netch"),
+    ("surge", "Surge"),
+    ("com nssurge", "Surge"),
+    ("ws stash", "Stash"),
+    ("quantumult", "Quantumult X"),
+    ("com crossutility quantumult", "Quantumult X"),
+    ("shadowrocket", "Shadowrocket"),
+    ("com liguangming shadowrocket", "Shadowrocket"),
+];
+
+/// Lowercase, with `-`, `_`, `.` and runs of spaces as one space, so
+/// `clash-verge-rev`, `Clash Verge` and `io.github.clash-verge-rev` compare.
+pub fn fold(name: &str) -> String {
+    name.to_lowercase()
+        .split(|c: char| c == '-' || c == '_' || c == '.' || c.is_whitespace())
+        .filter(|w| !w.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// The known app a file or folder name belongs to: the longest entry of
+/// [`KNOWN_APPS`] it starts with, word for word (`v2rayN-windows-64`). A
+/// one-word entry may also start a longer word (`FlClashCore.exe`); a
+/// longer one may not (`clash mi` is not `clash mihomo`).
+pub fn known_app(name: &str) -> Option<&'static str> {
+    let folded = fold(name);
+    KNOWN_APPS
+        .iter()
+        .filter(|(key, _)| {
+            folded.starts_with(key)
+                && (!key.contains(' ')
+                    || folded.len() == key.len()
+                    || folded[key.len()..].starts_with(' '))
+        })
+        .max_by_key(|(key, _)| key.len())
+        .map(|(_, display)| *display)
+}
+
+/// What to call a program from its executable path: the outermost folder
+/// or file that names a known app (`C:\Users\x\Downloads\v2rayN-windows-64
+/// \bin\sing_box\sing-box.exe` is v2rayN), else the folder right under
 /// `Program Files` or `AppData\Local\Programs` (`C:\Program Files\Clash
 /// Verge\verge-mihomo.exe` is Clash Verge), else the file name without
-/// `.exe`.
+/// `.exe`. The user folder's own name is never read as an app.
 pub fn program_name(path: &str) -> String {
     let parts: Vec<&str> = path.split(['\\', '/']).filter(|p| !p.is_empty()).collect();
     let lower: Vec<String> = parts.iter().map(|p| p.to_ascii_lowercase()).collect();
+    let user_folder = |i: usize| i > 0 && lower[i - 1] == "users";
+    if let Some(app) = (0..parts.len())
+        .filter(|&i| !user_folder(i))
+        .find_map(|i| known_app(parts[i]))
+    {
+        return app.to_owned();
+    }
     for (i, part) in lower.iter().enumerate() {
         let install_root = part == "program files"
             || part == "program files (x86)"
@@ -555,6 +634,45 @@ mod tests {
             "Clash for Windows"
         );
         assert_eq!(program_name(r"C:\tools\sing-box.exe"), "sing-box");
+        // Portable and per-user installs of apps that share an engine.
+        let named = [
+            (
+                r"C:\Users\surge\Downloads\v2rayN-windows-64\bin\sing_box\sing-box.exe",
+                "v2rayN",
+            ),
+            (
+                r"D:\v2rayN-windows-64-SelfContained\bin\xray\xray.exe",
+                "v2rayN",
+            ),
+            (
+                r"C:\Users\x\AppData\Local\Programs\clash-party\resources\sidecar\mihomo.exe",
+                "Clash Party",
+            ),
+            (
+                r"C:\Users\x\AppData\Local\Programs\mihomo-party\resources\sidecar\mihomo-alpha.exe",
+                "Clash Party",
+            ),
+            (r"C:\Program Files\FlClash\FlClashCore.exe", "FlClash"),
+            (r"C:\Users\x\Desktop\Hiddify\HiddifyCli.exe", "Hiddify"),
+            (
+                r"C:\Users\x\Desktop\Shadowsocks-4.4.1.0\Shadowsocks.exe",
+                "Shadowsocks",
+            ),
+            (r"C:\tools\nekoray\nekobox_core.exe", "NekoRay"),
+            (
+                r"C:\Program Files\Clash Verge\resources\clash-verge-service.exe",
+                "Clash Verge",
+            ),
+            (r"C:\Program Files\WireGuard\wireguard.exe", "WireGuard"),
+            (r"C:\Program Files\Tailscale\tailscaled.exe", "Tailscale"),
+        ];
+        for (path, name) in named {
+            assert_eq!(program_name(path), name, "{path}");
+        }
+        assert_eq!(known_app("clashx-meta"), Some("ClashX Meta"));
+        assert_eq!(known_app("ClashX Pro"), Some("ClashX"));
+        assert_eq!(known_app("clash"), None);
+        assert_eq!(known_app("clash-mihomo"), None);
         assert_eq!(program_name(r"C:\Program Files\v2rayN.exe"), "v2rayN");
         let wire = serde_json::to_string(&Conflict::new(TUN_ROUTE, None, "wg0")).unwrap();
         assert_eq!(wire, r#"{"kind":"tun_route","detail":"wg0"}"#);
