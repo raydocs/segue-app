@@ -167,16 +167,20 @@ jobs:
         id: stage
         shell: pwsh
         run: |
-          $relFlag = if ($env:USE_AZURE_SIGNING -eq "true") { @("--release") } else { @() }
-          python apps/windows/installer/package.py stage `
-            --stage-dir "${{ steps.kernel.outputs.stage }}" `
-            --build "${{ github.run_number }}" `
-            --version 0.1.0 `
-            --service-bin-dir target/release `
-            --app-exe apps/windows/ui/src-tauri/target/release/Segue.exe `
-            --kernel-exe "${{ steps.kernel.outputs.kernel }}" `
-            --cloud-json "${{ steps.kernel.outputs.cloud }}" `
-            @relFlag
+          $stageArgs = @(
+            "apps/windows/installer/package.py", "stage",
+            "--stage-dir", "${{ steps.kernel.outputs.stage }}",
+            "--build", "${{ github.run_number }}",
+            "--version", "0.1.0",
+            "--service-bin-dir", "target/release",
+            "--app-exe", "apps/windows/ui/src-tauri/target/release/Segue.exe",
+            "--kernel-exe", "${{ steps.kernel.outputs.kernel }}",
+            "--cloud-json", "${{ steps.kernel.outputs.cloud }}"
+          )
+          if ($env:USE_AZURE_SIGNING -eq "true") {
+            $stageArgs += "--release"
+          }
+          python @stageArgs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $files = (Get-Content -LiteralPath "${{ steps.kernel.outputs.stage }}\sign-inner.txt") -join ","
           "inner_files=$files" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
@@ -210,13 +214,17 @@ jobs:
       - name: Compile NSIS setup executable
         shell: pwsh
         run: |
-          $devFlag = if ($env:USE_AZURE_SIGNING -eq "true") { @() } else { @("--allow-dev") }
-          python apps/windows/installer/package.py pack `
-            --stage-dir "${{ steps.kernel.outputs.stage }}" `
-            --build "${{ github.run_number }}" `
-            --version 0.1.0 `
-            @devFlag `
-            --out "${{ steps.kernel.outputs.setup }}"
+          $packArgs = @(
+            "apps/windows/installer/package.py", "pack",
+            "--stage-dir", "${{ steps.kernel.outputs.stage }}",
+            "--build", "${{ github.run_number }}",
+            "--version", "0.1.0",
+            "--out", "${{ steps.kernel.outputs.setup }}"
+          )
+          if ($env:USE_AZURE_SIGNING -ne "true") {
+            $packArgs += "--allow-dev"
+          }
+          python @packArgs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Sign setup executable with Azure Artifact Signing
         if: env.USE_AZURE_SIGNING == 'true'
