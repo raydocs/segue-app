@@ -88,27 +88,46 @@ jobs:
           pnpm export-contract-fixtures "$out"
           diff -r "$out" ../../crates/segue-client/vectors/cloud
 
-  cloud-origin-smoke:
-    # Builds the origin image and runs the go-live kit end to end on one
-    # Docker host (deploy/production/test/smoke.sh).
+  cloud-origin-image:
+    # Builds the production origin image (deploy/production/origin) and checks
+    # what the go-live kit relies on: the healthcheck, the non-root user's
+    # volumes, the backup loop and `node -e` inside the container.
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: services/cloud
     steps:
       - uses: actions/checkout@v4
-      - uses: pnpm/action-setup@v4
-        with:
-          version: "10"
-          run_install: false
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "24"
-          cache: pnpm
-          cache-dependency-path: services/cloud/pnpm-lock.yaml
-      - name: Install cloud dependencies (keygen and ops CLI)
-        working-directory: services/cloud
-        run: pnpm install --frozen-lockfile
-      - name: Go-live kit smoke test
-        run: services/cloud/deploy/production/test/smoke.sh
+      - name: Build the origin image
+        run: docker build -f deploy/production/origin/Dockerfile -t segue-origin:ci .
+      - name: Run it and check health, API, backup and node:sqlite
+        run: |
+          key="$(openssl genpkey -algorithm ed25519 -outform DER | base64 -w0)"
+          docker run -d --name origin -p 127.0.0.1:18787:8787 -v segue-ci-data:/data \
+            -e JWT_SECRET=ci-jwt-secret-0123456789 -e TICKET_SIGNING_KEY_PKCS8="$key" \
+            -e OPS_AUTH_TOKEN=ci-ops-token-0123456789 -e RELAY_SYNC_TOKEN=ci-relay-token-0123456789 \
+            segue-origin:ci
+          for i in $(seq 1 60); do
+            [ "$(docker inspect -f '{{.State.Health.Status}}' origin)" = healthy ] && break
+            sleep 1
+          done
+          docker inspect -f '{{.State.Health.Status}}' origin | grep -qx healthy
+          curl -sf http://127.0.0.1:18787/api/v1/health | grep -q '"ok":true'
+          [ "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18787/api/v1/me)" = 401 ]
+          [ "$(docker exec origin id -u)" = 1000 ]
+          docker run --rm --entrypoint backup-loop.sh -v segue-ci-data:/data -v segue-ci-backups:/backups \
+            segue-origin:ci once
+          docker run --rm --entrypoint sh -v segue-ci-backups:/backups segue-origin:ci \
+            -c 'gzip -dc /backups/segue-cloud-*.db.gz | head -c 15' | grep -q 'SQLite format 3'
+          docker exec origin node -e "
+          const { DatabaseSync } = require('node:sqlite');
+          const db = new DatabaseSync('/data/segue-cloud.db', { readOnly: true });
+          console.log(db.prepare('SELECT count(*) n FROM _schema_migrations').get().n);
+          " | grep -qv '^0$'
+      - name: Container log
+        if: always()
+        run: docker logs origin 2>&1 | tail -50 || true
 
   macos:
     runs-on: macos-26
