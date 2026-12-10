@@ -103,7 +103,7 @@ public final class HelperSession {
     /// its deadline, so a restart that lands a new control port is not
     /// forgotten when the loop later exits.
     private var convergeGeneration: UInt64 = 0
-    private var intentWatch: DispatchSourceTimer?
+    private var intentWatch: FileChangeWatch?
 
     /// `reconcileOnInit` is false for the real daemon: it binds the socket
     /// first, then calls `reconcileArmedIntent`. Otherwise a slow (or
@@ -158,27 +158,26 @@ public final class HelperSession {
         startKernel()
     }
 
-    /// Poll the intent file. The daemon is often started before the file
-    /// exists (the matrix writes it after `launchctl bootstrap`); without
-    /// this, the only way to notice the arm was to kill and restart the
+    /// Watch the intent file. The daemon is often started before the file
+    /// exists (the matrix writes it after `launchctl bootstrap`), and the
+    /// release daemon clears it during Restore without asking; without
+    /// this, the only way to notice either was to kill and restart the
     /// helper, which SIGTERMs the kernel. A clear intent is not applied
-    /// here — a release still goes through the disarm envelope. `interval
-    /// <= 0` does not start the poll.
-    public func startIntentWatch(interval: TimeInterval = 0.5) {
-        guard interval > 0 else { return }
+    /// here beyond adopting Restore's clear — a release still goes through
+    /// the disarm envelope. The watch is kqueue-driven: it costs nothing
+    /// while the file does not change.
+    public func startIntentWatch() {
         lock.lock()
         if intentWatch != nil {
             lock.unlock()
             return
         }
-        let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
-        intentWatch = timer
-        lock.unlock()
-        timer.schedule(deadline: .now() + interval, repeating: interval)
-        timer.setEventHandler { [weak self] in
+        let watch = FileChangeWatch(path: store.fileURL.path) { [weak self] in
             self?.reloadIntentFromDisk()
         }
-        timer.resume()
+        intentWatch = watch
+        lock.unlock()
+        watch.start()
     }
 
     /// The kernel's own reconnect deadline (`docs/design/macos.md` §3,
@@ -201,7 +200,9 @@ public final class HelperSession {
         let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
         watchdog = timer
         lock.unlock()
-        timer.schedule(deadline: .now() + interval, repeating: interval)
+        // Leeway lets the system batch this wakeup with others; the 12 s
+        // deadline does not need sub-second precision.
+        timer.schedule(deadline: .now() + interval, repeating: interval, leeway: .milliseconds(250))
         timer.setEventHandler { [weak self] in
             self?.watchdogTick()
             self?.repairDriftTick()
