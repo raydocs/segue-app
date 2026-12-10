@@ -67,11 +67,12 @@ jobs:
         if: matrix.os == 'ubuntu-latest'
         run: |
           rustup target add x86_64-pc-windows-msvc
-          cargo check -p segue-helper -p segue-service --all-targets --locked --target x86_64-pc-windows-msvc
+          cargo check -p segue-helper -p segue-service -p segue-app-core --all-targets --locked --target x86_64-pc-windows-msvc
 
-  # The Windows tray app is its own Cargo workspace (Tauri pulls in WebView2),
-  # so the `rust` job does not build it. On Windows its tests include a round
-  # trip over a real named pipe.
+  # The Windows tray app's UI is its own Cargo workspace (Tauri pulls in
+  # WebView2), so the `rust` job does not build it. Its UI-agnostic core,
+  # `segue-app-core`, is in the root workspace: the `rust` job runs its tests,
+  # on Windows including a round trip over a real named pipe.
   windows-ui:
     if: github.event_name != 'schedule'
     runs-on: windows-latest
@@ -119,7 +120,7 @@ jobs:
           for ($i = 0; $i -lt 120 -and -not (Test-Path "$dir/ready.json"); $i++) { Start-Sleep 1 }
           if (-not (Test-Path "$dir/ready.json")) { Get-Content "$dir.out.log","$dir.err.log"; throw "local cloud did not start" }
           $env:SEGUE_TELEMETRY_E2E_DIR = $dir
-          cargo test --locked live_cloud_receives_an_injected_refusal -- --nocapture
+          cargo test --locked --manifest-path ../../../../Cargo.toml -p segue-app-core live_cloud_receives_an_injected_refusal -- --nocapture
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Push-Location $cloud
           $env:SEGUE_OPS_TOKEN = Get-Content "$dir/ops-token" -Raw
@@ -331,6 +332,27 @@ jobs:
             --url "https://downloads.example.test/SegueSetup-0.1.0-${{ github.run_number }}.exe" `
             --out "${{ steps.kernel.outputs.work }}\release.json"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      # A second setup one build newer, from the same signed payload, for the
+      # matrix's no-UAC update through SegueService (update-run-service).
+      - name: Pack and sign the next build's setup for the matrix
+        id: next
+        if: env.USE_AZURE_SIGNING != 'true'
+        shell: pwsh
+        run: |
+          $next = ${{ github.run_number }} + 1
+          $out = Join-Path "${{ steps.kernel.outputs.work }}" "next\SegueSetup-0.1.0-$next.exe"
+          New-Item -ItemType Directory -Force -Path (Split-Path $out) | Out-Null
+          python apps/windows/installer/package.py pack `
+            --stage-dir "${{ steps.kernel.outputs.stage }}" `
+            --build "$next" `
+            --version 0.1.0 `
+            --allow-dev `
+            --out $out
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ./apps/windows/installer/sign-dev.ps1 `
+            -Files @($out) `
+            -PfxPath "${{ steps.kernel.outputs.pfx }}"
+          "setup=$out" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
       - name: Windows test matrix (W7) on the dev-signed setup
         if: env.USE_AZURE_SIGNING != 'true'
         shell: powershell
@@ -340,6 +362,7 @@ jobs:
         run: |
           ./apps/windows/scripts/vm/segue-matrix.ps1 `
             -SetupExe "${{ steps.kernel.outputs.setup }}" `
+            -NextSetupExe "${{ steps.next.outputs.setup }}" `
             -StageDir "${{ steps.kernel.outputs.stage }}" `
             -PfxPath "${{ steps.kernel.outputs.pfx }}" `
             -Build "${{ github.run_number }}" `

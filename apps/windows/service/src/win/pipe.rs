@@ -25,8 +25,8 @@ use windows_sys::Win32::System::Pipes::{
     PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
 };
 use windows_sys::Win32::System::Threading::{
-    OpenProcess, OpenProcessToken, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
-    PROCESS_QUERY_LIMITED_INFORMATION,
+    OpenProcess, OpenProcessToken, QueryFullProcessImageNameW, PROCESS_DUP_HANDLE,
+    PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 
 use super::{from_wide, wide, Handle};
@@ -124,30 +124,48 @@ impl PipeServer {
         if !connected {
             return Err(io::Error::last_os_error());
         }
-        Ok(Connection { pipe })
+        Ok(Connection {
+            pipe,
+            process: None,
+        })
     }
 }
 
 pub struct Connection {
     pipe: Handle,
+    /// The client process [`Connection::caller`] checked, kept open so a
+    /// later `update_run` reaches the same process and not a reused PID.
+    process: Option<Handle>,
 }
 
 impl Connection {
     /// What the caller check needs, read while holding a handle to the
     /// client process so its PID cannot be reused under the check.
     /// `publisher` verifies the image's Authenticode signature.
-    pub fn caller(&self, publisher: impl Fn(&str) -> Option<String>) -> io::Result<CallerFacts> {
+    pub fn caller(
+        &mut self,
+        publisher: impl Fn(&str) -> Option<String>,
+    ) -> io::Result<CallerFacts> {
         let mut pid = 0u32;
         if unsafe { GetNamedPipeClientProcessId(self.pipe.0, &mut pid) } == 0 {
             return Err(io::Error::last_os_error());
         }
-        let process =
-            Handle::new(unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) })
-                .ok_or_else(io::Error::last_os_error)?;
+        // PROCESS_DUP_HANDLE lets `update_run` take the setup's file handle
+        // out of the caller and hand it the setup process handle.
+        let process = Handle::new(unsafe {
+            OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_DUP_HANDLE,
+                0,
+                pid,
+            )
+        })
+        .or_else(|| Handle::new(unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) }))
+        .ok_or_else(io::Error::last_os_error)?;
         let sid = token_sid(process.0)?;
         let elevated = token_elevated(process.0);
         let image = image_path(process.0)?;
         let publisher = publisher(&image);
+        self.process = Some(process);
         Ok(CallerFacts {
             sid,
             image,
@@ -156,11 +174,12 @@ impl Connection {
         })
     }
 
-    /// The pipe as a file for line I/O; closing it ends the instance.
-    pub fn into_file(self) -> File {
+    /// The pipe as a file for line I/O, closing it ends the instance, and
+    /// the checked client process.
+    pub fn into_parts(self) -> (File, Option<Handle>) {
         let raw = self.pipe.0;
         std::mem::forget(self.pipe);
-        unsafe { File::from_raw_handle(raw) }
+        (unsafe { File::from_raw_handle(raw) }, self.process)
     }
 }
 

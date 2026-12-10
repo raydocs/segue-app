@@ -18,6 +18,8 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use crate::protocol::DiagnosticsDump;
+
 pub const QUEUE_FILE: &str = "telemetry-queue.json";
 pub const SETTINGS_FILE: &str = "settings.json";
 pub const RUNNING_MARKER: &str = "app.running";
@@ -244,6 +246,9 @@ struct Settings {
     seen_failures: BTreeMap<String, u64>,
     #[serde(default)]
     seen_update_at: Option<u64>,
+    /// Crash dumps already reported, by file name, with their time.
+    #[serde(default)]
+    seen_dumps: BTreeMap<String, u64>,
 }
 
 struct Inner {
@@ -496,6 +501,41 @@ impl Telemetry {
     }
 }
 
+impl Telemetry {
+    /// A `crash` event for each Windows Error Reporting dump the service
+    /// lists that was not reported yet: the process and the exception code
+    /// only. The dump itself never leaves the machine except in a zip the
+    /// user exports.
+    pub fn note_crash_dumps(&self, dumps: &[DiagnosticsDump]) -> Vec<Event> {
+        let mut out = Vec::new();
+        let mut inner = self.inner();
+        let mut seen = BTreeMap::new();
+        for dump in dumps {
+            if inner.settings.seen_dumps.get(&dump.name) != Some(&dump.at) {
+                out.push(
+                    Event::new("crash")
+                        .at(dump.at)
+                        .code(dump.exception.as_deref().unwrap_or("no_exception_record"))
+                        .tag("process", &dump.process)
+                        .tag("source", "wer"),
+                );
+            }
+            seen.insert(dump.name.clone(), dump.at);
+        }
+        if seen == inner.settings.seen_dumps {
+            return out;
+        }
+        // Only what the service still lists, so the map stays small.
+        inner.settings.seen_dumps = seen;
+        write_json(self.file(SETTINGS_FILE), &inner.settings);
+        drop(inner);
+        for event in &out {
+            self.record(event.clone());
+        }
+        out
+    }
+}
+
 /// The name `diagnostics_read` gives `%ProgramData%\Segue\update\result.json`.
 pub const UPDATE_RESULT_NAME: &str = "update.result.json";
 
@@ -618,6 +658,60 @@ mod tests {
         );
         t.clear_running_marker();
         assert!(t.take_unclean_exit().is_none());
+
+        let dump = |name: &str, process: &str, at: u64, exception: Option<&str>| DiagnosticsDump {
+            name: name.to_owned(),
+            process: process.to_owned(),
+            at,
+            size: 4096,
+            exception: exception.map(str::to_owned),
+            data: None,
+        };
+        let first = vec![
+            dump(
+                "SegueService.exe.900.dmp",
+                "SegueService",
+                1_767_225_800,
+                Some("0xc0000409"),
+            ),
+            dump(
+                "segue-kernel.exe.42.dmp",
+                "segue-kernel",
+                1_767_225_750,
+                None,
+            ),
+        ];
+        let crashes: Vec<String> = t
+            .note_crash_dumps(&first)
+            .iter()
+            .map(|e| {
+                format!(
+                    "{}:{}:{}:{}",
+                    e.kind,
+                    e.code.as_deref().unwrap_or(""),
+                    e.attrs["process"],
+                    e.at
+                )
+            })
+            .collect();
+        assert_eq!(
+            crashes,
+            [
+                r#"crash:0xc0000409:"SegueService":1767225800"#,
+                r#"crash:no_exception_record:"segue-kernel":1767225750"#,
+            ]
+        );
+        assert!(!serde_json::to_string(&t.queued()).unwrap().contains(".dmp"));
+        // Reported once, across restarts; a rewritten dump of the same name is new.
+        let reopened = Telemetry::new(Some(dir.clone()));
+        assert!(reopened.note_crash_dumps(&first).is_empty());
+        let rewritten = [dump(
+            "SegueService.exe.900.dmp",
+            "SegueService",
+            1_767_229_000,
+            Some("0xc0000005"),
+        )];
+        assert_eq!(reopened.note_crash_dumps(&rewritten).len(), 1);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

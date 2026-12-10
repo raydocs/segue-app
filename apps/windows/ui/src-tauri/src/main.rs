@@ -4,19 +4,6 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-mod account;
-mod app;
-mod cloud;
-mod diagnostics;
-mod fake;
-mod icon;
-mod model;
-mod pipe;
-mod protocol;
-mod telemetry;
-mod tono;
-mod update;
-
 use std::sync::Arc;
 
 use tauri::image::Image;
@@ -24,9 +11,10 @@ use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
 
-use account::Account;
-use app::{App, Screen};
-use cloud::{CloudConfig, CloudTransport};
+use segue_app_core::account::{self, Account};
+use segue_app_core::app::{App, Screen};
+use segue_app_core::cloud::{self, CloudConfig, CloudTransport};
+use segue_app_core::{icon, loopback_proxy, pipe, telemetry, update};
 
 type Shared<'a> = State<'a, Arc<App>>;
 
@@ -154,11 +142,6 @@ async fn clear_dead_proxy(app: Shared<'_>) -> Result<Screen, ()> {
     Ok(app.screen(app.clear_dead_proxy().await))
 }
 
-#[tauri::command]
-async fn uninstall_tono(app: Shared<'_>) -> Result<Screen, ()> {
-    Ok(app.screen(app.uninstall_tono().await))
-}
-
 /// 更新并重启: on success the new build is already running, so this one
 /// quits.
 #[tauri::command]
@@ -220,11 +203,26 @@ fn toggle_window(handle: &AppHandle) {
 }
 
 fn main() {
+    // `Segue.exe --survey <file>`: this user's proxy conflicts as JSON, for
+    // the W7 matrix (a windows-subsystem exe has no stdout).
+    let args: Vec<String> = std::env::args().collect();
+    if let [_, flag, path] = args.as_slice() {
+        if flag == "--survey" {
+            let conflicts = loopback_proxy::from_env().survey().conflicts;
+            let json = serde_json::to_string(&conflicts).unwrap_or_default();
+            let written = std::fs::write(path, json).is_ok();
+            std::process::exit(if written { 0 } else { 1 });
+        }
+    }
     tauri::Builder::default()
         .manage(Arc::new(
-            App::with_env(pipe::Transport::from_env(), tono::from_env(), account())
-                .with_updater(updater())
-                .with_telemetry(telemetry::Telemetry::new(telemetry::default_dir())),
+            App::with_env(
+                pipe::Transport::from_env(),
+                loopback_proxy::from_env(),
+                account(),
+            )
+            .with_updater(updater())
+            .with_telemetry(telemetry::Telemetry::new(telemetry::default_dir())),
         ))
         .invoke_handler(tauri::generate_handler![
             view,
@@ -244,7 +242,6 @@ fn main() {
             devices_load,
             device_remove,
             clear_dead_proxy,
-            uninstall_tono,
             install_update,
             telemetry_enabled,
             set_telemetry,

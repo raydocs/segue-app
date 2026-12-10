@@ -192,54 +192,27 @@ pub struct DiagnosticsPayload {
     pub last_failures: Vec<DiagnosticsFile>,
     #[serde(default)]
     pub logs: Vec<DiagnosticsFile>,
+    /// Windows Error Reporting minidumps of `SegueService`, `segue-kernel`
+    /// and `Segue`, newest first. Older services send none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dumps: Vec<DiagnosticsDump>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TonoUpdateStatus {
+/// One crash dump the service found in `%ProgramData%\Segue\dumps`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiagnosticsDump {
+    pub name: String,
+    /// `SegueService`, `segue-kernel` or `Segue`.
+    pub process: String,
+    pub at: u64,
     #[serde(default)]
-    pub state: String,
+    pub size: u64,
+    /// Such as `0xc0000005`, from the dump's exception stream.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub phase: Option<String>,
+    pub exception: Option<String>,
+    /// The dump itself, base64, only when the request set `include_dumps`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub execution: Option<String>,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TonoProxyStatus {
-    #[serde(default)]
-    pub state: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub server: Option<String>,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TonoStatus {
-    #[serde(default)]
-    pub tono_service: String,
-    #[serde(default)]
-    pub tono_release: String,
-    #[serde(default)]
-    pub update: TonoUpdateStatus,
-    #[serde(default)]
-    pub wfp_filters: usize,
-    #[serde(default)]
-    pub wfp_provider: bool,
-    #[serde(default)]
-    pub nrpt_keys: Vec<String>,
-    #[serde(default)]
-    pub has_service_uninstaller: bool,
-    #[serde(default)]
-    pub has_service_binary: bool,
-    #[serde(default)]
-    pub app_uninstallable: bool,
-    #[serde(default)]
-    pub state_dir_present: bool,
-    #[serde(default)]
-    pub captured_dns_files: Vec<String>,
-    #[serde(default)]
-    pub proxy: TonoProxyStatus,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_refusal: Option<String>,
+    pub data: Option<String>,
 }
 
 /// The service read-back. Everything after `last_error` is omitted by older
@@ -285,9 +258,9 @@ pub struct HelperStatus {
     /// (`SegueService` sends this in place of macOS `tun_interface`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tun_luid: Option<u64>,
-    /// Tono migration and loopback proxy survey when notable.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tono: Option<TonoStatus>,
+    /// Other programs in Segue's way, as the service sees them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub conflicts: Vec<crate::conflict::Conflict>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -312,6 +285,9 @@ pub struct Envelope {
     pub diagnostics: Option<DiagnosticsPayload>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<ErrorBody>,
+    /// `diagnostics_read` only: also send the crash dumps' bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub include_dumps: Option<bool>,
 }
 
 impl Envelope {
@@ -327,6 +303,7 @@ impl Envelope {
             status: None,
             diagnostics: None,
             error: None,
+            include_dumps: None,
         }
     }
 
@@ -347,8 +324,13 @@ impl Envelope {
         }
     }
 
-    pub fn diagnostics_read() -> Self {
-        Self::bare(Kind::DiagnosticsRead)
+    /// With `dumps`, the reply also carries the newest crash dumps' bytes,
+    /// for an exported zip; telemetry reads without them.
+    pub fn diagnostics_read(dumps: bool) -> Self {
+        Self {
+            include_dumps: dumps.then_some(true),
+            ..Self::bare(Kind::DiagnosticsRead)
+        }
     }
 
     pub fn arm(body: ArmIntent) -> Self {
@@ -602,22 +584,22 @@ pub mod release {
 /// The macOS helper fixtures, read in place so the two apps cannot drift.
 pub mod fixtures {
     pub const HELPER_STATUS: &str =
-        include_str!("../../../../macos/Tests/SegueKitTests/Fixtures/helper-status.json");
+        include_str!("../../../macos/Tests/SegueKitTests/Fixtures/helper-status.json");
     pub const KERNEL_CONNECTED: &str =
-        include_str!("../../../../macos/Tests/SegueKitTests/Fixtures/status-connected.json");
+        include_str!("../../../macos/Tests/SegueKitTests/Fixtures/status-connected.json");
     pub const KERNEL_RECONNECTING: &str =
-        include_str!("../../../../macos/Tests/SegueKitTests/Fixtures/status-reconnecting.json");
+        include_str!("../../../macos/Tests/SegueKitTests/Fixtures/status-reconnecting.json");
     pub const HELPER_VERSION_2: &str =
-        include_str!("../../../../macos/Tests/SegueKitTests/Fixtures/helper-version-2.json");
+        include_str!("../../../macos/Tests/SegueKitTests/Fixtures/helper-version-2.json");
     #[cfg(test)]
     pub const HELPER_ARM: &str =
-        include_str!("../../../../macos/Tests/SegueKitTests/Fixtures/helper-arm.json");
+        include_str!("../../../macos/Tests/SegueKitTests/Fixtures/helper-arm.json");
     #[cfg(test)]
     pub const HELPER_DISARM: &str =
-        include_str!("../../../../macos/Tests/SegueKitTests/Fixtures/helper-disarm.json");
+        include_str!("../../../macos/Tests/SegueKitTests/Fixtures/helper-disarm.json");
     #[cfg(test)]
     pub const HELPER_STATUS_READ: &str =
-        include_str!("../../../../macos/Tests/SegueKitTests/Fixtures/helper-status-read.json");
+        include_str!("../../../macos/Tests/SegueKitTests/Fixtures/helper-status-read.json");
 }
 
 #[cfg(test)]
@@ -730,8 +712,12 @@ mod tests {
             filters_exact: true,
             names_held: true,
             tun_luid: Some(0x0006_0000_0100_0000),
-            tono: None,
             build: Some("42".into()),
+            conflicts: vec![segue_helper::Conflict::new(
+                "wfp_block",
+                Some("Example VPN".into()),
+                "1 条拦截规则",
+            )],
         });
         let status = Envelope::decode(line.strip_suffix(b"\n").unwrap())
             .unwrap()
@@ -745,6 +731,7 @@ mod tests {
         assert_eq!(status.ai_layer.as_deref(), Some("tunnel"));
         assert_eq!(status.dns_mode.as_deref(), Some("kernel"));
         assert_eq!(status.kernel.unwrap().pid, Some(u32::MAX - 3));
+        assert_eq!(status.conflicts[0].owner.as_deref(), Some("Example VPN"));
 
         let release_line = report_reply(&ReleaseReport {
             anchor_loaded: false,
@@ -778,6 +765,14 @@ mod tests {
                     name: "service.stderr.log".into(),
                     body: "ok\n".into(),
                 }],
+                dumps: vec![segue_service::protocol::DiagnosticsDump {
+                    name: "segue-kernel.exe.42.dmp".into(),
+                    process: "segue-kernel".into(),
+                    at: 1_700_000_100,
+                    size: 6,
+                    exception: Some("0xc0000005".into()),
+                    data: Some("TURNUP8A".into()),
+                }],
             });
         let diag = Envelope::decode(diag_line.strip_suffix(b"\n").unwrap())
             .unwrap()
@@ -786,5 +781,16 @@ mod tests {
         assert_eq!(diag.installed_build.as_deref(), Some("2026.12.10-1"));
         assert_eq!(diag.last_failures.len(), 1);
         assert_eq!(diag.logs.len(), 1);
+        assert_eq!(diag.dumps[0].process, "segue-kernel");
+        assert_eq!(diag.dumps[0].exception.as_deref(), Some("0xc0000005"));
+        assert_eq!(diag.dumps[0].data.as_deref(), Some("TURNUP8A"));
+
+        for (dumps, want) in [(false, false), (true, true)] {
+            let line = Envelope::diagnostics_read(dumps).encode();
+            assert_eq!(
+                segue_service::protocol::decode_request(&line),
+                Ok(segue_service::protocol::Request::DiagnosticsRead { dumps: want })
+            );
+        }
     }
 }

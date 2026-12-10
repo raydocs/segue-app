@@ -604,7 +604,7 @@ pub fn uninstall(layout: &UpdaterLayout) -> io::Result<()> {
     ] {
         let _ = fs::remove_file(layout.state_dir.join(file));
     }
-    for dir in ["boot", "config", "kernel", "update"] {
+    for dir in ["boot", "config", "kernel", "update", "setup"] {
         remove_tree_or_delay(&layout.state_dir.join(dir));
     }
     remove_tree_or_delay(&layout.app_root());

@@ -39,17 +39,26 @@ read (first byte included), 60 s per response. Transport failures and 502,
 
 ## Layout
 
+Everything but the window and tray lives in `segue-app-core`
+(`apps/windows/app-core`, in the root Cargo workspace), so another UI toolkit
+can draw the same `app::Screen` and call the same `app::App`.
+
 | Path | What it holds |
 | --- | --- |
 | `src/` | The window: plain HTML, CSS, and JS, no bundler |
-| `src-tauri/src/protocol.rs` | Envelopes and the release contract; tests read the Mac fixtures in place |
-| `src-tauri/src/pipe.rs` | Line-framed named-pipe client, 5 s per request, 1 MiB reply cap |
-| `src-tauri/src/app.rs` | Poll, Connect, Disconnect, Restore (service first, then SegueRelease), exit picker, sign-in and sync |
-| `src-tauri/src/account.rs` | Sign-in, `/bootstrap` admission and plan through `segue-client`, Credential Manager |
-| `src-tauri/src/cloud.rs` | `cloud.json` and the HTTPS transport with endpoint failover |
-| `src-tauri/src/model.rs` | The window's view, derived from the read-back like the Mac `ConnectionModel` |
-| `src-tauri/src/tono.rs` | User-session Tono migration actions: turn off a dead loopback WinINet proxy and launch Tono's registered uninstaller on click |
-| `src-tauri/src/fake.rs` | A fixture-backed stand-in for SegueService and SegueRelease |
+| `src-tauri/src/main.rs` | Tauri commands, the tray icon and menu, the status, update, and telemetry loops |
+| `../app-core/src/protocol.rs` | Envelopes and the release contract; tests read the Mac fixtures in place |
+| `../app-core/src/pipe.rs` | Line-framed named-pipe client, 5 s per request, 1 MiB reply cap |
+| `../app-core/src/app.rs` | Poll, Connect, Disconnect, Restore (service first, then SegueRelease), exit picker, sign-in and sync |
+| `../app-core/src/account.rs` | Sign-in, `/bootstrap` admission and plan through `segue-client`, Credential Manager |
+| `../app-core/src/cloud.rs` | `cloud.json` and the HTTPS transport with endpoint failover |
+| `../app-core/src/model.rs` | The window's view, derived from the read-back like the Mac `ConnectionModel` |
+| `../app-core/src/update.rs` | Release feed, background download and verification, install through SegueService |
+| `../app-core/src/diagnostics.rs` | The diagnostics zip |
+| `../app-core/src/telemetry.rs` | Error reports behind the 自动发送错误报告 switch |
+| `../app-core/src/loopback_proxy.rs` | Turns off a dead loopback WinINet proxy, whichever app left it, on the user's click |
+| `../app-core/src/fake.rs` | A fixture-backed stand-in for SegueService and SegueRelease |
+| `../app-core/src/icon.rs` | The app and tray icon, drawn in code |
 
 ## Running without the service
 
@@ -61,19 +70,19 @@ other platforms:
 `unauthorized`, `version`, `wedged` (the service never answers, so Restore goes
 to SegueRelease), or `refuse:<code>` (the service refuses with that code: `bundle_*` codes
 refuse `install_bundle`, `exit_*` codes refuse `select_exit`, any other code
-refuses `arm`, for example `refuse:tono_active`). Windows release builds always use the real
+refuses `arm`, for example `refuse:nrpt_rule_foreign`). Windows release builds always use the real
 pipes.
 
 ```sh
 cd apps/windows/ui/src-tauri
 SEGUE_FAKE_PIPE=off cargo run       # then flip the switch
-cargo test
+cargo test -p segue-app-core --manifest-path ../../../../Cargo.toml
 cargo clippy --all-targets --target x86_64-pc-windows-msvc -- -D warnings
 ```
 
 On Linux, Tauri needs `libwebkit2gtk-4.1-dev`, `libgtk-3-dev`,
 `libayatana-appindicator3-dev`, and `libxdo-dev`. The Windows cross-check also
-needs `llvm-rc`. The app and tray icon are drawn in `src-tauri/src/icon.rs`;
+needs `llvm-rc`. The app and tray icon are drawn in `app-core/src/icon.rs`;
 `build.rs` writes them to the gitignored `src-tauri/icons/`.
 
 ## Waiting on the service

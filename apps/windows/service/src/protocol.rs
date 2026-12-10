@@ -6,9 +6,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use segue_helper::{AiLayer, ArmIntent, DisarmReason, DnsMode, RefusalCode};
-
-use crate::migration::TonoSurvey;
+use segue_helper::{AiLayer, ArmIntent, Conflict, DisarmReason, DnsMode, RefusalCode};
 
 pub const PROTOCOL_VERSION: i64 = 1;
 /// A request line longer than this is refused unread. `install_bundle`
@@ -98,6 +96,35 @@ pub struct StatusWait {
 
 pub const STATUS_WAIT_MAX_MS: u64 = 120_000;
 
+/// `update_run`: run the downloaded SegueSetup as SYSTEM, without a UAC
+/// prompt (`docs/design/windows.md` §4.4). Nothing here is trusted: the
+/// service checks the release against its own keys, copies the bytes out of
+/// the handle into a folder only SYSTEM and Administrators can write, and
+/// checks the sha256 and Authenticode publisher of that copy.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateRun {
+    #[serde(rename = "schemaVersion")]
+    pub schema_version: i64,
+    /// The signed release envelope as the feed served it.
+    pub release: String,
+    /// A handle, valid in the caller's process, to the downloaded setup
+    /// opened for reading. The service duplicates it out of the caller, so
+    /// SYSTEM reads only a file the user could already read and never opens
+    /// a path the caller chose.
+    pub setup_handle: u64,
+}
+
+/// The `update_started` reply.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateStarted {
+    pub build: u64,
+    /// A handle, valid in the caller's process, to the setup process with
+    /// only `SYNCHRONIZE` and `PROCESS_QUERY_LIMITED_INFORMATION`: enough to
+    /// wait for it and read its exit code.
+    pub process_handle: u64,
+}
+
 /// Hex SHA-256 of one reply line without its newline. The app sends it back
 /// as `status_wait.since`.
 pub fn status_digest(line: &[u8]) -> String {
@@ -117,21 +144,29 @@ pub enum Request {
     /// `status_read` that answers only once the status changed or the wait
     /// ran out; the service host serves it from its status feed.
     StatusWait(StatusWait),
-    DiagnosticsRead,
+    /// `include_dumps: true` (top level, beside `kind`) also sends the newest
+    /// crash dumps' bytes; without it only their names and exception codes.
+    DiagnosticsRead {
+        dumps: bool,
+    },
     /// Dev only: stop the kernel without releasing the layer.
     KernelPause,
     InstallBundle(InstallBundle),
     SelectExit(SelectExit),
+    /// Served by the service host, which knows the caller's process.
+    UpdateRun(UpdateRun),
 }
 
-const BODY_KEYS: [&str; 8] = [
+const BODY_KEYS: [&str; 10] = [
     "arm",
     "disarm",
     "install_bundle",
     "select_exit",
     "status_wait",
+    "update_run",
     "status",
     "diagnostics",
+    "update_started",
     "error",
 ];
 
@@ -195,7 +230,12 @@ pub fn decode_request(line: &[u8]) -> Result<Request, RefusalCode> {
         "status_wait" => {
             body(&object, "status_wait", |b: &StatusWait| b.schema_version).map(Request::StatusWait)
         }
-        "diagnostics_read" => only_body(&object, None).map(|()| Request::DiagnosticsRead),
+        "update_run" => {
+            body(&object, "update_run", |b: &UpdateRun| b.schema_version).map(Request::UpdateRun)
+        }
+        "diagnostics_read" => only_body(&object, None).map(|()| Request::DiagnosticsRead {
+            dumps: object.get("include_dumps").and_then(Value::as_bool) == Some(true),
+        }),
         "kernel_pause" => only_body(&object, None).map(|()| Request::KernelPause),
         _ => Err(RefusalCode::Malformed),
     }
@@ -243,6 +283,26 @@ pub struct DiagnosticsBody {
     pub installed_build: Option<String>,
     pub last_failures: Vec<DiagnosticsFile>,
     pub logs: Vec<DiagnosticsFile>,
+    /// Windows Error Reporting minidumps in `%ProgramData%\Segue\dumps`,
+    /// newest first.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub dumps: Vec<DiagnosticsDump>,
+}
+
+/// One crash dump. `process` is a closed set (`SegueService`,
+/// `segue-kernel`, `Segue`) and `exception` the exception code from the
+/// dump's exception stream, such as `0xc0000005`. `data` (base64) only
+/// when the request asked for it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DiagnosticsDump {
+    pub name: String,
+    pub process: String,
+    pub at: u64,
+    pub size: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exception: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub data: Option<String>,
 }
 
 /// The status read-back. The keys the macOS `HelperStatus` requires are
@@ -274,12 +334,13 @@ pub struct StatusBody {
     /// The LUID the tunnel permit names, while it exists.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tun_luid: Option<u64>,
-    /// Read-only Tono migration and loopback proxy report when notable.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tono: Option<TonoSurvey>,
     /// Build folder name of the running `SegueService.exe` (`bin\<build>`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub build: Option<String>,
+    /// Other programs in Segue's way (`segue_helper::conflict`), the
+    /// macOS helper's `conflicts`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub conflicts: Vec<Conflict>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -299,6 +360,8 @@ struct Reply<'a, T: Serialize> {
     #[serde(skip_serializing_if = "Option::is_none")]
     report: Option<&'a T>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    update_started: Option<&'a UpdateStarted>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<ErrorBody>,
 }
 
@@ -315,6 +378,7 @@ pub fn status_reply(status: &StatusBody) -> Vec<u8> {
         status: Some(status),
         diagnostics: None,
         report: None,
+        update_started: None,
         error: None,
     })
 }
@@ -326,6 +390,7 @@ pub fn diagnostics_reply(diagnostics: &DiagnosticsBody) -> Vec<u8> {
         status: None,
         diagnostics: Some(diagnostics),
         report: None,
+        update_started: None,
         error: None,
     })
 }
@@ -337,10 +402,23 @@ pub fn error_reply(code: RefusalCode, message: &str) -> Vec<u8> {
         status: None,
         diagnostics: None,
         report: None,
+        update_started: None,
         error: Some(ErrorBody {
             code,
             message: message.to_owned(),
         }),
+    })
+}
+
+pub fn update_started_reply(started: &UpdateStarted) -> Vec<u8> {
+    line::<()>(&Reply {
+        version: PROTOCOL_VERSION,
+        kind: "update_started",
+        status: None,
+        diagnostics: None,
+        report: None,
+        update_started: Some(started),
+        error: None,
     })
 }
 
@@ -360,6 +438,7 @@ pub fn report_reply<T: Serialize>(report: &T) -> Vec<u8> {
         status: None,
         diagnostics: None,
         report: Some(report),
+        update_started: None,
         error: None,
     })
 }

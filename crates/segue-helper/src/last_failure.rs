@@ -72,7 +72,6 @@ codes!(FailureReason {
     NrptRuleForeign => "nrpt_rule_foreign",
     NrptOverriddenByPolicy => "nrpt_overridden_by_policy",
     WintunFailed => "wintun_failed",
-    TonoActive => "tono_active",
     /// Restore network could not stop `SegueService`, gracefully or by force.
     ServiceStopFailed => "service_stop_failed",
     SignatureInvalid => "signature_invalid",

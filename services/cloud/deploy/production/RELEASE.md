@@ -49,14 +49,17 @@ GitHub 里的位置：仓库 **Settings → Secrets and variables → Actions**�
 ```sh
 SEGUE_RELEASE_KEY_FILE=~/segue-keys/policy-1.pkcs8 SEGUE_OPS_TOKEN_FILE=~/segue-keys/ops_auth_token \
   node scripts/release/feed.mjs publish --platform macos --cloud-url https://DOMAIN_A \
-  --release-json release.json --artifact Segue-0.1.0-7.zip
+  --release-json release.json --artifact Segue-0.1.0-7.zip \
+  --lzma-json release-lzma.json --lzma-artifact Segue-0.1.0-7.aar
 ```
+
+Mac 的 `--lzma-json` 同时签一份 `release-lzma.json` 放在安装包旁边：能读 LZMA 的新版本下载小约三分之一的 `.aar`，旧版本照旧下载 zip。
 
 如果 GitHub 里也没放 `SEGUE_OPS_TOKEN`，先在同一台电脑上把安装包传到下载页（`--check-urls` 填三个入口，会逐个下载回来核对 sha256）：
 
 ```sh
 SEGUE_OPS_TOKEN_FILE=~/segue-keys/ops_auth_token node scripts/release/feed.mjs upload --platform macos \
-  --cloud-url https://DOMAIN_A --release-json release.json --files Segue-0.1.0-7.dmg,Segue-0.1.0-7.zip \
+  --cloud-url https://DOMAIN_A --release-json release.json --files Segue-0.1.0-7.dmg,Segue-0.1.0-7.zip,Segue-0.1.0-7.aar \
   --check-urls https://DOMAIN_A,https://DOMAIN_B,https://DOMAIN_C
 ```
 

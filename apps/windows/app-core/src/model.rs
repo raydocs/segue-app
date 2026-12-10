@@ -6,12 +6,13 @@
 use segue_client::Phase;
 use serde::Serialize;
 
+use crate::conflict::{self, Conflict};
 use crate::diagnostics::{ReadbackSample, SnapshotInput};
+use crate::loopback_proxy::{ClearProxyOutcome, LocalSurvey};
 use crate::protocol::{
     ai_layer, release, HelperStatus, KernelStatus, KERNEL_FAILED, PROTOCOL_VERSION,
 };
 use crate::telemetry::Event;
-use crate::tono::{ClearProxyOutcome, LocalSurvey};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Availability {
@@ -87,6 +88,9 @@ pub struct Model {
     /// Click to first fully connected read-back.
     pub connect_started: Option<std::time::Instant>,
     reconnect_started: Option<std::time::Instant>,
+    /// Conflict kinds in the last read-back and survey, so each kind is
+    /// reported once when it appears.
+    conflict_kinds: Vec<String>,
 }
 
 /// How long a Connect may take before it is reported as a timeout.
@@ -112,6 +116,7 @@ impl Default for Model {
             events: Vec::new(),
             connect_started: None,
             reconnect_started: None,
+            conflict_kinds: Vec::new(),
         }
     }
 }
@@ -129,33 +134,61 @@ impl Model {
         true
     }
 
-    /// The service's last read-back says a Tono update is running.
-    pub fn tono_update_in_flight(&self) -> bool {
-        self.helper
-            .as_ref()
-            .and_then(|h| h.tono.as_ref())
-            .is_some_and(|t| t.update.state == "in_flight")
-    }
-
     pub fn set_local(&mut self, local: LocalSurvey) {
         self.local = local;
+        self.note_conflicts();
+    }
+
+    /// Other programs in Segue's way: the service's scan, then this user's
+    /// own proxy settings.
+    pub fn conflicts(&self) -> Vec<Conflict> {
+        let mut all: Vec<Conflict> = self
+            .helper
+            .as_ref()
+            .map(|h| h.conflicts.clone())
+            .unwrap_or_default();
+        all.extend(self.local.conflicts.iter().cloned());
+        all
+    }
+
+    /// One telemetry event per conflict kind when it appears. The kind is
+    /// the only part sent: no program name, adapter, port or suffix.
+    fn note_conflicts(&mut self) {
+        let mut kinds: Vec<String> = Vec::new();
+        for c in self.conflicts() {
+            if !kinds.contains(&c.kind) {
+                kinds.push(c.kind);
+            }
+        }
+        let armed = self.helper.as_ref().is_some_and(|h| h.armed);
+        for kind in kinds.iter().filter(|k| !self.conflict_kinds.contains(k)) {
+            self.events.push(
+                Event::new("error")
+                    .code(&format!("conflict_{kind}"))
+                    .tag("source", "conflict_scan")
+                    .flag("armed", armed),
+            );
+        }
+        self.conflict_kinds = kinds;
+    }
+
+    /// `reason=conflict_<kind>` on a failed or slow connect.
+    fn with_conflict(&self, event: Event) -> Event {
+        match self.conflicts().first() {
+            Some(c) => event.tag("reason", &conflict::telemetry_code(c)),
+            None => event,
+        }
     }
 
     pub fn apply_clear_proxy(&mut self, outcome: Result<ClearProxyOutcome, String>) {
         match outcome {
             Ok(ClearProxyOutcome::Cleared(server)) => {
                 self.events.push(
-                    Event::new("migration")
+                    Event::new("repair")
                         .step("clear_dead_proxy")
                         .outcome("success"),
                 );
                 self.local.dead_proxy = None;
-                if let Some(tono) = self.helper.as_mut().and_then(|h| h.tono.as_mut()) {
-                    if tono.proxy.state == "dead" {
-                        tono.proxy.state = "none".into();
-                        tono.proxy.server = None;
-                    }
-                }
                 self.notice = Some(format!("已关闭失效的本机系统代理（{server}）。"));
             }
             Ok(ClearProxyOutcome::AlreadyOff) => {
@@ -168,34 +201,11 @@ impl Model {
             }
             Err(err) => {
                 self.events.push(
-                    Event::new("migration")
+                    Event::new("repair")
                         .code("clear_proxy_failed")
                         .step("clear_dead_proxy")
                         .outcome("failure"),
                 );
-                self.action_error = Some(err);
-            }
-        }
-    }
-
-    pub fn apply_tono_uninstall(&mut self, outcome: Result<(), String>) {
-        self.events.push(
-            Event::new("migration")
-                .step("launch_tono_uninstaller")
-                .outcome(if outcome.is_ok() {
-                    "success"
-                } else {
-                    "failure"
-                }),
-        );
-        match outcome {
-            Ok(()) => {
-                self.notice = Some(
-                    "已启动 Tono 卸载程序，请按向导完成卸载。%ProgramData%\\Tono 记录会保留；旧 Tono 账户不会导入，请注册新的 Segue 账户。"
-                        .into(),
-                );
-            }
-            Err(err) => {
                 self.action_error = Some(err);
             }
         }
@@ -284,6 +294,7 @@ impl Model {
             .and_then(|json| serde_json::from_str(json).ok());
         self.note_transitions(old_helper.as_ref(), old_kernel_state.as_deref(), &status);
         self.helper = Some(status);
+        self.note_conflicts();
         self.note_connect_progress();
         let sample = ReadbackSample {
             helper: self.helper.clone(),
@@ -351,27 +362,6 @@ impl Model {
                     .tag("source", "service_status"),
             );
         }
-        let refusal = |h: Option<&HelperStatus>| {
-            h.and_then(|h| h.tono.as_ref())
-                .and_then(|t| t.last_refusal.clone())
-        };
-        let tono_active = |h: Option<&HelperStatus>| {
-            h.and_then(|h| h.tono.as_ref())
-                .is_some_and(|t| t.wfp_filters > 0 || t.wfp_provider || !t.nrpt_keys.is_empty())
-        };
-        if let Some(reason) = refusal(Some(new)) {
-            if refusal(old).as_deref() != Some(reason.as_str()) {
-                self.events.push(
-                    Event::new("migration")
-                        .code(reason.split([' ', ':']).next().unwrap_or("refused"))
-                        .step("handoff")
-                        .outcome("failure"),
-                );
-            }
-        } else if tono_active(old) && !tono_active(Some(new)) {
-            self.events
-                .push(Event::new("migration").step("handoff").outcome("success"));
-        }
     }
 
     /// Reports connect time once the read-back is fully connected, or a
@@ -396,24 +386,22 @@ impl Model {
                 .map(|r| r.state.clone())
                 .or_else(|| self.kernel.as_ref().map(|k| k.posture.clone()))
                 .unwrap_or_else(|| "no_readback".into());
-            self.events.push(
-                Event::new("connect")
-                    .code(&state)
-                    .outcome("timeout")
-                    .duration(started.elapsed()),
-            );
+            let event = Event::new("connect")
+                .code(&state)
+                .outcome("timeout")
+                .duration(started.elapsed());
+            self.events.push(self.with_conflict(event));
         }
     }
 
     /// A Connect the service refused or could not answer.
     pub fn connect_failed(&mut self, error: &ClientError) {
         if let Some(started) = self.connect_started.take() {
-            self.events.push(
-                Event::new("connect")
-                    .code(&error_code(error))
-                    .outcome("failure")
-                    .duration(started.elapsed()),
-            );
+            let event = Event::new("connect")
+                .code(&error_code(error))
+                .outcome("failure")
+                .duration(started.elapsed());
+            self.events.push(self.with_conflict(event));
         }
     }
 
@@ -426,11 +414,7 @@ impl Model {
             .flag("armed", h.is_some_and(|h| h.armed))
             .flag("ai_lock_held", h.is_some_and(|h| h.held))
             .tag("helper", self.availability.as_str())
-            .int("helper_protocol", PROTOCOL_VERSION)
-            .flag(
-                "tono_present",
-                self.local.tono_uninstallable || h.is_some_and(|h| h.tono.is_some()),
-            );
+            .int("helper_protocol", PROTOCOL_VERSION);
         if let Some(k) = self.kernel.as_ref() {
             event = event
                 .tag("kernel_state", &k.state)
@@ -487,6 +471,12 @@ impl Model {
                 Availability::VersionMismatch
             }
             ClientError::Unauthorized => Availability::Unauthorized,
+            ClientError::Rejected { ref code, .. } => {
+                if let Some(reason) = conflict::failure_reason(code, &self.conflicts()) {
+                    return Some((reason, None));
+                }
+                return Some(service_error_copy(&error));
+            }
             other => return Some(service_error_copy(&other)),
         };
         if availability != Availability::VersionMismatch {
@@ -556,6 +546,7 @@ impl Model {
             .map(str::to_owned)
             .or_else(|| helper_tun_luid.map(|luid| format!("0x{luid:x}")));
         let error = self.action_error.as_deref().or(self.poll_error.as_deref());
+        let conflicts = self.conflicts();
 
         let phase = if unavailable || revoked || degraded {
             Phase::Failed
@@ -654,8 +645,8 @@ impl Model {
             (named, _) => named.into(),
         };
 
-        let detail = if let Some(tono_detail) = &self.action_detail {
-            Some(tono_detail.clone())
+        let detail = if let Some(action_detail) = &self.action_detail {
+            Some(action_detail.clone())
         } else if let Some(list_error) = ai_list_error {
             Some(format!("AI 名单异常：{list_error}"))
         } else if layer == Some(ai_layer::DEGRADED) {
@@ -673,9 +664,10 @@ impl Model {
                 line.chars().take(120).collect::<String>()
             ))
         } else {
-            service_error
-                .filter(|e| *e != KERNEL_FAILED)
-                .map(|e| format!("保护服务报错：{e}"))
+            service_error.filter(|e| *e != KERNEL_FAILED).map(|e| {
+                conflict::failure_reason(e, &conflicts)
+                    .unwrap_or_else(|| format!("保护服务报错：{e}"))
+            })
         };
         let reason = match self.availability {
             Availability::NotInstalled => Some(
@@ -738,7 +730,7 @@ impl Model {
                 offer_restore,
             });
 
-        let mut health = vec![
+        let health = vec![
             HealthRow {
                 label: "系统保护服务 (SegueService)",
                 value: match self.availability {
@@ -796,19 +788,9 @@ impl Model {
             },
         ];
 
-        let tono = h.and_then(|s| s.tono.as_ref());
-        if let Some(files) = tono
-            .map(|t| &t.captured_dns_files)
-            .filter(|f| !f.is_empty())
-        {
-            health.push(HealthRow {
-                label: "Tono 遗留 DNS 快照",
-                value: format!("保留未恢复 · {}", files.join(", ")),
-                tone: Tone::Warning,
-            });
-        }
-
-        let migration = self.migration_view(tono, shows_connected);
+        let dead_proxy = self.local.dead_proxy.as_deref().map(|server| {
+            format!("检测到本机系统代理指向 {server}，但该端口没有程序监听，会导致网页无法打开。")
+        });
 
         let switch_on = shows_connected || connecting || guarding || armed;
         let exits = k.map(|k| k.exits.clone()).unwrap_or_default();
@@ -829,7 +811,8 @@ impl Model {
             exit_switchable: shows_connected && !self.busy && !confirm,
             exits,
             alert,
-            migration,
+            conflict: conflict::description(&conflicts),
+            dead_proxy,
             restore_confirm: confirm,
             restore_disabled: self.busy || confirm,
             export_disabled: self.busy,
@@ -840,68 +823,6 @@ impl Model {
             },
             protocol_version: PROTOCOL_VERSION,
         }
-    }
-
-    fn migration_view(
-        &self,
-        tono: Option<&crate::protocol::TonoStatus>,
-        shows_connected: bool,
-    ) -> Option<MigrationView> {
-        let already_showing_tono_error = self
-            .action_error
-            .as_deref()
-            .is_some_and(|e| e.ends_with("（tono_active）"));
-        let tono_updating = tono.is_some_and(|t| t.update.state == "in_flight");
-        let update_in_flight = (tono_updating && !already_showing_tono_error).then(|| {
-            "Tono 正在完成更新，请等待更新结束后再开启 Segue。旧 Tono 账户不会导入，请注册新的 Segue 账户。"
-                .to_owned()
-        });
-
-        let dead_server = self.local.dead_proxy.as_deref().or_else(|| {
-            tono.filter(|t| t.proxy.state == "dead")
-                .and_then(|t| t.proxy.server.as_deref())
-        });
-        let dead_proxy = dead_server.map(|server| {
-            format!("检测到本机系统代理指向 {server}，但该端口没有程序监听，会导致网页无法打开。")
-        });
-        let offer_clear_proxy = dead_proxy.is_some();
-
-        let uninstallable = !tono_updating
-            && (self.local.tono_uninstallable || tono.is_some_and(|t| t.app_uninstallable));
-        let (tono_prompt, offer_uninstall_tono) = if uninstallable {
-            (
-                Some(
-                    "检测到本机装有旧版 Tono：旧 Tono 账户不会导入，请注册新的 Segue 账户。可点击卸载 Tono（%ProgramData%\\Tono 记录将保留）。"
-                        .into(),
-                ),
-                true,
-            )
-        } else if !tono_updating
-            && !shows_connected
-            && tono.is_some_and(|t| {
-                t.state_dir_present
-                    || t.tono_service == "disabled"
-                    || t.wfp_filters > 0
-                    || !t.nrpt_keys.is_empty()
-            })
-        {
-            (
-                Some("检测到本机曾安装 Tono：旧 Tono 账户不会导入，请注册新的 Segue 账户。".into()),
-                false,
-            )
-        } else {
-            (None, false)
-        };
-
-        (update_in_flight.is_some() || dead_proxy.is_some() || tono_prompt.is_some()).then_some(
-            MigrationView {
-                update_in_flight,
-                dead_proxy,
-                offer_clear_proxy,
-                tono_prompt,
-                offer_uninstall_tono,
-            },
-        )
     }
 }
 
@@ -935,15 +856,6 @@ pub struct Alert {
     pub offer_restore: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct MigrationView {
-    pub update_in_flight: Option<String>,
-    pub dead_proxy: Option<String>,
-    pub offer_clear_proxy: bool,
-    pub tono_prompt: Option<String>,
-    pub offer_uninstall_tono: bool,
-}
-
 /// The window's one input. `phase` is `segue-client`'s `Phase`, derived the
 /// way the macOS popover derives its visual state; the copy mirrors the popover.
 #[derive(Debug, Serialize)]
@@ -967,7 +879,10 @@ pub struct View {
     /// The kernel's exits, without `auto`.
     pub exits: Vec<String>,
     pub alert: Option<Alert>,
-    pub migration: Option<MigrationView>,
+    /// Another VPN or proxy in Segue's way: one line each, what to turn off.
+    pub conflict: Option<String>,
+    /// A loopback system proxy with nothing listening, offered for clearing.
+    pub dead_proxy: Option<String>,
     pub restore_confirm: bool,
     pub restore_disabled: bool,
     pub export_disabled: bool,
@@ -1002,34 +917,11 @@ pub fn error_event(error: &ClientError, source: &str) -> Event {
 
 fn service_error_copy(error: &ClientError) -> (String, Option<String>) {
     match error {
-        ClientError::Rejected { code, message } if code == "tono_active" => {
-            tono_refusal_copy(message)
-        }
         ClientError::Rejected { code, .. } => (refusal_copy(code), None),
         ClientError::Malformed => ("无法理解保护服务的回复。请导出诊断信息。".into(), None),
         ClientError::TimedOut => ("保护服务没有及时回应。".into(), None),
         _ => ("无法连接本机的保护服务。".into(), None),
     }
-}
-
-fn tono_refusal_copy(message: &str) -> (String, Option<String>) {
-    if message.starts_with("tono_update_in_flight:") {
-        return (
-            "Tono 正在完成更新，请等待更新结束并注册新的 Segue 账户后再开启 Segue。（tono_active）"
-                .into(),
-            None,
-        );
-    }
-    if let Some(reason) = message.strip_prefix("tono_refused:") {
-        let reason = reason.trim();
-        let detail = (!reason.is_empty()).then(|| format!("Tono 返回原因：{reason}"));
-        return (
-            "Tono 未能解除网络保护，Segue 未开启；请处理后重试并注册新的 Segue 账户。（tono_active）"
-                .into(),
-            detail,
-        );
-    }
-    (refusal_copy("tono_active"), None)
 }
 
 /// One refusal code, one action (rule 6). Codes are the macOS
@@ -1062,9 +954,8 @@ pub fn refusal_copy(code: &str) -> String {
         }
         "guard_port_taken" => "本机 DNS 守卫地址已被其他程序占用。请关闭占用 53 端口的程序后重试。",
         "wintun_failed" => "无法创建 WinTun 虚拟网卡。请重新运行 Segue 安装程序修复。",
-        "tono_active" => {
-            "Tono 仍在运行或正在更新。请等 Tono 完成或先卸载 Tono，并注册新的 Segue 账户后再开启 Segue。"
-        }
+        "setup_rejected" => "下载的更新未通过校验，已丢弃，当前版本未改动。",
+        "setup_busy" => "上一次更新仍在进行。请稍后再试。",
         _ => "保护服务拒绝了请求。",
     };
     format!("{action}（{code}）")

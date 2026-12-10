@@ -276,8 +276,8 @@ fn healthy_status(build: &str, armed: bool) -> StatusBody {
         filters_exact: true,
         names_held: true,
         tun_luid: None,
-        tono: None,
         build: Some(build.to_owned()),
+        conflicts: Vec::new(),
     }
 }
 

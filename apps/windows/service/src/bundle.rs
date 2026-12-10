@@ -119,6 +119,12 @@ fn load_trust(paths: &Paths) -> Result<Trust, Refusal> {
     })
 }
 
+/// The policy keys in the service's own `cloud.json`, which also sign the
+/// release feed (under their own context). `None` when missing or invalid.
+pub fn policy_keys(paths: &Paths) -> Option<Vec<TrustedKey>> {
+    load_trust(paths).ok().map(|trust| trust.policy)
+}
+
 /// The kernel config as the service writes it. The app's object, with the
 /// fields that decide what the kernel trusts set by the service:
 /// `dns.listen` is the kernel's NRPT address (`127.83.0.2:53`), the policy
