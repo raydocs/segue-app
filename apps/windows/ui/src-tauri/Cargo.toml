@@ -12,6 +12,13 @@ description = "Segue for Windows: tray app that talks to SegueService over its n
 # which the root workspace's CI matrix does not install.
 [workspace]
 
+# Same as the root workspace: Segue.exe goes from 12.5 MB to 4.5 MB.
+[profile.release]
+lto = true
+codegen-units = 1
+opt-level = "s"
+strip = true
+
 [[bin]]
 name = "Segue"
 path = "src/main.rs"
