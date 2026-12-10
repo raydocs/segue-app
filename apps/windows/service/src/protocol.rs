@@ -144,8 +144,9 @@ pub enum Request {
     /// `status_read` that answers only once the status changed or the wait
     /// ran out; the service host serves it from its status feed.
     StatusWait(StatusWait),
-    /// `include_dumps: true` (top level, beside `kind`) also sends the newest
-    /// crash dumps' bytes; without it only their names and exception codes.
+    /// `include_dumps: true` (top level, beside `kind`) also sends the bytes
+    /// of the newest crash dumps the caller may read (`DumpReader`); without
+    /// it only their names and exception codes.
     DiagnosticsRead {
         dumps: bool,
     },

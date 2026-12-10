@@ -1028,16 +1028,18 @@ fn diagnostics_read_returns_redacted_logs_failures_and_build_without_secrets() {
             r#""segue-kernel":"0xc0000005":1700000100"#,
         ]
     );
-    let req =
-        decode_request(br#"{"version":1,"kind":"diagnostics_read","include_dumps":true}"#).unwrap();
-    let with_data: Value = serde_json::from_slice(&svc.handle(req)).unwrap();
+    // `include_dumps` bytes go only to a caller who may read them: an
+    // elevated administrator for the service's and kernel's dumps.
+    let reader = |admin| segue_service::diagnostics::DumpReader {
+        sid: "S-1-5-21-1000-2000-3000-1001".into(),
+        admin,
+    };
+    let user = segue_service::diagnostics::collect(&rig.paths, Some(&reader(false)));
+    assert!(user.dumps.iter().all(|d| d.data.is_none()));
+    let admin = segue_service::diagnostics::collect(&rig.paths, Some(&reader(true)));
     use base64::Engine;
     let sent = base64::engine::general_purpose::STANDARD
-        .decode(
-            with_data["diagnostics"]["dumps"][1]["data"]
-                .as_str()
-                .unwrap(),
-        )
+        .decode(admin.dumps[1].data.as_deref().unwrap())
         .unwrap();
     assert_eq!(sent, older);
     assert_eq!(diag["installed_build"], "2026.12.10-1");

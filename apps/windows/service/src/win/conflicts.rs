@@ -23,7 +23,7 @@ use windows_sys::Win32::NetworkManagement::IpHelper::{
     ConvertInterfaceLuidToGuid, FreeMibTable, GetAdaptersAddresses, GetExtendedUdpTable,
     GetIfEntry2, GetIpForwardTable2, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_MULTICAST,
     GAA_FLAG_SKIP_UNICAST, IP_ADAPTER_ADDRESSES_LH, MIB_IF_ROW2, MIB_IPFORWARD_TABLE2,
-    MIB_UDPTABLE_OWNER_PID, UDP_TABLE_OWNER_PID,
+    MIB_UDP6TABLE_OWNER_PID, MIB_UDPTABLE_OWNER_PID, UDP_TABLE_OWNER_PID,
 };
 use windows_sys::Win32::NetworkManagement::Ndis::NET_LUID_LH;
 use windows_sys::Win32::Networking::WinSock::{
@@ -290,40 +290,16 @@ fn adapter_dns() -> Vec<AdapterDns> {
 }
 
 /// Whether something other than Segue answers DNS on a loopback address,
-/// and who.
+/// and who. An adapter may point at `::1`, so both UDP tables count.
 fn local_resolver() -> (bool, Option<String>) {
-    let mut size = 0u32;
-    let mut buffer: Vec<u64> = Vec::new();
-    for _ in 0..3 {
-        let rc = unsafe {
-            GetExtendedUdpTable(
-                buffer.as_mut_ptr() as *mut _,
-                &mut size,
-                0,
-                AF_INET as u32,
-                UDP_TABLE_OWNER_PID,
-                0,
-            )
-        };
-        match rc {
-            NO_ERROR if !buffer.is_empty() => break,
-            ERROR_INSUFFICIENT_BUFFER | NO_ERROR => buffer = vec![0u64; size as usize / 8 + 1],
-            _ => return (false, None),
-        }
-    }
-    if buffer.is_empty() {
-        return (false, None);
-    }
-    let table = buffer.as_ptr() as *const MIB_UDPTABLE_OWNER_PID;
-    let count = unsafe { (*table).dwNumEntries } as usize;
-    let rows = unsafe { std::slice::from_raw_parts((*table).table.as_ptr(), count) };
-    for row in rows {
-        let port = u16::from_be(row.dwLocalPort as u16);
-        let addr = Ipv4Addr::from(u32::from_be(row.dwLocalAddr));
+    for (addr, port, pid) in udp_listeners(AF_INET)
+        .into_iter()
+        .chain(udp_listeners(AF_INET6))
+    {
         if port != 53 || !(addr.is_loopback() || addr.is_unspecified()) {
             continue;
         }
-        let owner = process_path(row.dwOwningPid).map(|p| program_name(&p));
+        let owner = process_path(pid).map(|p| program_name(&p));
         if owner
             .as_deref()
             .is_some_and(|o| o.eq_ignore_ascii_case("segue"))
@@ -333,6 +309,54 @@ fn local_resolver() -> (bool, Option<String>) {
         return (true, owner);
     }
     (false, None)
+}
+
+/// Local address, port and owning process of every UDP socket of `family`.
+fn udp_listeners(family: u16) -> Vec<(IpAddr, u16, u32)> {
+    let mut size = 0u32;
+    let mut buffer: Vec<u64> = Vec::new();
+    for _ in 0..3 {
+        let rc = unsafe {
+            GetExtendedUdpTable(
+                buffer.as_mut_ptr() as *mut _,
+                &mut size,
+                0,
+                u32::from(family),
+                UDP_TABLE_OWNER_PID,
+                0,
+            )
+        };
+        match rc {
+            NO_ERROR if !buffer.is_empty() => break,
+            ERROR_INSUFFICIENT_BUFFER | NO_ERROR => buffer = vec![0u64; size as usize / 8 + 1],
+            _ => return Vec::new(),
+        }
+    }
+    if buffer.is_empty() {
+        return Vec::new();
+    }
+    let port = |dw: u32| u16::from_be(dw as u16);
+    if family == AF_INET6 {
+        let table = buffer.as_ptr() as *const MIB_UDP6TABLE_OWNER_PID;
+        let count = unsafe { (*table).dwNumEntries } as usize;
+        let rows = unsafe { std::slice::from_raw_parts((*table).table.as_ptr(), count) };
+        rows.iter()
+            .map(|r| {
+                let addr = IpAddr::V6(Ipv6Addr::from(r.ucLocalAddr));
+                (addr, port(r.dwLocalPort), r.dwOwningPid)
+            })
+            .collect()
+    } else {
+        let table = buffer.as_ptr() as *const MIB_UDPTABLE_OWNER_PID;
+        let count = unsafe { (*table).dwNumEntries } as usize;
+        let rows = unsafe { std::slice::from_raw_parts((*table).table.as_ptr(), count) };
+        rows.iter()
+            .map(|r| {
+                let addr = IpAddr::V4(Ipv4Addr::from(u32::from_be(r.dwLocalAddr)));
+                (addr, port(r.dwLocalPort), r.dwOwningPid)
+            })
+            .collect()
+    }
 }
 
 fn process_path(pid: u32) -> Option<String> {
@@ -387,4 +411,21 @@ fn wide_ptr(text: windows_sys::core::PWSTR) -> String {
         len += 1;
     }
     String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(text, len) })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_resolver_listening_only_on_ipv6_loopback_is_found() {
+        // Port 53 may be taken on a runner; nothing to prove then.
+        let Ok(_socket) = std::net::UdpSocket::bind("[::1]:53") else {
+            eprintln!("[::1]:53 is in use; skipped");
+            return;
+        };
+        let exe = std::env::current_exe().unwrap();
+        let ours = program_name(&exe.to_string_lossy());
+        assert_eq!(local_resolver(), (true, Some(ours)));
+    }
 }

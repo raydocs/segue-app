@@ -9,15 +9,17 @@
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::windows::io::FromRawHandle;
+use std::path::Path;
 use std::ptr::null_mut;
 
 use windows_sys::Win32::Foundation::{GetLastError, LocalFree, ERROR_PIPE_CONNECTED, HANDLE};
 use windows_sys::Win32::Security::Authorization::{
-    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
+    GetNamedSecurityInfoW, SDDL_REVISION_1, SE_FILE_OBJECT,
 };
 use windows_sys::Win32::Security::{
-    GetTokenInformation, TokenElevation, TokenUser, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES,
-    TOKEN_ELEVATION, TOKEN_QUERY, TOKEN_USER,
+    GetTokenInformation, TokenElevation, TokenUser, OWNER_SECURITY_INFORMATION,
+    PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES, TOKEN_ELEVATION, TOKEN_QUERY, TOKEN_USER,
 };
 use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_DUPLEX};
 use windows_sys::Win32::System::Pipes::{
@@ -31,6 +33,7 @@ use windows_sys::Win32::System::Threading::{
 
 use super::{from_wide, wide, Handle};
 use crate::caller::{parse_allowed_sids, CallerFacts};
+use crate::diagnostics::DumpReader;
 
 /// SDDL for the pipe: SYSTEM and Administrators full, each allowed SID
 /// read and write.
@@ -205,8 +208,12 @@ fn token_sid(process: HANDLE) -> io::Result<String> {
         return Err(io::Error::last_os_error());
     }
     let user = unsafe { &*(buf.as_ptr() as *const TOKEN_USER) };
+    sid_text(user.User.Sid)
+}
+
+fn sid_text(sid: PSID) -> io::Result<String> {
     let mut text = null_mut();
-    if unsafe { ConvertSidToStringSidW(user.User.Sid, &mut text) } == 0 {
+    if unsafe { ConvertSidToStringSidW(sid, &mut text) } == 0 {
         return Err(io::Error::last_os_error());
     }
     let mut len = 0;
@@ -216,6 +223,38 @@ fn token_sid(process: HANDLE) -> io::Result<String> {
     let sid = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(text, len) });
     unsafe { LocalFree(text.cast()) };
     Ok(sid)
+}
+
+/// The checked client process as a [`DumpReader`].
+pub fn dump_reader(process: &Handle) -> Option<DumpReader> {
+    Some(DumpReader {
+        sid: token_sid(process.0).ok()?,
+        admin: token_elevated(process.0),
+    })
+}
+
+/// The owner SID of the file at `path`.
+pub fn file_owner_sid(path: &Path) -> Option<String> {
+    let mut owner: PSID = null_mut();
+    let mut sd: PSECURITY_DESCRIPTOR = null_mut();
+    let rc = unsafe {
+        GetNamedSecurityInfoW(
+            wide(path).as_ptr(),
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            &mut owner,
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            &mut sd,
+        )
+    };
+    if rc != 0 || sd.is_null() {
+        return None;
+    }
+    let text = sid_text(owner).ok();
+    unsafe { LocalFree(sd.cast()) };
+    text
 }
 
 /// The SID of this process's user, for `install` to write `allowed-sid`.

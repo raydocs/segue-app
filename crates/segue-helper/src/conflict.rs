@@ -72,6 +72,9 @@ pub enum FilterField {
     /// `IP_REMOTE_ADDRESS` with this prefix length (a range is its width).
     RemoteAddress(u8),
     RemotePort(u16),
+    /// A remote address or port that must not equal a value
+    /// (`FWP_MATCH_NOT_EQUAL`): every other one, Segue's traffic included.
+    AllButRemote,
     LocalPort,
     /// `IP_LOCAL_INTERFACE` and the like: a kill switch scopes its block to
     /// every interface but its own, which includes Segue's.
@@ -106,7 +109,7 @@ pub fn vetoes(filter: &ForeignFilter) -> bool {
         FilterField::Caller | FilterField::LocalPort | FilterField::Other => false,
         FilterField::RemoteAddress(prefix) => *prefix <= 8,
         FilterField::RemotePort(port) => *port == 53,
-        FilterField::Interface | FilterField::Protocol => true,
+        FilterField::AllButRemote | FilterField::Interface | FilterField::Protocol => true,
     })
 }
 
