@@ -308,6 +308,82 @@ final class HelperSessionKernelTests: XCTestCase {
         XCTAssertEqual(try IntentStore(fileURL: rig.intentURL).load()?.armed, true)
     }
 
+    /// Wi-Fi switch or wake after the watchdog gave up: the kernel comes
+    /// back by itself, with intent and the layer untouched. A healthy kernel
+    /// is left alone, and a disarmed helper starts nothing.
+    func testNetworkRecoveryRestartsAKernelTheWatchdogStopped() throws {
+        let clock = ManualClock(Date(timeIntervalSince1970: 1_000))
+        let rig = try KernelRig(reconnectDeadline: 12, now: clock.now)
+        rig.control.status = KernelControlStatus(state: "connected", tunInterface: "utun4", routes: "installed")
+        _ = try rig.session.handle(rig.armEnvelope())
+        let armedBytes = try Data(contentsOf: rig.intentURL)
+
+        rig.session.networkMayHaveRecovered()
+        XCTAssertEqual(rig.launcher.procs.count, 1, "a connected kernel is not restarted")
+        XCTAssertEqual(rig.launcher.latest.signals, [])
+
+        rig.control.status = KernelControlStatus(state: "reconnecting", tunInterface: "utun4")
+        rig.session.watchdogTick()
+        clock.advance(13)
+        rig.session.watchdogTick()
+        XCTAssertEqual(rig.launcher.latest.signals, [SIGTERM])
+        XCTAssertEqual(rig.supervisor.snapshot().state, "stopped")
+
+        rig.session.networkMayHaveRecovered()
+        XCTAssertEqual(rig.launcher.procs.count, 2)
+        XCTAssertEqual(rig.supervisor.snapshot().state, "running")
+        XCTAssertEqual(try Data(contentsOf: rig.intentURL), armedBytes)
+        XCTAssertTrue(rig.resolverFilePresent())
+        let status = try XCTUnwrap(rig.session.handle(HelperEnvelope.statusRead()).status)
+        XCTAssertNil(status.lastError)
+        rig.session.networkMayHaveRecovered()
+        XCTAssertEqual(rig.launcher.procs.count, 2, "only a watchdog stop is undone")
+
+        // Stopped again, then disarmed: recovery must not bring it back.
+        rig.session.watchdogTick()
+        clock.advance(13)
+        rig.session.watchdogTick()
+        XCTAssertEqual(rig.launcher.latest.signals, [SIGTERM])
+        _ = try rig.session.handle(rig.disarmEnvelope(generation: 6))
+        rig.session.networkMayHaveRecovered()
+        XCTAssertEqual(rig.launcher.procs.count, 2)
+    }
+
+    /// After a wake the reconnect window starts over: the wall clock ran
+    /// through the sleep and must not count against the kernel.
+    func testNetworkRecoveryGivesAReconnectingKernelAFreshDeadline() throws {
+        let clock = ManualClock(Date(timeIntervalSince1970: 1_000))
+        let rig = try KernelRig(reconnectDeadline: 12, now: clock.now)
+        rig.control.status = KernelControlStatus(state: "reconnecting", tunInterface: "utun4")
+        _ = try rig.session.handle(rig.armEnvelope())
+        let kernel = rig.launcher.latest
+
+        rig.session.watchdogTick()
+        clock.advance(3_600)
+        rig.session.networkMayHaveRecovered()
+        rig.session.watchdogTick()
+        clock.advance(11)
+        rig.session.watchdogTick()
+        XCTAssertEqual(kernel.signals, [])
+        clock.advance(1)
+        rig.session.watchdogTick()
+        XCTAssertEqual(kernel.signals, [SIGTERM], "the fresh window still ends")
+    }
+
+    func testPathRecoveryFilterFiresOnReturnAndOnChangeOnly() {
+        var filter = PathRecoveryFilter()
+        XCTAssertFalse(filter.update("en0=192.0.2.7"), "the state at start")
+        XCTAssertFalse(filter.update("en0=192.0.2.7"))
+        XCTAssertTrue(filter.update("en0=192.0.2.9"), "new lease")
+        XCTAssertFalse(filter.update(nil), "offline")
+        XCTAssertTrue(filter.update("en0=192.0.2.9"), "same network back")
+        XCTAssertTrue(filter.update("en0=192.0.2.9;en5=198.51.100.4"), "Ethernet plugged in")
+
+        var offlineAtStart = PathRecoveryFilter()
+        XCTAssertFalse(offlineAtStart.update(nil))
+        XCTAssertTrue(offlineAtStart.update("en0=192.0.2.7"))
+    }
+
     func testStatusReadCarriesTheRedactedStderrTailWhenKernelFailed() throws {
         let rig = try KernelRig(restartLimit: 1)
         rig.control.status = nil
