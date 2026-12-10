@@ -1,0 +1,15 @@
+<svg width="1024" height="1024" viewBox="0 0 1024 1024" xmlns="http://www.w3.org/2000/svg">
+  <!-- Placeholder Segue icon (painter-generated). The body fills 100..924, the
+       macOS icon grid; Windows renders only that body. Replace freely. -->
+  <defs>
+    <linearGradient id="body-gradient" x1="100" y1="100" x2="924" y2="924" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#3B82F6" />
+      <stop offset="1" stop-color="#6366F1" />
+    </linearGradient>
+  </defs>
+  <rect id="icon-body" x="100" y="100" width="824" height="824" rx="185" fill="url(#body-gradient)" />
+  <g id="segue-glyph" fill="none" stroke="#FFFFFF" stroke-width="120" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M337 337 497 512 337 687" />
+    <path d="M527 337 687 512 527 687" />
+  </g>
+</svg>
