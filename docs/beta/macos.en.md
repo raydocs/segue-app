@@ -22,7 +22,7 @@ The app's screens are in Chinese. This guide quotes each button in Chinese with 
    - **[PENDING: Developer ID signing and notarization]** Beta builds will be signed with Segue's Apple Developer ID and notarized. Until then macOS blocks the app and the protection service refuses it. Please don't work around that.
 4. Segue has no Dock icon. It lives in the **menu bar** at the top right of the screen; click its icon to open the Segue panel.
 5. The panel says **未安装保护服务** (protection service not installed). Click **安装保护服务** (Install protection service) in the banner.
-6. Segue opens **System Settings → General → Login Items & Extensions** (called **Login Items** on macOS 13 and 14). Under **Allow in the Background**, turn Segue on and enter your administrator password when asked. You only do this once per Mac. macOS may also show a "Background Items Added" notification; that is expected.
+6. Segue opens **System Settings → General → Login Items & Extensions** (called **Login Items** on macOS 13 and 14). Under **Allow in the Background** (**App Background Activity** on macOS 26), turn Segue on and enter your administrator password when asked. You only do this once per Mac. macOS may also show a "Background Items Added" notification; that is expected.
 7. Go back to the Segue panel. There is nothing else to click: Segue finishes installing as soon as the switch is on. While it waits, the panel asks you to allow Segue in Login Items.
 8. When the panel title reads **保护已关闭** (protection off), Segue is installed and ready for sign-in.
 
@@ -42,7 +42,7 @@ Only run the script that ships **inside Segue in your Applications folder**, nev
 
 1. In the Segue panel, type your email and click **发送验证码** (Send code).
 2. Enter the 6-digit code from the email and click **验证登录** (Verify).
-3. The account area now shows your email and plan.
+3. The account area now shows your email and plan. After you reopen or update Segue it shows only **已登录** (signed in); that is expected.
 
 Common cases:
 
