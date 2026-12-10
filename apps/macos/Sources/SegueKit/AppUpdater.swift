@@ -317,6 +317,9 @@ public final class AppUpdateModel: ObservableObject {
     private let relaunch: @MainActor (URL) -> Void
     private var checkTask: Task<Void, Never>?
 
+    /// Update results for telemetry. Set by the app.
+    public var telemetry: TelemetryReporter?
+
     public init(
         updater: AppUpdater?,
         feed: (any ReleaseFeedFetching)?,
@@ -362,16 +365,49 @@ public final class AppUpdateModel: ObservableObject {
 
     public func install(tonoUpdateRunning: Bool) async {
         guard let updater, let release = available, phase != .installing else { return }
+        let builds: [String: TelemetryValue] = [
+            "from_build": .token(String(updater.installedBuild)),
+            "to_build": .token(String(release.build)),
+        ]
         guard !tonoUpdateRunning else {
+            telemetry?.record(TelemetryEvent(kind: "update", code: "tono_update_running", step: "gate", outcome: "failure", attrs: builds))
             phase = .failed("Tono 正在完成更新，完成后再更新 Segue。")
             return
         }
         phase = .installing
+        let started = Date()
         do {
             try await updater.apply(release)
+            // Success is reported by the new build once it runs
+            // (`recordUpdateFinished`); this marks the swap.
+            telemetry?.record(TelemetryEvent(
+                kind: "update", step: "swap", outcome: "applied",
+                durationMs: Int(Date().timeIntervalSince(started) * 1000), attrs: builds
+            ))
             relaunch(updater.appURL)
         } catch {
+            telemetry?.record(TelemetryEvent(
+                kind: "update",
+                code: Telemetry.caseName(error),
+                step: Self.failedStep(error),
+                outcome: "failure",
+                durationMs: Int(Date().timeIntervalSince(started) * 1000),
+                attrs: builds
+            ))
             phase = .failed(Self.message(for: error))
+        }
+    }
+
+    /// Which step of `AppUpdater.apply` an error comes from.
+    static func failedStep(_ error: Error) -> String {
+        switch error as? AppUpdateError {
+        case .download, .tooLarge, .digestMismatch: return "download"
+        case .unpack: return "unpack"
+        case .wrongBundle, .signature: return "verify_signature"
+        case .notWritable: return "stage"
+        case .replace: return "swap"
+        case .notNewer: return "check"
+        case nil: return "unknown"
         }
     }
 

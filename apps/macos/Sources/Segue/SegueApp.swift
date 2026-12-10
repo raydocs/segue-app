@@ -22,7 +22,14 @@ struct SegueApp: App {
         // as the desktop user: only this app can remove the SMAppService
         // record it registered for com.segue.installer.
         if CommandLine.arguments.dropFirst().first == "--unregister-installer" {
-            exit(Self.unregisterInstallerService())
+            let status = Self.unregisterInstallerService()
+            // The app is on its way out: queue the result on disk; it is
+            // sent if Segue runs again on this Mac.
+            TelemetryQueueFile.appendDirect(
+                TelemetryEvent(kind: "uninstall", code: status == 0 ? nil : "unregister_failed", step: "unregister_installer", outcome: status == 0 ? "success" : "failure"),
+                to: SeguePaths.userConfigFolder().appendingPathComponent(Telemetry.queueFileName)
+            )
+            exit(status)
         }
         let folder = SeguePaths.userConfigFolder()
         let helper = HelperClient.connectedToHelperSocket()
@@ -65,11 +72,25 @@ struct SegueApp: App {
             keys: cloudConfig?.policyPublicKeys ?? [],
             relaunch: AppRelauncher.relaunch(appAt:)
         )
+        let telemetry = Self.startTelemetry(
+            folder: folder,
+            cloudClient: cloudClient,
+            model: model,
+            account: account
+        )
+        model.telemetry = telemetry
+        account.telemetry = telemetry
+        installer.telemetry = telemetry
+        updates.telemetry = telemetry
         updates.startPeriodicChecks()
         _updates = StateObject(wrappedValue: updates)
         // First run after an update swapped this bundle in: move the daemons
         // to this build through segue-installer, as Repair would.
         if updater?.takePendingHelperInstall() == true {
+            telemetry.record(TelemetryEvent(
+                kind: "update", step: "relaunch", outcome: "success",
+                attrs: ["to_build": .token(String(updater?.installedBuild ?? 0))]
+            ))
             Task { @MainActor in
                 await model.refresh()
                 await installer.install(helper: model.helperAvailability)
@@ -77,6 +98,45 @@ struct SegueApp: App {
         }
         RuntimeKeepAlive.hold(SystemEventBridge(model: model))
         NSApplication.shared.setActivationPolicy(.accessory)
+    }
+
+    /// The reporter, with crashes and daemon failures from earlier runs
+    /// queued. Telemetry rides on the device session and never touches
+    /// protection: everything here runs in the background.
+    @MainActor
+    private static func startTelemetry(
+        folder: URL,
+        cloudClient: LiveCloudClient?,
+        model: ConnectionModel,
+        account: AccountSessionModel
+    ) -> TelemetryReporter {
+        let reporter = TelemetryReporter(
+            queueURL: folder.appendingPathComponent(Telemetry.queueFileName),
+            send: { token, body in
+                guard let cloudClient else { throw CloudAPIError.transport }
+                try await cloudClient.postTelemetry(accessToken: token, body: body)
+            },
+            token: { [weak account] in await account?.telemetryAccessToken() },
+            metadata: { @MainActor [weak model] in
+                model?.telemetryMetadata()
+                    ?? TelemetryMetadata(appVersion: nil, appBuild: nil, helperBuild: nil, kernelBuild: nil, osVersion: nil)
+            }
+        )
+        let scanner = TelemetryScanner.live(configFolder: folder)
+        if let unclean = scanner.takeUncleanExit() {
+            reporter.record(unclean)
+        }
+        for event in scanner.newCrashReports() + scanner.newLastFailures() {
+            reporter.record(event)
+        }
+        Task {
+            await reporter.setHealthProvider { @MainActor [weak model] in
+                (model?.telemetryHealth() ?? []) + scanner.newCrashReports() + scanner.newLastFailures()
+            }
+            await reporter.start()
+        }
+        RuntimeKeepAlive.hold(TelemetryQuitHook(scanner: scanner, reporter: reporter))
+        return reporter
     }
 
     /// Exit status 0 when com.segue.installer is no longer registered.
@@ -228,6 +288,21 @@ private enum RuntimeKeepAlive {
 
     static func hold(_ object: AnyObject) {
         objects.append(object)
+    }
+}
+
+/// A clean quit removes the unclean-exit marker.
+private final class TelemetryQuitHook {
+    private var observer: NSObjectProtocol?
+
+    init(scanner: TelemetryScanner, reporter _: TelemetryReporter) {
+        observer = NotificationCenter.default.addObserver(
+            forName: NSApplication.willTerminateNotification,
+            object: nil,
+            queue: .main
+        ) { _ in
+            scanner.clearRunningMarker()
+        }
     }
 }
 

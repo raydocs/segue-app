@@ -128,6 +128,21 @@ Send the zip to **[PENDING: feedback channel]** with:
 - the panel's title and any red message (a screenshot is best);
 - whether this Mac used Tono before.
 
+### Automatic error reports
+
+Segue sends error reports to us automatically, so we can find and fix problems without waiting for your report. It sends only while you are signed in. When it cannot reach us it keeps up to 500 reports on this Mac and sends them later; it never slows or interrupts protection.
+
+What it sends:
+
+- error and refusal codes (such as `intent_write_failed`), the codes of kernel and background-service failures, and for a crash the process name and exception type;
+- the result of updates, installs, repairs, uninstalls and the Tono migration, and the step that failed;
+- reconnects, watchdog events and how long connecting took;
+- every 30 minutes: whether you are protected, whether the AI lock holds, the app, protection service and kernel builds, and the macOS version.
+
+What it never sends: the sites you visit, URLs, DNS queries, traffic, your or the exit's IP addresses, your email, file paths or raw logs. The cloud keeps reports for 30 days.
+
+To turn it off, open **偏好设置** (Preferences) at the top right of the panel and switch off **自动发送错误报告** (Send error reports automatically). Reports still waiting on this Mac are deleted too.
+
 ## 7. If your network breaks
 
 Try these in order and stop when one works:

@@ -11,6 +11,8 @@ struct SeguePopoverView: View {
     @ObservedObject var updates: AppUpdateModel
     @AppStorage("segue.materialTheme") private var materialThemeRaw: String = MantaMaterialTheme.pearl.rawValue
     @AppStorage("segue.calmMotion") private var calmMotion: Bool = false
+    /// `Telemetry.enabledKey`; on unless the user turns it off.
+    @AppStorage("segue.telemetryEnabled") private var telemetryEnabled: Bool = true
 
     @Environment(\.colorScheme) private var colorScheme
     @StateObject private var motion = MantaMotionController()
@@ -1420,6 +1422,20 @@ struct SeguePopoverView: View {
                             Text("稳态降低动画刷新，同步尊重系统减弱动态效果")
                                 .font(.system(size: 10.5))
                                 .foregroundStyle(subtleText)
+                        }
+                    }
+                    .toggleStyle(.switch)
+
+                    Rectangle().fill(hairlineColor).frame(height: 1)
+
+                    Toggle(isOn: $telemetryEnabled) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("自动发送错误报告")
+                                .font(.system(size: 12, weight: .medium))
+                            Text("只发送错误代码、版本号与连接状态，不含访问的网站、IP、邮箱或文件路径")
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(subtleText)
+                                .fixedSize(horizontal: false, vertical: true)
                         }
                     }
                     .toggleStyle(.switch)

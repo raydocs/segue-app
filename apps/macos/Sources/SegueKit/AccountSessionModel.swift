@@ -59,6 +59,12 @@ public final class AccountSessionModel: ObservableObject {
     private var accessExpiresAt: UInt64 = 0
     private var activeDeviceId: UInt64?
     private var pendingEmail: String?
+    /// One refresh at a time: the cloud revokes the whole session family
+    /// when a refresh token is used twice, and telemetry refreshes too.
+    private var refreshInFlight: Task<String, Error>?
+
+    /// Errors this model hits, for telemetry. Set by the app.
+    public var telemetry: TelemetryReporter?
 
     public init(
         configuration: CloudConfiguration?,
@@ -271,9 +277,11 @@ public final class AccountSessionModel: ObservableObject {
             handleAccountError(err, configuration: configuration)
             return false
         } catch let err as BootstrapAdmissionError {
+            telemetry?.record(TelemetryEvent(kind: "error", code: "bootstrap_" + Telemetry.caseName(err), attrs: ["source": .token("sync")]))
             errorMessage = err.userMessage
             return false
         } catch let err as HelperClientError {
+            telemetry?.record(Telemetry.errorEvent(err, source: "sync"))
             errorMessage = helperErrorMessage(err)
             return false
         } catch {
@@ -603,7 +611,29 @@ public final class AccountSessionModel: ObservableObject {
         }
     }
 
+    /// An access token for telemetry, refreshed if needed. Nil when signed
+    /// out or the cloud cannot be reached; never ends the session itself.
+    public func telemetryAccessToken() async -> String? {
+        guard let configuration, let cloudClient, isSignedIn else { return nil }
+        return try? await validAccessToken(configuration: configuration, client: cloudClient)
+    }
+
     private func refreshAccessToken(
+        configuration: CloudConfiguration,
+        client: any CloudControlling
+    ) async throws -> String {
+        if let running = refreshInFlight {
+            return try await running.value
+        }
+        let task = Task { @MainActor in
+            try await self.performRefresh(configuration: configuration, client: client)
+        }
+        refreshInFlight = task
+        defer { refreshInFlight = nil }
+        return try await task.value
+    }
+
+    private func performRefresh(
         configuration: CloudConfiguration,
         client: any CloudControlling
     ) async throws -> String {
@@ -622,6 +652,7 @@ public final class AccountSessionModel: ObservableObject {
     }
 
     private func handleAccountError(_ error: CloudAPIError, configuration: CloudConfiguration) {
+        telemetry?.record(Telemetry.errorEvent(error, source: "account"))
         switch error {
         case .sessionEnded:
             // CRITICAL: 401 ends the account session & drops tokens, NEVER disarms protection.
