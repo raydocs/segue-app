@@ -6,6 +6,22 @@ import XCTest
 final class ConnectionModelTests: XCTestCase {
     private let home = "/Users/example"
 
+    /// Rule 6: every refusal code the helper can send has its own action,
+    /// not the generic line, and names the code for support.
+    func testEveryHelperRefusalCodeMapsToItsOwnAction() {
+        let generic = ConnectionModel.refusalMessage(code: "not_a_code")
+        XCTAssertEqual(generic, "保护服务拒绝了请求。（not_a_code）")
+        for code in HelperErrorCode.all where code != HelperErrorCode.tonoActive {
+            let line = ConnectionModel.refusalMessage(code: code)
+            XCTAssertTrue(line.hasSuffix("（\(code)）"), line)
+            XCTAssertNotEqual(line, "保护服务拒绝了请求。（\(code)）", code)
+        }
+        XCTAssertEqual(
+            ConnectionModel.refusalMessage(code: HelperErrorCode.tonoActive),
+            ConnectionModel.tonoActiveRefusalMessage
+        )
+    }
+
     func testStartsWithoutClaimingConnected() {
         let model = makeModel(client: FakeControlClient())
         XCTAssertEqual(model.statusLine, ConnectionModel.noStatusYet)
@@ -25,7 +41,7 @@ final class ConnectionModelTests: XCTestCase {
         let model = makeModel(client: fake, helper: helper)
         await model.connect()
         XCTAssertTrue(model.showsConnected)
-        XCTAssertEqual(model.statusLine, "Connected. Reconnect or update.")
+        XCTAssertEqual(model.statusLine, "已连接。请重新连接或更新 Segue。")
         XCTAssertEqual(model.reasonText, "")
         XCTAssertNil(model.lastError)
         XCTAssertFalse(model.isBusy)
@@ -40,7 +56,7 @@ final class ConnectionModelTests: XCTestCase {
         let model = makeModel(client: fake)
         await model.connect()
         XCTAssertFalse(model.showsConnected)
-        XCTAssertEqual(model.statusLine, "Reconnecting.")
+        XCTAssertEqual(model.statusLine, "正在重新连接。")
     }
 
     func testFailureDoesNotClaimConnected() async {
@@ -53,7 +69,7 @@ final class ConnectionModelTests: XCTestCase {
         await model.connect()
         XCTAssertFalse(model.showsConnected)
         XCTAssertEqual(model.statusLine, ConnectionModel.noStatusYet)
-        XCTAssertEqual(model.lastError, "The kernel refused the control token.")
+        XCTAssertEqual(model.lastError, "内核拒绝了控制令牌。")
         XCTAssertFalse(model.lastError?.contains(secret) ?? true)
         XCTAssertFalse(model.isBusy)
     }
@@ -63,8 +79,8 @@ final class ConnectionModelTests: XCTestCase {
         parts.helper.disarmHandler = { _ in throw HelperClientError.transport }
         await parts.model.disconnect()
         XCTAssertTrue(parts.model.showsConnected)
-        XCTAssertEqual(parts.model.statusLine, "Connected. Reconnect or update.")
-        XCTAssertEqual(parts.model.lastError, "Couldn't reach the helper on this Mac.")
+        XCTAssertEqual(parts.model.statusLine, "已连接。请重新连接或更新 Segue。")
+        XCTAssertEqual(parts.model.lastError, "无法连接此 Mac 上的保护服务。")
         XCTAssertFalse(parts.model.isBusy)
     }
 
@@ -76,7 +92,7 @@ final class ConnectionModelTests: XCTestCase {
         let model = makeModel(client: fake)
         await model.disconnect()
         XCTAssertFalse(model.showsConnected)
-        XCTAssertEqual(model.statusLine, "Not connected.")
+        XCTAssertEqual(model.statusLine, "未连接。")
     }
 
     func testDisconnectDisarmsWithUserDisconnect() async throws {
@@ -94,7 +110,7 @@ final class ConnectionModelTests: XCTestCase {
         }
         let model = makeModel(client: fake)
         await model.refresh()
-        XCTAssertEqual(model.lastError, "The kernel control address is not 127.0.0.1.")
+        XCTAssertEqual(model.lastError, "内核控制地址不是 127.0.0.1。")
         XCTAssertFalse(model.lastError?.contains("9277") ?? true)
     }
 
@@ -139,7 +155,7 @@ final class ConnectionModelTests: XCTestCase {
                         "state=\(state) utun=\(utun) armed=\(armed)"
                     )
                     if expected {
-                        XCTAssertEqual(model.statusLine, "Connected. Reconnect or update.")
+                        XCTAssertEqual(model.statusLine, "已连接。请重新连接或更新 Segue。")
                     } else if state == .connected {
                         XCTAssertEqual(model.statusLine, ConnectionModel.notFullyConnectedLine)
                     }
@@ -164,7 +180,7 @@ final class ConnectionModelTests: XCTestCase {
         XCTAssertTrue(model.isRevoked)
         XCTAssertFalse(model.isGuarding)
         XCTAssertEqual(model.helperKernelState, "running")
-        XCTAssertEqual(model.statusLine, "This device was revoked.")
+        XCTAssertEqual(model.statusLine, "此设备已被撤销。")
     }
 
     func testReadyDisarmedHelperWithoutKernelClearsNoHelperReason() async {
@@ -281,8 +297,8 @@ final class ConnectionModelTests: XCTestCase {
         XCTAssertEqual(parts.model.helperAvailability, .versionMismatch)
         XCTAssertFalse(parts.model.showsConnected)
         XCTAssertEqual(parts.model.statusLine, ConnectionModel.versionMismatchLine)
-        XCTAssertTrue(parts.model.reasonText.contains("version 9"))
-        XCTAssertTrue(parts.model.reasonText.contains("version \(HelperProtocolVersion.current)"))
+        XCTAssertTrue(parts.model.reasonText.contains("协议 v9"))
+        XCTAssertTrue(parts.model.reasonText.contains("协议 v\(HelperProtocolVersion.current)"))
         XCTAssertNil(parts.model.lastError)
     }
 
@@ -302,7 +318,7 @@ final class ConnectionModelTests: XCTestCase {
         await parts.model.refresh()
         XCTAssertTrue(parts.model.showsConnected)
         XCTAssertEqual(parts.model.helperAvailability, .ready)
-        XCTAssertEqual(parts.model.lastError, "Couldn't reach the helper on this Mac.")
+        XCTAssertEqual(parts.model.lastError, "无法连接此 Mac 上的保护服务。")
     }
 
     func testPollingBacksOffWhenMenuCloses() async throws {
@@ -429,7 +445,7 @@ final class ConnectionModelTests: XCTestCase {
 
         await model.refresh()
         XCTAssertFalse(model.showsConnected)
-        XCTAssertEqual(model.statusLine, "Not connected.")
+        XCTAssertEqual(model.statusLine, "未连接。")
 
         await model.connect()
         XCTAssertTrue(model.showsConnected)
@@ -485,7 +501,7 @@ final class ConnectionModelTests: XCTestCase {
         await model.selectExit("sg-edge")
         XCTAssertEqual(model.exitChoice, "jp-tokyo")
         XCTAssertEqual(model.currentExit, "jp-tokyo")
-        XCTAssertEqual(model.lastError, "Couldn't reach the kernel on this Mac.")
+        XCTAssertEqual(model.lastError, "无法连接此 Mac 上的内核。")
     }
 
     /// `helper.readStatus()` already carries the kernel's `/v1/status` body.

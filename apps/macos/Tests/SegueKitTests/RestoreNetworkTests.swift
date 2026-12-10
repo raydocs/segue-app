@@ -69,7 +69,7 @@ final class RestoreNetworkTests: XCTestCase {
 
         XCTAssertEqual(parts.release.restoreCalls, 1)
         XCTAssertNil(parts.model.notice)
-        XCTAssertEqual(parts.model.lastError, "Couldn't reach the release daemon on this Mac.")
+        XCTAssertEqual(parts.model.lastError, "无法连接此 Mac 上的恢复网络守护进程。")
     }
 
     func testAnsweringHelperMeansNoReleaseDaemon() async throws {
@@ -122,7 +122,7 @@ final class RestoreNetworkTests: XCTestCase {
         )
         await parts.model.confirmRestoreAfterAsking()
         await parts.model.pollRefresh()
-        XCTAssertEqual(parts.model.lastError, "Couldn't reach the release daemon on this Mac.")
+        XCTAssertEqual(parts.model.lastError, "无法连接此 Mac 上的恢复网络守护进程。")
     }
 
     /// A failed Restore stays on screen through a later failed poll too.
@@ -134,10 +134,10 @@ final class RestoreNetworkTests: XCTestCase {
         await parts.model.confirmRestoreAfterAsking()
         parts.helper.statusHandler = { throw HelperClientError.notInstalled }
         await parts.model.pollRefresh()
-        XCTAssertEqual(parts.model.lastError, "Couldn't reach the release daemon on this Mac.")
+        XCTAssertEqual(parts.model.lastError, "无法连接此 Mac 上的恢复网络守护进程。")
         parts.helper.statusHandler = { throw HelperClientError.transport }
         await parts.model.pollRefresh()
-        XCTAssertEqual(parts.model.lastError, "Couldn't reach the release daemon on this Mac.")
+        XCTAssertEqual(parts.model.lastError, "无法连接此 Mac 上的恢复网络守护进程。")
     }
 
     /// A disarm computed before a reconnect is refused as stale; the app
@@ -213,7 +213,7 @@ final class RestoreNetworkTests: XCTestCase {
 
         XCTAssertEqual(parts.release.restoreCalls, 1)
         XCTAssertNil(parts.model.notice)
-        XCTAssertEqual(parts.model.lastError, "Couldn't reach the release daemon on this Mac.")
+        XCTAssertEqual(parts.model.lastError, "无法连接此 Mac 上的恢复网络守护进程。")
         XCTAssertFalse(parts.model.isBusy)
     }
 
@@ -235,7 +235,7 @@ final class RestoreNetworkTests: XCTestCase {
 
         XCTAssertEqual(parts.helper.disarmIntents.count, 1)
         XCTAssertEqual(parts.release.restoreCalls, 0)
-        XCTAssertEqual(parts.model.lastError, "Couldn't reach the helper on this Mac.")
+        XCTAssertEqual(parts.model.lastError, "无法连接此 Mac 上的保护服务。")
     }
 
     // MARK: - parts

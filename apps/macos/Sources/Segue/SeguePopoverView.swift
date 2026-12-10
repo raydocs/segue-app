@@ -1646,11 +1646,11 @@ struct SeguePopoverView: View {
             try model.ensureConfigFolder()
             activateApp()
             guard NSWorkspace.shared.open(model.configFolder) else {
-                model.present(error: "Couldn't open the config folder.")
+                model.present(error: "无法打开配置文件夹。")
                 return
             }
         } catch {
-            model.present(error: "Couldn't open the config folder.")
+            model.present(error: "无法打开配置文件夹。")
         }
     }
 
@@ -1661,16 +1661,16 @@ struct SeguePopoverView: View {
         panel.allowsMultipleSelection = false
         panel.canCreateDirectories = true
         panel.prompt = "Export"
-        panel.message = "Choose a folder for the redacted diagnostics zip."
+        panel.message = "选择保存脱敏诊断包的文件夹。"
         activateApp()
         guard panel.runModal() == .OK, let url = panel.url else {
             return
         }
         do {
             _ = try model.exportDiagnosticsZip(to: url)
-            model.present(notice: "Diagnostics exported.")
+            model.present(notice: "诊断包已导出。")
         } catch {
-            model.present(error: "Couldn't write the diagnostics file.")
+            model.present(error: "无法写入诊断文件。")
         }
     }
 

@@ -39,18 +39,18 @@ public enum RestoreNetworkTiming {
 /// call leaves the previous read-back alone. Quitting does not disarm.
 @MainActor
 public final class ConnectionModel: ObservableObject {
-    public static let noStatusYet = "No status yet."
-    public static let notFullyConnectedLine = "Not fully connected."
-    public static let helperNotInstalledLine = "Helper not installed."
+    public static let noStatusYet = "尚未读取状态。"
+    public static let notFullyConnectedLine = "尚未完全连接。"
+    public static let helperNotInstalledLine = "未安装保护服务。"
     public static let helperInstallInstructions =
-        "The Segue helper is not installed. Use Install below, or without it run Contents/Resources/install-helper.sh --apply with sudo."
-    public static let versionMismatchLine = "Helper version mismatch."
-    public static let unauthorizedLine = "The helper refused this app."
-    public static let unauthorizedReason = "The helper did not accept this app."
+        "未安装 Segue 保护服务。请使用下方「安装保护服务」，或用 sudo 运行 Contents/Resources/install-helper.sh --apply。"
+    public static let versionMismatchLine = "保护服务版本不匹配。"
+    public static let unauthorizedLine = "保护服务拒绝了此 App。"
+    public static let unauthorizedReason = "保护服务不接受此 App 的签名。请使用 Segue 正式签名版。"
     public static let networkRestoredNotice =
-        "The release daemon restored this Mac's network."
+        "已通过恢复网络守护进程恢复此 Mac 的网络。"
     public static let networkPartiallyRestoredNotice =
-        "The release daemon restored this Mac's network, but not everything read back clean. Export diagnostics."
+        "已通过恢复网络守护进程恢复此 Mac 的网络，但部分状态未能读回确认。请导出诊断包。"
     public static let tonoActiveRefusalMessage =
         "Tono 正在完成更新，请稍候再连接。Tono 账号不会导入，请注册新的 Segue 账号。"
     public static let tonoAccountSignupNotice =
@@ -584,9 +584,9 @@ public final class ConnectionModel: ObservableObject {
 
     public static func versionMismatchReason(version: Int?) -> String {
         if let version {
-            return "The helper speaks protocol version \(version); this app speaks version \(HelperProtocolVersion.current). Update them together."
+            return "保护服务使用协议 v\(version)，此 App 使用协议 v\(HelperProtocolVersion.current)，请同步更新。"
         }
-        return "This app and the helper do not speak the same protocol. Update them together."
+        return "App 与保护服务的协议版本不一致，请同步更新。"
     }
 
     @discardableResult
@@ -958,12 +958,12 @@ public final class ConnectionModel: ObservableObject {
 
         guard let kernel = latestKernel else {
             statusLine = Self.noStatusYet
-            reasonText = (helper != nil && latestHelper == nil) ? "No helper status yet." : ""
+            reasonText = (helper != nil && latestHelper == nil) ? "尚未读取保护服务状态。" : ""
             return
         }
         if kernel.revoked {
             statusLine = kernel.statusLine
-            reasonText = "This device was revoked."
+            reasonText = "此设备已被撤销。"
             showsConnected = false
             connectedSince = nil
             isConnecting = false
@@ -986,16 +986,16 @@ public final class ConnectionModel: ObservableObject {
     private func gapReason(utunUp: Bool, armed: Bool) -> String {
         if latestHelper == nil {
             if helper != nil && helperAvailability == .unknown {
-                return "No helper status yet."
+                return "尚未读取保护服务状态。"
             }
             return ""
         }
         var reasons: [String] = []
         if !utunUp {
-            reasons.append("The helper does not see a tunnel.")
+            reasons.append("保护服务没有看到隧道。")
         }
         if !armed {
-            reasons.append("The AI lock is not armed.")
+            reasons.append("AI 锁未开启。")
         }
         return reasons.joined(separator: " ")
     }
@@ -1199,6 +1199,46 @@ public final class ConnectionModel: ObservableObject {
         }
     }
 
+    /// Rule 6: each helper refusal code maps to one action, named in the
+    /// line, with the code kept for support (`HelperErrorCode`).
+    public static func refusalMessage(code: String) -> String {
+        let action: String
+        switch code {
+        case HelperErrorCode.unsupportedVersion:
+            action = "App 与保护服务的协议版本不一致，请同步更新 Segue。"
+        case HelperErrorCode.malformed, HelperErrorCode.internalError:
+            action = "保护服务未能处理请求。请导出诊断包。"
+        case HelperErrorCode.unauthorized:
+            action = "保护服务不接受此 App 的签名。请修复保护服务。"
+        case HelperErrorCode.devVerbRefused:
+            action = "正式版保护服务不接受此开发命令。"
+        case HelperErrorCode.intentWriteFailed:
+            action = "未能保存 AI 锁意图，系统状态没有改变。请重试；仍失败时使用「急救恢复网络」。"
+        case HelperErrorCode.bundleNotConfigured:
+            action = "保护服务缺少配置目录。请修复保护服务。"
+        case HelperErrorCode.bundleKernelConfigInvalid, HelperErrorCode.bundlePolicyInvalid,
+             HelperErrorCode.bundleTicketInvalid, HelperErrorCode.bundleAIListInvalid:
+            action = "配置包无效。请重新同步配置。"
+        case HelperErrorCode.bundleWriteFailed:
+            action = "配置包写入失败。请重试，仍失败时导出诊断包。"
+        case HelperErrorCode.exitInvalid:
+            action = "出口名称无效。请换一个出口。"
+        case HelperErrorCode.exitSelectFailed:
+            action = "内核没有切换出口。请重新连接。"
+        case HelperErrorCode.disarmReasonRefused:
+            action = "保护服务不接受这个解除原因。"
+        case HelperErrorCode.staleGeneration:
+            action = "请求已过期，系统状态没有改变。请重试。"
+        case HelperErrorCode.releaseFailed:
+            action = "已清除 AI 锁意图，但系统规则暂未全部释放，后台正在重试；也可使用「急救恢复网络」。"
+        case HelperErrorCode.tonoActive:
+            return tonoActiveRefusalMessage
+        default:
+            action = "保护服务拒绝了请求。"
+        }
+        return "\(action)（\(code)）"
+    }
+
     private static func userMessage(for error: Error) -> String {
         if let helperError = error as? HelperClientError {
             switch helperError {
@@ -1209,49 +1249,47 @@ public final class ConnectionModel: ObservableObject {
             case .unauthorized:
                 return unauthorizedLine
             case .malformed:
-                return "The helper reply was not understood."
-            case .rejected(code: HelperErrorCode.tonoActive):
-                return tonoActiveRefusalMessage
-            case .rejected:
-                return "The helper rejected the request."
+                return "无法解析保护服务的回复。请导出诊断包。"
+            case let .rejected(code):
+                return refusalMessage(code: code)
             case .transport:
-                return "Couldn't reach the helper on this Mac."
+                return "无法连接此 Mac 上的保护服务。"
             }
         }
         if let releaseError = error as? ReleaseClientError {
             switch releaseError {
             case .notInstalled:
-                return "The release daemon is not installed."
+                return "未安装恢复网络守护进程。请修复保护服务。"
             case .versionMismatch:
-                return "The release daemon speaks a different protocol. Update Segue."
+                return "恢复网络守护进程的协议版本不同。请更新 Segue。"
             case .unauthorized:
-                return "The release daemon refused this app."
+                return "恢复网络守护进程拒绝了此 App。"
             case .malformed:
-                return "The release daemon reply was not understood."
+                return "无法解析恢复网络守护进程的回复。请导出诊断包。"
             case .rejected:
-                return "The release daemon rejected the request."
+                return "恢复网络守护进程拒绝了请求。请导出诊断包。"
             case .transport:
-                return "Couldn't reach the release daemon on this Mac."
+                return "无法连接此 Mac 上的恢复网络守护进程。"
             }
         }
         guard let error = error as? KernelControlError else {
-            return "Couldn't reach the kernel on this Mac."
+            return "无法连接此 Mac 上的内核。"
         }
         switch error {
         case .tokenFileUnreadable, .tokenFileInvalid:
-            return "Couldn't read the kernel control token."
+            return "无法读取内核控制令牌。"
         case .tokenNotLoopback, .portMismatch:
-            return "The kernel control address is not 127.0.0.1."
+            return "内核控制地址不是 127.0.0.1。"
         case let .http(status, _) where status == 401:
-            return "The kernel refused the control token."
+            return "内核拒绝了控制令牌。"
         case let .http(status, _) where status == 403:
-            return "The kernel refused the request."
+            return "内核拒绝了请求。"
         case .http:
-            return "The kernel rejected the request."
+            return "内核未能处理请求。"
         case .undecodableStatus:
-            return "The kernel status was not understood."
+            return "无法解析内核状态。"
         case .transport:
-            return "Couldn't reach the kernel on this Mac."
+            return "无法连接此 Mac 上的内核。"
         }
     }
 }

@@ -434,22 +434,22 @@ public enum CloudAPIError: Error, Equatable, Sendable, CustomDebugStringConverti
         case let .invalidConfiguration(reason):
             return reason
         case .sessionEnded:
-            return "Sign in again to refresh this device."
+            return "请重新登录以刷新此设备。"
         case .planExpired:
-            return "Your plan has expired. Protection stays on."
+            return "套餐已到期。保护仍然开启。"
         case .quotaExhausted:
-            return "Your plan's quota is used up. Protection stays on."
+            return "套餐流量已用完。保护仍然开启。"
         case .rateLimited:
-            return "Too many sign-in attempts. Wait a moment and try again."
+            return "登录尝试次数过多，请稍后再试。"
         case let .http(_, code, _):
             if code == "ACCOUNT_PENDING" {
-                return "This account is pending activation."
+                return "此账号尚待激活。"
             }
-            return "The cloud service rejected this request (\(code))."
+            return "云服务拒绝了此请求（\(code)）。"
         case .responseTooLarge, .undecodableResponse:
-            return "The cloud response was not understood."
+            return "无法解析云端回复。"
         case .transport:
-            return "Couldn't reach the Segue cloud service."
+            return "无法连接 Segue 云服务。"
         }
     }
 
