@@ -105,7 +105,8 @@ jobs:
           cargo build --release --locked --manifest-path apps/windows/ui/src-tauri/Cargo.toml
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Push-Location .segue-core
-          cargo build --release --locked -p segue-kernel
+          # release-kernel: fat LTO, size-optimized (segue-core Cargo.toml).
+          cargo build --profile release-kernel --locked -p segue-kernel
           $code = $LASTEXITCODE
           Pop-Location
           if ($code -ne 0) { exit $code }
@@ -150,7 +151,7 @@ jobs:
             "--version", $env:VERSION,
             "--service-bin-dir", "target/release",
             "--app-exe", "apps/windows/ui/src-tauri/target/release/Segue.exe",
-            "--kernel-exe", ".segue-core/target/release/segue-kernel.exe",
+            "--kernel-exe", ".segue-core/target/release-kernel/segue-kernel.exe",
             "--ai-lock", ".segue-core/crates/segue-kernel/data/ai-lock.txt",
             "--cloud-json", "${{ steps.paths.outputs.cloud }}"
           )
