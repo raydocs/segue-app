@@ -139,6 +139,7 @@ impl<M: Machine> Service<M> {
                 if let Err(code) = self.core.arm(arm) {
                     return error_reply(code, "arm refused");
                 }
+                diagnostics::event(&format!("arm generation {}", body.generation));
                 // A user's connect may start a kernel that settled, failed
                 // or was paused.
                 self.supervisor.release_settled();
@@ -151,6 +152,7 @@ impl<M: Machine> Service<M> {
                 if let Err(code) = self.core.disarm(disarm) {
                     return error_reply(code, "disarm refused");
                 }
+                diagnostics::event(&format!("disarm generation {}", body.generation));
             }
             Request::StatusRead => {}
             Request::DiagnosticsRead => {
@@ -169,8 +171,13 @@ impl<M: Machine> Service<M> {
                             .failures()
                             .record(FailureStage::BundleInstall, FailureReason::IoFailed);
                     }
+                    diagnostics::event(&format!(
+                        "install_bundle refused: {}",
+                        refusal.code.as_str()
+                    ));
                     return error_reply(refusal.code, &refusal.message);
                 }
+                diagnostics::event("install_bundle accepted");
                 // Never a disarm: the layer stays and converges to the new
                 // list; the kernel restarts on the new files.
                 if self.core.intent().armed {
@@ -210,10 +217,24 @@ impl<M: Machine> Service<M> {
         let mut moved = match self.supervisor.tick(now_ms) {
             TickEvent::Nothing => false,
             TickEvent::BudgetSpent => {
+                diagnostics::event("kernel restart budget spent: kernel_failed");
                 self.core.kernel_failed();
                 true
             }
-            TickEvent::Restarted | TickEvent::Settled => true,
+            TickEvent::Restarted => {
+                diagnostics::event(&format!(
+                    "kernel exited ({}), restarted",
+                    self.last_exit_name()
+                ));
+                true
+            }
+            TickEvent::Settled => {
+                diagnostics::event(&format!(
+                    "kernel exited ({}), not restarted",
+                    self.last_exit_name()
+                ));
+                true
+            }
         };
         let kernel_alive = self.supervisor.is_alive();
         let mut kernel = None;
@@ -229,7 +250,12 @@ impl<M: Machine> Service<M> {
             }
             // A timeout makes the desired kernel `Stop`; the converge below
             // stops it. Intent is untouched.
-            moved |= self.core.kernel_tick(state, now_ms);
+            if self.core.kernel_tick(state, now_ms) {
+                diagnostics::event(
+                    "kernel reconnecting for 12 s: stopped (kernel_reconnect_timeout)",
+                );
+                moved = true;
+            }
             kernel = status.map(|status| (status.state, status.luid));
         }
         let intent = self.core.intent();
@@ -259,6 +285,7 @@ impl<M: Machine> Service<M> {
     /// Call it before the next [`Service::tick`].
     pub fn network_may_have_recovered(&mut self) {
         if self.core.network_may_have_recovered() {
+            diagnostics::event("network may have recovered: restarting the stopped kernel");
             self.converge();
         }
     }
@@ -268,6 +295,12 @@ impl<M: Machine> Service<M> {
     pub fn shutdown(&mut self) {
         self.supervisor.stop();
         let _ = self.machine.set_guard(false);
+    }
+
+    fn last_exit_name(&self) -> String {
+        self.supervisor
+            .last_exit()
+            .map_or_else(|| "unknown".to_owned(), |exit| exit.state_name())
     }
 
     pub fn converge(&mut self) -> StatusBody {

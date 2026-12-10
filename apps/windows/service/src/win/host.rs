@@ -312,6 +312,11 @@ fn service_body() -> std::io::Result<()> {
     };
     listen(PIPE_SERVICE, paths, failures, true, handler);
     report(SERVICE_RUNNING, NO_ERROR);
+    crate::diagnostics::event(&format!(
+        "SegueService {} started{}",
+        env!("CARGO_PKG_VERSION"),
+        if dev { " (dev)" } else { "" }
+    ));
     // Converge from intent once the pipe listens (rule 2), then every tick.
     let started = Instant::now();
     service.lock().unwrap_or_else(|p| p.into_inner()).converge();
@@ -339,6 +344,7 @@ fn service_body() -> std::io::Result<()> {
         service.tick(now);
     }
     service.lock().unwrap_or_else(|p| p.into_inner()).shutdown();
+    crate::diagnostics::event("SegueService stopping");
     Ok(())
 }
 
@@ -352,12 +358,28 @@ fn release_body() -> std::io::Result<()> {
     )));
     let handler = Arc::new(
         move |_: CallerRole, line: &[u8]| match decode_release_request(line) {
-            Ok(()) => report_reply(&restorer.lock().unwrap_or_else(|p| p.into_inner()).restore()),
+            Ok(()) => {
+                let report = restorer.lock().unwrap_or_else(|p| p.into_inner()).restore();
+                crate::diagnostics::event(&format!(
+                    "restore {}{}",
+                    report.outcome,
+                    if report.failures.is_empty() {
+                        String::new()
+                    } else {
+                        format!(": {}", report.failures.join(", "))
+                    }
+                ));
+                report_reply(&report)
+            }
             Err(code) => error_reply(code, "request refused"),
         },
     );
     listen(PIPE_RELEASE, paths, failures, false, handler);
     report(SERVICE_RUNNING, NO_ERROR);
+    crate::diagnostics::event(&format!(
+        "SegueRelease {} started",
+        env!("CARGO_PKG_VERSION")
+    ));
     // Nothing to do until the SCM stops it: sleep until the handler wakes us.
     let _ = MAIN.set(std::thread::current());
     while !STOP.load(Ordering::SeqCst) {
