@@ -114,5 +114,5 @@ Remember: while Segue is on but the tunnel is down, **AI sites don't open and ot
 1. Click **退出登录** (Sign out) in the Segue window. This removes the PC from your account and frees a device slot.
 2. Turn off the main switch, then click **退出托盘图标** (Quit tray icon) → **确认退出** (Confirm quit).
 3. Open **Settings → Apps → Installed apps** (**Apps & features** on Windows 10), find **Segue**, click **Uninstall**, and click **Yes** at the User Account Control prompt.
-4. The uninstaller stops and removes Segue's background services and deletes all of Segue's network rules, the Start menu shortcut and the program files. A few files in use may only disappear after a restart.
+4. The uninstaller stops and removes Segue's background services and deletes all of Segue's network rules, the Start menu shortcut and the program files. It also clears the AI lock's on/off record, so after a reinstall the AI lock starts off; turn the main switch on when you want it. A few files in use may only disappear after a restart.
 5. Optional: the logs in `%ProgramData%\Segue\logs` are kept to help with bug reports. Delete that folder yourself if you don't need it (needs an administrator).
