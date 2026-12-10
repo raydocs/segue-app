@@ -243,6 +243,14 @@ install -m 755 "$RELEASE_DIR/segue-core-helper" "$APP_PATH/Contents/Helpers/segu
 install -m 755 "$RELEASE_DIR/segue-release" "$APP_PATH/Contents/Helpers/segue-release"
 install -m 755 "$RELEASE_DIR/segue-release-ctl" "$APP_PATH/Contents/Helpers/segue-release-ctl"
 install -m 755 "$RELEASE_DIR/segue-installer" "$APP_PATH/Contents/Helpers/segue-installer"
+# Ship the Swift binaries without local symbols, about half their size. The
+# dSYMs written next to the app (UUID-matched) symbolicate crash logs.
+for bin in MacOS/Segue Helpers/segue-core-helper Helpers/segue-release Helpers/segue-release-ctl Helpers/segue-installer; do
+  name="$(basename "$bin")"
+  rm -rf "$OUT_DIR/dSYMs/$name.dSYM"
+  dsymutil "$RELEASE_DIR/$name" -o "$OUT_DIR/dSYMs/$name.dSYM"
+  strip -x "$APP_PATH/Contents/$bin"
+done
 
 if [[ -n "$KERNEL_BIN" ]]; then
   install -m 755 "$KERNEL_BIN" "$APP_PATH/Contents/Helpers/segue-kernel"
