@@ -4,19 +4,6 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-mod account;
-mod app;
-mod cloud;
-mod diagnostics;
-mod fake;
-mod icon;
-mod loopback_proxy;
-mod model;
-mod pipe;
-mod protocol;
-mod telemetry;
-mod update;
-
 use std::sync::Arc;
 
 use tauri::image::Image;
@@ -24,9 +11,10 @@ use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
 
-use account::Account;
-use app::{App, Screen};
-use cloud::{CloudConfig, CloudTransport};
+use segue_app_core::account::{self, Account};
+use segue_app_core::app::{App, Screen};
+use segue_app_core::cloud::{self, CloudConfig, CloudTransport};
+use segue_app_core::{icon, loopback_proxy, pipe, telemetry, update};
 
 type Shared<'a> = State<'a, Arc<App>>;
 

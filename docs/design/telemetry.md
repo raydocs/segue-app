@@ -54,7 +54,7 @@ hooks in `ConnectionModel`, `AccountSessionModel`, `AppUpdateModel` and
 single in-flight refresh: the cloud revokes a session family when a refresh
 token is used twice.
 
-Windows: `apps/windows/ui/src-tauri/src/telemetry.rs` (`Telemetry`), on
+Windows: `apps/windows/app-core/src/telemetry.rs` (`Telemetry`), on
 `feat/segue-windows`. The window model (`model.rs`) collects events as
 read-backs and errors arrive; the tray app's background loop moves them to the
 queue in `%LOCALAPPDATA%\Segue`, adds the health sample, and sends through
