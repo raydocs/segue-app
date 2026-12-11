@@ -50,7 +50,13 @@ const CATALOG_NODE_KEYS = new Set([
   'node_id',
   'egress_group',
   'roles',
+  'fallbacks',
 ]);
+/** Carriers after a node's first; the kernel takes at most 3. */
+const MAX_FALLBACKS = 3;
+/** Carrier kinds in the order a node may list them (fallback ladder). */
+export const CARRIER_ORDER = ['reality', 'hy2', 'xhttp_reality'] as const;
+export type CarrierKind = (typeof CARRIER_ORDER)[number] | 'other';
 const POLICY_BODY_KEYS = new Set([
   'version',
   'expires_at',
@@ -489,6 +495,136 @@ function checkCatalogOutbound(value: unknown): void {
   }
 }
 
+type Rec = Record<string, unknown>;
+const rec = (v: unknown): Rec | undefined =>
+  typeof v === 'object' && v !== null && !Array.isArray(v) ? (v as Rec) : undefined;
+const str = (v: unknown): string => (typeof v === 'string' ? v : '');
+
+/** The same fixed codes as the kernel's `carrier_kind`. */
+export function carrierKind(outbound: unknown): CarrierKind {
+  const o = rec(outbound) ?? {};
+  const stream = rec(o.streamSettings) ?? {};
+  const network = str(stream.network);
+  const security = str(stream.security);
+  const protocol = str(o.protocol);
+  if (protocol === 'hysteria' || protocol === 'hysteria2') return 'hy2';
+  if (protocol === 'vless' && security === 'reality') {
+    if (network === 'tcp' || network === 'raw' || network === '') return 'reality';
+    if (network === 'xhttp') return 'xhttp_reality';
+  }
+  return 'other';
+}
+
+function carrierError(label: string, message: string): never {
+  throw badRequest('CATALOG_CARRIER', `${label}: ${message}`);
+}
+
+/** Every server address an outbound names. */
+function serverAddresses(outbound: unknown, out: Set<string>): void {
+  if (Array.isArray(outbound)) {
+    for (const item of outbound) serverAddresses(item, out);
+    return;
+  }
+  const o = rec(outbound);
+  if (!o) return;
+  for (const [k, v] of Object.entries(o)) {
+    if ((k === 'address' || k === 'server') && typeof v === 'string') out.add(v);
+    else serverAddresses(v, out);
+  }
+}
+
+/** The VLESS user, in either the flat or the `vnext` form. */
+function vlessUser(settings: Rec): Rec | undefined {
+  const vnext = settings.vnext;
+  if (Array.isArray(vnext)) {
+    if (vnext.length !== 1) return undefined;
+    const users = rec(vnext[0])?.users;
+    return Array.isArray(users) && users.length === 1 ? rec(users[0]) : undefined;
+  }
+  return settings;
+}
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/**
+ * The three carriers a node may offer, checked for the fields a client needs
+ * to dial them: REALITY's public key, server name and short id; Vision only
+ * over TCP; Hysteria 2's version, password and TLS name. The engine refuses
+ * the same gaps, so this only moves the error to publish time. Other outbounds
+ * pass as before, but only as a node's first carrier.
+ */
+function checkCarrier(outbound: unknown, label: string): CarrierKind {
+  const kind = carrierKind(outbound);
+  if (kind === 'other') return kind;
+  const o = rec(outbound)!;
+  const settings = rec(o.settings) ?? {};
+  const stream = rec(o.streamSettings) ?? {};
+  if (kind === 'hy2') {
+    if (settings.version !== 2) carrierError(label, 'Hysteria settings.version must be 2');
+    const hy = rec(stream.hysteriaSettings);
+    if (!hy || hy.version !== 2 || str(hy.auth) === '') {
+      carrierError(label, 'Hysteria 2 needs streamSettings.hysteriaSettings {version: 2, auth}');
+    }
+    if (str(stream.security) !== 'tls' || str(rec(stream.tlsSettings)?.serverName) === '') {
+      carrierError(label, 'Hysteria 2 needs TLS with a serverName');
+    }
+    return kind;
+  }
+  const reality = rec(stream.realitySettings);
+  if (
+    !reality ||
+    !/^[A-Za-z0-9_-]{43}$/.test(str(reality.publicKey)) ||
+    str(reality.serverName) === '' ||
+    !/^([0-9a-f]{2}){0,8}$/.test(str(reality.shortId)) ||
+    typeof reality.shortId !== 'string'
+  ) {
+    carrierError(label, 'REALITY needs publicKey (base64url x25519), serverName and shortId (hex)');
+  }
+  const user = vlessUser(settings);
+  if (!user || !UUID_RE.test(str(user.id))) carrierError(label, 'VLESS needs one user with a UUID id');
+  const flow = str(user.flow);
+  if (kind === 'reality' && flow !== '' && flow !== 'xtls-rprx-vision') {
+    carrierError(label, 'REALITY over TCP takes flow xtls-rprx-vision or none');
+  }
+  if (kind === 'xhttp_reality') {
+    if (flow !== '') carrierError(label, 'XHTTP cannot use a flow (Vision is TCP only)');
+    if (str(rec(stream.xhttpSettings)?.path) === '') carrierError(label, 'XHTTP needs xhttpSettings.path');
+  }
+  return kind;
+}
+
+/**
+ * A node's carriers: `outbound` then `fallbacks`. With fallbacks, each one
+ * is a known kind, in REALITY → Hysteria 2 → XHTTP REALITY order, at most
+ * once, and every carrier names the same server: one node is one server,
+ * so a fallback never changes where AI traffic leaves.
+ */
+function checkNodeCarriers(node: Rec, name: string): void {
+  checkCatalogOutbound(node.outbound);
+  const primary = checkCarrier(node.outbound, `${name}.outbound`);
+  if (node.fallbacks === undefined) return;
+  if (!Array.isArray(node.fallbacks) || node.fallbacks.length === 0 || node.fallbacks.length > MAX_FALLBACKS) {
+    throw badRequest('CATALOG_FALLBACKS', `${name}.fallbacks must list 1..=${MAX_FALLBACKS} outbounds`);
+  }
+  const kinds: CarrierKind[] = [primary];
+  node.fallbacks.forEach((fb, i) => {
+    checkCatalogOutbound(fb);
+    kinds.push(checkCarrier(fb, `${name}.fallbacks[${i}]`));
+  });
+  const rank = kinds.map((k) => (CARRIER_ORDER as readonly string[]).indexOf(k));
+  if (rank.some((r) => r < 0) || rank.some((r, i) => i > 0 && r <= rank[i - 1]!)) {
+    throw badRequest(
+      'CATALOG_FALLBACKS',
+      `${name}: carriers must be ${CARRIER_ORDER.join(' → ')}, each at most once (got ${kinds.join(', ')})`,
+    );
+  }
+  const servers = new Set<string>();
+  serverAddresses([node.outbound, ...node.fallbacks], servers);
+  if (servers.size !== 1) {
+    throw badRequest('CATALOG_FALLBACKS', `${name}: every carrier must name the same server IP`);
+  }
+}
+
 export interface ValidatedCatalog {
   revision: number;
   issuedAt: number;
@@ -598,7 +734,7 @@ export async function validateCatalogEnvelope(
         roleSet.add(r);
       }
     }
-    checkCatalogOutbound(node.outbound);
+    checkNodeCarriers(node, node.name);
   }
 
   const normalizedEnvelopeJson = JSON.stringify(envelope);

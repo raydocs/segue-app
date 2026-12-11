@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import {
+  checkCatalogDoc,
   generateEd25519Keypair,
   opsListHomeLines,
   opsPublishCatalog,
@@ -70,6 +71,7 @@ function usage(): string {
     '  put-home-lines --url <base> --file <home-lines.json>',
     '  list-home-lines --url <base>',
     '  put-ai-list --url <base> --file <ai-list.json>',
+    '  check-catalog --file <catalog.json>   (the server catalog checks, offline; publishes nothing)',
     '  publish-catalog --url <base> --file <catalog.json> [--key-id 1] [--key-file <pkcs8.b64>]',
     '  publish-policy --url <base> --file <policy-preview.json> [--key-id 1] [--key-file <pkcs8.b64>] [--approve-server-additions <entry,entry,...>]',
     '    (policy-preview.json must set version; server-added AI entries must be listed exactly in --approve-server-additions)',
@@ -110,6 +112,12 @@ export async function runOpsCli(argv: string[]): Promise<string> {
       pkcs8_base64: kp.pkcs8Base64,
       public_key: kp.publicKeyBase64,
     });
+  }
+
+  if (command === 'check-catalog') {
+    const catalog = JSON.parse(fs.readFileSync(requireFlag(flags, 'file'), 'utf8')) as Record<string, unknown>;
+    const nodes = await checkCatalogDoc(catalog, Math.floor(Date.now() / 1000));
+    return JSON.stringify({ ok: true, nodes });
   }
 
   const baseUrl = requireFlag(flags, 'url');

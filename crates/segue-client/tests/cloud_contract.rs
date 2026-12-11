@@ -121,6 +121,12 @@ fn worker_generated_artifacts_pass_segue_client_admission_and_prepare() {
         serde_json::from_str(&plan.config_json).expect("valid kernel config json");
     assert_eq!(config["policy"]["ai_route"], "ai");
     assert_eq!(config["exits"][0]["name"], "la-1");
+    assert_eq!(
+        config["exits"][0]["fallbacks"],
+        serde_json::json!(["la-1#1", "la-1#2"]),
+        "the worker's three-carrier node"
+    );
+    assert_eq!(config["outbounds"]["la-1#1"]["protocol"], "hysteria");
     assert_eq!(config["segue"]["overseas"]["exit_class"], "overseas");
     assert_eq!(config["segue"]["ai"]["exit_class"], "ai");
     assert!(config.get("tun").is_none());

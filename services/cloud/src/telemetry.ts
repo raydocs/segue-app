@@ -33,6 +33,7 @@ export const TELEMETRY_KINDS = [
   'watchdog',
   'connect',
   'health',
+  'carrier',
 ] as const;
 export type TelemetryKind = (typeof TELEMETRY_KINDS)[number];
 
@@ -67,6 +68,8 @@ const ATTR_TYPES: Record<string, 'bool' | 'int' | 'token'> = {
   service_state: 'token',
   source: 'token',
   trigger: 'token',
+  carrier: 'token',
+  from_carrier: 'token',
 };
 
 const TOKEN_RE = /^[A-Za-z0-9_.-]{1,64}$/;

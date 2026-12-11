@@ -1142,6 +1142,14 @@ mod tests {
         let kernel: Value = serde_json::from_str(&bundle.kernel_config_json).unwrap();
         assert_eq!(kernel["tun"], json!({}), "a tun-mode plan");
         assert_eq!(kernel["exits"][0]["name"], "la-1");
+        // The Worker's node offers REALITY, then Hysteria 2, then XHTTP
+        // REALITY: one exit with its fallback carriers, in order.
+        assert_eq!(kernel["exits"][0]["fallbacks"], json!(["la-1#1", "la-1#2"]));
+        assert_eq!(kernel["outbounds"]["la-1#1"]["protocol"], "hysteria");
+        assert_eq!(
+            kernel["outbounds"]["la-1#2"]["streamSettings"]["network"],
+            "xhttp"
+        );
         assert_eq!(kernel["policy"]["ai_route"], "ai");
         let policy: Value = serde_json::from_str(&bundle.policy_bundle_json).unwrap();
         let bootstrap: Value = serde_json::from_str(test_cloud::BOOTSTRAP).unwrap();

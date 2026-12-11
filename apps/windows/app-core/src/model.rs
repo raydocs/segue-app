@@ -10,7 +10,8 @@ use crate::conflict::{self, Conflict};
 use crate::diagnostics::{ReadbackSample, SnapshotInput};
 use crate::loopback_proxy::{ClearProxyOutcome, LocalSurvey};
 use crate::protocol::{
-    ai_layer, release, HelperStatus, KernelStatus, KERNEL_FAILED, PROTOCOL_VERSION,
+    ai_layer, exit_carriers, release, ExitCarrier, HelperStatus, KernelStatus, KERNEL_FAILED,
+    PROTOCOL_VERSION,
 };
 use crate::telemetry::Event;
 
@@ -91,6 +92,8 @@ pub struct Model {
     /// Conflict kinds in the last read-back and survey, so each kind is
     /// reported once when it appears.
     conflict_kinds: Vec<String>,
+    /// Each exit's carrier ladder in the last read-back.
+    carriers: Vec<(String, ExitCarrier)>,
 }
 
 /// How long a Connect may take before it is reported as a timeout.
@@ -117,6 +120,7 @@ impl Default for Model {
             connect_started: None,
             reconnect_started: None,
             conflict_kinds: Vec::new(),
+            carriers: Vec::new(),
         }
     }
 }
@@ -292,6 +296,12 @@ impl Model {
             .kernel_status_json
             .as_deref()
             .and_then(|json| serde_json::from_str(json).ok());
+        let carriers = status
+            .kernel_status_json
+            .as_deref()
+            .map(exit_carriers)
+            .unwrap_or_default();
+        self.note_carriers(carriers);
         self.note_transitions(old_helper.as_ref(), old_kernel_state.as_deref(), &status);
         self.helper = Some(status);
         self.note_conflicts();
@@ -405,6 +415,51 @@ impl Model {
         }
     }
 
+    /// One `carrier` event per move of an exit's carrier ladder: step
+    /// `fallback` (outcome `fallback`) when it moved down, `recover`
+    /// (outcome `success`) when probes brought it back up. The code is the
+    /// carrier now in use and `from_carrier` the one before, both fixed
+    /// kinds; `attempts` counts moves one read-back saw. A kernel restart
+    /// resets the counters, so a drop counts from zero. The same events as
+    /// the Mac app.
+    fn note_carriers(&mut self, new: Vec<(String, ExitCarrier)>) {
+        for (name, now) in &new {
+            let before = self
+                .carriers
+                .iter()
+                .find(|(n, _)| n == name)
+                .map(|(_, c)| c)
+                .filter(|b| now.fallbacks >= b.fallbacks && now.recoveries >= b.recoveries);
+            let moves = [
+                (
+                    now.fallbacks - before.map_or(0, |b| b.fallbacks),
+                    "fallback",
+                    "fallback",
+                ),
+                (
+                    now.recoveries - before.map_or(0, |b| b.recoveries),
+                    "recover",
+                    "success",
+                ),
+            ];
+            for (count, step, outcome) in moves {
+                if count == 0 {
+                    continue;
+                }
+                let mut event = Event::new("carrier")
+                    .code(&now.kind)
+                    .step(step)
+                    .outcome(outcome)
+                    .int("attempts", i64::try_from(count).unwrap_or(i64::MAX));
+                if let Some(b) = before.filter(|b| b.kind != now.kind) {
+                    event = event.tag("from_carrier", &b.kind);
+                }
+                self.events.push(event);
+            }
+        }
+        self.carriers = new;
+    }
+
     /// The health sample sent every 30 minutes.
     pub fn health(&self) -> Event {
         let view = self.view();
@@ -419,6 +474,13 @@ impl Model {
             event = event
                 .tag("kernel_state", &k.state)
                 .tag("posture", &k.posture);
+            let current = self
+                .carriers
+                .iter()
+                .find(|(n, _)| Some(n) == k.current_exit.as_ref());
+            if let Some((_, c)) = current {
+                event = event.tag("carrier", &c.kind);
+            }
         }
         if let Some(layer) = h.and_then(|h| h.ai_layer.as_deref()) {
             event = event.tag("ai_layer", layer);
@@ -986,6 +1048,52 @@ mod tests {
     use segue_helper::RefusalCode;
 
     use super::*;
+
+    /// Each move of an exit's carrier ladder is one `carrier` event with
+    /// fixed kinds only; the health sample names the carrier in use.
+    #[test]
+    fn carrier_fallback_and_recovery_are_reported() {
+        use crate::protocol::{fixtures, Envelope};
+        let mut model = Model::default();
+        let mut read = |kind: &str, fallbacks: u64, recoveries: u64| {
+            let mut status = Envelope::decode(fixtures::HELPER_STATUS.as_bytes())
+                .unwrap()
+                .status
+                .unwrap();
+            let mut kernel: serde_json::Value =
+                serde_json::from_str(fixtures::KERNEL_CONNECTED).unwrap();
+            let exit = kernel["current_exit"].as_str().unwrap().to_owned();
+            kernel["exits"] = serde_json::json!([{"name": exit, "carrier":
+                {"rung": 0, "kind": kind, "fallbacks": fallbacks, "recoveries": recoveries}}]);
+            status.kernel_status_json = Some(kernel.to_string());
+            let serial = model.begin_read();
+            model.settle_poll(serial, Ok(status));
+        };
+        read("reality", 0, 0);
+        read("hy2", 1, 0);
+        read("hy2", 1, 0);
+        read("reality", 1, 1);
+        let carrier: Vec<_> = model
+            .events
+            .iter()
+            .filter(|e| e.kind == "carrier")
+            .map(|e| {
+                format!(
+                    "{}:{}:{}",
+                    e.step.as_deref().unwrap_or(""),
+                    e.code.as_deref().unwrap_or(""),
+                    e.outcome.as_deref().unwrap_or("")
+                )
+            })
+            .collect();
+        assert_eq!(
+            carrier,
+            ["fallback:hy2:fallback", "recover:reality:success"]
+        );
+        let first = model.events.iter().find(|e| e.kind == "carrier").unwrap();
+        assert_eq!(first.attrs["from_carrier"], "reality");
+        assert_eq!(model.health().attrs["carrier"], "reality");
+    }
 
     #[test]
     fn every_rejected_refusal_code_has_a_specific_action() {
