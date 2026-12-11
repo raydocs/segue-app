@@ -484,6 +484,39 @@ fn exit_names<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::
         .collect())
 }
 
+/// One exit's carrier ladder from `GET /v1/status`: the carrier new dials
+/// use (`kind` is a fixed code: `reality`, `hy2`, `xhttp_reality`, `other`)
+/// and how often it fell back and recovered since the kernel started.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct ExitCarrier {
+    pub kind: String,
+    pub fallbacks: u64,
+    pub recoveries: u64,
+}
+
+/// Each exit's carrier, by exit name. Empty for a kernel that does not
+/// report one.
+pub fn exit_carriers(kernel_status_json: &str) -> Vec<(String, ExitCarrier)> {
+    #[derive(Deserialize)]
+    struct Exit {
+        name: String,
+        carrier: ExitCarrier,
+    }
+    #[derive(Deserialize)]
+    struct Doc {
+        #[serde(default)]
+        exits: Vec<Value>,
+    }
+    let Ok(doc) = serde_json::from_str::<Doc>(kernel_status_json) else {
+        return Vec::new();
+    };
+    doc.exits
+        .into_iter()
+        .filter_map(|e| serde_json::from_value::<Exit>(e).ok())
+        .map(|e| (e.name, e.carrier))
+        .collect()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KernelPolicy {
     pub valid: bool,
