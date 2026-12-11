@@ -8,7 +8,7 @@ Read this before exploring; open only the module and doc section the task needs.
   - `Sources/SegueAILayer` AI lock outside the process (PF anchor, resolver files, lock list).
   - `Sources/SegueRelease*` "Restore network" daemon; `Sources/SegueInstaller*` on-demand installer daemon.
   - `Tests/<Target>Tests`; `scripts/` packaging, release, VM matrix (`scripts/vm/README.md`).
-- `services/cloud/` – TypeScript control plane, one handler set for the Worker and the Node origin. `src/` handlers (`login`, `auth`, `bootstrap`, `relay`, `release`, `telemetry`, `ops`), `server/` Node origin, `migrations/` SQL, `test/` vitest, `deploy/` go-live kit, `scripts/ops-cli.ts` the `pnpm ops` CLI. Doc: `services/cloud/README.md`, then `docs/design/segue-cloud-mvp.md`.
+- `services/cloud/` – TypeScript control plane, one handler set for the Worker and the Node origin. `src/` handlers (`login`, `auth`, `bootstrap`, `relay`, `release`, `telemetry`, `ops`), `server/` Node origin, `migrations/` SQL, `test/` vitest, `deploy/` go-live kit (`deploy/node/` adds a node: server templates and the catalog entry), `scripts/ops-cli.ts` the `pnpm ops` CLI. Doc: `services/cloud/README.md`, then `docs/design/segue-cloud-mvp.md`.
 - Windows: the app lives on `feat/segue-windows`, not `main`; `docs/design/windows.md` "What exists today".
 - `docs/beta/` tester guides; `docs/changelog.d/` one note per change; `docs/research/` background only, rarely needed.
 - CI: `.github/workflows/ci.yml` (skips `docs/**`-only pushes); `release-macos.yml`. Orb bootstrap: `.agents/setup`.
