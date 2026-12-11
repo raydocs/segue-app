@@ -104,15 +104,34 @@ public struct KernelExitQuality: Codable, Equatable, Sendable {
     }
 }
 
+/// The exit's carrier ladder: which carrier new dials use (`kind` is a
+/// fixed code: `reality`, `hy2`, `xhttp_reality`, `other`) and how often
+/// it fell back and recovered since the kernel started.
+public struct KernelExitCarrier: Codable, Equatable, Sendable {
+    public var rung: Int
+    public var kind: String
+    public var fallbacks: UInt64
+    public var recoveries: UInt64
+
+    public init(rung: Int, kind: String, fallbacks: UInt64, recoveries: UInt64) {
+        self.rung = rung
+        self.kind = kind
+        self.fallbacks = fallbacks
+        self.recoveries = recoveries
+    }
+}
+
 public struct KernelExitInfo: Codable, Equatable, Sendable, Identifiable {
     public var name: String
     public var quality: KernelExitQuality?
+    public var carrier: KernelExitCarrier?
 
     public var id: String { name }
 
-    public init(name: String, quality: KernelExitQuality? = nil) {
+    public init(name: String, quality: KernelExitQuality? = nil, carrier: KernelExitCarrier? = nil) {
         self.name = name
         self.quality = quality
+        self.carrier = carrier
     }
 }
 
@@ -195,7 +214,7 @@ public struct KernelStatus: Codable, Equatable, Sendable {
         try container.encode(posture, forKey: .posture)
         try container.encode(exitChoice, forKey: .exitChoice)
         try container.encode(currentExit, forKey: .currentExit)
-        if exitDetails.contains(where: { $0.quality != nil }) {
+        if exitDetails.contains(where: { $0.quality != nil || $0.carrier != nil }) {
             try container.encode(exitDetails, forKey: .exits)
         } else {
             try container.encode(exits, forKey: .exits)

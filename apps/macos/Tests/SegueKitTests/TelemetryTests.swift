@@ -113,6 +113,43 @@ final class TelemetryTests: XCTestCase {
         XCTAssertFalse(String(decoding: body, as: UTF8.self).contains("example"))
     }
 
+    /// Each move of an exit's carrier ladder is one `carrier` event with
+    /// fixed kinds only; the health sample names the carrier in use.
+    func testCarrierFallbackAndRecoveryAreReported() async throws {
+        let reporter = TelemetryReporter(
+            queueURL: folder.appendingPathComponent(Telemetry.queueFileName),
+            defaults: defaults,
+            send: { _, _ in throw URLError(.notConnectedToInternet) },
+            token: { "t" },
+            metadata: { TelemetryMetadata(appVersion: "1", appBuild: "1", helperBuild: "1", kernelBuild: "1", osVersion: "x") }
+        )
+        var status = try Fixtures.status("status-connected")
+        let name = try XCTUnwrap(status.currentExit)
+        let client = FakeControlClient()
+        func read(_ rung: Int, _ kind: String, _ fallbacks: UInt64, _ recoveries: UInt64) async {
+            status.exitDetails = [KernelExitInfo(
+                name: name, carrier: KernelExitCarrier(rung: rung, kind: kind, fallbacks: fallbacks, recoveries: recoveries))]
+            let snapshot = status
+            client.statusHandler = { snapshot }
+            await model.refresh()
+        }
+        let model = ConnectionModel(client: client, configFolder: folder)
+        model.telemetry = reporter
+
+        await read(0, "reality", 0, 0)
+        await read(1, "hy2", 1, 0)
+        await read(1, "hy2", 1, 0)
+        await read(0, "reality", 1, 1)
+        await waitForQueue(reporter, count: 2)
+        let events = await reporter.queuedEvents.filter { $0.kind == "carrier" }
+        XCTAssertEqual(events.map { "\($0.step ?? ""):\($0.code ?? ""):\($0.outcome ?? "")" }, [
+            "fallback:hy2:fallback",
+            "recover:reality:success",
+        ])
+        XCTAssertEqual(events.first?.attrs["from_carrier"], .token("reality"))
+        XCTAssertEqual(model.telemetryHealth().first?.attrs["carrier"], .token("reality"))
+    }
+
     func testSettingsSwitchOffDropsTheQueueAndStopsRecording() async {
         let reporter = TelemetryReporter(
             queueURL: folder.appendingPathComponent(Telemetry.queueFileName),
