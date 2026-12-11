@@ -88,6 +88,8 @@ public struct AdmittedCatalogNode: Equatable, Sendable {
     public let relay: String
     public let egressGroup: String?
     public let outboundJSON: Data
+    /// Carriers to the same server after `outboundJSON`, in fallback order.
+    public let fallbackJSON: [Data]
 
     public init(
         id: UInt64,
@@ -95,7 +97,8 @@ public struct AdmittedCatalogNode: Equatable, Sendable {
         region: String,
         relay: String,
         egressGroup: String?,
-        outboundJSON: Data
+        outboundJSON: Data,
+        fallbackJSON: [Data] = []
     ) {
         self.id = id
         self.name = name
@@ -103,6 +106,7 @@ public struct AdmittedCatalogNode: Equatable, Sendable {
         self.relay = relay
         self.egressGroup = egressGroup
         self.outboundJSON = outboundJSON
+        self.fallbackJSON = fallbackJSON
     }
 }
 
@@ -181,8 +185,10 @@ public enum BootstrapAdmission {
         "schemaVersion", "revision", "issued_at", "expires_at", "ai_route", "nodes",
     ]
     private static let catalogNodeKeys: Set<String> = [
-        "id", "name", "region", "outbound", "relay", "node_id", "egress_group", "roles",
+        "id", "name", "region", "outbound", "relay", "node_id", "egress_group", "roles", "fallbacks",
     ]
+    /// Carriers a node may list after its first; the kernel takes at most 3.
+    static let maxFallbacks = 3
 
     public static func admitAndPrepare(
         response: BootstrapResponse,
@@ -474,13 +480,26 @@ public enum BootstrapAdmission {
                 withJSONObject: sanitizedOutbound,
                 options: [.sortedKeys, .withoutEscapingSlashes]
             )
+            var fallbackData: [Data] = []
+            if let rawFallbacks = nodeObj["fallbacks"] {
+                guard let list = rawFallbacks as? [[String: Any]], list.count <= maxFallbacks else {
+                    throw BootstrapAdmissionError.malformed("invalid fallbacks")
+                }
+                for raw in list {
+                    fallbackData.append(try JSONSerialization.data(
+                        withJSONObject: try validateAndSanitizeOutbound(raw),
+                        options: [.sortedKeys, .withoutEscapingSlashes]
+                    ))
+                }
+            }
             admitted.append(AdmittedCatalogNode(
                 id: id,
                 name: name,
                 region: region,
                 relay: normalizedRelay,
                 egressGroup: egressGroup,
-                outboundJSON: outboundData
+                outboundJSON: outboundData,
+                fallbackJSON: fallbackData
             ))
         }
         return CatalogInfo(revision: revision, aiRoute: aiRoute, nodes: admitted)
@@ -737,6 +756,17 @@ public enum BootstrapAdmission {
             ]
             if let group = node.egressGroup {
                 exitEntry["egress_group"] = group
+            }
+            // Fallback carriers stay on this exit: the kernel moves down the
+            // ladder on the same node, so AI traffic keeps its egress.
+            if !node.fallbackJSON.isEmpty {
+                var tags: [String] = []
+                for (k, data) in node.fallbackJSON.enumerated() {
+                    let tag = "\(node.name)#\(k + 1)"
+                    outbounds[tag] = try JSONSerialization.jsonObject(with: data)
+                    tags.append(tag)
+                }
+                exitEntry["fallbacks"] = tags
             }
             exits.append(exitEntry)
         }

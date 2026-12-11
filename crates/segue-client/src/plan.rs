@@ -24,6 +24,9 @@ use crate::error::PrepareError;
 /// outgrow it while admission lives in a later stage.
 const MAX_NODES: usize = 200;
 
+/// Carriers after a node's first; the kernel takes at most 3.
+pub(crate) const MAX_FALLBACKS: usize = 3;
+
 const RESERVED_NAMES: &[&str] = &["auto", "direct", "reject", "block", "proxy", "overseas"];
 
 const FORBIDDEN_OUTBOUND_KEYS: &[&str] = &[
@@ -47,6 +50,11 @@ pub struct CatalogNode {
     pub node_id: u64,
     pub egress_group: Option<String>,
     pub roles: Vec<String>,
+    /// Outbounds to the same server, tried in order after `outbound` when
+    /// it fails (VLESS REALITY, then Hysteria 2, then XHTTP REALITY). The
+    /// kernel names them `<name>#1`, `<name>#2`, ... and keeps them on this
+    /// one exit, so AI traffic never leaves the node.
+    pub fallbacks: Vec<Value>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -160,11 +168,23 @@ pub fn prepare(input: &PrepareInput) -> Result<KernelPlan, PrepareError> {
         }
         let outbound = sanitize_outbound(&node.outbound)?;
         outbounds.insert(node.name.clone(), outbound);
+        if node.fallbacks.len() > MAX_FALLBACKS {
+            return Err(PrepareError::Fallbacks);
+        }
+        let mut fallbacks = Vec::with_capacity(node.fallbacks.len());
+        for (k, fallback) in node.fallbacks.iter().enumerate() {
+            let tag = format!("{}#{}", node.name, k + 1);
+            outbounds.insert(tag.clone(), sanitize_outbound(fallback)?);
+            fallbacks.push(Value::String(tag));
+        }
 
         let mut exit = Map::new();
         exit.insert("carrier".to_owned(), Value::String(node.name.clone()));
         if let Some(group) = &node.egress_group {
             exit.insert("egress_group".to_owned(), Value::String(group.clone()));
+        }
+        if !fallbacks.is_empty() {
+            exit.insert("fallbacks".to_owned(), Value::Array(fallbacks));
         }
         exit.insert("name".to_owned(), Value::String(node.name.clone()));
         exit.insert("node_id".to_owned(), Value::from(node.node_id));
@@ -486,6 +506,7 @@ mod tests {
                 relay: "203.0.113.10:7443".to_owned(),
                 node_id: 12,
                 egress_group: Some("us-west".to_owned()),
+                fallbacks: Vec::new(),
                 roles: vec!["overseas".to_owned()],
             }],
             policy_bundle_path: "policy.bundle".to_owned(),
@@ -501,6 +522,35 @@ mod tests {
             fake_ip_state: "fakeip.state".to_owned(),
             enable_tun: false,
         }
+    }
+
+    #[test]
+    fn fallback_carriers_stay_on_the_node_exit_in_order() {
+        let mut input = sample();
+        let hy2 = serde_json::json!({"protocol": "hysteria", "settings": {"address": "203.0.113.10", "port": 443}});
+        let xhttp = serde_json::json!({"protocol": "vless", "settings": {"address": "203.0.113.10", "port": 8443}});
+        input.nodes[0].fallbacks = vec![hy2.clone(), xhttp.clone()];
+        let plan = prepare(&input).unwrap();
+        let doc: Value = serde_json::from_str(&plan.config_json).unwrap();
+        let exits = doc["exits"].as_array().unwrap();
+        assert_eq!(exits.len(), 1, "one exit per node, not per carrier");
+        assert_eq!(exits[0]["carrier"], "la-1");
+        assert_eq!(
+            exits[0]["fallbacks"],
+            serde_json::json!(["la-1#1", "la-1#2"])
+        );
+        assert_eq!(doc["outbounds"]["la-1#1"], hy2);
+        assert_eq!(doc["outbounds"]["la-1#2"], xhttp);
+
+        input.nodes[0].fallbacks = vec![hy2.clone(); 4];
+        assert_eq!(prepare(&input).unwrap_err(), PrepareError::Fallbacks);
+        input.nodes[0].fallbacks = vec![
+            serde_json::json!({"protocol": "hysteria", "settings": {"address": "203.0.113.10", "insecure": true}}),
+        ];
+        assert_eq!(prepare(&input).unwrap_err(), PrepareError::Outbound);
+        // No fallbacks: no `fallbacks` key, so an older kernel still reads it.
+        let plain: Value = serde_json::from_str(&prepare(&sample()).unwrap().config_json).unwrap();
+        assert!(plain["exits"][0].get("fallbacks").is_none());
     }
 
     #[test]

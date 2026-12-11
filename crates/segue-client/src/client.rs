@@ -960,6 +960,7 @@ mod tests {
                 relay: "203.0.113.10:7443".to_owned(),
                 node_id: 12,
                 egress_group: Some("us-west".to_owned()),
+                fallbacks: Vec::new(),
                 roles: vec!["overseas".to_owned()],
             }],
             policy_bundle_path: "policy.bundle".to_owned(),
