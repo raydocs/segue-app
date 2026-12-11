@@ -319,7 +319,8 @@ fn app_id(condition: &FWPM_FILTER_CONDITION0) -> Option<String> {
 }
 
 /// One condition, by field. A remote address is its prefix length; an
-/// address range is the width its low and high values share.
+/// address range is the width its low and high values share. A remote
+/// address or port matched other than by equality is not that value.
 fn field(condition: &FWPM_FILTER_CONDITION0) -> FilterField {
     let key = &condition.fieldKey;
     let value = &condition.conditionValue;
@@ -329,6 +330,13 @@ fn field(condition: &FWPM_FILTER_CONDITION0) -> FilterField {
         || is(&FWPM_CONDITION_ALE_PACKAGE_ID)
     {
         return FilterField::Caller;
+    }
+    let remote = is(&FWPM_CONDITION_IP_REMOTE_ADDRESS) || is(&FWPM_CONDITION_IP_REMOTE_PORT);
+    if remote && condition.matchType == FWP_MATCH_NOT_EQUAL {
+        return FilterField::AllButRemote;
+    }
+    if remote && ![FWP_MATCH_EQUAL, FWP_MATCH_RANGE].contains(&condition.matchType) {
+        return FilterField::Other;
     }
     if is(&FWPM_CONDITION_IP_REMOTE_ADDRESS) {
         return match value.r#type {
@@ -640,5 +648,48 @@ fn u16_value(value: u16) -> FWP_CONDITION_VALUE0 {
     FWP_CONDITION_VALUE0 {
         r#type: FWP_UINT16,
         Anonymous: FWP_CONDITION_VALUE0_0 { uint16: value },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use segue_helper::conflict::{wfp_conflicts, DNS_BLOCK, WFP_BLOCK};
+
+    use super::*;
+
+    fn remote_port(match_type: FWP_MATCH_TYPE, port: u16) -> FWPM_FILTER_CONDITION0 {
+        FWPM_FILTER_CONDITION0 {
+            fieldKey: FWPM_CONDITION_IP_REMOTE_PORT,
+            matchType: match_type,
+            conditionValue: FWP_CONDITION_VALUE0 {
+                r#type: FWP_UINT16,
+                Anonymous: FWP_CONDITION_VALUE0_0 { uint16: port },
+            },
+        }
+    }
+
+    fn kinds(condition: &FWPM_FILTER_CONDITION0) -> Vec<String> {
+        let filter = ForeignFilter {
+            provider: None,
+            owner: Some("Corp".into()),
+            block: true,
+            fields: vec![field(condition)],
+            app: None,
+        };
+        wfp_conflicts(&[filter], |_| None)
+            .iter()
+            .map(|c| c.kind.clone())
+            .collect()
+    }
+
+    #[test]
+    fn a_block_on_every_port_but_dns_is_not_a_dns_block() {
+        assert_eq!(kinds(&remote_port(FWP_MATCH_EQUAL, 53)), [DNS_BLOCK]);
+        assert_eq!(kinds(&remote_port(FWP_MATCH_NOT_EQUAL, 53)), [WFP_BLOCK]);
+        assert_eq!(
+            kinds(&remote_port(FWP_MATCH_EQUAL, 445)),
+            Vec::<&str>::new()
+        );
+        assert_eq!(kinds(&remote_port(FWP_MATCH_NOT_EQUAL, 445)), [WFP_BLOCK]);
     }
 }

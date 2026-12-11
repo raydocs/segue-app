@@ -42,8 +42,8 @@ use crate::caller::{
 use crate::kernel::HttpControl;
 use crate::paths::{Paths, PIPE_RELEASE, PIPE_SERVICE};
 use crate::protocol::{
-    decode_release_request, decode_request, error_reply, report_reply, status_reply, Request,
-    MAX_LINE_BYTES,
+    decode_release_request, decode_request, diagnostics_reply, error_reply, report_reply,
+    status_reply, Request, MAX_LINE_BYTES,
 };
 use crate::release::Restorer;
 use crate::service::{Service, TICK_MS};
@@ -329,6 +329,11 @@ fn service_body() -> std::io::Result<()> {
                     // file, and the setup it starts stops this service.
                     Ok(Request::UpdateRun(run)) => {
                         super::setup::serve(&paths, &setups, caller, &run)
+                    }
+                    // The dump bytes it may send depend on the client's token.
+                    Ok(Request::DiagnosticsRead { dumps: true }) => {
+                        let reader = caller.and_then(super::pipe::dump_reader);
+                        diagnostics_reply(&crate::diagnostics::collect(&paths, reader.as_ref()))
                     }
                     // Held without the service lock; the loop below publishes.
                     Ok(Request::StatusWait(wait)) => {

@@ -108,10 +108,29 @@ pub fn redacted_stderr_tail(path: &Path) -> Option<String> {
     Some(segue_helper::redact(&text, None, &[], &[]))
 }
 
+/// The pipe client asking for dump bytes. The service reads `dumps\` as
+/// SYSTEM, so it applies the folder's rule itself (`DUMPS_DIR_SDDL`: each
+/// dump belongs to the account that crashed): a user gets the `Segue.exe`
+/// dumps they own, and only an elevated administrator gets other users'
+/// dumps and the service's and kernel's, which hold SYSTEM process memory.
+pub struct DumpReader {
+    /// The client token's user SID.
+    pub sid: String,
+    /// The client token is elevated.
+    pub admin: bool,
+}
+
+impl DumpReader {
+    fn may_read(&self, process: &str, owner: Option<&str>) -> bool {
+        self.admin
+            || (process == "Segue" && owner.is_some_and(|o| o.eq_ignore_ascii_case(&self.sid)))
+    }
+}
+
 /// Collects redacted logs, `*.last-failure.json` records, crash dumps (bytes
-/// only with `dumps`), and installed version facts from `paths` without
-/// touching machine state.
-pub fn collect(paths: &Paths, dumps: bool) -> DiagnosticsBody {
+/// only for a `dumps` reader, see [`DumpReader`]), and installed version
+/// facts from `paths` without touching machine state.
+pub fn collect(paths: &Paths, dumps: Option<&DumpReader>) -> DiagnosticsBody {
     let control_secret = local_control_secret(paths);
     let secrets: Vec<&str> = control_secret.as_deref().into_iter().collect();
 
@@ -168,14 +187,29 @@ pub fn collect(paths: &Paths, dumps: bool) -> DiagnosticsBody {
         installed_build: paths.installed_build(),
         last_failures,
         logs,
-        dumps: collect_dumps(&paths.dumps_dir(), dumps),
+        dumps: collect_dumps(&paths.dumps_dir(), dumps, file_owner),
     }
+}
+
+#[cfg(windows)]
+fn file_owner(path: &Path) -> Option<String> {
+    crate::win::pipe::file_owner_sid(path)
+}
+
+#[cfg(not(windows))]
+fn file_owner(_: &Path) -> Option<String> {
+    None
 }
 
 /// Segue's minidumps in `dir`, newest first. Dumps are binary and cannot be
 /// redacted, so their bytes only go into a diagnostics zip the user exports;
-/// telemetry uses the process and exception code alone.
-pub fn collect_dumps(dir: &Path, with_data: bool) -> Vec<DiagnosticsDump> {
+/// telemetry uses the process and exception code alone. Every dump is
+/// listed; only the ones `reader` may read (by `owner`'s SID) carry bytes.
+pub fn collect_dumps(
+    dir: &Path,
+    reader: Option<&DumpReader>,
+    owner: impl Fn(&Path) -> Option<String>,
+) -> Vec<DiagnosticsDump> {
     let Ok(entries) = fs::read_dir(dir) else {
         return Vec::new();
     };
@@ -211,9 +245,16 @@ pub fn collect_dumps(dir: &Path, with_data: bool) -> Vec<DiagnosticsDump> {
     dumps
         .into_iter()
         .map(|(mut dump, path)| {
-            if with_data && dump.size <= budget {
-                if let Ok(bytes) = fs::read(&path) {
-                    budget = budget.saturating_sub(bytes.len() as u64);
+            let readable =
+                reader.is_some_and(|r| r.may_read(&dump.process, owner(&path).as_deref()));
+            if readable && dump.size <= budget {
+                // WER may still be writing it: read one byte past the budget
+                // and send nothing when that byte exists.
+                let mut bytes = Vec::new();
+                let read =
+                    File::open(&path).and_then(|f| f.take(budget + 1).read_to_end(&mut bytes));
+                if read.is_ok() && bytes.len() as u64 <= budget {
+                    budget -= bytes.len() as u64;
                     dump.data = Some(STANDARD.encode(bytes));
                 }
             }
@@ -341,6 +382,90 @@ mod tests {
         assert_eq!(utc_stamp(951_782_400), "2000-02-29T00:00:00Z");
         assert_eq!(utc_stamp(1_796_877_835), "2026-12-10T04:43:55Z");
         assert_eq!(utc_stamp(4_107_542_399), "2100-02-28T23:59:59Z");
+    }
+
+    const USER: &str = "S-1-5-21-1-2-3-1001";
+    const OTHER: &str = "S-1-5-21-1-2-3-1002";
+
+    fn dump_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("segue-dumps-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn with_bytes(dumps: &[DiagnosticsDump]) -> Vec<&str> {
+        let mut names: Vec<&str> = dumps
+            .iter()
+            .filter(|d| d.data.is_some())
+            .map(|d| d.name.as_str())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn a_user_gets_only_their_own_app_dumps_and_an_admin_gets_all() {
+        let dir = dump_dir("owner");
+        let owners = [
+            ("Segue.exe.100.dmp", USER),
+            ("Segue.exe.200.dmp", OTHER),
+            ("SegueService.exe.300.dmp", "S-1-5-18"),
+            ("segue-kernel.exe.400.dmp", USER),
+        ];
+        for (name, _) in owners {
+            fs::write(dir.join(name), b"MDMP").unwrap();
+        }
+        let owner = |path: &Path| {
+            let name = path.file_name()?.to_str()?;
+            owners
+                .iter()
+                .find(|(n, _)| *n == name)
+                .map(|(_, sid)| sid.to_string())
+        };
+
+        let user = DumpReader {
+            sid: USER.into(),
+            admin: false,
+        };
+        let dumps = collect_dumps(&dir, Some(&user), owner);
+        assert_eq!(dumps.len(), 4, "every dump is still listed");
+        assert_eq!(with_bytes(&dumps), ["Segue.exe.100.dmp"]);
+
+        let admin = DumpReader {
+            sid: OTHER.into(),
+            admin: true,
+        };
+        assert_eq!(
+            with_bytes(&collect_dumps(&dir, Some(&admin), owner)).len(),
+            4
+        );
+        assert!(with_bytes(&collect_dumps(&dir, None, owner)).is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_dump_still_growing_never_exceeds_the_byte_budget() {
+        let dir = dump_dir("growing");
+        let path = dir.join("Segue.exe.100.dmp");
+        fs::write(&path, b"MDMP").unwrap();
+        let reader = DumpReader {
+            sid: USER.into(),
+            admin: false,
+        };
+        // WER keeps writing after the folder was listed.
+        let dumps = collect_dumps(&dir, Some(&reader), |p: &Path| {
+            let mut f = OpenOptions::new().append(true).open(p).unwrap();
+            std::io::Write::write_all(&mut f, &vec![0u8; MAX_DUMP_DATA_BYTES as usize]).unwrap();
+            Some(USER.to_owned())
+        });
+        let sent: u64 = dumps
+            .iter()
+            .filter_map(|d| d.data.as_ref())
+            .map(|b| STANDARD.decode(b).unwrap().len() as u64)
+            .sum();
+        let _ = fs::remove_dir_all(&dir);
+        assert!(sent <= MAX_DUMP_DATA_BYTES, "sent {sent} bytes");
     }
 
     #[test]
