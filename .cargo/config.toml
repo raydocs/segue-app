@@ -1,0 +1,4 @@
+# Windows packages must start without the Visual C++ redistributable.
+# Cargo reads this from the tray workspace and the nested release checkout of segue-core too.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

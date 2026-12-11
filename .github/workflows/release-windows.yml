@@ -30,6 +30,7 @@ on:
   pull_request:
     branches: ["feat/segue-windows"]
     paths:
+      - .cargo/config.toml
       - .github/workflows/release-windows.yml
       - apps/windows/installer/**
       - scripts/release/**
@@ -200,6 +201,27 @@ jobs:
           if ($env:DRY_RUN -eq "true") { $packArgs += "--allow-dev" }
           python @packArgs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Verify packaged binaries do not import the VC++ runtime
+        run: |
+          $stage = "${{ steps.paths.outputs.stage }}"
+          $binaries = @(Get-Content -LiteralPath (Join-Path $stage 'sign-inner.txt')) + @(
+            (Join-Path $stage 'payload\bin\wintun.dll'),
+            "${{ steps.paths.outputs.setup }}"
+          )
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $dumpbin = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -find 'VC\Tools\MSVC\**\bin\Hostx64\x64\dumpbin.exe' | Select-Object -First 1
+          if (-not $dumpbin) { throw "Could not locate dumpbin.exe" }
+          foreach ($binary in $binaries) {
+            $imports = & $dumpbin /nologo /dependents $binary
+            if ($LASTEXITCODE -ne 0 -or -not ($imports -match '^\s+\S+\.dll\s*$')) {
+              throw "Could not read PE imports for $binary"
+            }
+            "$([IO.Path]::GetFileName($binary)): $((Get-Item -LiteralPath $binary).Length) bytes"
+            $imports | Write-Output
+            if ($imports -match '^\s+(?:vcruntime|msvcp|msvcr\d|concrt|vcomp|api-ms-win-crt-)[^\s]*\.dll\s*$') {
+              throw "$binary imports a dynamic VC++ or UCRT DLL"
+            }
+          }
       - name: Sign SegueSetup with Azure Artifact Signing
         if: env.DRY_RUN != 'true'
         uses: azure/artifact-signing-action@v2
