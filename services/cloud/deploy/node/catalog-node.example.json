@@ -21,7 +21,7 @@
       "network": "tcp",
       "security": "reality",
       "realitySettings": {
-        "serverName": "<REALITY_SNI>",
+        "serverName": "<NODE_DOMAIN>",
         "fingerprint": "chrome",
         "publicKey": "<REALITY_PUBLIC_KEY>",
         "shortId": "<SHORT_ID>",
@@ -61,7 +61,7 @@
         "xhttpSettings": { "path": "<XHTTP_PATH>", "mode": "auto" },
         "security": "reality",
         "realitySettings": {
-          "serverName": "<REALITY_SNI>",
+          "serverName": "<NODE_DOMAIN>",
           "fingerprint": "chrome",
           "publicKey": "<REALITY_PUBLIC_KEY>",
           "shortId": "<SHORT_ID>",

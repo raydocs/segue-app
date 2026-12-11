@@ -1,0 +1,26 @@
+# The node's own website, which REALITY "steals" (self-steal). Caddy gets and
+# renews a real certificate for <NODE_DOMAIN> by itself over port 80.
+#
+# 443/tcp belongs to Xray. Xray forwards every visitor that is not a Segue
+# client (browsers, scanners, the certificate authority's TLS-ALPN check) to
+# this site on 127.0.0.1:8001, so https://<NODE_DOMAIN> shows this site with
+# its real certificate.
+{
+	https_port 8001
+	default_bind 127.0.0.1
+	servers {
+		protocols h1 h2
+	}
+}
+
+# Public port 80: answers the certificate authority's HTTP-01 check (Caddy does
+# that on every server) and sends everyone else to HTTPS.
+http://<NODE_DOMAIN> {
+	bind 0.0.0.0
+	redir https://{host}{uri} permanent
+}
+
+<NODE_DOMAIN> {
+	root * /var/www/segue-node
+	file_server
+}
