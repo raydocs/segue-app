@@ -15,6 +15,7 @@ import {
   mintDeviceTicket,
   renderRevocationSnapshot,
   signEnvelope,
+  validateCatalogEnvelope,
 } from '../src/contracts.js';
 import { KERNEL_AI_CIDRS, KERNEL_AI_SUFFIXES, TONO_AI_SUFFIXES } from '../src/ai-lock.js';
 import { canonicalJson, generateEd25519Keypair, utf8Encode } from '../src/crypto.js';
@@ -1331,5 +1332,87 @@ describe('AI lock reference lists', () => {
         [],
       ),
     ).toBeNull();
+  });
+});
+
+describe('catalog carrier ladder', () => {
+  const ip = '203.0.113.10';
+  const uuid = '152d5576-68f4-4214-87f3-51a8f3414a47';
+  const reality = { serverName: 'www.example.com', fingerprint: 'chrome', publicKey: 'A'.repeat(43), shortId: 'a1b2c3d4' };
+  const vision = () => ({
+    protocol: 'vless',
+    settings: { vnext: [{ address: ip, port: 443, users: [{ id: uuid, encryption: 'none', flow: 'xtls-rprx-vision' }] }] },
+    streamSettings: { network: 'tcp', security: 'reality', realitySettings: { ...reality } },
+  });
+  const hy2 = () => ({
+    protocol: 'hysteria',
+    settings: { version: 2, address: ip, port: 443 },
+    streamSettings: {
+      network: 'hysteria',
+      security: 'tls',
+      tlsSettings: { serverName: 'node.example.com', alpn: ['h3'] },
+      hysteriaSettings: { version: 2, auth: 'secret' },
+    },
+  });
+  const xhttp = () => ({
+    protocol: 'vless',
+    settings: { vnext: [{ address: ip, port: 8443, users: [{ id: uuid, encryption: 'none' }] }] },
+    streamSettings: { network: 'xhttp', xhttpSettings: { path: '/x', mode: 'auto' }, security: 'reality', realitySettings: { ...reality } },
+  });
+
+  async function check(node: Record<string, unknown>): Promise<string | null> {
+    const key = await generateEd25519Keypair();
+    const now = 1_800_000_000;
+    const doc = {
+      schemaVersion: 1,
+      revision: 1,
+      issued_at: now - 10,
+      expires_at: now + 3600,
+      ai_route: 'ai',
+      nodes: [{ id: 7, node_id: 7, name: 'la-1', region: 'us', relay: '127.0.0.1:7443', egress_group: 'us-west', ...node }],
+    };
+    const env = await signEnvelope(key.pkcs8B64, 1, CATALOG_SIG_CONTEXT, utf8Encode(canonicalJson(doc)));
+    try {
+      await validateCatalogEnvelope(utf8Encode(JSON.stringify(env)), now, [{ key_id: 1, public_key: key.publicKeyB64 }]);
+      return null;
+    } catch (e) {
+      return (e as { code?: string }).code ?? String(e);
+    }
+  }
+
+  it('accepts the three carriers in order on one server', async () => {
+    expect(await check({ outbound: vision(), fallbacks: [hy2(), xhttp()] })).toBeNull();
+    expect(await check({ outbound: vision(), fallbacks: [xhttp()] })).toBeNull();
+    expect(await check({ outbound: hy2(), fallbacks: [xhttp()] })).toBeNull();
+    expect(await check({ outbound: vision() })).toBeNull();
+  });
+
+  it('rejects a ladder out of order, repeated, empty, or across servers', async () => {
+    expect(await check({ outbound: hy2(), fallbacks: [vision()] })).toBe('CATALOG_FALLBACKS');
+    expect(await check({ outbound: vision(), fallbacks: [hy2(), hy2()] })).toBe('CATALOG_FALLBACKS');
+    expect(await check({ outbound: vision(), fallbacks: [] })).toBe('CATALOG_FALLBACKS');
+    const elsewhere = hy2();
+    elsewhere.settings.address = '203.0.113.11';
+    expect(await check({ outbound: vision(), fallbacks: [elsewhere] })).toBe('CATALOG_FALLBACKS');
+    const plain = { protocol: 'vless', settings: { address: ip, port: 443 } };
+    expect(await check({ outbound: plain, fallbacks: [hy2()] })).toBe('CATALOG_FALLBACKS');
+  });
+
+  it('rejects carriers a client cannot dial', async () => {
+    const noKey = vision();
+    delete (noKey.streamSettings.realitySettings as Record<string, unknown>).publicKey;
+    expect(await check({ outbound: noKey })).toBe('CATALOG_CARRIER');
+    const visionOverXhttp = xhttp();
+    (visionOverXhttp.settings.vnext[0]!.users[0] as Record<string, unknown>).flow = 'xtls-rprx-vision';
+    expect(await check({ outbound: vision(), fallbacks: [visionOverXhttp] })).toBe('CATALOG_CARRIER');
+    const noAuth = hy2();
+    noAuth.streamSettings.hysteriaSettings.auth = '';
+    expect(await check({ outbound: vision(), fallbacks: [noAuth] })).toBe('CATALOG_CARRIER');
+    const insecure = hy2();
+    (insecure.streamSettings.tlsSettings as Record<string, unknown>).allowInsecure = true;
+    expect(await check({ outbound: vision(), fallbacks: [insecure] })).toBe('CATALOG_TRUST_BYPASS');
+    const badId = vision();
+    badId.settings.vnext[0]!.users[0]!.id = 'not-a-uuid';
+    expect(await check({ outbound: badId })).toBe('CATALOG_CARRIER');
   });
 });

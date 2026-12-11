@@ -1,0 +1,73 @@
+{
+  "id": 21,
+  "node_id": 21,
+  "name": "sjc-2",
+  "region": "us",
+  "egress_group": "us-west",
+  "roles": ["overseas"],
+  "relay": "127.0.0.1:7443",
+  "outbound": {
+    "protocol": "vless",
+    "settings": {
+      "vnext": [
+        {
+          "address": "<NODE_IP>",
+          "port": 443,
+          "users": [{ "id": "<UUID>", "encryption": "none", "flow": "xtls-rprx-vision" }]
+        }
+      ]
+    },
+    "streamSettings": {
+      "network": "tcp",
+      "security": "reality",
+      "realitySettings": {
+        "serverName": "<REALITY_SNI>",
+        "fingerprint": "chrome",
+        "publicKey": "<REALITY_PUBLIC_KEY>",
+        "shortId": "<SHORT_ID>",
+        "spiderX": "/"
+      }
+    }
+  },
+  "fallbacks": [
+    {
+      "protocol": "hysteria",
+      "settings": { "version": 2, "address": "<NODE_IP>", "port": 443 },
+      "streamSettings": {
+        "network": "hysteria",
+        "security": "tls",
+        "tlsSettings": {
+          "serverName": "node.segue.invalid",
+          "alpn": ["h3"],
+          "pinnedPeerCertSha256": "<HY2_CERT_SHA256>",
+          "verifyPeerCertByName": "node.segue.invalid"
+        },
+        "hysteriaSettings": { "version": 2, "auth": "<HY2_PASSWORD>" }
+      }
+    },
+    {
+      "protocol": "vless",
+      "settings": {
+        "vnext": [
+          {
+            "address": "<NODE_IP>",
+            "port": 8443,
+            "users": [{ "id": "<UUID>", "encryption": "none" }]
+          }
+        ]
+      },
+      "streamSettings": {
+        "network": "xhttp",
+        "xhttpSettings": { "path": "<XHTTP_PATH>", "mode": "auto" },
+        "security": "reality",
+        "realitySettings": {
+          "serverName": "<REALITY_SNI>",
+          "fingerprint": "chrome",
+          "publicKey": "<REALITY_PUBLIC_KEY>",
+          "shortId": "<SHORT_ID>",
+          "spiderX": "/"
+        }
+      }
+    }
+  ]
+}
