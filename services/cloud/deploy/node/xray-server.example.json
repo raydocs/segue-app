@@ -14,8 +14,8 @@
         "network": "tcp",
         "security": "reality",
         "realitySettings": {
-          "dest": "<REALITY_DEST, e.g. www.example.com:443>",
-          "serverNames": ["<REALITY_SNI, e.g. www.example.com>"],
+          "target": "127.0.0.1:8001",
+          "serverNames": ["<NODE_DOMAIN, e.g. sjc-2.n.example.com>"],
           "privateKey": "<REALITY_PRIVATE_KEY from: xray x25519>",
           "shortIds": ["<SHORT_ID, e.g. openssl rand -hex 4>"]
         }
@@ -35,8 +35,8 @@
         "xhttpSettings": { "path": "<XHTTP_PATH, e.g. /x7f3>", "mode": "auto" },
         "security": "reality",
         "realitySettings": {
-          "dest": "<REALITY_DEST>",
-          "serverNames": ["<REALITY_SNI>"],
+          "target": "127.0.0.1:8001",
+          "serverNames": ["<NODE_DOMAIN>"],
           "privateKey": "<REALITY_PRIVATE_KEY>",
           "shortIds": ["<SHORT_ID>"]
         }
