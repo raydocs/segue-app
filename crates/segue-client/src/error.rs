@@ -40,6 +40,8 @@ pub enum PrepareError {
     /// A node role is not one this plan can carry. AI is a segue route, not a
     /// home-role carrier (the kernel rejects a home carrier on an exit).
     Role,
+    /// A node lists more fallback carriers than the kernel takes.
+    Fallbacks,
 }
 
 impl fmt::Display for PrepareError {
@@ -64,6 +66,7 @@ impl fmt::Display for PrepareError {
             PrepareError::PolicyKey => "policy needs unique key ids and base64 public keys",
             PrepareError::Path => "a plan path is empty or contains a NUL",
             PrepareError::Role => "a node role must be overseas; the AI route is not a carrier",
+            PrepareError::Fallbacks => "a node lists more than 3 fallback carriers",
         };
         f.write_str(text)
     }

@@ -22,7 +22,8 @@ no free-text field anywhere in the wire format.
 | `reconnect` | The kernel leaves and regains `connected` | outcome and `duration_ms` |
 | `connect` | Click to the first fully connected read-back, or the failure or 120 s timeout | outcome and `duration_ms`; `reason` is `conflict_<kind>` when another program was in the way |
 | `error` with code `conflict_<kind>` | The helper/service first reports another program's network takeover of that kind (`tun_route`, `vpn_service`, `system_proxy`, `pac_proxy`, `dns_override`, `resolver_file`; Windows also `wfp_block`, `dns_block`, `nrpt_rule`) | the kind only: never the program name, interface, port or suffix |
-| `health` | At launch and every 30 minutes | `protected`, `armed`, `ai_lock_held`, kernel state, policy version, helper availability |
+| `carrier` | An exit's carrier ladder moved: down to the next carrier (step `fallback`, outcome `fallback`) or back up after probes (step `recover`, outcome `success`) | the carrier now in use: `reality`, `hy2`, `xhttp_reality` or `other`; `from_carrier` the one before, `attempts` the moves one read-back saw |
+| `health` | At launch and every 30 minutes | `protected`, `armed`, `ai_lock_held`, kernel state, policy version, helper availability, `carrier` (the current exit's carrier kind) |
 
 Each batch also carries the platform, app version and build, helper (service)
 build, kernel build and OS version string.
