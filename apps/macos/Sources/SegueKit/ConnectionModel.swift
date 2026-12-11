@@ -305,6 +305,10 @@ public final class ConnectionModel: ObservableObject {
         if let aiLayerMode { attrs["ai_layer"] = .token(aiLayerMode) }
         if let dnsMode { attrs["dns_mode"] = .token(dnsMode) }
         if let helperKernelState { attrs["service_state"] = .token(helperKernelState) }
+        if let kernel = latestKernel,
+           let carrier = kernel.exitDetails.first(where: { $0.name == kernel.currentExit })?.carrier {
+            attrs["carrier"] = .token(carrier.kind)
+        }
         return [TelemetryEvent(kind: "health", attrs: attrs)]
     }
 
@@ -902,12 +906,36 @@ public final class ConnectionModel: ObservableObject {
     }
 
     private func apply(kernel: KernelStatus) {
-        let previous = latestKernel?.state
+        let previous = latestKernel
         latestKernel = kernel
         recompute()
         remember()
-        noteKernelTransition(from: previous, to: kernel.state)
+        noteKernelTransition(from: previous?.state, to: kernel.state)
+        noteCarrierChanges(from: previous, to: kernel)
         noteConnectProgress()
+    }
+
+    /// One `carrier` event per move of an exit's carrier ladder: step
+    /// `fallback` (outcome `fallback`) when it moved down, `recover`
+    /// (outcome `success`) when probes brought it back up. The code is the
+    /// carrier now in use and `from_carrier` the one before, both fixed
+    /// kinds; `attempts` counts moves the poll saw at once. A kernel
+    /// restart resets the counters, so a drop counts from zero.
+    private func noteCarrierChanges(from old: KernelStatus?, to new: KernelStatus) {
+        guard let telemetry else { return }
+        for exit in new.exitDetails {
+            guard let now = exit.carrier else { continue }
+            let before = old?.exitDetails.first(where: { $0.name == exit.name })?.carrier
+            let restarted = before.map { now.fallbacks < $0.fallbacks || now.recoveries < $0.recoveries } ?? false
+            let base = restarted ? nil : before
+            let fell = now.fallbacks - (base?.fallbacks ?? 0)
+            let rose = now.recoveries - (base?.recoveries ?? 0)
+            for (count, step, outcome) in [(fell, "fallback", "fallback"), (rose, "recover", "success")] where count > 0 {
+                var attrs: [String: TelemetryValue] = ["attempts": .int(Int(clamping: count))]
+                if let from = base?.kind, from != now.kind { attrs["from_carrier"] = .token(from) }
+                telemetry.record(TelemetryEvent(kind: "carrier", code: now.kind, step: step, outcome: outcome, attrs: attrs))
+            }
+        }
     }
 
     private func apply(helper: HelperStatus) {

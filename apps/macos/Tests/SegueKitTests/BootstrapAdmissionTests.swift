@@ -88,6 +88,7 @@ final class BootstrapAdmissionTests: XCTestCase {
         XCTAssertEqual(policyObj["bundle"] as? String, "policy.bundle")
         let exits = try XCTUnwrap(kernelObj["exits"] as? [[String: Any]])
         XCTAssertEqual(exits.first?["name"] as? String, "la-1")
+        XCTAssertEqual(exits.first?["fallbacks"] as? [String], ["la-1#1", "la-1#2"], "the worker's three-carrier node")
 
         // Installs cleanly into user config folder with device.ticket mode 0600.
         let tempFolder = FileManager.default.temporaryDirectory
@@ -225,6 +226,32 @@ final class BootstrapAdmissionTests: XCTestCase {
         )) { err in
             XCTAssertEqual(err as? BootstrapAdmissionError, .digestConflict)
         }
+    }
+
+    func testFallbackCarriersStayOnTheNodeExitInOrder() throws {
+        let enc: ([String: Any]) throws -> Data = {
+            try JSONSerialization.data(withJSONObject: $0, options: [.sortedKeys])
+        }
+        let node = AdmittedCatalogNode(
+            id: 7, name: "la-1", region: "us", relay: "198.51.100.4:7443", egressGroup: "us-west",
+            outboundJSON: try enc(["protocol": "vless", "settings": ["address": "203.0.113.10", "port": 443]]),
+            fallbackJSON: [
+                try enc(["protocol": "hysteria", "settings": ["address": "203.0.113.10", "port": 443]]),
+                try enc(["protocol": "vless", "settings": ["address": "203.0.113.10", "port": 8443]]),
+            ]
+        )
+        let text = try BootstrapAdmission.prepareKernelConfig(
+            listen: "127.0.0.1:1080", dnsListen: "127.0.0.1:5353", dnsDomestic: ["223.5.5.5:53"],
+            aiRoute: "ai", nodes: [node], policyPublicKeys: [CloudTrustedKey(keyId: 1, publicKey: "AQIDBA==")]
+        )
+        let doc = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any])
+        let exits = try XCTUnwrap(doc["exits"] as? [[String: Any]])
+        XCTAssertEqual(exits.count, 1, "one exit per node, not per carrier")
+        XCTAssertEqual(exits[0]["carrier"] as? String, "la-1")
+        XCTAssertEqual(exits[0]["fallbacks"] as? [String], ["la-1#1", "la-1#2"])
+        let outbounds = try XCTUnwrap(doc["outbounds"] as? [String: [String: Any]])
+        XCTAssertEqual(outbounds["la-1#1"]?["protocol"] as? String, "hysteria")
+        XCTAssertEqual((outbounds["la-1#2"]?["settings"] as? [String: Any])?["port"] as? Int, 8443)
     }
 
     func testRejectsPrivateIPAndTrustBypassInCatalog() throws {

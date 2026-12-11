@@ -1,0 +1,23 @@
+{
+  "log": { "level": "warn" },
+  "inbounds": [
+    {
+      "type": "hysteria2",
+      "tag": "hy2",
+      "listen": "0.0.0.0",
+      "listen_port": 443,
+      "users": [{ "password": "<HY2_PASSWORD, e.g. openssl rand -hex 16>" }],
+      "tls": {
+        "enabled": true,
+        "alpn": ["h3"],
+        "certificate_path": "/etc/segue-node/hy2.crt",
+        "key_path": "/etc/segue-node/hy2.key"
+      }
+    }
+  ],
+  "outbounds": [{ "type": "direct", "tag": "relay" }, { "type": "block", "tag": "block" }],
+  "route": {
+    "rules": [{ "ip_cidr": ["127.0.0.1/32"], "port": [7443], "outbound": "relay" }],
+    "final": "block"
+  }
+}

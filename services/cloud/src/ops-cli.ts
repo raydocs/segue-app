@@ -6,6 +6,7 @@ import {
   canonicalDomain,
   signEnvelope,
   validateAndNormalizePolicyBody,
+  validateCatalogEnvelope,
   type RuleAction,
   type RuleSpec,
   type SignedEnvelope,
@@ -92,6 +93,20 @@ export async function signCatalogEnvelope(
 ): Promise<SignedEnvelope> {
   const bodyBytes = utf8Encode(canonicalJson(catalogDoc));
   return signEnvelope(pkcs8Base64, keyId, CATALOG_SIG_CONTEXT, bodyBytes);
+}
+
+/**
+ * Run the server's catalog checks on `catalogDoc` without publishing: signs
+ * it with a throwaway key and validates that envelope. Throws the same
+ * `CATALOG_*` error the publish would get.
+ */
+export async function checkCatalogDoc(catalogDoc: Record<string, unknown>, nowSecs: number): Promise<number> {
+  const kp = await generateEd25519Keypair();
+  const env = await signCatalogEnvelope(kp.pkcs8Base64, 1, catalogDoc);
+  const v = await validateCatalogEnvelope(utf8Encode(JSON.stringify(env)), nowSecs, [
+    { key_id: 1, public_key: kp.publicKeyBase64 },
+  ]);
+  return v.nodeNames.size;
 }
 
 export async function signPolicyEnvelope(

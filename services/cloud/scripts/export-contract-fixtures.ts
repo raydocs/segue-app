@@ -146,10 +146,54 @@ export async function generateContractFixtures(outDir: string): Promise<void> {
           id: 7,
           name: 'la-1',
           region: 'us',
+          // The three-carrier ladder: REALITY Vision, Hysteria 2, XHTTP REALITY.
           outbound: {
             protocol: 'vless',
-            settings: { address: '203.0.113.10', port: 443 },
+            settings: {
+              vnext: [
+                {
+                  address: '203.0.113.10',
+                  port: 443,
+                  users: [{ id: '00000000-0000-4000-8000-000000000001', encryption: 'none', flow: 'xtls-rprx-vision' }],
+                },
+              ],
+            },
+            streamSettings: {
+              network: 'tcp',
+              security: 'reality',
+              realitySettings: { serverName: 'www.example.com', fingerprint: 'chrome', publicKey: 'A'.repeat(43), shortId: '0123abcd' },
+            },
           },
+          fallbacks: [
+            {
+              protocol: 'hysteria',
+              settings: { version: 2, address: '203.0.113.10', port: 443 },
+              streamSettings: {
+                network: 'hysteria',
+                security: 'tls',
+                tlsSettings: { serverName: 'node.example.com', alpn: ['h3'] },
+                hysteriaSettings: { version: 2, auth: 'fixture-hy2' },
+              },
+            },
+            {
+              protocol: 'vless',
+              settings: {
+                vnext: [
+                  {
+                    address: '203.0.113.10',
+                    port: 8443,
+                    users: [{ id: '00000000-0000-4000-8000-000000000001', encryption: 'none' }],
+                  },
+                ],
+              },
+              streamSettings: {
+                network: 'xhttp',
+                xhttpSettings: { path: '/x', mode: 'auto' },
+                security: 'reality',
+                realitySettings: { serverName: 'www.example.com', fingerprint: 'chrome', publicKey: 'A'.repeat(43), shortId: '0123abcd' },
+              },
+            },
+          ],
           relay: '198.51.100.4:7443',
           node_id: 7,
           egress_group: 'us-west',

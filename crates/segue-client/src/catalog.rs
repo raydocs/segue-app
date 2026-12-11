@@ -24,7 +24,7 @@ use crate::envelope::{self, CATALOG_SIG_CONTEXT, MAX_CATALOG_BYTES};
 use crate::keys::TrustedKey;
 use crate::persist::SequenceFloor;
 use crate::plan::{
-    is_kernel_egress_group, is_kernel_exit_name, is_reserved_route_name, CatalogNode,
+    is_kernel_egress_group, is_kernel_exit_name, is_reserved_route_name, CatalogNode, MAX_FALLBACKS,
 };
 use crate::status::ExitView;
 
@@ -106,6 +106,8 @@ pub enum CatalogError {
     Role,
     #[error("a region is not usable")]
     Region,
+    #[error("a node lists too many fallback carriers")]
+    Fallbacks,
     #[error("the catalog has a field this version does not understand")]
     UnknownField,
 }
@@ -138,6 +140,7 @@ impl CatalogError {
             CatalogError::AiRoute => "ai_route",
             CatalogError::Role => "role",
             CatalogError::Region => "region",
+            CatalogError::Fallbacks => "fallbacks",
             CatalogError::UnknownField => "unknown_field",
         }
     }
@@ -168,6 +171,8 @@ struct NodeDoc {
     egress_group: Option<String>,
     #[serde(default)]
     roles: Vec<String>,
+    #[serde(default)]
+    fallbacks: Vec<Value>,
 }
 
 /// Admit `bytes`. `floor` is the persisted high-water; `None` means nothing
@@ -267,6 +272,7 @@ const DOC_KEYS: &[&str] = &[
 ];
 const NODE_KEYS: &[&str] = &[
     "egress_group",
+    "fallbacks",
     "id",
     "name",
     "node_id",
@@ -329,6 +335,14 @@ fn admit_nodes(doc: &CatalogDoc) -> Result<Vec<AdmittedNode>, CatalogError> {
         };
         let roles = check_roles(&node.roles)?;
         let outbound = check_outbound(&node.outbound)?;
+        if node.fallbacks.len() > MAX_FALLBACKS {
+            return Err(CatalogError::Fallbacks);
+        }
+        let fallbacks = node
+            .fallbacks
+            .iter()
+            .map(check_outbound)
+            .collect::<Result<Vec<_>, _>>()?;
         out.push(AdmittedNode {
             region: node.region.clone(),
             node: CatalogNode {
@@ -338,6 +352,7 @@ fn admit_nodes(doc: &CatalogDoc) -> Result<Vec<AdmittedNode>, CatalogError> {
                 node_id: node.node_id,
                 egress_group,
                 roles,
+                fallbacks,
             },
         });
     }
