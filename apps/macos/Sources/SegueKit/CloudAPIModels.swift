@@ -433,6 +433,8 @@ public enum CloudAPIError: Error, Equatable, Sendable, CustomDebugStringConverti
         switch self {
         case let .invalidConfiguration(reason):
             return reason
+        case .sessionEnded("INVALID_OR_EXPIRED_CODE"), .http(_, "INVALID_CODE", _):
+            return "验证码不正确或已过期，请重新输入或重新发送。"
         case .sessionEnded:
             return "请重新登录以刷新此设备。"
         case .planExpired:

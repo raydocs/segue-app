@@ -32,6 +32,7 @@ public final class AccountSessionModel: ObservableObject {
     @Published public private(set) var planName: String?
     @Published public private(set) var entitlement: CloudAccountEntitlement
     @Published public private(set) var challengeId: String?
+    public private(set) var pendingEmail: String?
     @Published public private(set) var lastSyncedAt: Date?
     @Published public private(set) var lastSyncRevision: UInt64?
     @Published public private(set) var lastPolicyVersion: UInt64?
@@ -58,7 +59,6 @@ public final class AccountSessionModel: ObservableObject {
     private var accessToken: String?
     private var accessExpiresAt: UInt64 = 0
     private var activeDeviceId: UInt64?
-    private var pendingEmail: String?
     /// One refresh at a time: the cloud revokes the whole session family
     /// when a refresh token is used twice, and telemetry refreshes too.
     private var refreshInFlight: Task<String, Error>?

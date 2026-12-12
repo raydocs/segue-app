@@ -173,7 +173,7 @@ case "texts":
 case "press":
     guard args.count == 2 else { exit(2) }
     let wanted = args[1]
-    guard let button = elements().first(where: { $0.role == "AXButton" && $0.label == wanted }) else {
+    guard let button = elements().first(where: { ["AXButton", "AXCheckBox", "AXSwitch"].contains($0.role) && $0.label == wanted }) else {
         fail("no button labelled \(wanted)")
     }
     guard button.enabled else { fail("button \(wanted) is disabled") }
