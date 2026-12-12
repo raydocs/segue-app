@@ -96,6 +96,7 @@ struct SeguePopoverView: View {
         .onAppear {
             if let email = account.pendingEmail { emailInput = email }
             model.setMenuOpen(true)
+            updateAccountTunnel(model.showsConnected)
             Task {
                 if await account.retryPendingServerLogout() == .revoked { _ = await model.signOut() }
             }
@@ -110,19 +111,23 @@ struct SeguePopoverView: View {
             model.cancelRestoreNetwork()
             model.setMenuOpen(false)
         }
-        .onReceive(account.$isSignedIn.removeDuplicates()) { signedIn in
+        .onChange(of: account.isSignedIn) { signedIn in
             if !signedIn {
                 devicesExpanded = false
                 pendingDeviceRemoval = nil
             }
         }
-        .onReceive(model.$showsConnected.removeDuplicates()) { connected in
-            if connected {
-                let folder = model.configFolder
-                Task { await account.handleTunnelConnected(socksEndpoint: CloudProxyEndpoint.fromKernelConfig(in: folder)) }
-            } else {
-                account.handleTunnelDisconnected()
-            }
+        .onChange(of: model.showsConnected, perform: updateAccountTunnel)
+    }
+
+    // Account changes redraw this view. Only opening the menu or a real
+    // connection change should start a background refresh after a failure.
+    private func updateAccountTunnel(_ connected: Bool) {
+        if connected {
+            let folder = model.configFolder
+            Task { await account.handleTunnelConnected(socksEndpoint: CloudProxyEndpoint.fromKernelConfig(in: folder)) }
+        } else {
+            account.handleTunnelDisconnected()
         }
     }
 
