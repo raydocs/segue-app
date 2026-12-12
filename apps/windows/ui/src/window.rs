@@ -1226,18 +1226,107 @@ fn device_row(
 
 // --- Diagnostics -------------------------------------------------------------
 
+fn connection_details(v: &CoreView) -> View {
+    let path = v.path.as_ref();
+    let carrier = path.and_then(|p| p.carrier.as_ref());
+    let rtt = path.and_then(|p| p.srtt_ms);
+    let loss = path.and_then(|p| p.loss);
+    let stalls = path.and_then(|p| p.stalls);
+    let measured = rtt.is_some() || loss.is_some_and(|n| n > 0.0) || stalls.is_some_and(|n| n > 0);
+    let row = |label: &'static str, value: String| {
+        view()
+            .flex_row()
+            .justify_between()
+            .gap(px(8.0))
+            .child(text(label).text_color(ui::muted))
+            .child(
+                text(value)
+                    .font_weight(FontWeight::MEDIUM)
+                    .min_w(px(0.))
+                    .number_of_lines(1),
+            )
+    };
+    let mut details = view()
+        .mt(px(12.0))
+        .gap(px(6.0))
+        .text_size(px(12.0))
+        .child(row("AI 保护", v.rules.into()));
+    if let Some(node) = &v.current_node {
+        details = details.child(row("当前节点", node.clone()));
+    }
+    if measured {
+        let delay = rtt.map_or_else(|| "暂无数据".into(), |n| format!("{n} ms"));
+        let replay = match loss {
+            Some(n) if n > 0.0 && n < 0.001 => "<0.1%".into(),
+            Some(n) => format!("{:.1}%", n * 100.0),
+            None => "暂无数据".into(),
+        };
+        let interruptions = stalls.map_or_else(|| "暂无数据".into(), |n| format!("{n} 次"));
+        details = details
+            .child(row("平滑往返 / 字节重放", format!("{delay} / {replay}")))
+            .child(row("传输中断累计", interruptions));
+    } else {
+        details = details.child(row("节点质量", "暂无数据".into()));
+    }
+    if let Some(c) = carrier {
+        let kind = match c.kind.as_str() {
+            "reality" => "REALITY",
+            "hy2" => "HY2",
+            "xhttp_reality" => "XHTTP REALITY",
+            "other" => "其他",
+            _ => "未知",
+        };
+        let role = match c.rung {
+            Some(0) => "主线路",
+            Some(_) => "备用线路",
+            None => "线路未知",
+        };
+        details = details
+            .child(row("新连接传输方式", format!("{kind} · {role}")))
+            .child(row(
+                "回退 / 恢复累计",
+                format!("{} / {} 次", c.fallbacks, c.recoveries),
+            ));
+    } else if measured {
+        details = details.child(row("新连接传输方式", "暂无数据".into()));
+    }
+    details.child(
+        text("上次获取的本机状态，未验证 AI 服务看到的出口。")
+            .text_color(ui::muted)
+            .text_size(px(11.0)),
+    )
+}
+
 fn diagnostics(screen: Signal<Screen>, tint: Memo<Tint>) -> impl IntoElement {
     let open = signal(false);
+    let details = signal(false);
+    let win = current_window();
+    effect(move || {
+        if win.state().is_some_and(|w| !w.visible || w.minimized)
+            || screen.with(|s| s.view.restore_confirm)
+        {
+            details.set(false);
+        }
+    });
     let telemetry = signal(backend::core().telemetry().enabled());
-    ui::section()
-        .child(drawer_head(
-            open,
-            text("设置与诊断")
+    let heading = |expanded: Signal<bool>, title: &'static str| {
+        drawer_head(
+            expanded,
+            text(title)
+                .mr(px(6.0))
                 .font_weight(FontWeight::MEDIUM)
                 .text_size(px(12.0))
                 .text_color(ui::muted),
-            || SharedString::from("设置与诊断"),
-        ))
+            move || SharedString::from(title),
+        )
+    };
+    ui::section()
+        .child(view().flex_row().justify_between()
+            .child(heading(details, "连接详情"))
+            .child(heading(open, "设置与诊断")))
+        .child(when(details, move || {
+            dynamic(move || screen.with(|s| connection_details(&s.view)))
+        }))
         .child(when(open, move || {
             view()
                 .mt(px(8.0))

@@ -57,6 +57,11 @@ Common cases:
 
 Clicking a fish does not toggle protection. Read the title for the connection status. Turning off animation effects in Windows keeps the pond still.
 
+**连接详情** (Connection details) shows the last local rule and current node snapshot. It cannot verify the exit an AI service sees. Changes to protection, failures and node selection arrive promptly. Changes to delay or replay alone ride the next update or the roughly 30-second wait timeout. Missing measurements show **暂无数据** (No data).
+
+- Smoothed round trip measures the control channel, not AI response time. Replay is the share of bytes resent on another transport. Older observations gradually lose weight.
+- An interruption means a transport was abandoned with work outstanding. Interruptions, fallbacks and recoveries count from kernel startup per node. Past events do not imply a current fault. The transport shown is for new connections.
+
 **States you may see:**
 
 | Window title | Meaning | What to do |

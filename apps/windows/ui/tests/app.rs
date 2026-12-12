@@ -40,6 +40,12 @@ fn the_window_drives_the_core() -> Result<(), String> {
     app.press("label:AI 保护总开关")?;
     app.wait_for_within("AI 锁已生效", Duration::from_secs(5))?;
     app.wait_for("断开")?;
+    assert!(!app.shows("字节重放"));
+    app.press("label:连接详情")?;
+    app.wait_for("本机隧道规则已生效")?;
+    app.wait_for("42 ms / 1.2%")?;
+    app.wait_for("HY2 · 备用线路")?;
+    app.wait_for("1 / 0 次")?;
 
     // Only collapse the picker after the service reports the selected exit.
     app.press("label:节点 ny")?;
@@ -47,6 +53,11 @@ fn the_window_drives_the_core() -> Result<(), String> {
     app.press("label:la")?;
     app.wait_for("AI 固定走 la · 普通流量智能分流")?;
     app.wait_for_gone("推荐", Duration::from_secs(2))?;
+    app.wait_for("节点质量")?;
+    app.wait_for("暂无数据")?;
+    assert!(!app.shows("42 ms / 1.2%"));
+    app.press("label:连接详情")?;
+    app.wait_for_gone("本机隧道规则已生效", Duration::from_secs(2))?;
 
     // Quitting the tray icon asks first, and says protection stays.
     app.press("退出托盘图标")?;
