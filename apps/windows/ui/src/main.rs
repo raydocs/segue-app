@@ -18,7 +18,7 @@ fn main() -> std::process::ExitCode {
         platform::AppOptions {
             title: "Segue".to_owned(),
             app_id: "com.raydocs.segue".to_owned(),
-            size: (348, 640),
+            size: (348, 300),
             ..Default::default()
         },
     )

@@ -32,7 +32,7 @@ pub fn App() -> impl IntoElement {
     app_window()
         .id("main")
         .title("Segue")
-        .default_size(size(px(348.0), px(640.0)))
+        .default_size(size(px(348.0), px(300.0)))
         .attributes(attributes)
         .content(content)
 }

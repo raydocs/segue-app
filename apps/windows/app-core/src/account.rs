@@ -376,6 +376,10 @@ impl Account {
             .ok()
             .and_then(|v| v["error"]["code"].as_str().map(str::to_owned))
             .unwrap_or_else(|| format!("HTTP_{}", reply.status));
+        // Verification precedes a session. Its 401 asks for a new code.
+        if path == "/api/v1/auth/email/verify" && code == "INVALID_OR_EXPIRED_CODE" {
+            return Err(Failure::Http(code));
+        }
         Err(match classify_account_response(reply.status, &code) {
             Some(failure) => Failure::Account(failure),
             None if reply.status == 429 => Failure::RateLimited,
@@ -837,6 +841,9 @@ impl Account {
             }
             Failure::RateLimited => "尝试次数过多，请稍后再试。".into(),
             Failure::Http(code) if code == "ACCOUNT_PENDING" => "此账号尚待激活。".into(),
+            Failure::Http(code) if code == "INVALID_OR_EXPIRED_CODE" || code == "INVALID_CODE" => {
+                "验证码不正确或已过期，请重新输入或重新发送。".into()
+            }
             Failure::Http(code) => format!("云端拒绝了请求（{code}）。"),
             Failure::Transport => "无法连接 Segue 云端服务。".into(),
             Failure::Undecodable => "无法理解云端的回复。".into(),
@@ -1048,6 +1055,16 @@ pub mod test_cloud {
             self.requests.lock().unwrap().push(req.path.clone());
             let body = match req.path.as_str() {
                 "/api/v1/auth/email/start" => json!({"challengeId": "c-1", "expiresIn": 600}),
+                "/api/v1/auth/email/verify"
+                    if serde_json::from_slice::<Value>(req.body.as_ref().unwrap()).unwrap()
+                        ["code"]
+                        == "000000" =>
+                {
+                    return Ok(ApiResponse {
+                        status: 401,
+                        body: br#"{"error":{"code":"INVALID_OR_EXPIRED_CODE"}}"#.to_vec(),
+                    });
+                }
                 "/api/v1/auth/email/verify" | "/api/v1/auth/refresh" => json!({
                     "accessToken": "access-1",
                     "refreshToken": "refresh-1",
@@ -1130,6 +1147,21 @@ mod tests {
         assert!(account.verify_code("123456"));
         assert!(account.signed_in() && account.must_sync_before_connect());
         account
+    }
+
+    #[test]
+    fn a_rejected_email_code_leaves_the_challenge_open_for_retry() {
+        let cloud = TestCloud::new();
+        let account = account(&cloud);
+        account.start_sign_in("lin@segue.example");
+        assert!(!account.verify_code("000000"));
+        let view = account.view();
+        assert!(view.awaiting_code && !view.signed_in);
+        assert_eq!(
+            view.error.as_deref(),
+            Some("验证码不正确或已过期，请重新输入或重新发送。")
+        );
+        assert!(account.verify_code("123456"));
     }
 
     #[test]

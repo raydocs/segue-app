@@ -632,8 +632,8 @@ impl Model {
         let chip = match phase {
             Phase::Connected if dns_blocked => "需要处理",
             Phase::Connected => "AI 锁已生效",
-            Phase::Connecting => "正在锁定 AI",
-            Phase::ProtectedOffline => "仅锁 AI · 不泄漏",
+            Phase::Connecting => "正在建立隧道",
+            Phase::ProtectedOffline => "AI 访问已暂停",
             Phase::Failed => "需要处理",
             _ => "未开启",
         };
@@ -650,22 +650,16 @@ impl Model {
                     |exit| format!("AI 固定走 {exit} · 普通流量智能分流"),
                 ),
             ),
-            Phase::Connecting => (
-                "正在跃动建连…",
-                "本地 Guard 已先接管 AI 域名，正在建立载波".into(),
-            ),
-            Phase::ProtectedOffline => (
-                "隧道重连中",
-                "AI 域名已被安全护盾拦住，普通网页照常访问".into(),
-            ),
+            Phase::Connecting => ("正在连接…", "连接完成前，AI 服务暂不可用".into()),
+            Phase::ProtectedOffline => ("隧道重连中", "普通网页仍可使用，可等待或重新连接".into()),
             Phase::Failed => match self.availability {
                 _ if revoked => (
                     "设备已吊销",
                     "此设备访问权限已被撤销，请解除保护或重新配置".into(),
                 ),
                 _ if degraded => (
-                    "AI 护盾降级",
-                    "规则未能完整写入系统，请查看下方详情或恢复网络".into(),
+                    "AI 保护未完全生效",
+                    "请暂停使用 AI，导出诊断包并反馈".into(),
                 ),
                 Availability::NotInstalled => (
                     "未安装保护服务",
@@ -679,13 +673,10 @@ impl Model {
                     "保护服务拒绝连接",
                     "系统保护服务拒绝了当前应用的签名授权".into(),
                 ),
-                _ if kernel_failed => (
-                    "内核服务异常",
-                    "内核未能正常启动，可先重新连接或恢复网络".into(),
-                ),
-                _ => ("连接出现异常", "请按上方提示处理".into()),
+                _ if kernel_failed => ("内核服务异常", "AI 服务暂不可用，请重新连接".into()),
+                _ => ("连接出现异常", "无法确认保护状态，请重新检测".into()),
             },
-            _ => ("保护已关闭", "当前全部流量直连，拨动开关唤醒灵鳐".into()),
+            _ => ("保护已关闭", "打开开关，让 AI 走专属节点".into()),
         };
 
         let (ai_badge, ai_detail): (&str, String) = match phase {
@@ -712,7 +703,7 @@ impl Model {
         let exit_choice = k.and_then(|k| k.exit_choice.as_deref()).unwrap_or("auto");
         let exit = match (exit_choice, current_exit) {
             ("auto", Some(current)) => format!("自动优选 · {current}"),
-            ("auto", None) => "自动优选 (auto)".into(),
+            ("auto", None) => "自动优选".into(),
             (named, _) => named.into(),
         };
 
@@ -781,8 +772,7 @@ impl Model {
         let danger = error.is_some() || unavailable || revoked || kernel_failed || degraded;
         let offer_export =
             !confirm && (danger || self.notice.as_deref() == Some(PARTIAL_RESTORE_NOTICE));
-        let alert = (unavailable
-            || error.is_some()
+        let alert = (danger
             || self.notice.is_some()
             || reason.is_some()
             || warning.is_some()
@@ -796,7 +786,7 @@ impl Model {
                 reason,
                 detail,
                 offer_reconnect,
-                offer_recheck: unavailable && !confirm,
+                offer_recheck: danger && !offer_reconnect && !confirm,
                 offer_export,
                 offer_restore,
             });
@@ -867,6 +857,7 @@ impl Model {
         let exits = k.map(|k| k.exits.clone()).unwrap_or_default();
         View {
             phase,
+            dns_blocked,
             chip,
             title: title.into(),
             subtitle,
@@ -932,6 +923,7 @@ pub struct Alert {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct View {
     pub phase: Phase,
+    pub dns_blocked: bool,
     pub chip: &'static str,
     pub title: String,
     pub subtitle: String,
