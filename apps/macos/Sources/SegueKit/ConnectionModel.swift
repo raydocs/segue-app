@@ -134,6 +134,8 @@ public final class ConnectionModel: ObservableObject {
     private var pollTask: Task<Void, Never>?
     private var pollingStopped = false
     private var connectInFlight = false
+    @Published public private(set) var isCancelling = false
+    public var canCancelConnect: Bool { connectInFlight && isConnecting && !isCancelling }
     private var connectStartedAt: Date?
     private var reconnectStartedAt: Date?
 
@@ -212,6 +214,14 @@ public final class ConnectionModel: ObservableObject {
         }
     }
 
+    /// A running arm cannot be undone by cancelling a Swift task. Serialize
+    /// the user's disconnect behind it so it releases the right generation.
+    public func cancelConnect() {
+        guard canCancelConnect else { return }
+        isCancelling = true
+        connectStartedAt = nil
+    }
+
     public func connect() async {
         guard begin() else {
             return
@@ -219,11 +229,17 @@ public final class ConnectionModel: ObservableObject {
         connectInFlight = true
         connectStartedAt = Date()
         recompute()
-        defer {
-            connectInFlight = false
-            isBusy = false
-            recompute()
+        await performConnect()
+        connectInFlight = false
+        isBusy = false
+        if isCancelling {
+            await disconnect()
+            isCancelling = false
         }
+        recompute()
+    }
+
+    private func performConnect() async {
         let serial = beginRead()
         do {
             if let helper {
@@ -236,6 +252,7 @@ public final class ConnectionModel: ObservableObject {
                 mismatchedVersion = nil
                 apply(helper: status)
             }
+            guard !isCancelling else { return }
             let kernel = try await client.connect()
             guard serial == readSerial else {
                 return
@@ -804,6 +821,9 @@ public final class ConnectionModel: ObservableObject {
 
     /// Internal so a test can run one poll mid-transition.
     func pollRefresh() async {
+        // A periodic read of the old, disarmed generation must not supersede
+        // the pending arm reply (or its explicitly queued disconnect).
+        guard !connectInFlight, !isCancelling else { return }
         let serial = beginRead()
         let helperOK = await readHelper(serial: serial)
         guard serial == readSerial else {

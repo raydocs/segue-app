@@ -1,0 +1,1 @@
+- The macOS menu now shows a quiet pond around Connect. Cancel a pending connection from the same button. The two fish appear only after protection is confirmed, settle at rest, and stay still with Reduce Motion.
