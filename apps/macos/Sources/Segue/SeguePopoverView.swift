@@ -15,10 +15,12 @@ struct SeguePopoverView: View {
     @State private var emailInput = ""
     @State private var codeInput = ""
     @State private var powerActionInFlight = false
+    @State private var preparing = false
     @State private var devicesExpanded = false
     @State private var pendingDeviceRemoval: UInt64?
     @State private var exitsExpanded = false
     @FocusState private var codeFocused: Bool
+    @Environment(\.colorScheme) private var scheme
 
     private var visualState: MantaVisualState {
         MantaVisualState.from(model: model)
@@ -28,6 +30,9 @@ struct SeguePopoverView: View {
     private var busy: Bool { model.isBusy || account.isWorking || powerActionInFlight }
 
     private var status: (title: String, detail: String, mark: String, label: String, color: Color) {
+        if model.isCancelling {
+            return ("正在取消…", "正在等待保护服务确认断开", "[~]", "等待确认", .secondary)
+        }
         switch visualState {
         case .connected:
             return ("已保护连接", "AI 走专属节点，普通流量智能分流", "[+]", "AI 锁已生效", .accentColor)
@@ -66,7 +71,8 @@ struct SeguePopoverView: View {
             if model.helperAvailability == .unknown {
                 return ("正在检测保护状态…", "", "[...]", "检测中", .secondary)
             }
-            return ("保护已关闭", needsLogin ? "登录后即可开启保护" : "打开开关，让 AI 走专属节点", "[-]", "未开启", .secondary)
+            if preparing { return ("正在同步配置…", "同步完成后将开始连接", "[~]", "未开启", .secondary) }
+            return ("保护已关闭", needsLogin ? "登录后即可开启保护" : "连接后，AI 将走专属节点", "[-]", "未开启", .secondary)
         }
     }
 
@@ -88,11 +94,11 @@ struct SeguePopoverView: View {
                 .padding(.vertical, 12)
                 .padding(.horizontal, 18)
             }
-            .frame(maxHeight: 470)
+            .frame(maxHeight: showsPond ? 365 : 470)
             .fixedSize(horizontal: false, vertical: true)
         }
         .frame(width: 348)
-        .background(Color(nsColor: .windowBackgroundColor))
+        .background(scheme == .dark ? Color(red: 0.08, green: 0.13, blue: 0.14) : Color(red: 1, green: 0.992, blue: 0.969))
         .onAppear {
             if let email = account.pendingEmail { emailInput = email }
             model.setMenuOpen(true)
@@ -131,36 +137,72 @@ struct SeguePopoverView: View {
         }
     }
 
+    private var showsPond: Bool {
+        model.helperAvailability == .ready && visualState != .error && !model.restoreNeedsConfirmation
+            && (!needsLogin || switchIsOn)
+    }
+
     private var header: some View {
         let state = status
-        return VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                Text("segue").font(.system(size: 14, weight: .bold, design: .monospaced))
+        return VStack(spacing: 0) {
+            HStack(spacing: 6) {
+                Image(systemName: "water.waves").foregroundStyle(.orange).accessibilityHidden(true)
+                Text("Segue").font(.system(size: 15, weight: .bold, design: .rounded))
                 Spacer()
                 Text(verbatim: "\(state.mark) \(state.label)")
                     .font(.system(size: 12, weight: .medium, design: .monospaced))
-                    .foregroundStyle(state.color)
+                    .foregroundStyle(visualState == .connected ? Color.primary : state.color)
                     .accessibilityLabel(state.label)
             }
-            HStack {
-                VStack(alignment: .leading, spacing: 5) {
+            .padding(.horizontal, 18)
+            .padding(.top, 14)
+            if showsPond {
+                ShallowPond(state: model.isCancelling ? .connecting : visualState)
+                    .frame(width: 348, height: 144)
+                    .accessibilityHidden(true)
+                    .overlay { pondSwitch }
+            }
+            HStack(spacing: 8) {
+                VStack(alignment: showsPond ? .center : .leading, spacing: 5) {
                     Text(state.title).font(.system(size: 21, weight: .semibold)).accessibilityAddTraits(.isHeader)
                     if !state.detail.isEmpty {
                         Text(state.detail).font(.callout).foregroundStyle(.secondary)
                     }
                 }
                 .fixedSize(horizontal: false, vertical: true)
-                Spacer(minLength: 8)
-                Toggle(switchIsOn ? "断开保护" : "开启保护", isOn: Binding(
-                    get: { switchIsOn }, set: { _ in handlePowerToggle() }
-                ))
-                .labelsHidden()
-                .toggleStyle(.switch)
-                .tint(state.color)
-                .disabled(busy || model.helperAvailability != .ready || model.restoreNeedsConfirmation || (needsLogin && !switchIsOn))
+                if !showsPond {
+                    Spacer(minLength: 0)
+                    Toggle(switchIsOn ? "断开保护" : "开启保护", isOn: Binding(
+                        get: { switchIsOn }, set: { _ in handlePowerToggle() }
+                    ))
+                    .labelsHidden().toggleStyle(.switch).tint(state.color)
+                    .disabled(busy || model.helperAvailability != .ready || model.restoreNeedsConfirmation || (needsLogin && !switchIsOn))
+                }
             }
+            .padding(.top, showsPond ? 0 : 12)
+            .padding(.horizontal, 18)
+            .padding(.bottom, 16)
         }
-        .padding(18)
+    }
+
+    private var pondSwitch: some View {
+        let cancel = preparing || visualState == .connecting
+        let active = switchIsOn && !cancel
+        let red = Color(red: 0.82, green: 0.22, blue: 0.075)
+        return Button(action: handlePowerToggle) {
+            Text(model.isCancelling ? "等待" : cancel ? "取消" : active ? "断开" : "连接")
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundStyle(active ? Color.white : red)
+                .frame(width: 50, height: 50)
+                .background(Circle().fill(active ? red : Color(red: 1, green: 0.97, blue: 0.92)))
+                .overlay(Circle().strokeBorder(red, lineWidth: 1.25))
+                .shadow(color: red.opacity(0.17), radius: 5, y: 2)
+                .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(cancel ? "取消连接" : active ? "断开保护" : "开启保护")
+        .accessibilityValue(status.title)
+        .disabled(model.isCancelling || (busy && !model.canCancelConnect && !preparing))
     }
 
     @ViewBuilder private var exits: some View {
@@ -650,6 +692,8 @@ struct SeguePopoverView: View {
     // MARK: - Actions
 
     private func handlePowerToggle() {
+        if preparing { preparing = false; return }
+        if model.canCancelConnect { model.cancelConnect(); return }
         guard !model.isBusy, !account.isWorking, !powerActionInFlight else { return }
         if switchIsOn {
             powerActionInFlight = true
@@ -666,7 +710,11 @@ struct SeguePopoverView: View {
                     return
                 }
                 if account.isSignedIn && account.mustSyncBeforeConnect() {
-                    guard await account.syncBootstrap() else { return }
+                    preparing = true
+                    let synced = await account.syncBootstrap()
+                    guard preparing else { return }
+                    preparing = false
+                    guard synced else { return }
                 }
                 await model.connect()
             }

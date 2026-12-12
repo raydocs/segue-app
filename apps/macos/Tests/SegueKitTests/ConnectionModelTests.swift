@@ -45,6 +45,69 @@ final class ConnectionModelTests: XCTestCase {
         XCTAssertEqual(helper.armIntents.map(\.intent), [.userConnect])
     }
 
+    func testMenuPollDuringArmDoesNotDiscardTheConnectReply() async throws {
+        let fake = FakeControlClient()
+        let helper = FakeHelper()
+        let model = makeModel(client: fake, helper: helper)
+        let up = Self.helperStatus(armed: true, utun: true)
+        let down = Self.helperStatus(armed: false, utun: false)
+        let connected = try Fixtures.status("status-connected")
+        let disconnected = try Fixtures.status("status-disconnected")
+        helper.statusHandler = { down }
+        fake.statusHandler = { disconnected }
+        helper.armHandler = { _ in
+            await model.pollRefresh()
+            return up
+        }
+        fake.connectHandler = { connected }
+        await model.connect()
+        XCTAssertTrue(model.showsConnected)
+    }
+
+    func testCancelDuringArmWaitsForTheArmedGenerationAndDisconnectsOnce() async throws {
+        let fake = FakeControlClient()
+        let helper = FakeHelper()
+        let model = makeModel(client: fake, helper: helper)
+        let up = Self.helperStatus(armed: true, utun: false, generation: 12)
+        let down = Self.helperStatus(armed: false, utun: false, generation: 12)
+        let disconnected = try Fixtures.status("status-disconnected")
+        helper.armHandler = { _ in
+            await MainActor.run {
+                XCTAssertTrue(model.canCancelConnect)
+                model.cancelConnect()
+                model.cancelConnect()
+                XCTAssertFalse(model.canCancelConnect)
+                XCTAssertTrue(helper.disarmIntents.isEmpty)
+            }
+            return up
+        }
+        helper.disarmHandler = { _ in down }
+        fake.disconnectHandler = { disconnected }
+        await model.connect()
+        XCTAssertEqual(fake.connectCalls, 0)
+        XCTAssertEqual(helper.disarmIntents.map(\.generation), [12])
+        XCTAssertEqual(helper.disarmIntents.map(\.intent), [.userDisconnect])
+        XCTAssertFalse(model.isCancelling || model.isBusy || model.helperArmed || model.showsConnected)
+    }
+
+    func testCancellationDuringKernelReadDoesNotOverrideAFailedDisconnect() async throws {
+        let fake = FakeControlClient()
+        let helper = FakeHelper()
+        let model = makeModel(client: fake, helper: helper)
+        let up = Self.helperStatus(armed: true, utun: true)
+        let connected = try Fixtures.status("status-connected")
+        helper.armHandler = { _ in up }
+        fake.connectHandler = {
+            await model.cancelConnect()
+            return connected
+        }
+        await model.connect()
+        XCTAssertTrue(model.showsConnected)
+        XCTAssertNotNil(model.lastError)
+        XCTAssertFalse(model.isCancelling || model.isBusy)
+        XCTAssertEqual(helper.disarmIntents.map(\.intent), [.userDisconnect])
+    }
+
     func testReconnectingReadbackIsNotConnected() async throws {
         let fake = FakeControlClient()
         let status = try Fixtures.status("status-reconnecting")
