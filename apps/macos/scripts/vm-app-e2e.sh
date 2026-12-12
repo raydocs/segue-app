@@ -314,11 +314,11 @@ $(log_tail "${WORK}/logs/installer-bootstrap.log")"
   ui_wait 20 "$T_INSTALLER_REFUSED" || ok=0
   sleep 1
   evidence="helper, release and installer daemons run SegueCodeSigning.requirement (no --requirement); the user-owned app is ad-hoc
-$(ui dump 2>&1 | /usr/bin/grep -E 'AXButton' || true)
+$(ui dump 2>&1 | /usr/bin/grep -E 'AX(Button|CheckBox|Switch)' || true)
 $(state_text)"
   # The switch is disabled, and no Restore is offered: both daemons check
   # the same requirement, so Restore could not succeed (rule 6).
-  ui dump 2>/dev/null | /usr/bin/grep -qx "AXButton	disabled	${T_ON_SWITCH}" || ok=0
+  ui dump 2>/dev/null | /usr/bin/grep -Eqx "AX(CheckBox|Switch)	disabled	${T_ON_SWITCH}" || ok=0
   ui_has "$T_RESTORE_BANNER" && ok=0
   intent_is_armed && ok=0
   [[ "$(marked_resolver_count)" == "0" ]] || ok=0

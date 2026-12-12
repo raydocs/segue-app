@@ -8,6 +8,12 @@ import XCTest
 
 @MainActor
 final class CloudClientTests: XCTestCase {
+    func testRejectedEmailCodeOffersRetryInsteadOfSessionRenewal() {
+        let error = CloudAPIError.sessionEnded("INVALID_OR_EXPIRED_CODE")
+        XCTAssertEqual(error.userMessage, "验证码不正确或已过期，请重新输入或重新发送。")
+        XCTAssertEqual(CloudAPIError.sessionEnded("SESSION_ENDED").userMessage, "请重新登录以刷新此设备。")
+    }
+
     private struct KeysFixture: Decodable {
         var catalog_public_keys: [CloudTrustedKey]
         var policy_public_keys: [CloudTrustedKey]
@@ -154,9 +160,11 @@ final class CloudClientTests: XCTestCase {
 
         await sessionModel.startEmailSignIn(email: "Alice@Example.com")
         XCTAssertEqual(sessionModel.challengeId, "chal-1")
+        XCTAssertEqual(sessionModel.pendingEmail, "alice@example.com")
         await sessionModel.verifyEmailCode(code: "123456")
 
         XCTAssertTrue(sessionModel.isSignedIn)
+        XCTAssertNil(sessionModel.pendingEmail)
         XCTAssertFalse(sessionModel.needsSignIn)
         XCTAssertEqual(sessionModel.lastSyncRevision, 12)
         XCTAssertEqual(sessionModel.lastPolicyVersion, 1)

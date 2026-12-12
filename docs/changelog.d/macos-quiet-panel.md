@@ -1,0 +1,1 @@
+- The macOS menu now shows protection, the switch and the selected node without an animation or timer. Sign-in supports resending a code and changing the address. My devices includes refresh and removal confirmation. Recovery actions appear beside the problem, and Settings and diagnostics holds the reporting switch.

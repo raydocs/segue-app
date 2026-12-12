@@ -25,7 +25,7 @@ The app's screens are in Chinese. This guide quotes each button in Chinese with 
 7. Go back to the Segue panel. There is nothing else to click: Segue finishes installing as soon as the switch is on. While it waits, the panel asks you to allow Segue in Login Items.
 8. When the panel title reads **保护已关闭** (protection off), Segue is installed and ready for sign-in.
 
-If the install fails, the panel shows **安装失败：…** (install failed) with the reason. Click **重新检测** (Check again), or open **保护自检与故障工具** (Self-check and troubleshooting) and click **修复** (Repair) on the **重装保护服务** (Reinstall protection service) row. If it still fails, use the fallback below.
+If the install fails, the panel shows **安装失败：…** (install failed) with the reason. Click **重新检测** (Check again), or open **设置与诊断** (Settings and diagnostics) and click **修复** (Repair) on the **重装保护服务** (Reinstall protection service) row. If it still fails, use the fallback below.
 
 ### Fallback: install from Terminal
 
@@ -40,7 +40,7 @@ Only run the script that ships **inside Segue in your Applications folder**, nev
 ## 2. Sign in
 
 1. In the Segue panel, type your email and click **发送验证码** (Send code).
-2. Enter the 6-digit code from the email and click **验证登录** (Verify).
+2. Enter the 6-digit code and press Return or click **验证登录** (Verify). Use **更换邮箱** to correct the address or **重新发送** to request another code.
 3. The account area now shows your email and plan. After you reopen or update Segue it shows only **已登录** (signed in); that is expected.
 
 Common cases:
@@ -55,17 +55,15 @@ Common cases:
 
 1. In the account area, click **我的设备** (My devices). The list shows the devices signed in to your account, when each was last used, and how many slots are used, for example **已用 2/2** (2 of 2 used). This Mac is marked **本机** (This device).
 2. To free a slot, click **移除** (Remove) next to the device you no longer use, then **确认移除** (Confirm). That device is signed out at once and must sign in again to be used.
-3. You can't remove this Mac from the list. To take it off your account, click **退出登录** (Sign out).
+3. Click **刷新** to refresh the list. To remove this Mac, click **退出登录** (Sign out) below the list.
 4. When every slot is used, you can also just sign in on the new device: Segue removes the device that went unused the longest.
 
 ## 3. Connect and pick an exit
 
-1. Click the **main switch** to the right of the status text. The first connect downloads your configuration automatically. If you are not signed in, the panel says "请先登录再连接。" (Sign in before connecting); finish step 2 first.
-2. The title shows **正在跃动建连…** (connecting), then **已保护连接** (protected). The two cards below read:
-   - **AI 专属锁** (AI lock): **隧道锁定** (locked to the tunnel). AI traffic only leaves through Segue's exit.
-   - **普通流量** (Other traffic): **智能分流** (smart routing). Domestic sites go direct, overseas sites go through the faster route.
-3. Click **出口路线** (Exit route) to open the exit list:
-   - **自动优选** (Auto, tagged 推荐, recommended): Segue picks the best exit. This is the right choice for most people.
+1. Once signed in, click the **main switch** next to the status. Segue downloads your configuration automatically on the first connection.
+2. The title shows **正在连接…** (connecting), then **已保护连接** (protected). AI traffic only goes through Segue. Other traffic uses smart routing.
+3. Click **节点** (Node) to open the list. It closes when the switch succeeds.
+   - **自动优选** (Auto): Segue picks an exit for you. This is the right choice for most people.
    - Or click a specific exit. The number on the right is its latency in milliseconds; lower is faster.
    - The list appears once you are connected. Before that it says the list loads after connecting.
 4. To turn protection off, click the switch again. Everything then goes direct and the AI lock is released.
@@ -77,7 +75,7 @@ Common cases:
 | 已保护连接 (protected) | Everything works | Nothing |
 | 隧道重连中 (reconnecting) | Your network changed or the exit is briefly unavailable. AI sites don't open for now; everything else works | Wait. If it doesn't recover, click **重新连接** (Reconnect) |
 | 内核服务异常 (connection engine failed) | The connection engine did not start | Click **重新连接** (Reconnect). If that fails, export diagnostics and report it |
-| AI 护盾降级 (AI shield degraded) | Some protection rules didn't reach the system | Export diagnostics and report it. Use **急救恢复网络** (Restore network) if you need to |
+| AI 保护未完全生效 (incomplete protection) | Some rules didn't take effect | Pause AI use, export diagnostics and report it. Use **急救恢复网络** (Restore network) if needed |
 | 未安装保护服务 / 保护服务版本不匹配 / 保护服务拒绝连接 (service missing, wrong version, or refused) | The background protection service is missing, out of date, or doesn't accept this copy of the app | Click **安装保护服务** (Install) or **修复保护服务** (Repair) as offered, or install the latest Segue |
 
 **退出图标** (Quit icon), at the bottom right of the panel, only removes the menu bar icon. **It does not release the AI lock**: AI sites stay blocked and everything else works. To switch Segue off completely, turn off the main switch first, then quit.
@@ -107,7 +105,7 @@ If an update fails, the notice says why, and the version you have keeps working:
 
 ## 6. Export diagnostics and report a bug
 
-1. Open the Segue panel and expand **保护自检与故障工具** (Self-check and troubleshooting) at the bottom.
+1. Open the Segue panel and expand **设置与诊断** (Settings and diagnostics) at the bottom.
 2. Click **导出诊断包** (Export diagnostics), choose a folder such as Desktop, and click **Export**.
 3. The panel says "诊断包已导出。" (Diagnostics exported) and the folder now holds `segue-diagnostics-<date-time>.zip`.
 
@@ -132,14 +130,14 @@ What it sends:
 
 What it never sends: the sites you visit, URLs, DNS queries, traffic, your or the exit's IP addresses, your email, file paths or raw logs. The cloud keeps reports for 30 days.
 
-To turn it off, open **偏好设置** (Preferences) at the top right of the panel and switch off **自动发送错误报告** (Send error reports automatically). Reports still waiting on this Mac are deleted too.
+To turn it off, expand **设置与诊断** (Settings and diagnostics) at the bottom and switch off **自动发送错误报告** (Send error reports automatically). Reports still waiting on this Mac are deleted too.
 
 ## 7. If your network breaks
 
 Try these in order and stop when one works:
 
 1. **Turn off the main switch.** Everything goes direct and the AI lock is released.
-2. **Network rescue.** Expand **保护自检与故障工具** and click **网络急救** (Network rescue). When something is wrong, the red banner also offers **急救恢复网络** (Restore network). Then click **确认恢复网络** (Confirm). This disconnects the tunnel, releases the AI lock, and removes the rules Segue wrote into the system. It works even when the background protection service is stuck, because a separate recovery service carries it out.
+2. **Network rescue.** Expand **设置与诊断** and click **网络急救** (Network rescue), or click **急救恢复网络** (Restore network) below the warning. Then click **确认恢复网络** (Confirm). This disconnects the tunnel, releases the AI lock, and removes the rules Segue wrote into the system. It works even when the background protection service is stuck, because a separate recovery service carries it out.
 3. **Clean up from Terminal.** If Segue won't open, or Network rescue fails, open Terminal, run this line and enter your Mac password:
 
    ```sh copy Copy Cleanup Command
