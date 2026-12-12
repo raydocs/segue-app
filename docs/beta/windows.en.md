@@ -26,8 +26,8 @@ If the window shows **未安装保护服务** (service not installed), **保护�
 
 ## 2. Sign in
 
-1. In the **账号** (Account) section, type your email and click **发送验证码** (Send code).
-2. Enter the 6-digit code from the email and click **验证登录** (Verify).
+1. Under **邮箱登录** (Email sign-in), type your email and click **发送验证码** (Send code).
+2. Enter the 6-digit code and press Enter or click **验证登录** (Verify). Use **更换邮箱** to correct the address or **重新发送** to request another code.
 3. The account section now shows your email and plan.
 
 Common cases:
@@ -42,16 +42,14 @@ Common cases:
 
 1. In the account area, click **我的设备** (My devices). The list shows the devices signed in to your account, when each was last used, and how many slots are used, for example **已用 2/2** (2 of 2 used). This PC is marked **本机** (This device).
 2. To free a slot, click **移除** (Remove) next to the device you no longer use, then **确认移除** (Confirm). That device is signed out at once and must sign in again to be used.
-3. You can't remove this PC from the list. To take it off your account, click **退出登录** (Sign out).
+3. Click **刷新** to refresh the list. To remove this PC, click **退出登录** (Sign out) below the list.
 4. When every slot is used, you can also just sign in on the new device: Segue removes the device that went unused the longest.
 
 ## 3. Connect and pick an exit
 
-1. Click the **main switch** to the right of the status text. The first connect downloads your configuration automatically. If you are not signed in, the window asks you to sign in first.
-2. The title shows **正在跃动建连…** (connecting), then **已保护连接** (protected). The two cards below read:
-   - **AI 专属锁** (AI lock): **隧道锁定** (locked to the tunnel). AI traffic only leaves through Segue's exit.
-   - **普通流量** (Other traffic): **智能分流** (smart routing). Domestic sites go direct, overseas sites go through the faster route.
-3. Click **出口路线** (Exit route) to open the exit list:
+1. Once signed in, click the **main switch** next to the status. Segue downloads your configuration automatically on the first connection.
+2. The title shows **正在连接…** (connecting), then **已保护连接** (protected). AI traffic only goes through Segue. Other traffic uses smart routing.
+3. Click **节点** (Node) to open the list. It closes when the switch succeeds.
    - **自动优选** (Auto, tagged 推荐, recommended): Segue picks the best exit. This is the right choice for most people.
    - Or click a specific exit.
    - The list appears once you are connected, and you can only switch while connected.
@@ -64,7 +62,7 @@ Common cases:
 | 已保护连接 (protected) | Everything works | Nothing |
 | 隧道重连中 (reconnecting) | Your network changed or the exit is briefly unavailable. AI sites don't open for now; everything else works | Wait. If it doesn't recover, click **重新连接** (Reconnect) |
 | 内核服务异常 (connection engine failed) | The connection engine did not start | Click **重新连接** (Reconnect). If that fails, report it |
-| AI 护盾降级 (AI shield degraded) | Some protection rules didn't reach the system | Report it. Use **急救恢复网络** (Restore network) if you need to |
+| AI 保护未完全生效 (incomplete protection) | Some rules didn't take effect | Pause AI use, export diagnostics and report it. Use **急救恢复网络** (Restore network) if needed |
 | 未安装保护服务 / 保护服务版本不匹配 / 保护服务拒绝连接 (service missing, wrong version, or refused) | The background protection service is missing, out of date, or doesn't accept this copy of the app | Run SegueSetup again |
 
 **退出托盘图标** (Quit tray icon), at the bottom of the window and in the tray menu, closes the window and the tray icon. **It does not release the AI lock**: AI sites stay blocked and everything else works. To switch Segue off completely, turn off the main switch first, then quit.
@@ -96,7 +94,7 @@ You can also update by hand: download the new `SegueSetup-<version>-<build>.exe`
 
 ## 6. Export diagnostics and report a bug
 
-1. Expand **保护自检与故障工具** (Self-check and troubleshooting) and click **导出诊断包** (Export diagnostics). When something is wrong, or Network rescue could not fully restore the network, the red banner offers the same button.
+1. Expand **设置与诊断** (Settings and diagnostics) and click **导出诊断包** (Export diagnostics). When something is wrong, or Network rescue could not fully restore the network, the banner offers the same button.
 2. The window says "已导出诊断包：…" (Diagnostics exported) followed by the file's location. The file is `segue-diagnostics-<date-time>.zip` in your **Downloads** folder (or on the Desktop if there is no Downloads folder).
 3. If it says "无法写入诊断压缩包，请检查下载目录权限。" (Couldn't write the zip; check the Downloads folder's permissions), make sure you can save to Downloads and try again.
 
@@ -121,14 +119,14 @@ What it sends:
 
 What it never sends: the sites you visit, URLs, DNS queries, traffic, your or the exit's IP addresses, your email, file paths or raw logs. The cloud keeps reports for 30 days.
 
-To turn it off, expand **保护自检与故障工具** (Self-check and troubleshooting) and untick **自动发送错误报告** (Send error reports automatically). Reports still waiting on this PC are deleted too.
+To turn it off, expand **设置与诊断** (Settings and diagnostics) and untick **自动发送错误报告** (Send error reports automatically). Reports still waiting on this PC are deleted too.
 
 ## 7. If your network breaks
 
 Try these in order and stop when one works:
 
 1. **Turn off the main switch.** Everything goes direct and the AI lock is released.
-2. **Network rescue.** Expand **保护自检与故障工具** and click **网络急救** (Network rescue). When something is wrong, the red banner also offers **急救恢复网络** (Restore network). Then click **确认恢复网络** (Confirm). This disconnects the tunnel, releases the AI lock, and removes the rules Segue wrote into the system. It works even when the protection service is not responding, because a separate SegueRelease service carries it out. When it succeeds, the window says SegueRelease has restored the network.
+2. **Network rescue.** Expand **设置与诊断** and click **网络急救** (Network rescue), or click **急救恢复网络** (Restore network) below the warning. Then click **确认恢复网络** (Confirm). This disconnects the tunnel, releases the AI lock, and removes the rules Segue wrote into the system. It works even when the protection service is not responding, because a separate SegueRelease service carries it out. When it succeeds, the window says SegueRelease has restored the network.
 3. **Uninstall Segue.** If Segue won't open, or Network rescue fails, uninstall it as in section 8. Uninstalling removes every network rule Segue wrote, and only those, so other apps' settings are untouched. To keep testing, run SegueSetup again.
 
 Remember: while Segue is on but the tunnel is down, **AI sites don't open and other sites do.** That is the protection working, not a fault. You only need these steps when ordinary sites fail too.

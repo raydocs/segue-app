@@ -1,7 +1,5 @@
-//! The window: the macOS popover's sections, top to bottom, drawn from the
-//! one `Screen` the core derives. It keeps no state of its own besides what
-//! the page kept: the quit confirmation, the open drawers, and the device
-//! row waiting for its removal to be confirmed.
+//! Tray panel. The core owns protection and account state; only form input,
+//! disclosures and confirmations live in the window.
 
 use std::future::Future;
 use std::sync::Arc;
@@ -9,8 +7,9 @@ use std::time::Duration;
 
 use nsh_base::{checkbox, input, switch};
 use nsh_core::Checked;
-use nsh_core::canvas::CanvasGradient;
+use nsh_core::desktop::WindowFrame;
 use nsh_core::element::Composition;
+use nsh_core::element::desktop::{current_window, displays};
 use nsh_core::prelude::*;
 use segue_app_core::account::{DeviceView, Entitlement};
 use segue_app_core::app::{App, Screen};
@@ -45,11 +44,49 @@ pub fn quit_app() {
 }
 
 pub fn panel(screen: Signal<Screen>) -> impl IntoElement {
-    let tint = computed(move || Tint::of(screen.with(|s| s.view.phase)));
+    let tint = computed(move || {
+        screen.with(|s| {
+            if s.view.dns_blocked {
+                Tint::Red
+            } else {
+                Tint::of(s.view.phase)
+            }
+        })
+    });
+    // The first layout can precede the native window. Wait for both, keeping
+    // the title bar on screen and letting long lists scroll.
+    let win = current_window();
+    let content_height = signal(0.0_f32);
+    effect(move || {
+        let Some(state) = win.state() else { return };
+        let content = content_height.get();
+        if state.minimized || content == 0.0 {
+            return;
+        }
+        let chrome = state.bounds.size.height.0 - state.content_bounds.size.height.0;
+        let mut height = content.min(560.0) + chrome;
+        let mut y = state.bounds.origin.y.0;
+        if let Some(d) = displays().iter().find(|d| Some(d.id) == state.display) {
+            let area = d.visible_bounds;
+            height = height.min(area.size.height.0);
+            y = y
+                .min(area.origin.y.0 + area.size.height.0 - height)
+                .max(area.origin.y.0);
+        }
+        if (state.bounds.size.height.0 - height).abs() >= 1.0 {
+            win.set_bounds(WindowFrame {
+                height: Some(px(height)),
+                y: Some(px(y)),
+                ..Default::default()
+            });
+        }
+    });
     scroll().flex_1().bg(ui::bg).child(
         view()
+            .on_layout(move |b: &Bounds<Points>| content_height.set(b.size.height.0.ceil()))
             .text_color(ui::fg)
             .child(hero(screen, tint))
+            .child(confirm(screen, tint))
             .child(alert(screen, tint))
             .child(banner(
                 move || screen.with(|s| s.view.conflict.clone()),
@@ -57,13 +94,14 @@ pub fn panel(screen: Signal<Screen>) -> impl IntoElement {
             ))
             .child(dead_proxy(screen, tint))
             .child(update(screen, tint))
-            .child(confirm(screen, tint))
             .child(
                 view()
-                    .gap(px(10.0))
-                    .p(px(12.0))
-                    .child(cards(screen, tint))
-                    .child(exits(screen, tint))
+                    .px(px(18.0))
+                    .style_when(
+                        move || screen.with(|s| s.view.restore_confirm),
+                        |st| st.hidden(),
+                    )
+                    .child(exits(screen))
                     .child(account(screen, tint))
                     .child(diagnostics(screen, tint)),
             )
@@ -71,132 +109,97 @@ pub fn panel(screen: Signal<Screen>) -> impl IntoElement {
     )
 }
 
-// --- Hero ------------------------------------------------------------------
+fn needs_login(s: &Screen) -> bool {
+    s.account.configured && !s.account.signed_in && !s.view.switch_on
+}
 
 fn hero(screen: Signal<Screen>, tint: Memo<Tint>) -> impl IntoElement {
-    let v =
-        move |f: fn(&CoreView) -> String| move || SharedString::from(screen.with(|s| f(&s.view)));
     view()
-        .bg(move || ui::hero(tint.get()))
+        .p(px(18.0))
+        .gap(px(12.0))
         .border_b_1()
         .border_color(ui::hairline)
         .child(
             view()
                 .flex_row()
                 .items_center()
-                .gap(px(8.0))
-                .px(px(14.0))
-                .pt(px(12.0))
+                .gap(px(6.0))
                 .child(
-                    text("Segue")
-                        .text_size(px(13.0))
-                        .font_weight(FontWeight::SEMIBOLD),
+                    text("segue")
+                        .flex_1()
+                        .font_family("Consolas")
+                        .font_weight(FontWeight::BOLD)
+                        .text_size(px(16.0)),
                 )
                 .child(
-                    view()
-                        .rounded(px(6.0))
-                        .px(px(7.0))
-                        .py(px(2.0))
-                        .bg(move || ui::chip_bg(tint.get()))
-                        .child(
-                            text(v(|v| v.chip.to_owned()))
-                                .text_size(px(11.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(move || ui::accent(tint.get())),
-                        ),
+                    text(move || match tint.get() {
+                        Tint::Blue => "[+]",
+                        Tint::Amber => "[~]",
+                        Tint::Grey => "[-]",
+                        Tint::Red => "[!]",
+                    })
+                    .font_family("Consolas")
+                    .text_size(px(13.0))
+                    .text_color(move || ui::accent(tint.get()))
+                    .accessibility_elements_hidden(true),
+                )
+                .child(
+                    text(move || screen.with(|s| s.view.chip))
+                        .text_size(px(12.0))
+                        .text_color(move || ui::accent(tint.get())),
                 ),
-        )
-        .child(
-            view()
-                .items_center()
-                .pt(px(8.0))
-                .pb(px(4.0))
-                .child(manta(tint)),
         )
         .child(
             view()
                 .flex_row()
                 .items_center()
-                .gap(px(12.0))
-                .px(px(14.0))
-                .pb(px(14.0))
-                .pt(px(2.0))
+                .gap(px(10.0))
                 .child(
                     view()
                         .flex_1()
                         .min_w(px(0.0))
+                        .gap(px(4.0))
                         .child(
-                            view()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(7.0))
-                                .child(
-                                    view()
-                                        .size(px(8.0))
-                                        .rounded_full()
-                                        .bg(move || ui::accent(tint.get())),
-                                )
-                                .child(
-                                    text(v(|v| v.title.clone()))
-                                        .text_size(px(15.0))
-                                        .font_weight(FontWeight::SEMIBOLD),
-                                ),
+                            text(move || SharedString::from(screen.with(|s| s.view.title.clone())))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_size(move || {
+                                    px(if screen.with(|s| s.view.dns_blocked) {
+                                        18.0
+                                    } else {
+                                        21.0
+                                    })
+                                }),
                         )
                         .child(
-                            text(v(|v| v.subtitle.clone()))
-                                .text_size(px(12.0))
-                                .text_color(ui::muted),
+                            text(move || {
+                                SharedString::from(screen.with(|s| {
+                                    if needs_login(s) && s.view.phase == Phase::Off {
+                                        "登录后即可开启保护".to_owned()
+                                    } else {
+                                        s.view.subtitle.clone()
+                                    }
+                                }))
+                            })
+                            .text_size(px(13.0))
+                            .text_color(ui::muted),
                         ),
                 )
                 .child(master_switch(screen, tint)),
         )
 }
 
-/// The manta of the popover, in the phase's colors.
-fn manta(tint: Memo<Tint>) -> impl IntoElement {
-    fn p(x: f32, y: f32) -> Point<Points> {
-        point(Points(x), Points(y))
-    }
-    canvas(move || {
-        let (a, b) = ui::wing(tint.get());
-        let gradient = CanvasGradient::linear(p(14.0, 18.0), p(186.0, 86.0))
-            .add_color_stop(percentage(0.0), color(a))
-            .add_color_stop(percentage(1.0), color(b));
-        Painter::new()
-            .fill_style(gradient)
-            .begin_path()
-            .move_to(100.0, 18.0)
-            .bezier_curve_to(p(82.0, 20.0), p(62.0, 34.0), p(14.0, 44.0))
-            .bezier_curve_to(p(52.0, 50.0), p(76.0, 60.0), p(92.0, 72.0))
-            .line_to(100.0, 86.0)
-            .line_to(108.0, 72.0)
-            .bezier_curve_to(p(124.0, 60.0), p(148.0, 50.0), p(186.0, 44.0))
-            .bezier_curve_to(p(138.0, 34.0), p(118.0, 20.0), p(100.0, 18.0))
-            .close_path()
-            .fill()
-            .fill_color(rgba(0xffffff8c))
-            .begin_path()
-            .move_to(100.0, 30.0)
-            .bezier_curve_to(p(96.0, 44.0), p(96.0, 58.0), p(100.0, 70.0))
-            .bezier_curve_to(p(104.0, 58.0), p(104.0, 44.0), p(100.0, 30.0))
-            .close_path()
-            .fill()
-    })
-    .w(px(200.0))
-    .h(px(90.0))
-}
-
 fn master_switch(screen: Signal<Screen>, tint: Memo<Tint>) -> impl IntoElement {
+    let disabled =
+        move || screen.with(|s| s.view.switch_disabled || needs_login(s) || s.account.working);
     switch()
         .checked(move || screen.with(|s| s.view.switch_on))
-        .disabled(move || screen.with(|s| s.view.switch_disabled))
+        .disabled(disabled)
         .accessibility_label("AI 保护总开关")
         .on_change(move |_: &bool| {
-            let (on, disabled) = screen.with(|s| (s.view.switch_on, s.view.switch_disabled));
-            if disabled {
+            if disabled() {
                 return;
             }
-            if on {
+            if screen.with(|s| s.view.switch_on) {
                 act(screen, |c| async move { c.disconnect().await });
             } else {
                 act(screen, |c| async move { c.connect().await });
@@ -210,9 +213,9 @@ fn master_switch(screen: Signal<Screen>, tint: Memo<Tint>) -> impl IntoElement {
                 .p(px(2.0))
                 .rounded_full()
                 .border_1()
-                .border_color(ui::hairline)
+                .border_color(ui::muted)
                 .bg(ui::surface)
-                .checked(move |s| s.bg(move || ui::wing(tint.get()).0))
+                .checked(move |s| s.bg(move || ui::accent(tint.get())))
         })
         .thumb_style(|s| {
             s.size(px(20.0))
@@ -257,7 +260,7 @@ fn alert(screen: Signal<Screen>, tint: Memo<Tint>) -> impl IntoElement {
     let busy = move || screen.with(|s| s.view.busy);
     band()
         .style_when(
-            move || screen.with(|s| s.view.alert.is_none()),
+            move || screen.with(|s| s.view.alert.is_none() || s.view.restore_confirm),
             |st| st.hidden(),
         )
         .style_when(
@@ -414,13 +417,11 @@ fn confirm(screen: Signal<Screen>, tint: Memo<Tint>) -> impl IntoElement {
     let busy = move || screen.with(|s| s.view.busy);
     band()
         .bg(ui::confirm_bg)
-        .style_when(move || !screen.with(|s| s.view.restore_confirm), |st| st.hidden())
-        .child(
-            text(
-                "恢复系统网络将立即断开隧道并解除 AI 锁（保护服务无响应时，由独立的 SegueRelease 服务清理 WFP 过滤器与 NRPT 规则）。确认前不会修改系统状态。",
-            )
-            .text_size(px(11.5)),
+        .style_when(
+            move || !screen.with(|s| s.view.restore_confirm),
+            |st| st.hidden(),
         )
+        .child(text("恢复网络会立即断开连接并解除 AI 锁，AI 流量可能直连。").text_size(px(11.5)))
         .child(
             ui::actions()
                 .child(
@@ -430,56 +431,11 @@ fn confirm(screen: Signal<Screen>, tint: Memo<Tint>) -> impl IntoElement {
                     .disabled(busy),
                 )
                 .child(
-                    ui::btn("取消", Kind::Plain, tint, move || now(screen, App::cancel_restore))
-                        .disabled(busy),
+                    ui::btn("取消", Kind::Plain, tint, move || {
+                        now(screen, App::cancel_restore)
+                    })
+                    .disabled(busy),
                 ),
-        )
-}
-
-// --- Cards -----------------------------------------------------------------
-
-fn cards(screen: Signal<Screen>, tint: Memo<Tint>) -> impl IntoElement {
-    let off = move || screen.with(|s| s.view.phase == Phase::Off);
-    let badge = move |f: fn(&CoreView) -> &'static str, color: fn(Tint) -> AdaptiveColor| {
-        text(move || screen.with(|s| f(&s.view)))
-            .text_size(px(11.0))
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(move || {
-                if off() {
-                    ui::subtle()
-                } else {
-                    color(tint.get())
-                }
-            })
-    };
-    let detail = move |f: fn(&CoreView) -> String| {
-        text(move || SharedString::from(screen.with(|s| f(&s.view))))
-            .text_size(px(12.0))
-            .font_weight(FontWeight::MEDIUM)
-            .mt(px(4.0))
-    };
-    view()
-        .flex_row()
-        .gap(px(8.0))
-        .child(
-            ui::card()
-                .flex_1()
-                .min_w(px(0.0))
-                .child(ui::card_head(
-                    "AI 专属锁",
-                    badge(|v| v.ai_badge, ui::accent),
-                ))
-                .child(detail(|v| v.ai_detail.clone())),
-        )
-        .child(
-            ui::card()
-                .flex_1()
-                .min_w(px(0.0))
-                .child(ui::card_head(
-                    "普通流量",
-                    badge(|v| v.ordinary_badge, |_| ui::accent2()),
-                ))
-                .child(detail(|v| v.ordinary_detail.to_owned())),
         )
 }
 
@@ -510,35 +466,31 @@ fn drawer_head(
 }
 
 /// The picker: `auto` first, then the kernel's exits, as on the Mac.
-fn exits(screen: Signal<Screen>, tint: Memo<Tint>) -> impl IntoElement {
+fn exits(screen: Signal<Screen>) -> impl IntoElement {
     let open = signal(false);
-    let connected = move || screen.with(|s| s.view.phase == Phase::Connected);
     let exit = move || SharedString::from(screen.with(|s| s.view.exit.clone()));
-    ui::card()
+    ui::section()
+        .style_when(move || screen.with(needs_login), |s| s.hidden())
         .child(drawer_head(
             open,
             view()
-                .gap(px(2.0))
-                .child(text("出口路线").text_size(px(11.0)).text_color(ui::subtle))
+                .flex_row()
+                .flex_1()
+                .min_w(px(0.0))
+                .items_center()
+                .gap(px(12.0))
+                .mr(px(10.0))
+                .child(text("节点").text_size(px(13.0)).text_color(ui::muted))
                 .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(6.0))
-                        .child(view().size(px(6.0)).rounded_full().bg(move || {
-                            if connected() {
-                                ui::accent(tint.get())
-                            } else {
-                                ui::subtle()
-                            }
-                        }))
-                        .child(
-                            text(exit)
-                                .text_size(px(12.5))
-                                .font_weight(FontWeight::MEDIUM),
-                        ),
+                    text(exit)
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .font_family("Consolas")
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_size(px(14.0))
+                        .number_of_lines(1),
                 ),
-            move || SharedString::from(format!("出口路线 {}", exit())),
+            move || SharedString::from(format!("节点 {}", exit())),
         ))
         .child(when(open, move || {
             let list = computed(move || {
@@ -554,34 +506,21 @@ fn exits(screen: Signal<Screen>, tint: Memo<Tint>) -> impl IntoElement {
                 .gap(px(3.0))
                 .mt(px(8.0))
                 .role(AccessibilityRole::Radiogroup)
-                .label("出口路线")
+                .label("节点")
                 .child(dynamic(move || {
                     let (names, choice, switchable) = list.get();
-                    let mut rows = vec![exit_row(
-                        screen,
-                        "auto".into(),
-                        "自动优选".into(),
-                        Some("推荐"),
-                        &choice,
-                        switchable,
-                    )];
+                    let mut rows = vec![exit_row(screen, open, "auto".into(), &choice, switchable)];
                     rows.extend(
                         names
                             .into_iter()
-                            .map(|n| exit_row(screen, n.clone(), n, None, &choice, switchable)),
+                            .map(|n| exit_row(screen, open, n, &choice, switchable)),
                     );
                     view().gap(px(3.0)).children(rows)
                 }))
                 .child(ui::line(
                     move || {
                         screen.with(|s| {
-                            Some(if s.view.exits.is_empty() {
-                                "连接内核后将自动载入可用出口列表".to_owned()
-                            } else if s.view.exit_switchable {
-                                String::new()
-                            } else {
-                                "连接后可切换出口".to_owned()
-                            })
+                            (!s.view.exit_switchable).then(|| "连接后可切换节点".to_owned())
                         })
                     },
                     11.0,
@@ -592,20 +531,42 @@ fn exits(screen: Signal<Screen>, tint: Memo<Tint>) -> impl IntoElement {
 
 fn exit_row(
     screen: Signal<Screen>,
+    open: Signal<bool>,
     id: String,
-    title: String,
-    tag: Option<&'static str>,
     choice: &str,
     switchable: bool,
 ) -> AnyElement {
     let chosen = choice == id;
+    let automatic = id == "auto";
+    let title = if automatic {
+        "自动优选".to_owned()
+    } else {
+        id.clone()
+    };
     view()
         .focusable(switchable)
         .on_press(move || {
-            if switchable && !chosen {
-                let id = id.clone();
-                act(screen, |c| async move { c.select_exit(&id).await });
+            if !switchable {
+                return;
             }
+            if chosen {
+                open.set(false);
+                return;
+            }
+            let id = id.clone();
+            let core = backend::core();
+            backend::run(
+                async move {
+                    let view = core.select_exit(&id).await;
+                    (core.screen(view), id)
+                },
+                move |(s, id)| {
+                    if s.view.exit_choice == id {
+                        open.set(false);
+                    }
+                    screen.set(s);
+                },
+            );
         })
         .role(AccessibilityRole::Radio)
         .label(title.clone())
@@ -640,7 +601,7 @@ fn exit_row(
                 .text_size(px(12.0))
                 .text_color(move || if switchable { ui::fg() } else { ui::subtle() }),
         )
-        .child(tag.map(|t| text(t).text_size(px(10.0)).text_color(ui::muted)))
+        .child(automatic.then(|| text("推荐").text_size(px(11.0)).text_color(ui::muted)))
         .into_element()
 }
 
@@ -678,6 +639,7 @@ fn field(value: Signal<String>, placeholder: &'static str) -> nsh_core::element:
         })
         .placeholder(placeholder)
         .label(placeholder)
+        .submit_behavior(nsh_core::SubmitBehavior::Submit)
         .placeholder_color(|| color(ui::subtle()))
         .flex_1()
         .min_w(px(0.0))
@@ -687,8 +649,25 @@ fn field(value: Signal<String>, placeholder: &'static str) -> nsh_core::element:
         .rounded(px(7.0))
         .border_1()
         .border_color(ui::hairline)
+        .focus(|s| s.border_color(|| ui::accent(Tint::Blue)))
         .bg(ui::bg)
         .text_color(ui::fg)
+}
+
+// The core only sends the result when the request finishes. Lock the form
+// immediately so an in-flight request cannot be edited or sent twice.
+fn account_act<Fut>(screen: Signal<Screen>, f: impl FnOnce(Arc<App>) -> Fut)
+where
+    Fut: Future<Output = CoreView> + Send + 'static,
+{
+    if screen.with(|s| s.account.working) {
+        return;
+    }
+    screen.update(|s| {
+        s.account.working = true;
+        s.account.error = None;
+    });
+    act(screen, f);
 }
 
 fn account(screen: Signal<Screen>, tint: Memo<Tint>) -> impl IntoElement {
@@ -711,152 +690,199 @@ fn account(screen: Signal<Screen>, tint: Memo<Tint>) -> impl IntoElement {
     });
     let send_code = move || {
         let e = email.get_untracked();
-        act(screen, |c| async move { c.start_sign_in(e).await });
+        code.set(String::new());
+        account_act(screen, |c| async move { c.start_sign_in(e).await });
     };
     let verify = move || {
         let v = code.get_untracked();
         code.set(String::new());
-        act(screen, |c| async move { c.verify_code(v).await });
+        account_act(screen, |c| async move { c.verify_code(v).await });
     };
     let plan = move || {
         screen.with(|s| {
-            let a = &s.account;
-            SharedString::from(if !a.signed_in {
-                "未登录".to_owned()
-            } else {
-                match a.entitlement {
-                    Entitlement::PlanExpired => "套餐已过期".to_owned(),
-                    Entitlement::QuotaExhausted => "配额已用尽".to_owned(),
-                    Entitlement::Active => a.plan.clone().unwrap_or_default(),
-                }
+            SharedString::from(match s.account.entitlement {
+                Entitlement::PlanExpired => "套餐已过期".to_owned(),
+                Entitlement::QuotaExhausted => "配额已用尽".to_owned(),
+                Entitlement::Active => s.account.plan.clone().unwrap_or_default(),
             })
         })
     };
-    ui::card()
+    let load = move || {
+        pending.set(None);
+        account_act(screen, |c| async move { c.load_devices().await });
+    };
+    ui::section()
         .style_when(
             move || !screen.with(|s| s.account.configured),
             |s| s.hidden(),
         )
-        .child(ui::card_head(
-            "账号",
-            text(plan)
-                .text_size(px(11.0))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(move || ui::accent(tint.get())),
-        ))
+        .gap(px(7.0))
         .child(when(signed_in, move || {
             view()
                 .child(
-                    text(move || {
-                        SharedString::from(
-                            screen.with(|s| s.account.email.clone().unwrap_or_default()),
+                    view()
+                        .flex_row()
+                        .gap(px(8.0))
+                        .items_center()
+                        .child(
+                            text(move || {
+                                SharedString::from(screen.with(|s| {
+                                    s.account.email.clone().unwrap_or_else(|| "已登录".into())
+                                }))
+                            })
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .number_of_lines(1)
+                            .text_size(px(13.0)),
                         )
-                    })
-                    .text_size(px(12.0))
-                    .font_weight(FontWeight::MEDIUM)
-                    .mt(px(4.0)),
-                )
-                .child(
-                    text(move || {
-                        SharedString::from(screen.with(|s| {
-                            match (s.account.catalog_revision, s.account.policy_version) {
-                                (Some(c), Some(p)) => format!("节点目录 v{c} · 策略 v{p}"),
-                                (None, Some(p)) => format!("节点目录 v? · 策略 v{p}"),
-                                _ => "尚未同步配置".to_owned(),
+                        .child(text(plan).text_size(px(12.0)).text_color(move || {
+                            if screen.with(|s| s.account.entitlement == Entitlement::Active) {
+                                ui::muted()
+                            } else {
+                                ui::warning()
                             }
                         }))
-                    })
-                    .text_size(px(11.0))
-                    .text_color(ui::subtle)
-                    .mt(px(4.0)),
-                )
-                .child(
-                    ui::actions()
-                        .mt(px(6.0))
-                        .child(
-                            ui::btn("同步配置", Kind::Plain, tint, move || {
-                                let core = backend::core();
-                                backend::run(
-                                    async move {
-                                        core.sync().await;
-                                        core.screen(core.view())
-                                    },
-                                    move |s| screen.set(s),
-                                );
-                            })
-                            .disabled(locked),
-                        )
                         .child(
                             ui::btn(
                                 move || {
-                                    SharedString::from(if devices_open.get() {
+                                    if devices_open.get() {
                                         "收起设备"
                                     } else {
                                         "我的设备"
-                                    })
+                                    }
                                 },
-                                Kind::Plain,
+                                Kind::Link,
                                 tint,
                                 move || {
-                                    let open = !devices_open.get_untracked();
-                                    devices_open.set(open);
-                                    pending.set(None);
-                                    if open {
-                                        act(screen, |c| async move { c.load_devices().await });
+                                    devices_open.update(|o| *o = !*o);
+                                    if devices_open.get_untracked() {
+                                        load();
                                     }
                                 },
                             )
                             .disabled(locked),
-                        )
-                        .child(
-                            ui::btn("退出登录", Kind::Plain, tint, move || {
-                                act(screen, |c| async move { c.sign_out().await })
-                            })
-                            .disabled(locked),
                         ),
                 )
                 .child(when(devices_open, move || devices(screen, tint, pending)))
+                .child(when(
+                    move || {
+                        devices_open.get()
+                            || screen.with(|s| {
+                                s.account.error.is_some() || s.view.phase == Phase::Failed
+                            })
+                    },
+                    move || {
+                        ui::actions()
+                            .mt(px(8.0))
+                            .justify_between()
+                            .child(
+                                ui::btn("同步配置", Kind::Plain, tint, move || {
+                                    account_act(screen, |c| async move {
+                                        c.sync().await;
+                                        c.view()
+                                    });
+                                })
+                                .disabled(locked),
+                            )
+                            .child(
+                                ui::btn("退出登录", Kind::Plain, tint, move || {
+                                    account_act(screen, |c| async move { c.sign_out().await })
+                                })
+                                .disabled(locked),
+                            )
+                    },
+                ))
         }))
         .child(when(
             move || !signed_in() && !screen.with(|s| s.account.awaiting_code),
             move || {
                 view()
-                    .flex_row()
-                    .gap(px(6.0))
-                    .mt(px(6.0))
+                    .gap(px(8.0))
                     .child(
-                        field(email, "邮箱地址")
-                            .readonly(locked)
-                            .on_submit(move |_: &str| send_code()),
+                        text("邮箱登录")
+                            .text_size(px(13.0))
+                            .font_weight(FontWeight::MEDIUM),
                     )
-                    .child(ui::btn("发送验证码", Kind::Accent, tint, send_code).disabled(locked))
+                    .child(
+                        view()
+                            .flex_row()
+                            .gap(px(8.0))
+                            .child(
+                                field(email, "邮箱地址")
+                                    .auto_focus(true)
+                                    .readonly(locked)
+                                    .on_submit(move |_: &str| send_code()),
+                            )
+                            .child(
+                                ui::btn(
+                                    move || {
+                                        if working() {
+                                            "发送中…"
+                                        } else {
+                                            "发送验证码"
+                                        }
+                                    },
+                                    Kind::Accent,
+                                    tint,
+                                    send_code,
+                                )
+                                .disabled(move || locked() || email.with(|e| e.trim().is_empty())),
+                            ),
+                    )
             },
         ))
         .child(when(
             move || !signed_in() && screen.with(|s| s.account.awaiting_code),
             move || {
                 view()
-                    .flex_row()
-                    .gap(px(6.0))
-                    .mt(px(6.0))
+                    .gap(px(8.0))
                     .child(
-                        field(code, "6 位验证码")
-                            .max_length(6)
-                            .readonly(locked)
-                            .auto_focus(true)
-                            .on_submit(move |_: &str| verify()),
-                    )
-                    .child(ui::btn("验证登录", Kind::Accent, tint, verify).disabled(locked))
-                    .child(
-                        ui::btn("取消", Kind::Plain, tint, move || {
-                            now(screen, App::cancel_sign_in)
+                        text(move || {
+                            SharedString::from(format!("验证码已发送至 {}", email.get().trim()))
                         })
-                        .disabled(locked),
+                        .text_size(px(13.0)),
+                    )
+                    .child(
+                        view()
+                            .flex_row()
+                            .gap(px(6.0))
+                            .child(
+                                field(code, "6 位验证码")
+                                    .max_length(6)
+                                    .readonly(locked)
+                                    .auto_focus(true)
+                                    .on_submit(move |_: &str| verify()),
+                            )
+                            .child(
+                                ui::btn("验证登录", Kind::Accent, tint, verify)
+                                    .disabled(move || locked() || code.with(|v| v.len() != 6)),
+                            ),
+                    )
+                    .child(
+                        view()
+                            .flex_row()
+                            .justify_between()
+                            .child(
+                                ui::btn("更换邮箱", Kind::Link, tint, move || {
+                                    code.set(String::new());
+                                    now(screen, App::cancel_sign_in)
+                                })
+                                .disabled(locked),
+                            )
+                            .child(
+                                ui::btn("重新发送", Kind::Link, tint, send_code).disabled(locked),
+                            ),
                     )
             },
         ))
         .child(ui::line(
-            move || screen.with(|s| s.account.status.clone()),
+            move || {
+                screen.with(|s| {
+                    s.account.status.clone().filter(|_| {
+                        !s.account.awaiting_code && (!s.account.signed_in || devices_open.get())
+                    })
+                })
+            },
             11.0,
             ui::subtle,
         ))
@@ -902,18 +928,30 @@ fn devices(
         .pt(px(8.0))
         .border_t_1()
         .border_color(ui::hairline)
-        .child(ui::card_head(
-            "我的设备",
-            text(move || {
-                SharedString::from(data.with(|(d, l, _)| match (d, l) {
-                    (Some(d), Some(l)) => format!("已用 {}/{l}", d.len()),
-                    _ => String::new(),
-                }))
-            })
-            .text_size(px(11.0))
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(move || if full() { ui::warning() } else { ui::muted() }),
-        ))
+        .child(
+            view()
+                .flex_row()
+                .justify_between()
+                .items_center()
+                .child(
+                    text(move || {
+                        SharedString::from(data.with(|(d, l, _)| match (d, l) {
+                            (Some(d), Some(l)) => format!("已用 {}/{l}", d.len()),
+                            _ => String::new(),
+                        }))
+                    })
+                    .text_size(px(11.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(move || if full() { ui::warning() } else { ui::muted() }),
+                )
+                .child(
+                    ui::btn("刷新", Kind::Link, tint, move || {
+                        pending.set(None);
+                        account_act(screen, |c| async move { c.load_devices().await });
+                    })
+                    .disabled(move || data.with(|(_, _, w)| *w)),
+                ),
+        )
         .child(dynamic(move || {
             let (list, _, working) = data.get();
             let waiting = pending.get();
@@ -928,11 +966,13 @@ fn devices(
                 data.with(|(d, _, working)| match d {
                     None if *working => Some("正在读取设备…".to_owned()),
                     None => None,
+                    Some(d) if d.is_empty() => Some("暂无已登录设备".to_owned()),
                     Some(_) if full() => Some(
                         "名额已满。移除一台设备，或直接在新设备登录：会自动移除最久没用的那台。"
                             .to_owned(),
                     ),
-                    Some(_) => Some("移除后，那台设备会退出登录，再用需要重新登录。".to_owned()),
+                    Some(d) if d.len() > 1 => Some("移除后，那台设备会退出登录。".to_owned()),
+                    Some(_) => None,
                 })
             },
             11.0,
@@ -972,7 +1012,7 @@ fn device_row(
                 .child(
                     ui::btn("确认移除", Kind::LinkDanger, tint, move || {
                         pending.set(None);
-                        act(screen, move |c| async move { c.remove_device(id).await });
+                        account_act(screen, move |c| async move { c.remove_device(id).await });
                     })
                     .disabled(working),
                 )
@@ -1001,6 +1041,8 @@ fn device_row(
                         .gap(px(5.0))
                         .child(
                             text(d.name)
+                                .min_w(px(0.0))
+                                .flex_shrink(1.0)
                                 .text_size(px(12.0))
                                 .font_weight(FontWeight::MEDIUM)
                                 .number_of_lines(1),
@@ -1024,14 +1066,14 @@ fn device_row(
 fn diagnostics(screen: Signal<Screen>, tint: Memo<Tint>) -> impl IntoElement {
     let open = signal(false);
     let telemetry = signal(backend::core().telemetry().enabled());
-    ui::card()
+    ui::section()
         .child(drawer_head(
             open,
-            text("保护自检与故障工具")
+            text("设置与诊断")
                 .font_weight(FontWeight::MEDIUM)
                 .text_size(px(12.0))
                 .text_color(ui::muted),
-            || SharedString::from("保护自检与故障工具"),
+            || SharedString::from("设置与诊断"),
         ))
         .child(when(open, move || {
             view()
@@ -1125,24 +1167,8 @@ fn footer(screen: Signal<Screen>, tint: Memo<Tint>) -> impl IntoElement {
                 .gap(px(7.0))
                 .px(px(14.0))
                 .py(px(10.0))
-                .border_t_1()
-                .border_color(ui::hairline)
                 .child(
-                    view()
-                        .size(px(18.0))
-                        .rounded_full()
-                        .items_center()
-                        .justify_center()
-                        .bg(move || ui::wing(tint.get()).0)
-                        .child(
-                            text("S")
-                                .text_size(px(10.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(ui::white),
-                        ),
-                )
-                .child(
-                    text(move || SharedString::from(screen.with(|s| s.view.footer.clone())))
+                    text("关闭窗口后仍在托盘运行")
                         .flex_1()
                         .number_of_lines(1)
                         .text_size(px(11.5))

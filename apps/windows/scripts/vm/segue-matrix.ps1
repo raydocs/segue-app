@@ -288,7 +288,7 @@ function Row([string]$Name, [scriptblock]$Body) {
 # Tray labels built from code points: Windows PowerShell 5.1 reads a BOM-less
 # script as ANSI, so the file stays ASCII.
 $ExportLabel = -join [char[]](0x5BFC, 0x51FA, 0x8BCA, 0x65AD, 0x5305)                            # export diagnostics
-$ToolsLabel = -join [char[]](0x4FDD, 0x62A4, 0x81EA, 0x68C0, 0x4E0E, 0x6545, 0x969C, 0x5DE5, 0x5177) # self-check and tools
+$ToolsLabel = -join [char[]](0x8BBE, 0x7F6E, 0x4E0E, 0x8BCA, 0x65AD)                             # settings and diagnostics
 
 # ---- fixture -------------------------------------------------------------
 

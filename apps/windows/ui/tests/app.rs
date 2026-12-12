@@ -15,7 +15,7 @@ fn the_window_drives_the_core() -> Result<(), String> {
 
     // The tools drawer holds the export button UI Automation presses.
     assert!(!app.shows("导出诊断包"));
-    app.press("label:保护自检与故障工具")?;
+    app.press("label:设置与诊断")?;
     app.wait_for("导出诊断包")?;
     app.wait_for("自动发送错误报告")?;
 
@@ -28,6 +28,13 @@ fn the_window_drives_the_core() -> Result<(), String> {
     // The master switch connects through the service.
     app.press("label:AI 保护总开关")?;
     app.wait_for_within("AI 锁已生效", Duration::from_secs(5))?;
+
+    // Only collapse the picker after the service reports the selected exit.
+    app.press("label:节点 ny")?;
+    app.wait_for("推荐")?;
+    app.press("label:la")?;
+    app.wait_for("AI 固定走 la · 普通流量智能分流")?;
+    app.wait_for_gone("推荐", Duration::from_secs(2))?;
 
     // Quitting the tray icon asks first, and says protection stays.
     app.press("退出托盘图标")?;

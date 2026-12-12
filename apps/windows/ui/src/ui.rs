@@ -1,7 +1,3 @@
-//! The window's look: the macOS popover's Lumina Manta palette (light and
-//! dark), tinted by the protection phase, and the few controls every
-//! section uses. Colors are defined here and nowhere else.
-
 use nsh_base::{ButtonElement, button};
 use nsh_core::prelude::*;
 use segue_client::Phase;
@@ -45,7 +41,7 @@ pub fn muted() -> AdaptiveColor {
     c(0x00000094, 0xffffffa8)
 }
 pub fn subtle() -> AdaptiveColor {
-    c(0x00000070, 0xffffff73)
+    c(0x00000099, 0xffffffaa)
 }
 pub fn surface() -> AdaptiveColor {
     c(0x00000009, 0xffffff0e)
@@ -58,9 +54,6 @@ pub fn danger() -> AdaptiveColor {
 }
 pub fn warning() -> AdaptiveColor {
     c(0xb55905ff, 0xfabf24ff)
-}
-pub fn accent2() -> AdaptiveColor {
-    c(0x6366f2ff, 0xc4b5fdff)
 }
 pub fn sel_bg() -> AdaptiveColor {
     same(0x2563eb1a)
@@ -93,48 +86,19 @@ pub fn white() -> AdaptiveColor {
 pub fn accent(t: Tint) -> AdaptiveColor {
     match t {
         Tint::Blue => c(0x2663ebff, 0x94c4fcff),
-        Tint::Amber => same(0xb55905ff),
-        Tint::Red => same(0xe11c47ff),
-        Tint::Grey => same(0x737f99ff),
+        Tint::Amber => warning(),
+        Tint::Red => danger(),
+        Tint::Grey => muted(),
     }
 }
 
-/// The switch's and the manta's two gradient colors.
-pub fn wing(t: Tint) -> (AdaptiveColor, AdaptiveColor) {
-    match t {
-        Tint::Blue => (c(0x3b82f5ff, 0x61a6faff), c(0x6366f2ff, 0x828cf8ff)),
-        Tint::Amber => (same(0xd97806ff), same(0xb55405ff)),
-        Tint::Red => (same(0xe11c47ff), same(0xbf123dff)),
-        Tint::Grey => (same(0x94a3b857), same(0x94a3b857)),
-    }
-}
-
-pub fn hero(t: Tint) -> AdaptiveColor {
-    match t {
-        Tint::Blue => c(0x3b82f629, 0x60a5fa33),
-        Tint::Amber => same(0xf5b03033),
-        Tint::Red => same(0xf43f5e2e),
-        Tint::Grey => same(0x94a3b81a),
-    }
-}
-
-pub fn chip_bg(t: Tint) -> AdaptiveColor {
-    match t {
-        Tint::Blue => c(0x2563eb1f, 0x94c4fc29),
-        Tint::Amber => same(0xf59e0b24),
-        Tint::Red => same(0xf43f5e21),
-        Tint::Grey => same(0x94a3b829),
-    }
-}
-
-/// The kinds of button the window uses (the page's `.btn` classes).
+/// The kinds of button the window uses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
     Plain,
     Accent,
     Danger,
     SolidDanger,
-    /// Text only (`.link`).
     Link,
     LinkDanger,
 }
@@ -147,10 +111,11 @@ pub fn btn(
     on_press: impl Fn() + 'static,
 ) -> ButtonElement {
     let label_color = move || match kind {
-        Kind::Accent => accent(tint.get()),
+        Kind::Accent => white(),
         Kind::Danger | Kind::LinkDanger => danger(),
         Kind::SolidDanger => white(),
-        Kind::Link => muted(),
+        Kind::Link if tint.get() == Tint::Blue => accent(Tint::Blue),
+        Kind::Link => fg(),
         Kind::Plain => fg(),
     };
     let b = button()
@@ -159,13 +124,13 @@ pub fn btn(
         .items_center()
         .justify_center()
         .disabled_style(|s| s.opacity(0.5))
-        .child(text(label).text_size(px(11.5)).text_color(label_color));
+        .child(text(label).text_size(px(12.0)).text_color(label_color));
     match kind {
-        Kind::Link | Kind::LinkDanger => b,
+        Kind::Link | Kind::LinkDanger => b.py(px(3.0)).hover(|s| s.bg(surface)),
         _ => b
             .px(px(10.0))
-            .py(px(4.0))
-            .rounded(px(7.0))
+            .py(px(5.0))
+            .rounded(px(5.0))
             .border_1()
             .border_color(move || match kind {
                 Kind::Accent => sel_border(),
@@ -174,7 +139,7 @@ pub fn btn(
                 _ => hairline(),
             })
             .bg(move || match kind {
-                Kind::Accent => sel_bg(),
+                Kind::Accent => same(0x185bd4ff),
                 Kind::Danger => danger_wash(),
                 Kind::SolidDanger => solid_danger(),
                 _ => surface(),
@@ -188,24 +153,8 @@ pub fn actions() -> View {
     view().flex_row().flex_wrap().gap(px(6.0)).mt(px(2.0))
 }
 
-/// A rounded card (`.card`).
-pub fn card() -> View {
-    view()
-        .rounded(px(12.0))
-        .bg(surface)
-        .border_1()
-        .border_color(hairline)
-        .px(px(11.0))
-        .py(px(9.0))
-}
-
-/// A card's small grey header line with a value on the right.
-pub fn card_head(label: &'static str, value: impl IntoElement) -> View {
-    view()
-        .flex_row()
-        .justify_between()
-        .child(text(label).text_size(px(11.0)).text_color(subtle))
-        .child(value)
+pub fn section() -> View {
+    view().border_b_1().border_color(hairline).py(px(12.0))
 }
 
 /// A line of small text that is not drawn while empty.
