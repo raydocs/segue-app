@@ -1,0 +1,1 @@
+- Expand 连接详情 in the macOS menu to check the current node and local AI protection rules. The menu now labels replayed bytes separately from round-trip delay.

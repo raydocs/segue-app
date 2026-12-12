@@ -586,6 +586,25 @@ final class ConnectionModelTests: XCTestCase {
         XCTAssertEqual(fake.statusCalls, 0, "the helper body skipped the second control read")
     }
 
+    func testRuleSummaryRequiresLocalTunnelAndDNSReadback() async throws {
+        let helper = FakeHelper()
+        let fake = FakeControlClient()
+        var status = Self.helperStatus(armed: true, utun: true)
+        status.kernelStatusJSON = String(decoding: try Fixtures.data(named: "status-connected-live-exits"), as: UTF8.self)
+        helper.statusHandler = { status }
+        let model = makeModel(client: fake, helper: helper)
+        await model.refresh()
+        XCTAssertEqual(model.ruleSummary, "等待规则确认")
+        status.aiLayer = AILayerState.tunnel
+        status.dnsMode = AILayerState.kernel
+        await model.refresh()
+        XCTAssertEqual(model.ruleSummary, "本机隧道规则已生效")
+        status.held = false
+        await model.refresh()
+        XCTAssertEqual(model.ruleSummary, "本机保护规则不完整")
+        XCTAssertEqual(fake.statusCalls, 0)
+    }
+
     /// An older helper omits `kernelStatusJSON`. The poll keeps its direct
     /// control read so the readback still arrives.
     func testPollFallsBackToTheControlReadWhenTheHelperOmitsTheBody() async throws {

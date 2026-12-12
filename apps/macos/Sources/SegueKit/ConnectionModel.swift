@@ -81,6 +81,32 @@ public final class ConnectionModel: ObservableObject {
     public var holdUnproved: Bool {
         helperAvailability == .ready && helperArmed && !helperHeld
     }
+
+    /// The service reads local rules back. It cannot observe the address a
+    /// remote AI service sees, even when the kernel has a connected path.
+    public var ruleSummary: String {
+        switch helperAvailability {
+        case .unknown: return "等待保护服务回执"
+        case .notInstalled: return "未安装保护服务"
+        case .unauthorized: return "保护服务拒绝访问"
+        case .versionMismatch: return "保护服务版本不匹配"
+        case .ready: break
+        }
+        if isRevoked { return "设备已吊销" }
+        if aiListError != nil { return "AI 名单异常" }
+        if holdUnproved || aiLayerMode == AILayerState.degraded { return "本机保护规则不完整" }
+        if helperKernelState == "kernel_failed" { return "内核异常，AI 访问暂停" }
+        if helperLastError == "kernel_reconnect_timeout" { return "重连超时，AI 访问暂停" }
+        if lastError != nil { return "无法确认最新状态" }
+        if !helperArmed { return "未开启" }
+        if aiLayerMode == AILayerState.guardMode { return "隧道未就绪，AI 访问暂停" }
+        if let helperLastError, !helperLastError.isEmpty { return "保护服务报错，请查看提示" }
+        guard showsConnected, aiLayerMode == AILayerState.tunnel, dnsMode == AILayerState.kernel else {
+            return "等待规则确认"
+        }
+        return "本机隧道规则已生效"
+    }
+
     @Published public private(set) var aiLayerMode: String?
     @Published public private(set) var dnsMode: String?
     @Published public private(set) var tunInterface: String?

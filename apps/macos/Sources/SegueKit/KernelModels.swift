@@ -88,8 +88,8 @@ public struct TunState: Codable, Equatable, Sendable {
 
 public struct KernelExitQuality: Codable, Equatable, Sendable {
     public var srttMs: UInt64?
-    public var loss: Double
-    public var stalls: UInt64
+    public var loss: Double?
+    public var stalls: UInt64?
 
     enum CodingKeys: String, CodingKey {
         case srttMs = "srtt_ms"
@@ -101,6 +101,24 @@ public struct KernelExitQuality: Codable, Equatable, Sendable {
         self.srttMs = srttMs
         self.loss = loss
         self.stalls = stalls
+    }
+
+    public init(from decoder: Decoder) throws {
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        srttMs = try? fields.decode(UInt64.self, forKey: .srttMs)
+        stalls = try? fields.decode(UInt64.self, forKey: .stalls)
+        if let ratio = try? fields.decode(Double.self, forKey: .loss), (0...1).contains(ratio) {
+            loss = ratio
+        }
+    }
+
+    // Before the first control PONG the kernel also supplies two zero
+    // counters. They alone are not evidence of a measured path.
+    public var measured: Bool { srttMs != nil || (loss ?? 0) > 0 || (stalls ?? 0) > 0 }
+
+    public var replayText: String? {
+        guard measured, let loss else { return nil }
+        return loss > 0 && loss < 0.001 ? "<0.1%" : String(format: "%.1f%%", loss * 100)
     }
 }
 
@@ -132,6 +150,17 @@ public struct KernelExitInfo: Codable, Equatable, Sendable, Identifiable {
         self.name = name
         self.quality = quality
         self.carrier = carrier
+    }
+
+    public init(from decoder: Decoder) throws {
+        if let legacy = try? decoder.singleValueContainer().decode(String.self) {
+            name = legacy
+            return
+        }
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        name = try fields.decode(String.self, forKey: .name)
+        quality = try? fields.decode(KernelExitQuality.self, forKey: .quality)
+        carrier = try? fields.decode(KernelExitCarrier.self, forKey: .carrier)
     }
 }
 
@@ -194,14 +223,8 @@ public struct KernelStatus: Codable, Equatable, Sendable {
         posture = try container.decode(KernelPosture.self, forKey: .posture)
         exitChoice = try container.decode(String.self, forKey: .exitChoice)
         currentExit = try container.decodeIfPresent(String.self, forKey: .currentExit)
-        if let detailed = try? container.decode([KernelExitInfo].self, forKey: .exits) {
-            exitDetails = detailed
-            exits = detailed.map(\.name)
-        } else {
-            let names = try container.decode([String].self, forKey: .exits)
-            exits = names
-            exitDetails = names.map { KernelExitInfo(name: $0, quality: nil) }
-        }
+        exitDetails = try container.decode([KernelExitInfo].self, forKey: .exits)
+        exits = exitDetails.map(\.name)
         revoked = try container.decode(Bool.self, forKey: .revoked)
         controlRefused = try container.decode([ControlRefusal].self, forKey: .controlRefused)
         policy = try container.decode(KernelPolicyStatus.self, forKey: .policy)

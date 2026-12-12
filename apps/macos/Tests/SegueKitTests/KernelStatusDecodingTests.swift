@@ -52,6 +52,25 @@ final class KernelStatusDecodingTests: XCTestCase {
         XCTAssertEqual(decoded, status)
     }
 
+    func testPartialQualityDoesNotInventHealthySamplesOrDropTheExit() throws {
+        let data = Data(#"""
+        ["legacy",
+         {"name":"waiting","quality":{"srtt_ms":null,"loss":0,"stalls":0}},
+         {"name":"partial","quality":{"srtt_ms":42,"loss":1.5},"carrier":{"rung":1}},
+         {"name":"replay","quality":{"loss":0.0001,"stalls":3}}]
+        """#.utf8)
+        let exits = try JSONDecoder().decode([KernelExitInfo].self, from: data)
+        XCTAssertEqual(exits.map(\.name), ["legacy", "waiting", "partial", "replay"])
+        XCTAssertNil(exits[0].quality)
+        XCTAssertEqual(exits[1].quality?.measured, false)
+        XCTAssertNil(exits[1].quality?.replayText)
+        XCTAssertEqual(exits[2].quality?.srttMs, 42)
+        XCTAssertNil(exits[2].quality?.loss)
+        XCTAssertNil(exits[2].quality?.stalls)
+        XCTAssertNil(exits[2].carrier)
+        XCTAssertEqual(exits[3].quality?.replayText, "<0.1%")
+    }
+
     func testReconnectingFixture() throws {
         let status = try Fixtures.status("status-reconnecting")
         XCTAssertEqual(status.state, .reconnecting)
