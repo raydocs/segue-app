@@ -14,7 +14,7 @@ pub enum Tint {
 impl Tint {
     pub fn of(phase: Phase) -> Self {
         match phase {
-            Phase::Off | Phase::Disarming => Tint::Grey,
+            Phase::Off | Phase::Preparing | Phase::Disarming => Tint::Grey,
             Phase::Connecting | Phase::ProtectedOffline => Tint::Amber,
             Phase::Failed => Tint::Red,
             _ => Tint::Blue,
@@ -32,10 +32,19 @@ fn same(both: u32) -> AdaptiveColor {
 }
 
 pub fn bg() -> AdaptiveColor {
-    c(0xfbfcffff, 0x171c29ff)
+    c(0xfffdf7ff, 0x142123ff)
+}
+pub fn cinnabar() -> AdaptiveColor {
+    c(0xc53712ff, 0xff996fff)
+}
+pub fn porcelain() -> AdaptiveColor {
+    c(0xfff6eaff, 0x332822ff)
+}
+pub fn solid_red() -> AdaptiveColor {
+    same(0xc53712ff)
 }
 pub fn fg() -> AdaptiveColor {
-    c(0x111827ff, 0xf3f4f6ff)
+    c(0x14242aff, 0xf3f4f6ff)
 }
 pub fn muted() -> AdaptiveColor {
     c(0x00000094, 0xffffffa8)

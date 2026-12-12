@@ -676,7 +676,7 @@ impl Model {
                 _ if kernel_failed => ("内核服务异常", "AI 服务暂不可用，请重新连接".into()),
                 _ => ("连接出现异常", "无法确认保护状态，请重新检测".into()),
             },
-            _ => ("保护已关闭", "打开开关，让 AI 走专属节点".into()),
+            _ => ("保护已关闭", "连接后，AI 将走专属节点".into()),
         };
 
         let (ai_badge, ai_detail): (&str, String) = match phase {
@@ -725,6 +725,8 @@ impl Model {
                 "内核退出详情：{}",
                 line.chars().take(120).collect::<String>()
             ))
+        } else if service_error == Some("kernel_reconnect_timeout") {
+            Some("上次重连超时，请检查网络后重试。".into())
         } else {
             service_error.filter(|e| *e != KERNEL_FAILED).map(|e| {
                 conflict::failure_reason(e, &conflicts)

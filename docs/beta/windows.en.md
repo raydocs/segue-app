@@ -47,13 +47,15 @@ Common cases:
 
 ## 3. Connect and pick an exit
 
-1. Once signed in, click the **main switch** next to the status. Segue downloads your configuration automatically on the first connection.
+1. Once signed in, click **连接** (Connect) in the center of the pond. Segue downloads your configuration automatically on the first connection. Click **取消** (Cancel) to cancel a pending connection.
 2. The title shows **正在连接…** (connecting), then **已保护连接** (protected). AI traffic only goes through Segue. Other traffic uses smart routing.
 3. Click **节点** (Node) to open the list. It closes when the switch succeeds.
    - **自动优选** (Auto, tagged 推荐, recommended): Segue picks the best exit. This is the right choice for most people.
    - Or click a specific exit.
    - The list appears once you are connected, and you can only switch while connected.
-4. To turn protection off, click the switch again. Everything then goes direct and the AI lock is released.
+4. To turn protection off, click **断开** (Disconnect). Wait for **保护已关闭** (Protection off) to confirm that all traffic goes direct and the AI lock has been released.
+
+Clicking a fish does not toggle protection. Read the title for the connection status. Turning off animation effects in Windows keeps the pond still.
 
 **States you may see:**
 

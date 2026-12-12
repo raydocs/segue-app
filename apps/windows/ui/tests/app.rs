@@ -25,9 +25,21 @@ fn the_window_drives_the_core() -> Result<(), String> {
     app.press("取消")?;
     app.wait_for_gone("确认恢复网络", Duration::from_secs(2))?;
 
-    // The master switch connects through the service.
+    // Cancelling an arm before its first connected read-back must not
+    // briefly advertise success, or strand the switch in its busy state.
+    app.press("label:设置与诊断")?;
+    app.press("label:AI 保护总开关")?;
+    app.wait_for("正在建立隧道")?;
+    app.wait_for("取消")?;
+    assert!(!app.shows("AI 锁已生效"));
+    app.press("label:AI 保护总开关")?;
+    app.wait_for("保护已关闭")?;
+    app.wait_for("连接")?;
+
+    // A fresh attempt shows Disconnect only after the service confirms.
     app.press("label:AI 保护总开关")?;
     app.wait_for_within("AI 锁已生效", Duration::from_secs(5))?;
+    app.wait_for("断开")?;
 
     // Only collapse the picker after the service reports the selected exit.
     app.press("label:节点 ny")?;
@@ -38,8 +50,11 @@ fn the_window_drives_the_core() -> Result<(), String> {
 
     // Quitting the tray icon asks first, and says protection stays.
     app.press("退出托盘图标")?;
-    app.wait_for("退出托盘图标不会解除 AI 保护锁，如需彻底关闭请先拨动上方总开关。")?;
+    app.wait_for("退出托盘图标不会解除 AI 保护锁，如需彻底关闭请先断开保护。")?;
     app.press("取消")?;
     app.wait_for_gone("确认退出", Duration::from_secs(2))?;
+    app.press("label:AI 保护总开关")?;
+    app.wait_for("保护已关闭")?;
+    assert!(!app.shows("AI 锁已生效"));
     Ok(())
 }

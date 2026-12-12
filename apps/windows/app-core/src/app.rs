@@ -288,6 +288,12 @@ impl App {
     /// refuses, and a PC that never synced or whose ticket expired syncs
     /// first and connects only if the service took the bundle.
     pub async fn connect(&self) -> View {
+        self.connect_if(|| true).await
+    }
+
+    /// A sync can outlast the user's decision to connect. Finish the sync
+    /// (including its rollback floors), but don't arm a cancelled attempt.
+    pub async fn connect_if(&self, still_wanted: impl FnOnce() -> bool) -> View {
         if self.account.configured() {
             if !self.account.signed_in() {
                 self.account.note("请先登录账号，再开启保护。");
@@ -296,6 +302,9 @@ impl App {
             if self.account.must_sync_before_connect() && !self.sync().await {
                 return self.view();
             }
+        }
+        if !still_wanted() {
+            return self.view();
         }
         let Some((serial, generation)) = ({
             let mut m = self.model();
@@ -1518,6 +1527,8 @@ mod tests {
         assert!(account.signed_in && account.error.is_none(), "{account:?}");
         assert_eq!(account.policy_version, Some(1));
 
+        assert_eq!(app.connect_if(|| false).await.phase, Phase::Off);
+        assert_eq!(app.refresh().await.phase, Phase::Off, "cancel never armed");
         assert_eq!(app.connect().await.phase, Phase::Connecting);
         assert_eq!(fake.bundles(), 1, "a fresh ticket needs no second sync");
     }
