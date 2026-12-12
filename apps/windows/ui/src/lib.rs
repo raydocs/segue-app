@@ -4,6 +4,7 @@
 
 pub mod backend;
 mod ime;
+mod pond;
 pub mod ui;
 mod window;
 
@@ -39,7 +40,15 @@ pub fn App() -> impl IntoElement {
 
 fn content() -> impl IntoElement {
     let core = backend::core();
-    let screen = signal(core.screen(core.view()));
+    // The first pipe read can take seconds. Don't show a disconnected pond
+    // (or offer Connect) before the service has answered.
+    let mut initial = core.view();
+    initial.phase = segue_client::Phase::Preparing;
+    initial.chip = "检测中";
+    initial.title = "正在检测保护状态…".into();
+    initial.subtitle.clear();
+    initial.switch_disabled = true;
+    let screen = signal(core.screen(initial));
     let win = current_window();
     {
         let w = win.clone();
