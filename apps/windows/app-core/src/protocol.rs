@@ -487,21 +487,27 @@ fn exit_names<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::
 /// One exit's carrier ladder from `GET /v1/status`: the carrier new dials
 /// use (`kind` is a fixed code: `reality`, `hy2`, `xhttp_reality`, `other`)
 /// and how often it fell back and recovered since the kernel started.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExitCarrier {
+    pub rung: Option<u64>,
     pub kind: String,
     pub fallbacks: u64,
     pub recoveries: u64,
 }
 
-/// Each exit's carrier, by exit name. Empty for a kernel that does not
-/// report one.
-pub fn exit_carriers(kernel_status_json: &str) -> Vec<(String, ExitCarrier)> {
-    #[derive(Deserialize)]
-    struct Exit {
-        name: String,
-        carrier: ExitCarrier,
-    }
+/// Last per-exit snapshot. No measurement timestamp is supplied. Control
+/// RTT is smoothed; loss is an aged fraction of bytes replayed, not packet
+/// loss. Stalls count abandoned carriers with outstanding work.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ExitDetail {
+    pub name: String,
+    pub srtt_ms: Option<u64>,
+    pub loss: Option<f64>,
+    pub stalls: Option<u64>,
+    pub carrier: Option<ExitCarrier>,
+}
+
+pub fn exit_details(kernel_status_json: &str) -> Vec<ExitDetail> {
     #[derive(Deserialize)]
     struct Doc {
         #[serde(default)]
@@ -512,8 +518,17 @@ pub fn exit_carriers(kernel_status_json: &str) -> Vec<(String, ExitCarrier)> {
     };
     doc.exits
         .into_iter()
-        .filter_map(|e| serde_json::from_value::<Exit>(e).ok())
-        .map(|e| (e.name, e.carrier))
+        .filter_map(|mut e| {
+            let name = e.get("name")?.as_str()?.to_owned();
+            let q = &e["quality"];
+            Some(ExitDetail {
+                name,
+                srtt_ms: q["srtt_ms"].as_u64(),
+                loss: q["loss"].as_f64().filter(|n| (0.0..=1.0).contains(n)),
+                stalls: q["stalls"].as_u64(),
+                carrier: serde_json::from_value(e["carrier"].take()).ok(),
+            })
+        })
         .collect()
 }
 

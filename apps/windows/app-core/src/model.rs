@@ -10,7 +10,7 @@ use crate::conflict::{self, Conflict};
 use crate::diagnostics::{ReadbackSample, SnapshotInput};
 use crate::loopback_proxy::{ClearProxyOutcome, LocalSurvey};
 use crate::protocol::{
-    ai_layer, exit_carriers, release, ExitCarrier, HelperStatus, KernelStatus, KERNEL_FAILED,
+    ai_layer, exit_details, release, ExitDetail, HelperStatus, KernelStatus, KERNEL_FAILED,
     PROTOCOL_VERSION,
 };
 use crate::telemetry::Event;
@@ -92,8 +92,7 @@ pub struct Model {
     /// Conflict kinds in the last read-back and survey, so each kind is
     /// reported once when it appears.
     conflict_kinds: Vec<String>,
-    /// Each exit's carrier ladder in the last read-back.
-    carriers: Vec<(String, ExitCarrier)>,
+    exit_details: Vec<ExitDetail>,
 }
 
 /// How long a Connect may take before it is reported as a timeout.
@@ -120,7 +119,7 @@ impl Default for Model {
             connect_started: None,
             reconnect_started: None,
             conflict_kinds: Vec::new(),
-            carriers: Vec::new(),
+            exit_details: Vec::new(),
         }
     }
 }
@@ -296,12 +295,12 @@ impl Model {
             .kernel_status_json
             .as_deref()
             .and_then(|json| serde_json::from_str(json).ok());
-        let carriers = status
+        let exits = status
             .kernel_status_json
             .as_deref()
-            .map(exit_carriers)
+            .map(exit_details)
             .unwrap_or_default();
-        self.note_carriers(carriers);
+        self.note_carriers(exits);
         self.note_transitions(old_helper.as_ref(), old_kernel_state.as_deref(), &status);
         self.helper = Some(status);
         self.note_conflicts();
@@ -422,13 +421,14 @@ impl Model {
     /// kinds; `attempts` counts moves one read-back saw. A kernel restart
     /// resets the counters, so a drop counts from zero. The same events as
     /// the Mac app.
-    fn note_carriers(&mut self, new: Vec<(String, ExitCarrier)>) {
-        for (name, now) in &new {
+    fn note_carriers(&mut self, new: Vec<ExitDetail>) {
+        for exit in &new {
+            let Some(now) = &exit.carrier else { continue };
             let before = self
-                .carriers
+                .exit_details
                 .iter()
-                .find(|(n, _)| n == name)
-                .map(|(_, c)| c)
+                .find(|e| e.name == exit.name)
+                .and_then(|e| e.carrier.as_ref())
                 .filter(|b| now.fallbacks >= b.fallbacks && now.recoveries >= b.recoveries);
             let moves = [
                 (
@@ -457,7 +457,7 @@ impl Model {
                 self.events.push(event);
             }
         }
-        self.carriers = new;
+        self.exit_details = new;
     }
 
     /// The health sample sent every 30 minutes.
@@ -474,11 +474,12 @@ impl Model {
             event = event
                 .tag("kernel_state", &k.state)
                 .tag("posture", &k.posture);
-            let current = self
-                .carriers
+            if let Some(c) = self
+                .exit_details
                 .iter()
-                .find(|(n, _)| Some(n) == k.current_exit.as_ref());
-            if let Some((_, c)) = current {
+                .find(|e| Some(&e.name) == k.current_exit.as_ref())
+                .and_then(|e| e.carrier.as_ref())
+            {
                 event = event.tag("carrier", &c.kind);
             }
         }
@@ -857,8 +858,37 @@ impl Model {
 
         let switch_on = shows_connected || connecting || guarding || armed;
         let exits = k.map(|k| k.exits.clone()).unwrap_or_default();
+        let rules = match self.availability {
+            Availability::NotInstalled => "未安装保护服务",
+            Availability::Unauthorized => "保护服务拒绝访问",
+            Availability::VersionMismatch => "保护服务版本不匹配",
+            Availability::Unknown => "等待保护服务回执",
+            _ if self.poll_error.is_some() => "读取失败，状态未知",
+            _ if revoked => "设备已吊销",
+            _ if ai_list_error.is_some() => "AI 名单异常",
+            _ if degraded => "本机保护规则不完整",
+            _ if !armed => "未开启",
+            _ if dns_blocked => "其他程序拦截了 DNS",
+            _ if kernel_failed => "内核异常，AI 访问暂停",
+            _ if service_error == Some("kernel_reconnect_timeout") => "重连超时，AI 访问暂停",
+            _ if layer == Some(ai_layer::GUARD) => "隧道未就绪，AI 访问暂停",
+            _ if service_error.is_some() => "保护服务报错，请查看提示",
+            _ if shows_connected
+                && layer == Some(ai_layer::TUNNEL)
+                && dns == Some(ai_layer::KERNEL) =>
+            {
+                "本机隧道规则已生效"
+            }
+            _ => "等待规则确认",
+        };
+        let current_node =
+            current_exit.filter(|_| phase == Phase::Connected && self.poll_error.is_none());
+        let path = current_node.and_then(|name| self.exit_details.iter().find(|e| e.name == name));
         View {
             phase,
+            rules,
+            current_node: current_node.map(str::to_owned),
+            path: path.cloned(),
             dns_blocked,
             chip,
             title: title.into(),
@@ -925,6 +955,9 @@ pub struct Alert {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct View {
     pub phase: Phase,
+    pub rules: &'static str,
+    pub current_node: Option<String>,
+    pub path: Option<ExitDetail>,
     pub dns_blocked: bool,
     pub chip: &'static str,
     pub title: String,
@@ -1042,6 +1075,38 @@ mod tests {
     use segue_helper::RefusalCode;
 
     use super::*;
+
+    #[test]
+    fn path_uses_the_current_exit_and_drops_stale_or_missing_evidence() {
+        use crate::protocol::{fixtures, Envelope};
+        let mut model = Model::default();
+        let mut status = Envelope::decode(fixtures::HELPER_STATUS.as_bytes())
+            .unwrap()
+            .status
+            .unwrap();
+        let mut kernel: serde_json::Value =
+            serde_json::from_str(fixtures::KERNEL_CONNECTED).unwrap();
+        kernel["exit_choice"] = serde_json::json!("auto");
+        kernel["exits"] = serde_json::json!([
+            {"name":"la", "quality":{"srtt_ms":7,"loss":0.5,"stalls":1}},
+            {"name":"ny", "quality":{"srtt_ms":null,"loss":1.1,"stalls":3}}
+        ]);
+        status.kernel_status_json = Some(kernel.to_string());
+        model.apply(status);
+        let view = model.view();
+        assert_eq!(view.rules, "等待规则确认");
+        let path = view.path.unwrap();
+        assert_eq!(path.name, "ny");
+        assert_eq!(
+            (path.srtt_ms, path.loss, path.stalls),
+            (None, None, Some(3))
+        );
+        assert!(path.carrier.is_none());
+        let serial = model.begin_read();
+        model.settle_poll(serial, Err(ClientError::TimedOut));
+        assert!(model.view().path.is_none());
+        assert_eq!(model.view().rules, "读取失败，状态未知");
+    }
 
     /// Each move of an exit's carrier ladder is one `carrier` event with
     /// fixed kinds only; the health sample names the carrier in use.

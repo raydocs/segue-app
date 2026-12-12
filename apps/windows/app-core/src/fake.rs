@@ -400,6 +400,11 @@ fn connected_kernel_json(choice: Option<&str>) -> String {
         serde_json::from_str(fixtures::KERNEL_CONNECTED).expect("status-connected.json");
     kernel["control_refused"] = Value::Array(Vec::new());
     kernel["tun"]["interface"] = Value::String(WINTUN.into());
+    kernel["exits"] = serde_json::json!([
+        "la",
+        {"name":"ny", "quality":{"srtt_ms":42,"loss":0.012,"stalls":2},
+         "carrier":{"kind":"hy2","rung":1,"fallbacks":1,"recoveries":0}}
+    ]);
     if let Some(choice) = choice {
         kernel["exit_choice"] = Value::String(choice.into());
         if choice != "auto" {
