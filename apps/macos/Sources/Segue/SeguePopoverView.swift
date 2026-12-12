@@ -10,6 +10,7 @@ struct SeguePopoverView: View {
     /// `Telemetry.enabledKey`; on unless the user turns it off.
     @AppStorage("segue.telemetryEnabled") private var telemetryEnabled: Bool = true
 
+    @State private var detailsExpanded = false
     @State private var diagnosticsExpanded = false
     @State private var showingQuitNotice = false
     @State private var emailInput = ""
@@ -109,6 +110,7 @@ struct SeguePopoverView: View {
         }
         .onDisappear {
             exitsExpanded = false
+            detailsExpanded = false
             diagnosticsExpanded = false
             showingQuitNotice = false
             devicesExpanded = false
@@ -243,8 +245,8 @@ struct SeguePopoverView: View {
                 if id == model.currentExit { Text("当前").font(.caption).foregroundStyle(.secondary) }
                 Spacer()
                 if let quality {
-                    if quality.loss > 0 { Text("丢包 \(quality.loss, format: .percent)") }
-                    if quality.stalls > 0 { Text("停顿 \(quality.stalls)") }
+                    if let loss = quality.loss, loss > 0, let replay = quality.replayText { Text("重放 \(replay)") }
+                    if let stalls = quality.stalls, stalls > 0 { Text("中断 \(stalls)") }
                     if let ms = quality.srttMs { Text("\(ms) ms").monospacedDigit() }
                 }
             }
@@ -471,6 +473,7 @@ struct SeguePopoverView: View {
     }
 
     private func requestEmergencyRestore() {
+        detailsExpanded = false
         diagnosticsExpanded = false
         devicesExpanded = false
         pendingDeviceRemoval = nil
@@ -490,7 +493,16 @@ struct SeguePopoverView: View {
     @ViewBuilder private var footer: some View {
         HStack {
             Button {
+                detailsExpanded.toggle()
+                diagnosticsExpanded = false
+            } label: {
+                Label("连接详情", systemImage: detailsExpanded ? "chevron.down" : "chevron.right")
+            }
+            .accessibilityValue(detailsExpanded ? "已展开" : "已收起")
+            Spacer()
+            Button {
                 diagnosticsExpanded.toggle()
+                detailsExpanded = false
             } label: {
                 Label("设置与诊断", systemImage: diagnosticsExpanded ? "chevron.down" : "chevron.right")
             }
@@ -502,6 +514,7 @@ struct SeguePopoverView: View {
             }
         }
         .buttonStyle(.plain).font(.callout).foregroundStyle(.secondary)
+        if detailsExpanded { connectionDetails }
         if showingQuitNotice {
             HStack {
                 Text(switchIsOn ? "退出图标不会解除 AI 锁。要断开，请先关闭保护。" : "退出后可从「应用程序」重新打开 Segue。")
@@ -533,6 +546,44 @@ struct SeguePopoverView: View {
             Text("只发送错误代码、版本号与连接状态，不含访问的网站、IP、邮箱或文件路径。")
                 .font(.caption).foregroundStyle(.secondary)
         }
+    }
+
+    private var connectionDetails: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            detailRow("AI 保护", model.ruleSummary)
+            if visualState == .connected, visibleError == nil, let node = model.currentExit {
+                let path = model.exitDetails.first { $0.name == node }
+                detailRow("当前节点", node)
+                if let quality = path?.quality, quality.measured {
+                    let delay = quality.srttMs.map { "\($0) ms" } ?? "暂无数据"
+                    detailRow("平滑往返 / 字节重放", "\(delay) / \(quality.replayText ?? "暂无数据")")
+                    detailRow("传输中断累计", quality.stalls.map { "\($0) 次" } ?? "暂无数据")
+                } else {
+                    detailRow("节点质量", "暂无数据")
+                }
+                if let carrier = path?.carrier {
+                    let kind = ["reality": "REALITY", "hy2": "HY2", "xhttp_reality": "XHTTP REALITY", "other": "其他"][carrier.kind] ?? "未知"
+                    detailRow("新连接传输方式", "\(kind) · \(carrier.rung == 0 ? "主线路" : "备用线路")")
+                    detailRow("回退 / 恢复累计", "\(carrier.fallbacks) / \(carrier.recoveries) 次")
+                } else if path?.quality?.measured == true {
+                    detailRow("新连接传输方式", "暂无数据")
+                }
+            } else {
+                detailRow("节点质量", "暂无数据")
+            }
+            Text("上次获取的本机状态，未验证 AI 服务看到的出口。")
+                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+        }
+        .font(.callout).monospacedDigit()
+    }
+
+    private func detailRow(_ label: String, _ value: String) -> some View {
+        HStack {
+            Text(label).foregroundStyle(.secondary).fixedSize()
+            Spacer(minLength: 6)
+            Text(value).fontWeight(.medium).lineLimit(1).truncationMode(.middle)
+        }
+        .accessibilityElement(children: .combine)
     }
 
     private var visibleError: String? {

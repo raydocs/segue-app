@@ -64,11 +64,16 @@ Common cases:
 2. The title shows **正在连接…** (connecting), then **已保护连接** (protected). AI traffic only goes through Segue. Other traffic uses smart routing.
 3. Click **节点** (Node) to open the list. It closes when the switch succeeds.
    - **自动优选** (Auto): Segue picks an exit for you. This is the right choice for most people.
-   - Or click a specific exit. The number on the right is its latency in milliseconds; lower is faster.
+   - Or click a specific exit. The number in milliseconds is its smoothed control-channel round trip.
    - The list appears once you are connected. Before that it says the list loads after connecting.
 4. Click **断开** (Disconnect) to turn protection off. Once the title reads **保护已关闭**, all traffic goes direct and the AI lock is released.
 
 Read the title to check protection. Clicking a fish never changes the connection. Turn on Reduce Motion in macOS to keep the pond still.
+
+**连接详情** (Connection details) shows the last local rule and current node snapshot. It cannot verify the exit an AI service sees. It uses the menu’s existing two-second refresh without probing. Missing measurements show **暂无数据** (No data).
+
+- Smoothed round trip measures the control channel, not AI response time. Replay is the share of bytes resent on another transport. Older observations gradually lose weight.
+- An interruption means a transport was abandoned with work outstanding. Interruptions, fallbacks and recoveries count from kernel startup per node. Past events do not imply a current fault. The transport shown is for new connections.
 
 **States you may see:**
 
