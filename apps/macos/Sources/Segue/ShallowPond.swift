@@ -18,11 +18,17 @@ struct ShallowPond: NSViewRepresentable {
 }
 
 final class Pond: NSView {
+    static let surfaceImage = NSImage(size: NSSize(width: 348, height: 144), flipped: true) { _ in
+        guard let c = NSGraphicsContext.current?.cgContext else { return false }
+        c.translateBy(x: 0, y: -30)
+        Pond.surface(c)
+        return true
+    }
+
     private var state: MantaVisualState?
     private var reduced = false
     private var night = false
     private var timer: Timer?
-    private var surfaceImage: NSImage?
     private var visible = false
     private var now: Double { ProcessInfo.processInfo.systemUptime }
     private var started = -Double.infinity
@@ -198,17 +204,30 @@ final class Pond: NSView {
         wake()
     }
 
-    override func draw(_ dirtyRect: NSRect) {
-        guard let c = NSGraphicsContext.current?.cgContext, let state else { return }
-        if surfaceImage == nil {
-            surfaceImage = NSImage(size: bounds.size, flipped: true) { _ in
-                guard let c = NSGraphicsContext.current?.cgContext else { return false }
-                c.translateBy(x: 0, y: -30)
-                Self.surface(c)
-                return true
-            }
-        }
-        surfaceImage?.draw(in: bounds, from: .zero, operation: .copy, fraction: 1, respectFlipped: true, hints: nil)
+    override var wantsUpdateLayer: Bool { true }
+
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        if visible { needsDisplay = true }
+    }
+
+    override func updateLayer() {
+        guard visible, let state, let layer else { return }
+        // Only the moving foreground changes. Match the display to avoid
+        // converting a full sRGB bitmap on every Core Animation commit.
+        let scale = layer.contentsScale
+        let width = Int(ceil(bounds.width * scale)), height = Int(ceil(bounds.height * scale))
+        let display = window?.screen?.colorSpace
+        let space = display?.colorSpaceModel == .rgb ? display?.cgColorSpace : nil
+        guard width > 0, height > 0 else { return }
+        guard let c = CGContext(
+            data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
+            space: space ?? CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue)
+        else { return }
+        defer { layer.contents = c.makeImage() }
+        c.translateBy(x: 0, y: CGFloat(height))
+        c.scaleBy(x: scale, y: -scale)
         c.translateBy(x: 0, y: -30)
         let t = now
         let age = t - started
