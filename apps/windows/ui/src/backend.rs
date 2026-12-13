@@ -142,7 +142,7 @@ fn account() -> Account {
     let Some(config) = CloudConfig::load() else {
         return Account::unconfigured();
     };
-    let Ok(cloud) = CloudTransport::new(&config) else {
+    let Ok(cloud) = CloudTransport::new(&config, runtime().handle()) else {
         return Account::unconfigured();
     };
     #[cfg(windows)]
@@ -178,7 +178,7 @@ fn account() -> Account {
 /// account's session, as on the Mac.
 fn updater() -> Option<update::Updater> {
     let config = CloudConfig::load()?;
-    let feed = CloudTransport::new(&config).ok()?;
+    let feed = CloudTransport::new(&config, runtime().handle()).ok()?;
     update::Updater::for_running_app(Box::new(feed), cloud::trusted(&config.policy_public_keys))
         .map(|updater| updater.with_entries(config.base_urls().unwrap_or_default()))
 }

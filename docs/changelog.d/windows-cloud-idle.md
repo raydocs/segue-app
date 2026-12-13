@@ -1,0 +1,1 @@
+- Windows now refreshes devices on the first click after an idle connection closes. Sign-in distinguishes an unavailable cloud configuration from a network failure.

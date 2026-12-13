@@ -16,6 +16,7 @@ use segue_client::{
     TrustedKey,
 };
 use serde::Deserialize;
+use tokio::runtime::Handle;
 
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(6);
 pub const RESPONSE_TIMEOUT: Duration = Duration::from_secs(60);
@@ -148,19 +149,22 @@ pub fn trusted(keys: &[KeyJson]) -> Vec<TrustedKey> {
 pub struct CloudTransport {
     urls: Vec<String>,
     client: reqwest::Client,
-    runtime: tokio::runtime::Runtime,
+    runtime: Handle,
     client_header: String,
     preferred: Mutex<usize>,
     access_token: Mutex<Option<Secret>>,
 }
 
 impl CloudTransport {
-    pub fn new(config: &CloudConfig) -> Result<Self, TransportError> {
-        Self::with_timeouts(config, CONNECT_TIMEOUT, RESPONSE_TIMEOUT)
+    /// Use the tray's running I/O driver so pooled connections observe a
+    /// server's idle close even when no blocking request is in progress.
+    pub fn new(config: &CloudConfig, runtime: &Handle) -> Result<Self, TransportError> {
+        Self::with_timeouts(config, runtime, CONNECT_TIMEOUT, RESPONSE_TIMEOUT)
     }
 
-    pub fn with_timeouts(
+    fn with_timeouts(
         config: &CloudConfig,
+        runtime: &Handle,
         connect: Duration,
         response: Duration,
     ) -> Result<Self, TransportError> {
@@ -173,14 +177,10 @@ impl CloudTransport {
             .timeout(response)
             .build()
             .map_err(|_| TransportError::Unavailable)?;
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .map_err(|_| TransportError::Unavailable)?;
         Ok(Self {
             urls,
             client,
-            runtime,
+            runtime: runtime.clone(),
             client_header: format!("windows/{}", env!("CARGO_PKG_VERSION")),
             preferred: Mutex::new(0),
             access_token: Mutex::new(None),
@@ -242,21 +242,23 @@ impl HttpTransport for CloudTransport {
     /// Blocks; call it off the UI's async runtime (`spawn_blocking`).
     fn send(&self, req: &ApiRequest) -> Result<ApiResponse, TransportError> {
         let start = *self.preferred.lock().expect("preferred lock") % self.urls.len();
-        let mut last = Err(TransportError::Unavailable);
+        let mut last_response = None;
         for offset in 0..self.urls.len() {
             let index = (start + offset) % self.urls.len();
             let result = self.runtime.block_on(self.attempt(&self.urls[index], req));
             match result {
-                Ok(response) if matches!(response.status, 502..=504) => last = Ok(response),
+                Ok(response) if matches!(response.status, 502..=504) => {
+                    last_response = Some(response)
+                }
                 Ok(response) => {
                     *self.preferred.lock().expect("preferred lock") = index;
                     return Ok(response);
                 }
                 Err(TransportError::Refused) => return Err(TransportError::Refused),
-                Err(error) => last = Err(error),
+                Err(TransportError::Unavailable) => continue,
             }
         }
-        last
+        last_response.ok_or(TransportError::Unavailable)
     }
 }
 
@@ -270,6 +272,14 @@ mod tests {
     use super::*;
 
     type Seen = Arc<Mutex<Vec<(u16, String)>>>;
+
+    fn runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap()
+    }
 
     /// A loopback HTTP server. `reply` is `None` to accept and never answer.
     fn server(reply: Option<(u16, &'static str)>, seen: &Seen) -> u16 {
@@ -341,8 +351,10 @@ mod tests {
         let silent = server(None, &seen);
         let busy = server(Some((503, "{}")), &seen);
         let good = server(Some((200, r#"{"ok":true}"#)), &seen);
+        let rt = runtime();
         let cloud = CloudTransport::with_timeouts(
             &config(&[silent, busy, good]),
+            rt.handle(),
             Duration::from_millis(300),
             Duration::from_secs(2),
         )
@@ -376,6 +388,69 @@ mod tests {
     }
 
     #[test]
+    fn an_unreachable_fallback_does_not_mask_a_bootstrap_error() {
+        let seen = Arc::default();
+        let body = r#"{"error":{"code":"CATALOG_UNAVAILABLE"}}"#;
+        let origin = server(Some((503, body)), &seen);
+        let silent = server(None, &seen);
+        let rt = runtime();
+        let cloud = CloudTransport::with_timeouts(
+            &config(&[origin, silent]),
+            rt.handle(),
+            Duration::from_millis(300),
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        let reply = cloud.send(&get("/api/v1/bootstrap")).unwrap();
+        assert_eq!(
+            (reply.status, reply.body.as_slice()),
+            (503, body.as_bytes())
+        );
+        assert_eq!(seen.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn first_device_refresh_after_an_idle_close_uses_a_fresh_connection() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (close, idle) = std::sync::mpsc::channel();
+        let (closed, ready) = std::sync::mpsc::channel();
+        let origin = std::thread::spawn(move || {
+            for version in [1, 2] {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                let mut reader = BufReader::new(&stream);
+                let mut line = String::new();
+                while reader.read_line(&mut line).unwrap() > 0 && line != "\r\n" {
+                    line.clear();
+                }
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\n{version}"
+                )
+                .unwrap();
+                if version == 1 {
+                    idle.recv().unwrap();
+                    stream.shutdown(std::net::Shutdown::Write).unwrap();
+                    // Wait for the client to notice EOF, without sleeping or polling.
+                    assert_eq!(stream.read(&mut [0]).unwrap(), 0);
+                    closed.send(()).unwrap();
+                }
+            }
+        });
+        let rt = runtime();
+        let cloud = CloudTransport::new(&config(&[port]), rt.handle()).unwrap();
+        let devices = get("/api/v1/me");
+        assert_eq!(cloud.send(&devices).unwrap().body, b"1");
+        close.send(()).unwrap();
+        ready.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_eq!(cloud.send(&devices).unwrap().body, b"2");
+        origin.join().unwrap();
+    }
+
+    #[test]
     fn a_client_error_does_not_fail_over() {
         let seen: Seen = Arc::default();
         let first = server(
@@ -383,7 +458,8 @@ mod tests {
             &seen,
         );
         let second = server(Some((200, "{}")), &seen);
-        let cloud = CloudTransport::new(&config(&[first, second])).unwrap();
+        let rt = runtime();
+        let cloud = CloudTransport::new(&config(&[first, second]), rt.handle()).unwrap();
         assert_eq!(cloud.send(&get("/api/v1/bootstrap")).unwrap().status, 401);
         assert_eq!(seen.lock().unwrap().len(), 1);
     }
