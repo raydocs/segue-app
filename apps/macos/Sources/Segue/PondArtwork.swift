@@ -40,7 +40,7 @@ struct Orbit {
         var length = 0.0
         for i in 0...4096 {
             let a = Double(i) * 2 * pi / 4096
-            let p = point(-112 * cos(a), -44 * sin(a))
+            let p = point(-112 * cos(a), -56 * sin(a))
             length += hypot(p.x - prev.x, p.y - prev.y)
             while Double(spine.count) <= length * 4 { spine.append(p) }
             prev = p
@@ -168,7 +168,11 @@ private struct Koi {
             let flick = power * (1.05 + 9.6 * w * w) * sin(phase - 6.4 * w + 0.55 * sin(phase * 0.52))
             let bend = 4.4 * sin(5.4 * w - 1.1) + flick + turn * pow(1 - w, 3) + lean * sin(w * 3.6)
             let x = 174 + p.x - dy * bend + lift * 0.45
-            let y = 103 + p.y + dx * bend - lift * (1.00 + 0.19 * sin(4 * w + phase * 0.3))
+            // Shorten the leap near the top edge before placing the fins.
+            // Clamping individual glyphs alone flattens the whole silhouette.
+            let depth = 103 + p.y + dx * bend
+            let rise = lift * (1 + 0.19 * sin(4 * w + phase * 0.3))
+            let y = depth - min(rise, max(0, depth - 47))
             for part in slice {
                 let flare = 1 + power * 0.13 * sin(phase - 0.8) * smooth((abs(part.v) - 8) / 8)
                 let v = part.v * scale * flare * (1 + lift * 0.009)
@@ -262,7 +266,7 @@ extension Pond {
             turn: 6 * charge, lift: lift * 32 - 4 * charge - 10 * (1 - fade), lean: lean)
     }
 
-    private func ripple(_ c: CGContext, _ p: CGPoint, _ time: Double, _ size: Double) {
+    func ripple(_ c: CGContext, _ p: CGPoint, _ time: Double, _ size: Double) {
         for age in [time, time - 0.15] where age > 0 && age < 0.92 {
             let k = 1 - pow(1 - age / 0.92, 1.6)
             wave(c, p, 4 + size * k, 3 + size * k * 0.44, 0.95 * (1 - k), jade)

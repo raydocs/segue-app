@@ -373,11 +373,16 @@ final class ConnectionModelTests: XCTestCase {
 
     func testTransportFailureKeepsConnectedReadback() async throws {
         let parts = try await connectFully()
+        let read = parts.helper.statusHandler
         parts.helper.statusHandler = { throw HelperClientError.transport }
         await parts.model.refresh()
         XCTAssertTrue(parts.model.showsConnected)
+        XCTAssertTrue(parts.model.statusReadFailed)
         XCTAssertEqual(parts.model.helperAvailability, .ready)
         XCTAssertEqual(parts.model.lastError, "无法连接此 Mac 上的保护服务。")
+        parts.helper.statusHandler = read
+        await parts.model.refresh()
+        XCTAssertFalse(parts.model.statusReadFailed)
     }
 
     func testPollingBacksOffWhenMenuCloses() async throws {

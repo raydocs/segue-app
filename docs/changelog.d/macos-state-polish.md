@@ -1,0 +1,1 @@
+- The menu bar now distinguishes protection states by shape and tooltip. Connect stands out, Disconnect stays in place, and reopening a protected connection shows a brief ripple. Connection details show the node, delay and route, with technical counters in diagnostics.

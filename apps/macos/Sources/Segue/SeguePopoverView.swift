@@ -29,6 +29,14 @@ struct SeguePopoverView: View {
 
     private var needsLogin: Bool { account.hasCloudConfiguration && !account.isSignedIn }
     private var busy: Bool { model.isBusy || account.isWorking || powerActionInFlight }
+    private var vermilion: Color { Color(red: 0.77, green: 0.21, blue: 0.07) }
+    private var warning: Color { scheme == .dark ? Color(red: 1, green: 0.64, blue: 0.48) : vermilion }
+
+    private var exitLabel: String {
+        if model.exitChoice != "auto" { return KernelExitInfo.displayName(model.exitChoice) }
+        guard visualState == .connected, let node = model.currentExit else { return "自动优选" }
+        return "自动 · \(KernelExitInfo.displayName(node))"
+    }
 
     private var status: (title: String, detail: String, mark: String, label: String, color: Color) {
         if model.isCancelling {
@@ -36,11 +44,15 @@ struct SeguePopoverView: View {
         }
         switch visualState {
         case .connected:
-            return ("已保护连接", "AI 走专属节点，普通流量智能分流", "[+]", "AI 锁已生效", .accentColor)
+            let node = model.currentExit.map(KernelExitInfo.displayName) ?? "专属节点"
+            return ("已保护连接", "AI 经 \(node) · 其他流量智能分流", "[+]", visualState.summary, .primary)
         case .connecting:
-            return ("正在连接…", "连接完成前，AI 服务暂不可用", "[~]", "正在建立隧道", .orange)
+            return ("正在连接…", "连接完成前，AI 服务暂不可用", "[~]", visualState.summary, warning)
         case .guarding:
-            return ("隧道重连中", "普通网页仍可使用，可等待或重新连接", "[~]", "AI 访问已暂停", .orange)
+            if model.helperLastError == "kernel_reconnect_timeout" {
+                return ("隧道重连超时", "请检查网络后重新连接", "[~]", "AI 访问已暂停", warning)
+            }
+            return ("隧道重连中", "普通网页仍可使用，正在自动重试", "[~]", "AI 访问已暂停", warning)
         case .error:
             let title: String
             let detail: String
@@ -57,9 +69,12 @@ struct SeguePopoverView: View {
             case _ where model.isRevoked:
                 title = "设备已吊销"
                 detail = "此设备无法连接，请退出登录后重新登录"
+            case _ where model.statusReadFailed:
+                title = "无法确认保护状态"
+                detail = "请重新检测"
             case _ where model.holdUnproved || model.aiLayerMode == AILayerState.degraded || model.aiListError != nil:
                 title = "AI 保护未完全生效"
-                detail = "请暂停使用 AI，导出诊断包并反馈"
+                detail = canOfferDirectReconnect ? "请暂停使用 AI，重新连接后再试" : "请暂停使用 AI，重新检测保护状态"
             case _ where model.helperKernelState == "kernel_failed":
                 title = "内核服务异常"
                 detail = "AI 服务暂不可用，请重新连接"
@@ -67,7 +82,7 @@ struct SeguePopoverView: View {
                 title = "连接出现异常"
                 detail = "无法确认保护状态，请重新检测"
             }
-            return (title, detail, "[!]", "需要处理", .red)
+            return (title, detail, "[!]", visualState.summary, warning)
         case .off:
             if model.helperAvailability == .unknown {
                 return ("正在检测保护状态…", "", "[...]", "检测中", .secondary)
@@ -140,7 +155,7 @@ struct SeguePopoverView: View {
     }
 
     private var showsPond: Bool {
-        model.helperAvailability == .ready && visualState != .error && !model.restoreNeedsConfirmation
+        model.helperAvailability == .ready && !model.restoreNeedsConfirmation
             && (!needsLogin || switchIsOn)
     }
 
@@ -148,13 +163,13 @@ struct SeguePopoverView: View {
         let state = status
         return VStack(spacing: 0) {
             HStack(spacing: 6) {
-                Image(systemName: "water.waves").foregroundStyle(.orange).accessibilityHidden(true)
+                Image(systemName: "water.waves").foregroundStyle(warning).accessibilityHidden(true)
                 Text("Segue").font(.system(size: 15, weight: .bold, design: .rounded))
                 Spacer()
-                Text(verbatim: "\(state.mark) \(state.label)")
+                Text(verbatim: state.mark)
                     .font(.system(size: 12, weight: .medium, design: .monospaced))
-                    .foregroundStyle(visualState == .connected ? Color.primary : state.color)
-                    .accessibilityLabel(state.label)
+                    .foregroundStyle(state.color).accessibilityHidden(true)
+                Text(state.label).font(.system(size: 12, weight: .medium)).foregroundStyle(state.color)
             }
             .padding(.horizontal, 18)
             .padding(.top, 14)
@@ -168,7 +183,8 @@ struct SeguePopoverView: View {
                 VStack(alignment: showsPond ? .center : .leading, spacing: 5) {
                     Text(state.title).font(.system(size: 21, weight: .semibold)).accessibilityAddTraits(.isHeader)
                     if !state.detail.isEmpty {
-                        Text(state.detail).font(.callout).foregroundStyle(.secondary)
+                        Text(state.detail).font(.callout).foregroundStyle(.primary.opacity(0.74))
+                            .multilineTextAlignment(showsPond ? .center : .leading)
                     }
                 }
                 .fixedSize(horizontal: false, vertical: true)
@@ -190,15 +206,16 @@ struct SeguePopoverView: View {
     private var pondSwitch: some View {
         let cancel = preparing || visualState == .connecting
         let active = switchIsOn && !cancel
-        let red = Color(red: 0.82, green: 0.22, blue: 0.075)
+        let primary = !active && !cancel && visualState != .error
+        let paper = scheme == .dark ? Color(red: 0.08, green: 0.13, blue: 0.14) : Color(red: 1, green: 0.99, blue: 0.96)
         return Button(action: handlePowerToggle) {
             Text(model.isCancelling ? "等待" : cancel ? "取消" : active ? "断开" : "连接")
                 .font(.system(size: 14, weight: .semibold))
-                .foregroundStyle(active ? Color.white : red)
+                .foregroundStyle(primary ? Color.white : warning)
                 .frame(width: 50, height: 50)
-                .background(Circle().fill(active ? red : Color(red: 1, green: 0.97, blue: 0.92)))
-                .overlay(Circle().strokeBorder(red, lineWidth: 1.25))
-                .shadow(color: red.opacity(0.17), radius: 5, y: 2)
+                .background(Circle().fill(primary ? vermilion : paper))
+                .overlay(Circle().strokeBorder(primary ? vermilion : warning, lineWidth: 1.5))
+                .shadow(color: vermilion.opacity(primary ? 0.17 : 0), radius: 5, y: 2)
                 .contentShape(Circle())
         }
         .buttonStyle(.plain)
@@ -208,28 +225,23 @@ struct SeguePopoverView: View {
     }
 
     @ViewBuilder private var exits: some View {
-        DisclosureGroup(isExpanded: $exitsExpanded) {
+        Button { exitsExpanded.toggle() } label: {
+            HStack {
+                Label("节点", systemImage: exitsExpanded ? "chevron.down" : "chevron.right")
+                Spacer()
+                Text(exitLabel).fontWeight(.medium).lineLimit(1).truncationMode(.middle)
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain).accessibilityValue(exitsExpanded ? "已展开" : "已收起")
+        if exitsExpanded {
             VStack(spacing: 2) {
                 exitRow("auto", title: "自动优选", quality: nil)
                 ForEach(model.exitDetails) { exit in
-                    exitRow(exit.name, title: exit.name, quality: exit.quality)
+                    exitRow(exit.name, title: KernelExitInfo.displayName(exit.name), quality: exit.quality)
                 }
                 if model.exitDetails.isEmpty { Text("连接后可切换节点").foregroundStyle(.secondary) }
             }
-            .padding(.top, 6)
-        } label: {
-            HStack {
-                Text("节点").foregroundStyle(.secondary)
-                Spacer()
-                Text(model.currentExit ?? (model.exitChoice == "auto" ? "自动优选" : model.exitChoice))
-                    .font(.system(.body, design: .monospaced).weight(.medium))
-                    .lineLimit(1).truncationMode(.middle)
-                if model.exitChoice == "auto", model.currentExit != nil {
-                    Text("自动").foregroundStyle(.secondary).font(.callout)
-                }
-            }
-            .contentShape(Rectangle())
-            .onTapGesture { exitsExpanded.toggle() }
         }
         Divider()
     }
@@ -289,7 +301,7 @@ struct SeguePopoverView: View {
         } else {
             login
         }
-        if let error = account.errorMessage { Text(error).foregroundStyle(.red) }
+        if let error = account.errorMessage { Text(error).foregroundStyle(warning) }
         if let message = account.statusMessage, account.challengeId == nil,
            !account.isSignedIn || devicesExpanded || diagnosticsExpanded {
             Text(message).font(.callout).foregroundStyle(.secondary)
@@ -420,29 +432,24 @@ struct SeguePopoverView: View {
 
     @ViewBuilder private var recovery: some View {
         if model.restoreNeedsConfirmation {
-            Text("恢复网络会立即断开连接并解除 AI 锁，AI 流量可能直连。")
+            Text("恢复网络会立即断开连接并解除 AI 保护，AI 流量可能直连。")
             HStack {
                 Button("取消") { model.cancelRestoreNetwork() }
                 Button("确认恢复网络", role: .destructive) { Task { await model.confirmRestoreNetwork() } }
             }.disabled(model.isBusy)
         }
         if let notice = model.notice { Text(notice) }
-        if let error = visibleError { Text(error).foregroundStyle(.red) }
-        if model.kernelState == .connected && !model.showsConnected && !model.reasonText.isEmpty
-            && !helperUnavailable && !model.isRevoked {
-            Text(model.reasonText)
+        if let error = visibleError, error != model.conflictDescription {
+            Text(error.replacingOccurrences(of: "（[a-z0-9_]+）$", with: "", options: .regularExpression)).foregroundStyle(warning)
         }
         if let message = installMessage {
-            Text(message.text).foregroundStyle(message.isError ? Color.red : .primary)
+            Text(message.text).foregroundStyle(message.isError ? warning : .primary)
         }
         if model.showsConnected && model.hasControlRefusal {
             Text("部分中继拒绝了控制通道，请重新连接或更新 Segue。")
         }
-        if let detail = helperDiagnosticDetail, detail != model.conflictDescription {
-            Text(detail).foregroundStyle(.red)
-        }
         if !helperUnavailable {
-            if let conflict = model.conflictDescription { Text(conflict) }
+            if let conflict = model.conflictDescription { Text(conflict).foregroundStyle(warning) }
             if let dead = model.deadLoopbackDescription {
                 Text(dead)
                 Button("关闭失效代理/DNS") { Task { _ = await model.clearBrokenLoopbackSettings() } }
@@ -454,21 +461,18 @@ struct SeguePopoverView: View {
                 if helperUnavailable && (installCanHelp || installer.isInstalling) {
                     Button(installButtonTitle) { Task { await installer.install(helper: model.helperAvailability) } }
                         .buttonStyle(.borderedProminent).disabled(!installCanHelp)
-                }
-                if canOfferDirectReconnect {
+                } else if canOfferDirectReconnect {
                     Button("重新连接") { Task { await model.connect() } }
                         .buttonStyle(.borderedProminent)
                 } else {
                     Button("重新检测") { Task { await model.refresh() } }
-                }
-                if visualState == .error && !helperUnavailable {
-                    Button("导出诊断包", action: exportDiagnostics)
+                        .buttonStyle(.borderedProminent)
                 }
                 if canOfferDirectEmergencyRestore {
-                    Button("急救恢复网络", role: .destructive, action: requestEmergencyRestore)
+                    Button("急救恢复网络", role: .destructive, action: requestEmergencyRestore).tint(warning)
                 }
             }
-            .controlSize(.small).disabled(model.isBusy)
+            .tint(vermilion).disabled(model.isBusy)
         }
     }
 
@@ -484,7 +488,7 @@ struct SeguePopoverView: View {
 
     @ViewBuilder private func updateBanner(_ release: ReleaseInfo) -> some View {
         Text(updates.isForced ? "当前版本已停止支持，请更新到 Segue \(release.version)。" : "Segue \(release.version) 可以更新了。")
-        if case let .failed(message) = updates.phase { Text(message).foregroundStyle(.red) }
+        if case let .failed(message) = updates.phase { Text(message).foregroundStyle(warning) }
         Button(updates.phase == .installing ? "正在更新…" : "更新并重启") { Task { await updates.install() } }
             .disabled(updates.phase == .installing || installer.isInstalling || model.isBusy)
         Divider()
@@ -512,18 +516,24 @@ struct SeguePopoverView: View {
             Button(showingQuitNotice ? "确认退出" : "退出图标") {
                 if showingQuitNotice { NSApp.terminate(nil) } else { showingQuitNotice = true }
             }
+            .keyboardShortcut("q", modifiers: .command)
+            .foregroundStyle(.secondary)
         }
-        .buttonStyle(.plain).font(.callout).foregroundStyle(.secondary)
-        if detailsExpanded { connectionDetails }
+        .buttonStyle(.plain).font(.callout)
+        if detailsExpanded { connectionDetails(diagnostic: false) }
         if showingQuitNotice {
             HStack {
-                Text(switchIsOn ? "退出图标不会解除 AI 锁。要断开，请先关闭保护。" : "退出后可从「应用程序」重新打开 Segue。")
+                Text(switchIsOn ? "退出图标不会断开连接或解除 AI 保护。" : "退出后可从「应用程序」重新打开 Segue。")
                 Button("取消") { showingQuitNotice = false }
             }
         }
         if diagnosticsExpanded {
             LabeledContent("保护服务", value: helperHealthText)
-            LabeledContent("AI 锁 / DNS", value: aiLayerHealthText)
+            LabeledContent("AI 保护 / DNS", value: aiLayerHealthText)
+            if let error = visibleError { Text(error).foregroundStyle(warning) }
+            if let detail = helperDiagnosticDetail { Text(detail).foregroundStyle(warning) }
+            if model.kernelState == .connected && !model.showsConnected { Text(model.reasonText) }
+            connectionDetails(diagnostic: true)
             LabeledContent("签名策略", value: policyHealthText)
             LabeledContent("隧道接口", value: model.tunInterface ?? "未建立")
             if let since = model.connectedSince, model.showsConnected {
@@ -548,31 +558,33 @@ struct SeguePopoverView: View {
         }
     }
 
-    private var connectionDetails: some View {
+    private func connectionDetails(diagnostic: Bool) -> some View {
         VStack(alignment: .leading, spacing: 6) {
-            detailRow("AI 保护", model.ruleSummary)
+            if diagnostic || model.ruleSummary != "本机隧道规则已生效" {
+                detailRow("AI 保护", model.ruleSummary)
+            }
             if visualState == .connected, visibleError == nil, let node = model.currentExit {
                 let path = model.exitDetails.first { $0.name == node }
-                detailRow("当前节点", node)
-                if let quality = path?.quality, quality.measured {
-                    let delay = quality.srttMs.map { "\($0) ms" } ?? "暂无数据"
-                    detailRow("平滑往返 / 字节重放", "\(delay) / \(quality.replayText ?? "暂无数据")")
-                    detailRow("传输中断累计", quality.stalls.map { "\($0) 次" } ?? "暂无数据")
+                if diagnostic {
+                    detailRow("节点标识", node)
+                    if let quality = path?.quality, quality.measured {
+                        detailRow("字节重放", quality.replayText ?? "暂无数据")
+                        detailRow("传输中断累计", quality.stalls.map { "\($0) 次" } ?? "暂无数据")
+                    }
+                    if let carrier = path?.carrier {
+                        detailRow("新连接传输方式", carrier.kind.uppercased())
+                        detailRow("回退 / 恢复累计", "\(carrier.fallbacks) / \(carrier.recoveries) 次")
+                    }
                 } else {
-                    detailRow("节点质量", "暂无数据")
+                    detailRow("当前节点", KernelExitInfo.displayName(node))
+                    detailRow("延迟", path?.quality?.srttMs.map { "\($0) ms" } ?? "暂无数据")
+                    detailRow("新连接线路", path?.carrier.map { $0.rung == 0 ? "主线路" : "备用线路" } ?? "暂无数据")
                 }
-                if let carrier = path?.carrier {
-                    let kind = ["reality": "REALITY", "hy2": "HY2", "xhttp_reality": "XHTTP REALITY", "other": "其他"][carrier.kind] ?? "未知"
-                    detailRow("新连接传输方式", "\(kind) · \(carrier.rung == 0 ? "主线路" : "备用线路")")
-                    detailRow("回退 / 恢复累计", "\(carrier.fallbacks) / \(carrier.recoveries) 次")
-                } else if path?.quality?.measured == true {
-                    detailRow("新连接传输方式", "暂无数据")
-                }
-            } else {
-                detailRow("节点质量", "暂无数据")
             }
-            Text("上次获取的本机状态，未验证 AI 服务看到的出口。")
-                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            if diagnostic {
+                Text("上次获取的本机状态，未验证 AI 服务看到的出口。")
+                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
         }
         .font(.callout).monospacedDigit()
     }
@@ -604,7 +616,7 @@ struct SeguePopoverView: View {
         }
         if model.aiLayerMode == AILayerState.degraded {
             if let helperErr = model.helperLastError, !helperErr.isEmpty {
-                return "AI 护盾降级（\(helperErr)），请恢复网络或导出诊断包。"
+                return "AI 保护降级（\(helperErr)）"
             }
             return nil
         }
@@ -666,11 +678,11 @@ struct SeguePopoverView: View {
     }
 
     private var canOfferDirectReconnect: Bool {
-        guard !model.restoreNeedsConfirmation, !helperUnavailable, !model.isRevoked else {
+        guard !model.restoreNeedsConfirmation, !helperUnavailable, !model.isRevoked, !model.statusReadFailed else {
             return false
         }
         return (model.showsConnected && model.hasControlRefusal)
-            || (model.helperArmed && !model.showsConnected && !model.isConnecting)
+            || (model.helperArmed && (!model.showsConnected || visualState == .error) && !model.isConnecting)
     }
 
     private var canOfferDirectEmergencyRestore: Bool {

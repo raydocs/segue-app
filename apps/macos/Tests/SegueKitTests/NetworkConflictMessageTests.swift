@@ -19,7 +19,7 @@ final class NetworkConflictMessageTests: XCTestCase {
         let file = NetworkConflict(kind: NetworkConflict.resolverFile, owner: "sing-box", detail: "example.com")
         XCTAssertEqual(
             ConnectionModel.conflictFailureMessage(code: "resolver_file_foreign", conflicts: [tun, file]),
-            "sing-box 接管了 example.com 的域名解析，Segue 无法启用 AI 锁。请退出它或关闭它的 DNS 接管，然后重新连接。"
+            "sing-box 接管了 example.com 的域名解析，Segue 无法启用 AI 保护。请退出它或关闭它的 DNS 接管，然后重新连接。"
         )
         // With no scan result the failure still has a reason and keeps its code.
         XCTAssertTrue(ConnectionModel.conflictFailureMessage(code: "resolver_file_foreign", conflicts: [])?

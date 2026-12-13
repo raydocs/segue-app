@@ -27,8 +27,9 @@ final class Pond: NSView {
     private var now: Double { ProcessInfo.processInfo.systemUptime }
     private var started = -Double.infinity
     private var redSurfaced = -Double.infinity
-    private var origin = 78.0
-    private var target = 78.0
+    private let rest = [88.0, 88 + orbit.lap * 0.42]
+    private var origin = [0.0, 0.0]
+    private var reopened = -Double.infinity
     private var diving = 0
     private var offsets = [0.0, 0.0]
     private var touched = 0
@@ -62,7 +63,8 @@ final class Pond: NSView {
         visible = showing
         stop()
         if showing {
-            if state == .off && !reduced { started = now }
+            if !reduced && state == .off { started = now }
+            if !reduced && state == .connected { reopened = now }
             wake()
         }
     }
@@ -77,8 +79,8 @@ final class Pond: NSView {
         offsets = [0, 0]
         ready = true
         diving = 0
-        origin = 78
-        target = 78
+        origin = rest
+        reopened = -.infinity
     }
 
     func update(_ next: MantaVisualState, reduced: Bool, night: Bool) {
@@ -89,30 +91,28 @@ final class Pond: NSView {
         guard state != next || self.reduced != reduced else { return }
         let previous = state
         let t = now
-        let currentHead = head(at: t)
         let surfaced = redSurfaced
-        let positions = [offset(0, at: t), offset(1, at: t)]
+        let positions = [head(0, at: t), head(1, at: t)]
         stop()
         state = next
         self.reduced = reduced
         // Attach to an existing connection at rest. Only a new read-back
         // while visible can start a transition into the connected pose.
+        if visible && !reduced && previous == nil && next == .connected { reopened = t }
         if visible && !reduced && previous != next && (previous != nil || next == .off) {
             started = t
-            redSurfaced = previous == .off ? t : surfaced
+            let emerging = previous == .off || previous == .error
+            redSurfaced = emerging ? t : surfaced
             switch next {
             case .connecting, .guarding:
-                origin = previous == .off ? 18 : currentHead + positions[0]
-                target = origin + 185
+                origin[0] = emerging ? -36 : positions[0]
             case .connected:
-                origin = previous == .off ? 18 : currentHead
-                while target - origin < 225 { target += orbit.lap }
+                origin[0] = emerging ? -36 : positions[0]
+                origin[1] = rest[1] - 91
             case .off:
-                if previous != nil {
+                if previous != nil && previous != .error {
                     diving = previous == .connected ? 2 : 1
-                    offsets = positions
-                    origin = currentHead
-                    target = origin + 56
+                    origin = positions
                 }
             case .error:
                 started = -.infinity
@@ -122,15 +122,15 @@ final class Pond: NSView {
     }
 
     private func active(_ t: Double) -> Bool {
-        let duration = state == .off ? (diving > 0 ? 1.25 : 3.1) : 3.7
-        return t - started < duration || t - shy < 1.45 || t - leap < 2.1
+        let duration = state == .off ? (diving > 0 ? 1.25 : 3.1) : 4.4
+        return t - started < duration || t - reopened < 1.08 || t - shy < 1.45 || t - leap < 2.1
     }
 
     private func wake() {
         guard visible else { return }
         needsDisplay = true
         guard !reduced, active(now), timer == nil else { return }
-        let clock = Timer(timeInterval: 1.0 / 20, target: self, selector: #selector(frameTick), userInfo: nil, repeats: true)
+        let clock = Timer(timeInterval: 1.0 / 30, target: self, selector: #selector(frameTick), userInfo: nil, repeats: true)
         timer = clock
         RunLoop.main.add(clock, forMode: .common)
     }
@@ -143,10 +143,12 @@ final class Pond: NSView {
         }
     }
 
-    private func head(at t: Double) -> Double {
-        let u = clamp((t - started) / (diving > 0 ? 0.95 : 3.65))
-        let ease = 0.66 * u + 1.68 * u * u - 1.34 * u * u * u
-        return origin + (target - origin) * ease + 10 * sin(22 * u) * pow(sin(.pi * u), 2)
+    private func head(_ index: Int, at t: Double) -> Double {
+        let age = t - started
+        let start = origin[index]
+        if diving > 0 { return start + 34 * smooth(age / 0.95) }
+        let travel = index == 0 ? smooth(age / 3.85) : smooth((age - 0.48) / 3.92)
+        return start + (rest[index] - start) * travel + offset(index, at: t)
     }
 
     private func offset(_ index: Int, at t: Double) -> Double {
@@ -161,7 +163,7 @@ final class Pond: NSView {
         let location = convert(event.locationInWindow, from: nil)
         var closest = (0, Double.infinity)
         for index in 0...1 {
-            let s = head(at: t) + offset(index, at: t) + Double(index) * orbit.lap / 2
+            let s = head(index, at: t)
             for k in stride(from: 0, to: 96, by: 5) {
                 let p = world(s - Double(k) * (index == 0 ? 1 : 0.83))
                 let d = hypot(p.x - location.x, p.y - 30 - location.y)
@@ -214,10 +216,11 @@ final class Pond: NSView {
         if state == .error || (state == .off && (diving == 0 || age > 1.25)) { return }
         let count = diving > 0 ? diving : state == .connected ? 2 : 1
         for i in 0..<count {
-            let s = head(at: t) + offset(i, at: t) + Double(i) * orbit.lap / 2
-            let surfaced = i == 0 ? t - redSurfaced : age - 0.12
+            let s = head(i, at: t)
+            let surfaced = i == 0 ? t - redSurfaced : age - 0.48
             let fade = diving > 0 ? 1 - smooth(age / 0.9) : smooth(surfaced / 0.78)
-            drawFish(c, night: night, index: i, head: s, age: age, fade: fade,
+            if i == 0 && t - reopened < 1.08 { ripple(c, world(s - 30), t - reopened, 34) }
+            drawFish(c, night: night, index: i, head: s, age: i == 0 ? age : max(0, age - 0.48), fade: fade,
                      shy: i == touched ? t - shy : .infinity, leap: i == touched ? t - leap : .infinity)
         }
     }

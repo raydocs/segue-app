@@ -61,6 +61,7 @@ public final class ConnectionModel: ObservableObject {
     @Published public private(set) var statusLine: String
     @Published public private(set) var reasonText: String
     @Published public private(set) var showsConnected: Bool
+    @Published public private(set) var statusReadFailed = false
     @Published public private(set) var isBusy: Bool
     @Published public internal(set) var lastError: String?
     @Published public private(set) var notice: String?
@@ -626,7 +627,7 @@ public final class ConnectionModel: ObservableObject {
         case NetworkConflict.dnsOverride:
             return "\(who) 改写了系统 DNS（\(conflict.detail)）。请关闭它的 DNS 接管或 TUN 模式，或退出它。"
         case NetworkConflict.resolverFile:
-            return "\(who) 接管了 \(conflict.detail) 的域名解析，Segue 无法启用 AI 锁。请退出它或关闭它的 DNS 接管，然后重新连接。"
+            return "\(who) 接管了 \(conflict.detail) 的域名解析，Segue 无法启用 AI 保护。请退出它或关闭它的 DNS 接管，然后重新连接。"
         default:
             return "\(who) 正在接管网络。请退出或暂停它，然后再连接 Segue。"
         }
@@ -640,7 +641,7 @@ public final class ConnectionModel: ObservableObject {
         if let line = conflictDescription(conflicts.filter { $0.kind == NetworkConflict.resolverFile }) {
             return line
         }
-        return "另一个程序接管了 AI 域名的解析（/etc/resolver），Segue 无法启用 AI 锁。请退出其他 VPN 或代理程序，或关闭它的 DNS 接管，然后重新连接。（resolver_file_foreign）"
+        return "另一个程序接管了 AI 域名的解析（/etc/resolver），Segue 无法启用 AI 保护。请退出其他 VPN 或代理程序，或关闭它的 DNS 接管，然后重新连接。（resolver_file_foreign）"
     }
 
     @discardableResult
@@ -877,6 +878,7 @@ public final class ConnectionModel: ObservableObject {
         guard serial == readSerial else {
             return
         }
+        statusReadFailed = !helperOK || !kernelOK
         if helperOK && kernelOK && !restoreFailed {
             lastError = nil
         }
@@ -1172,7 +1174,7 @@ public final class ConnectionModel: ObservableObject {
             reasons.append("保护服务没有看到隧道。")
         }
         if !armed {
-            reasons.append("AI 锁未开启。")
+            reasons.append("AI 保护未开启。")
         }
         return reasons.joined(separator: " ")
     }
@@ -1391,7 +1393,7 @@ public final class ConnectionModel: ObservableObject {
         case HelperErrorCode.devVerbRefused:
             action = "正式版保护服务不接受此开发命令。"
         case HelperErrorCode.intentWriteFailed:
-            action = "未能保存 AI 锁意图，系统状态没有改变。请重试；仍失败时使用「急救恢复网络」。"
+            action = "未能保存 AI 保护意图，系统状态没有改变。请重试；仍失败时使用「急救恢复网络」。"
         case HelperErrorCode.bundleNotConfigured:
             action = "保护服务缺少配置目录。请修复保护服务。"
         case HelperErrorCode.bundleKernelConfigInvalid, HelperErrorCode.bundlePolicyInvalid,
@@ -1408,7 +1410,7 @@ public final class ConnectionModel: ObservableObject {
         case HelperErrorCode.staleGeneration:
             action = "请求已过期，系统状态没有改变。请重试。"
         case HelperErrorCode.releaseFailed:
-            action = "已清除 AI 锁意图，但系统规则暂未全部释放，后台正在重试；也可使用「急救恢复网络」。"
+            action = "已清除 AI 保护意图，但系统规则暂未全部释放，后台正在重试；也可使用「急救恢复网络」。"
         default:
             action = "保护服务拒绝了请求。"
         }

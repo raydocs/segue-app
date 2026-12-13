@@ -164,7 +164,8 @@ struct SegueApp: App {
             SeguePopoverView(model: model, account: account, installer: installer, updates: updates)
         } label: {
             Image(nsImage: iconStore.image)
-                .accessibilityLabel("Segue")
+                .accessibilityLabel(iconStore.label)
+                .help(iconStore.label)
         }
         .menuBarExtraStyle(.window)
     }
@@ -182,21 +183,32 @@ final class SegueAppDelegate: NSObject, NSApplicationDelegate {
 @MainActor
 final class MenuBarIconStore: ObservableObject {
     @Published private(set) var image: NSImage
+    var label: String { image.accessibilityDescription ?? "Segue" }
 
     private var observation: AnyCancellable?
 
     init(model: ConnectionModel) {
         let initial = MantaVisualState.from(model: model)
-        image = LuminaMantaEngine.renderMenuBarTemplateImage(state: initial, phase: 1.25)
+        image = initial.menuImage
 
         observation = model.objectWillChange
             .receive(on: RunLoop.main)
             .map { MantaVisualState.from(model: model) }
             .prepend(initial)
             .removeDuplicates()
-            .dropFirst()
             .sink { [weak self] state in
-                self?.image = LuminaMantaEngine.renderMenuBarTemplateImage(state: state, phase: 1.25)
+                self?.image = state.menuImage
+                // MenuBarExtra forwards the image but not its help to the status button.
+                DispatchQueue.main.async { [weak self] in
+                    var views = NSApp.windows.compactMap(\.contentView)
+                    while let view = views.popLast() {
+                        if let button = view as? NSStatusBarButton {
+                            button.toolTip = self?.label
+                            break
+                        }
+                        views.append(contentsOf: view.subviews)
+                    }
+                }
             }
     }
 }
