@@ -146,6 +146,15 @@ public struct KernelExitInfo: Codable, Equatable, Sendable, Identifiable {
 
     public var id: String { name }
 
+    /// The kernel's name remains the selection key. Preserve custom names verbatim.
+    public static func displayName(_ name: String) -> String {
+        switch name {
+        case "ny": return "纽约"
+        case "la": return "洛杉矶"
+        default: return name
+        }
+    }
+
     public init(name: String, quality: KernelExitQuality? = nil, carrier: KernelExitCarrier? = nil) {
         self.name = name
         self.quality = quality
