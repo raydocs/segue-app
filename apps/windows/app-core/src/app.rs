@@ -243,17 +243,31 @@ impl App {
     /// A status poll. Skipped while a user action is in flight, whose own
     /// reply carries the newer read-back.
     pub async fn refresh(&self) -> View {
-        let Some(serial) = ({
+        self.read_status(false).await
+    }
+
+    /// Only an explicit recheck acknowledges the last failed action. A
+    /// background poll or opening the tray must leave that message visible.
+    pub async fn recheck(&self) -> View {
+        self.read_status(true).await
+    }
+
+    async fn read_status(&self, explicit: bool) -> View {
+        let serial = {
             let mut m = self.model();
-            (!m.busy).then(|| m.begin_read())
-        }) else {
-            return self.view();
+            if m.busy || (explicit && !m.begin()) {
+                return m.view();
+            }
+            m.begin_read()
         };
         let result = self.service(Envelope::status_read()).await;
         let local = self.env.survey();
         let mut m = self.model();
         m.set_local(local);
         m.settle_poll(serial, result);
+        if explicit {
+            m.busy = false;
+        }
         m.view()
     }
 
@@ -927,7 +941,7 @@ mod tests {
         tokio::time::sleep(CONNECT_DELAY).await;
         let connected = app.refresh().await;
         assert_eq!(connected.phase, Phase::Connected);
-        assert_eq!(connected.subtitle, "AI 固定走 ny · 普通流量智能分流");
+        assert_eq!(connected.subtitle, "AI 经 纽约 · 其他流量智能分流");
         assert_eq!(connected.health[2].value, "有效 · v7");
         assert!(connected.alert.is_none());
 
@@ -952,6 +966,10 @@ mod tests {
         let polled = app.refresh().await;
         assert_eq!(polled.alert.and_then(|a| a.error), Some(error));
         assert!(!polled.switch_on);
+        let checked = app.recheck().await;
+        assert_eq!(checked.phase, Phase::Off);
+        assert!(checked.alert.is_none());
+        assert!(!checked.switch_disabled);
     }
 
     #[tokio::test(start_paused = true)]
@@ -988,6 +1006,16 @@ mod tests {
         let version = app("version").refresh().await;
         assert_eq!(version.title, "保护服务版本不匹配");
         assert!(version.alert.unwrap().reason.unwrap().contains("v2"));
+    }
+
+    #[tokio::test]
+    async fn a_degraded_or_timed_out_tunnel_offers_the_retry_it_describes() {
+        for scenario in ["degraded", "guard"] {
+            let view = app(scenario).refresh().await;
+            assert!(view.subtitle.contains("重新连接"));
+            let alert = view.alert.unwrap();
+            assert!(alert.offer_reconnect && !alert.offer_recheck);
+        }
     }
 
     #[tokio::test(start_paused = true)]
@@ -1409,7 +1437,7 @@ mod tests {
 
             let connected = h.app.refresh().await;
             assert_eq!(connected.phase, Phase::Connected);
-            assert_eq!(connected.subtitle, "AI 固定走 ny · 普通流量智能分流");
+            assert_eq!(connected.subtitle, "AI 经 纽约 · 其他流量智能分流");
             assert_eq!(connected.health[3].value, "Segue");
             assert_eq!(connected.health[3].tone, Tone::Ok);
             assert_eq!(connected.footer, "WinTun Segue · 托盘常驻");
@@ -1566,10 +1594,10 @@ mod tests {
 
         let la = connected.select_exit("la").await;
         assert_eq!(la.exit_choice, "la");
-        assert_eq!(la.exit, "la");
-        assert_eq!(la.subtitle, "AI 固定走 la · 普通流量智能分流");
+        assert_eq!(la.exit, "洛杉矶");
+        assert_eq!(la.subtitle, "AI 经 洛杉矶 · 其他流量智能分流");
         let auto = connected.select_exit("auto").await;
-        assert_eq!(auto.exit, "自动优选 · ny");
+        assert_eq!(auto.exit, "自动 · 纽约");
 
         let unknown = connected.select_exit("tokyo").await;
         assert!(unknown

@@ -8,13 +8,13 @@ mod pond;
 pub mod ui;
 mod window;
 
-use nsh_core::desktop::{QuitMode, WindowAttributes};
+use nsh_core::desktop::{QuitMode, WindowAttributes, WindowFrameStyle};
 use nsh_core::element::ImageSrc;
 use nsh_core::element::desktop::{
     MenuItem, current_window, set_quit_mode, set_tray, tray, window as app_window,
 };
 use nsh_core::prelude::*;
-use segue_app_core::icon;
+use ui::Tint;
 
 #[native_module("segue/native")]
 fn native(registry: &mut Registry) {
@@ -28,6 +28,9 @@ pub fn App() -> impl IntoElement {
     set_quit_mode(QuitMode::Explicit);
     let mut attributes = WindowAttributes::default();
     attributes.close_on_press = Some(false);
+    attributes.frame = Some(WindowFrameStyle::None);
+    attributes.taskbar = Some(false);
+    attributes.minimizable = Some(false);
     attributes.resizable = Some(false);
     attributes.maximizable = Some(false);
     app_window()
@@ -71,32 +74,38 @@ fn content() -> impl IntoElement {
     };
     refresh();
 
-    // The tray: the app icon, open and quit.
-    let w2 = win.clone();
-    set_tray(
-        tray()
-            .icon(ImageSrc::rgba(32, 32, icon::rgba(32)))
-            .tooltip("Segue")
-            .on_click(move |_| {
-                if win.state().is_some_and(|s| s.visible) {
-                    win.hide();
-                } else {
-                    ime::window_shown();
-                    win.show();
-                    win.focus();
-                    refresh();
-                }
-            })
-            .menu([
-                MenuItem::new("打开 Segue").on_select(move || {
-                    ime::window_shown();
-                    w2.show();
-                    w2.focus();
-                    refresh();
-                }),
-                MenuItem::new("退出托盘图标").on_select(window::quit_app),
-            ]),
-    );
-
-    window::panel(screen)
+    let anchor = signal(None);
+    let status = computed(move || screen.with(|s| (Tint::for_view(&s.view), s.view.chip)));
+    effect(move || {
+        let (tint, chip) = status.get();
+        let win = win.clone();
+        let w2 = win.clone();
+        set_tray(
+            tray()
+                .icon(ImageSrc::rgba(32, 32, ui::tray_icon(tint)))
+                .tooltip(format!("Segue · {chip}"))
+                .on_click(move |event| {
+                    if win.state().is_some_and(|s| s.visible) {
+                        win.hide();
+                    } else {
+                        anchor.set(event.bounds);
+                        ime::window_shown();
+                        win.show();
+                        win.focus();
+                        refresh();
+                    }
+                })
+                .menu([
+                    MenuItem::new("打开 Segue").on_select(move || {
+                        anchor.set(None);
+                        ime::window_shown();
+                        w2.show();
+                        w2.focus();
+                        refresh();
+                    }),
+                    MenuItem::new("退出托盘图标").on_select(window::quit_app),
+                ]),
+        );
+    });
+    window::panel(screen, anchor)
 }

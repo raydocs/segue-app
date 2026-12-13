@@ -760,7 +760,7 @@ impl Account {
             Err(Failure::Transport) => {
                 self.clear_local();
                 self.state().status =
-                    Some("无法连接云端。本机已退出登录，AI 保护锁保持开启。".into());
+                    Some("无法连接云端。本机已退出登录，AI 保护状态未改变。".into());
                 SignOut::Offline
             }
             Err(failure) => {
@@ -825,7 +825,7 @@ impl Account {
                 let mut s = self.state();
                 s.signed_in = false;
                 s.has_access = false;
-                "登录已失效，请重新登录。AI 保护锁保持不变。".to_owned()
+                "登录已失效，请重新登录。AI 保护状态未改变。".to_owned()
             }
             Failure::Account(hold) => {
                 self.state().entitlement = if *hold == AccountFailure::PlanExpired {
@@ -834,8 +834,8 @@ impl Account {
                     Entitlement::QuotaExhausted
                 };
                 match hold {
-                    AccountFailure::PlanExpired => "套餐已过期，AI 保护锁继续生效。",
-                    _ => "流量配额已用尽，AI 保护锁继续生效。",
+                    AccountFailure::PlanExpired => "套餐已过期，AI 保护状态未改变。",
+                    _ => "流量配额已用尽，AI 保护状态未改变。",
                 }
                 .to_owned()
             }
@@ -845,7 +845,7 @@ impl Account {
                 "验证码不正确或已过期，请重新输入或重新发送。".into()
             }
             Failure::Http(code) => format!("云端拒绝了请求（{code}）。"),
-            Failure::Transport => "无法连接 Segue 云端服务。".into(),
+            Failure::Transport => "无法连接 Segue 云服务，请检查网络。".into(),
             Failure::Undecodable => "无法理解云端的回复。".into(),
             Failure::Admission(copy) => copy.clone(),
             Failure::Store => "无法读写本机的登录凭据。".into(),
@@ -906,7 +906,7 @@ fn catalog_copy(error: &CatalogError) -> String {
 fn policy_copy(error: &PolicyError) -> String {
     match error {
         PolicyError::DirectRuleCoversAi => {
-            "这份规则会让 AI 服务绕过保护锁，已拒绝。（direct_rule_covers_ai）".into()
+            "这份规则会绕过 AI 保护，已拒绝。（direct_rule_covers_ai）".into()
         }
         PolicyError::NoKey
         | PolicyError::DuplicateKey

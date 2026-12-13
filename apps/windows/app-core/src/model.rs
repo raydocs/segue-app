@@ -15,6 +15,15 @@ use crate::protocol::{
 };
 use crate::telemetry::Event;
 
+/// Only display aliases change. Pipe commands and snapshot lookups use the original ID.
+pub fn node_name(name: &str) -> &str {
+    match name {
+        "ny" => "纽约",
+        "la" => "洛杉矶",
+        _ => name,
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Availability {
     Unknown,
@@ -631,8 +640,8 @@ impl Model {
         };
 
         let chip = match phase {
-            Phase::Connected if dns_blocked => "需要处理",
-            Phase::Connected => "AI 锁已生效",
+            _ if dns_blocked || error.is_some() => "需要处理",
+            Phase::Connected => "AI 保护已生效",
             Phase::Connecting => "正在建立隧道",
             Phase::ProtectedOffline => "AI 访问已暂停",
             Phase::Failed => "需要处理",
@@ -640,32 +649,35 @@ impl Model {
         };
 
         let (title, subtitle): (&str, String) = match phase {
-            Phase::Connected if dns_blocked => (
-                "已连接，但 AI 域名无法解析",
-                "另一个程序拦截了 DNS，请按下方提示处理".into(),
-            ),
+            Phase::Connected if dns_blocked => {
+                ("已连接，但 AI 域名无法解析", "请先解除 DNS 拦截".into())
+            }
+            _ if self.poll_error.is_some() && !unavailable => {
+                ("无法确认保护状态", "请重新检测".into())
+            }
             Phase::Connected => (
                 "已保护连接",
-                current_exit.map_or(
-                    "AI 流量已锁定隧道 · 普通流量智能分流".into(),
-                    |exit| format!("AI 固定走 {exit} · 普通流量智能分流"),
+                format!(
+                    "AI 经 {} · 其他流量智能分流",
+                    current_exit.map(node_name).unwrap_or("专属节点")
                 ),
             ),
             Phase::Connecting => ("正在连接…", "连接完成前，AI 服务暂不可用".into()),
-            Phase::ProtectedOffline => ("隧道重连中", "普通网页仍可使用，可等待或重新连接".into()),
+            Phase::ProtectedOffline if service_error == Some("kernel_reconnect_timeout") => {
+                ("隧道重连超时", "请检查网络后重新连接".into())
+            }
+            Phase::ProtectedOffline => ("隧道重连中", "普通网页仍可使用，正在自动重试".into()),
             Phase::Failed => match self.availability {
                 _ if revoked => (
                     "设备已吊销",
                     "此设备访问权限已被撤销，请解除保护或重新配置".into(),
                 ),
-                _ if degraded => (
+                _ if degraded && !armed => (
                     "AI 保护未完全生效",
-                    "请暂停使用 AI，导出诊断包并反馈".into(),
+                    "请暂停使用 AI，重新检测保护状态".into(),
                 ),
-                Availability::NotInstalled => (
-                    "未安装保护服务",
-                    "请先运行 Segue 安装程序安装系统保护服务".into(),
-                ),
+                _ if degraded => ("AI 保护未完全生效", "请暂停使用 AI，重新连接后再试".into()),
+                Availability::NotInstalled => ("未安装保护服务", "请先运行 Segue 安装程序".into()),
                 Availability::VersionMismatch => (
                     "保护服务版本不匹配",
                     "App 与后台保护服务协议版本不一致，请同步更新".into(),
@@ -703,9 +715,9 @@ impl Model {
 
         let exit_choice = k.and_then(|k| k.exit_choice.as_deref()).unwrap_or("auto");
         let exit = match (exit_choice, current_exit) {
-            ("auto", Some(current)) => format!("自动优选 · {current}"),
-            ("auto", None) => "自动优选".into(),
-            (named, _) => named.into(),
+            ("auto", Some(current)) if shows_connected => format!("自动 · {}", node_name(current)),
+            ("auto", _) => "自动优选".into(),
+            (named, _) => node_name(named).into(),
         };
 
         let detail = if let Some(action_detail) = &self.action_detail {
@@ -713,10 +725,9 @@ impl Model {
         } else if let Some(list_error) = ai_list_error {
             Some(format!("AI 名单异常：{list_error}"))
         } else if layer == Some(ai_layer::DEGRADED) {
-            Some(service_error.map_or(
-                "AI 护盾处于降级状态，部分规则未完整生效。".into(),
-                |e| format!("AI 护盾降级（{e}），请恢复网络或导出诊断信息。"),
-            ))
+            Some(service_error.map_or("AI 保护规则未完整生效。".into(), |e| {
+                format!("AI 保护降级（{e}）")
+            }))
         } else if let Some(line) = kernel_report
             .filter(|_| kernel_failed)
             .and_then(|r| r.last_stderr.as_deref())
@@ -749,8 +760,8 @@ impl Model {
             _ if kernel_connected && !shows_connected => Some(
                 [
                     (!helper_sees_tun, "保护服务没有看到隧道。"),
-                    (!armed, "AI 锁尚未开启。"),
-                    (armed && !held, "AI 锁规则尚未读回生效。"),
+                    (!armed, "AI 保护尚未开启。"),
+                    (armed && !held, "AI 保护规则尚未读回生效。"),
                 ]
                 .iter()
                 .filter(|(missing, _)| *missing)
@@ -765,7 +776,9 @@ impl Model {
         let offer_reconnect = !confirm
             && !unavailable
             && !revoked
-            && ((shows_connected && control_refused) || (armed && !shows_connected && !connecting));
+            && self.poll_error.is_none()
+            && ((shows_connected && control_refused)
+                || (armed && (degraded || (!shows_connected && !connecting))));
         let offer_restore = !confirm
             && (unavailable
                 || kernel_failed
@@ -811,7 +824,7 @@ impl Model {
                 },
             },
             HealthRow {
-                label: "AI 护盾 / DNS (NRPT)",
+                label: "AI 保护 / DNS (NRPT)",
                 value: match (layer, dns) {
                     (Some(layer), Some(dns)) => format!("{layer} · dns:{dns}"),
                     (Some(layer), None) => layer.into(),
@@ -1027,7 +1040,7 @@ fn service_error_copy(error: &ClientError) -> (String, Option<String>) {
 pub fn refusal_copy(code: &str) -> String {
     let action = match code {
         "intent_write_failed" => {
-            "未能保存 AI 锁意图，系统状态没有改变。请重试；仍失败时使用「急救恢复网络」。"
+            "未能保存 AI 保护意图，系统状态没有改变。请重试；仍失败时使用「急救恢复网络」。"
         }
         "internal" => "保护服务内部出错。请导出诊断信息。",
         "dev_verb_refused" => "正式版保护服务不接受此开发命令。",
@@ -1042,7 +1055,7 @@ pub fn refusal_copy(code: &str) -> String {
         "disarm_reason_refused" => "保护服务不接受这个解除原因。",
         "stale_generation" => "请求代数已过期，系统状态没有改变。请重试。",
         "release_failed" => {
-            "已清除 AI 锁意图，但系统规则暂未全部释放，后台正在重试；也可使用「急救恢复网络」。"
+            "已清除 AI 保护意图，但系统规则暂未全部释放，后台正在重试；也可使用「急救恢复网络」。"
         }
         "nrpt_rule_foreign" => {
             "另一个程序已为 AI 域名写入 NRPT 规则，Segue 无法接管这些名称。请移除冲突规则后重试。"

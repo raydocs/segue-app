@@ -1,0 +1,1 @@
+- The panel opens by the tray icon. Escape cancels a confirmation before hiding the panel. The icon and tooltip reflect protection, and the panel shows how to retry after a failure. Reopening a protected connection shows a brief ripple instead of replaying the swim.

@@ -14,7 +14,7 @@ use nsh_core::element::desktop::{current_window, displays};
 use nsh_core::prelude::*;
 use segue_app_core::account::{DeviceView, Entitlement};
 use segue_app_core::app::{App, Screen};
-use segue_app_core::model::{Tone, View as CoreView};
+use segue_app_core::model::{Tone, View as CoreView, node_name};
 use segue_client::Phase;
 
 use crate::ui::{self, Kind, Tint};
@@ -44,40 +44,74 @@ pub fn quit_app() {
     nsh_core::element::desktop::quit();
 }
 
-pub fn panel(screen: Signal<Screen>) -> impl IntoElement {
-    let tint = computed(move || {
-        screen.with(|s| {
-            if s.view.dns_blocked {
-                Tint::Red
-            } else {
-                Tint::of(s.view.phase)
-            }
-        })
+pub fn panel(screen: Signal<Screen>, anchor: Signal<Option<Bounds<Points>>>) -> impl IntoElement {
+    let tint = computed(move || screen.with(|s| Tint::for_view(&s.view)));
+    let pending = signal(None::<u64>);
+    let quitting = signal(false);
+    let confirming = move || {
+        pending.get_untracked().is_some()
+            || quitting.get_untracked()
+            || screen.with_untracked(|s| s.view.restore_confirm)
+    };
+    let popup = current_window();
+    on_key("escape", move |_| {
+        if quitting.get_untracked() {
+            quitting.set(false);
+        } else if pending.get_untracked().is_some() {
+            pending.set(None);
+        } else if screen.with_untracked(|s| s.view.restore_confirm) {
+            now(screen, App::cancel_restore);
+        } else {
+            popup.hide();
+        }
     });
-    // The first layout can precede the native window. Wait for both, keeping
-    // the title bar on screen and letting long lists scroll.
     let win = current_window();
+    let popup = win.clone();
+    win.on_focus_change(move |focused| {
+        if focused || confirming() {
+            return;
+        }
+        // Let tray clicks and native menus finish transferring focus first.
+        let popup = popup.clone();
+        spawn(async move {
+            timer(Duration::from_millis(180)).await;
+            if !confirming()
+                && popup.state().is_some_and(|s| s.visible && !s.focused)
+                && !own_popup()
+            {
+                popup.hide();
+            }
+        });
+    });
     let content_height = signal(0.0_f32);
     effect(move || {
         let Some(state) = win.state() else { return };
         let content = content_height.get();
-        if state.minimized || content == 0.0 {
+        if !state.visible || state.minimized || content == 0.0 {
             return;
         }
-        let chrome = state.bounds.size.height.0 - state.content_bounds.size.height.0;
-        let mut height = content.min(560.0) + chrome;
-        let mut y = state.bounds.origin.y.0;
-        if let Some(d) = displays().iter().find(|d| Some(d.id) == state.display) {
-            let area = d.visible_bounds;
-            height = height.min(area.size.height.0);
-            y = y
-                .min(area.origin.y.0 + area.size.height.0 - height)
-                .max(area.origin.y.0);
-        }
-        if (state.bounds.size.height.0 - height).abs() >= 1.0 {
+        let icon = anchor.get();
+        let monitors = displays();
+        let Some(d) = monitors
+            .iter()
+            .find(|d| icon.is_some_and(|i| d.bounds.contains(&i.origin)))
+            .or_else(|| monitors.iter().find(|d| Some(d.id) == state.display))
+            .or_else(|| monitors.first())
+        else {
+            return;
+        };
+        let target = placement(d.visible_bounds, icon, content);
+        let b = state.bounds;
+        if (b.size.height.0 - target.size.height.0).abs() >= 1.0
+            || (b.size.width.0 - target.size.width.0).abs() >= 1.0
+            || (b.origin.x.0 - target.origin.x.0).abs() >= 1.0
+            || (b.origin.y.0 - target.origin.y.0).abs() >= 1.0
+        {
             win.set_bounds(WindowFrame {
-                height: Some(px(height)),
-                y: Some(px(y)),
+                x: Some(target.origin.x),
+                y: Some(target.origin.y),
+                width: Some(target.size.width),
+                height: Some(target.size.height),
                 ..Default::default()
             });
         }
@@ -89,10 +123,7 @@ pub fn panel(screen: Signal<Screen>) -> impl IntoElement {
             .child(hero(screen, tint))
             .child(confirm(screen, tint))
             .child(alert(screen, tint))
-            .child(banner(
-                move || screen.with(|s| s.view.conflict.clone()),
-                ui::warning,
-            ))
+            .child(conflict(screen, tint))
             .child(dead_proxy(screen, tint))
             .child(update(screen, tint))
             .child(
@@ -103,11 +134,52 @@ pub fn panel(screen: Signal<Screen>) -> impl IntoElement {
                         |st| st.hidden(),
                     )
                     .child(exits(screen))
-                    .child(account(screen, tint))
+                    .child(account(screen, tint, pending))
                     .child(diagnostics(screen, tint)),
             )
-            .child(footer(screen, tint)),
+            .child(footer(screen, tint, quitting)),
     )
+}
+
+// NSH supplies both rectangles in logical points, including on mixed-DPI desktops.
+fn placement(area: Bounds<Points>, icon: Option<Bounds<Points>>, content: f32) -> Bounds<Points> {
+    let left = area.origin.x.0 + 8.;
+    let top = area.origin.y.0 + 8.;
+    let w = (area.size.width.0 - 16.).clamp(1., 348.);
+    let h = (area.size.height.0 - 16.).clamp(1., content.min(560.));
+    let right = (left + area.size.width.0 - 16. - w).max(left);
+    let bottom = (top + area.size.height.0 - 16. - h).max(top);
+    let x = icon.map_or(right, |i| {
+        (i.origin.x.0 + (i.size.width.0 - w) / 2.).clamp(left, right)
+    });
+    let y = if icon.is_some_and(|i| i.origin.y.0 < top) {
+        top
+    } else {
+        bottom
+    };
+    Bounds {
+        origin: point(px(x.round()), px(y)),
+        size: size(px(w), px(h)),
+    }
+}
+
+fn own_popup() -> bool {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GetForegroundWindow, GetWindowThreadProcessId,
+        };
+        let mut pid = 0;
+        // SAFETY: the OS writes one DWORD to this stack slot; no handles are retained.
+        unsafe {
+            GetWindowThreadProcessId(GetForegroundWindow(), &mut pid);
+        }
+        pid == std::process::id()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
 }
 
 fn needs_login(s: &Screen) -> bool {
@@ -127,14 +199,15 @@ fn hero(screen: Signal<Screen>, tint: Memo<Tint>) -> impl IntoElement {
     let phase = computed(move || {
         screen.with(|s| {
             if needs_login(s)
-                || s.view.dns_blocked
                 || s.view.restore_confirm
-                || matches!(s.view.phase, Phase::Preparing | Phase::Failed)
-                || s.view.alert.as_ref().is_some_and(|a| a.danger)
+                || s.view.phase == Phase::Preparing
+                || (s.view.phase == Phase::Failed && s.view.switch_disabled && !s.view.busy)
             {
                 None
             } else if matches!(request.get(), Request::Connecting | Request::Cancelling) {
                 Some(Phase::Connecting)
+            } else if tint.get() == Tint::Red {
+                Some(Phase::Failed)
             } else {
                 Some(s.view.phase)
             }
@@ -230,7 +303,7 @@ fn hero(screen: Signal<Screen>, tint: Memo<Tint>) -> impl IntoElement {
                                 }))
                             })
                             .style_when(expanded, |s| s.text_center())
-                            .text_size(px(13.0))
+                            .text_size(px(14.0))
                             .text_color(ui::muted),
                         ),
                 )
@@ -271,12 +344,8 @@ fn master_switch(
             screen.with(|s| s.view.switch_disabled || needs_login(s) || s.account.working)
         }
     };
-    let active = move || {
-        matches!(
-            phase.get(),
-            Some(Phase::Connected | Phase::ProtectedOffline)
-        )
-    };
+    let active = move || screen.with(|s| s.view.switch_on);
+    let primary = move || !active() && phase.get() == Some(Phase::Off);
     let action = move || match request.get() {
         Request::Cancelling | Request::Disconnecting => "等待",
         _ if phase.get() == Some(Phase::Connecting) => "取消",
@@ -339,7 +408,7 @@ fn master_switch(
                 .border_1()
                 .border_color(ui::cinnabar)
                 .bg(move || {
-                    if active() {
+                    if primary() {
                         ui::solid_red()
                     } else {
                         ui::porcelain()
@@ -380,7 +449,7 @@ fn master_switch(
                 .text_size(px(14.0))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(move || {
-                    if active() {
+                    if primary() {
                         ui::white()
                     } else {
                         ui::cinnabar()
@@ -395,7 +464,7 @@ fn master_switch(
 /// A band under the hero (`.alert`, `.update`, …).
 fn band() -> View {
     view()
-        .px(px(14.0))
+        .px(px(18.0))
         .py(px(9.0))
         .gap(px(6.0))
         .border_b_1()
@@ -403,14 +472,23 @@ fn band() -> View {
         .bg(ui::surface)
 }
 
-/// A one-line band that shows while `s` has text.
-fn banner(
-    s: impl Fn() -> Option<String> + Copy + 'static,
-    color: fn() -> AdaptiveColor,
-) -> impl IntoElement {
+fn conflict(screen: Signal<Screen>, tint: Memo<Tint>) -> impl IntoElement {
+    let s = move || screen.with(|s| s.view.conflict.clone());
     band()
-        .style_when(move || s().is_none(), |st| st.hidden())
-        .child(ui::line(s, 11.5, color))
+        .style_when(
+            move || s().is_none() || screen.with(|s| s.view.restore_confirm),
+            |st| st.hidden(),
+        )
+        .child(ui::line(s, 13., ui::warning))
+        .child(
+            ui::actions().child(
+                ui::btn("已处理，重新检测", Kind::Accent, tint, move || {
+                    act(screen, |c| async move { c.recheck().await })
+                })
+                .disabled(move || screen.with(|s| s.view.busy))
+                .style_when(move || screen.with(|s| !s.view.dns_blocked), |s| s.hidden()),
+            ),
+        )
 }
 
 fn alert(screen: Signal<Screen>, tint: Memo<Tint>) -> impl IntoElement {
@@ -423,30 +501,42 @@ fn alert(screen: Signal<Screen>, tint: Memo<Tint>) -> impl IntoElement {
     let busy = move || screen.with(|s| s.view.busy);
     band()
         .style_when(
-            move || screen.with(|s| s.view.alert.is_none() || s.view.restore_confirm),
+            move || {
+                screen.with(|s| {
+                    s.view.restore_confirm
+                        || s.view.dns_blocked
+                        || s.view.alert.as_ref().is_none_or(|a| {
+                            a.notice.is_none()
+                                && a.warning.is_none()
+                                && !a.offer_recheck
+                                && !a.offer_reconnect
+                                && !a.offer_restore
+                        })
+                })
+            },
             |st| st.hidden(),
         )
         .style_when(
             move || screen.with(|s| s.view.alert.as_ref().is_some_and(|a| a.danger)),
             |st| st.bg(ui::alert_danger_bg),
         )
-        .child(ui::line(a(|a| a.notice.clone()), 11.5, move || {
+        .child(ui::line(a(|a| a.notice.clone()), 12.0, move || {
             ui::accent(tint.get())
         }))
-        .child(ui::line(a(|a| a.warning.clone()), 11.5, ui::warning))
-        .child(ui::line(a(|a| a.error.clone()), 11.5, ui::danger))
+        .child(ui::line(a(|a| a.warning.clone()), 12.0, ui::warning))
         .child(ui::line(
             a(|a| {
-                if a.error.is_some() {
-                    None
-                } else {
-                    a.reason.clone()
-                }
+                a.error.as_deref().map(|message| {
+                    message
+                        .strip_suffix('）')
+                        .and_then(|m| m.rsplit_once('（'))
+                        .map_or(message, |(text, _)| text)
+                        .to_owned()
+                })
             }),
-            11.5,
-            ui::muted,
+            13.,
+            ui::danger,
         ))
-        .child(ui::line(a(|a| a.detail.clone()), 11.0, ui::danger))
         .child(
             ui::actions()
                 .child(
@@ -457,8 +547,8 @@ fn alert(screen: Signal<Screen>, tint: Memo<Tint>) -> impl IntoElement {
                     .style_when(offer(|a| a.offer_reconnect), |s| s.hidden()),
                 )
                 .child(
-                    ui::btn("重新检测", Kind::Plain, tint, move || {
-                        act(screen, |c| async move { c.refresh().await })
+                    ui::btn("重新检测", Kind::Accent, tint, move || {
+                        act(screen, |c| async move { c.recheck().await })
                     })
                     .disabled(busy)
                     .style_when(offer(|a| a.offer_recheck), |s| s.hidden()),
@@ -466,7 +556,7 @@ fn alert(screen: Signal<Screen>, tint: Memo<Tint>) -> impl IntoElement {
                 .child(
                     ui::btn("导出诊断包", Kind::Plain, tint, move || export(screen))
                         .disabled(busy)
-                        .style_when(offer(|a| a.offer_export), |s| s.hidden()),
+                        .style_when(offer(|a| a.offer_export && !a.danger), |s| s.hidden()),
                 )
                 .child(
                     ui::btn("急救恢复网络", Kind::Danger, tint, move || {
@@ -494,7 +584,7 @@ fn dead_proxy(screen: Signal<Screen>, tint: Memo<Tint>) -> impl IntoElement {
             view()
                 .flex_1()
                 .min_w(px(0.0))
-                .child(ui::line(s, 11.5, ui::muted)),
+                .child(ui::line(s, 12.0, ui::muted)),
         )
         .child(
             ui::btn("关闭失效代理", Kind::Accent, tint, move || {
@@ -526,7 +616,7 @@ fn update(screen: Signal<Screen>, tint: Memo<Tint>) -> impl IntoElement {
         )
         .child(
             text(move || SharedString::from(title().unwrap_or_default()))
-                .text_size(px(11.5))
+                .text_size(px(12.0))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(move || {
                     if forced() {
@@ -538,7 +628,7 @@ fn update(screen: Signal<Screen>, tint: Memo<Tint>) -> impl IntoElement {
         )
         .child(ui::line(
             move || screen.with(|s| s.update.as_ref().and_then(|u| u.error.clone())),
-            11.5,
+            12.0,
             ui::danger,
         ))
         .child(
@@ -584,7 +674,7 @@ fn confirm(screen: Signal<Screen>, tint: Memo<Tint>) -> impl IntoElement {
             move || !screen.with(|s| s.view.restore_confirm),
             |st| st.hidden(),
         )
-        .child(text("恢复网络会立即断开连接并解除 AI 锁，AI 流量可能直连。").text_size(px(11.5)))
+        .child(text("恢复网络会立即断开连接并解除 AI 保护，AI 流量可能直连。").text_size(px(12.0)))
         .child(
             ui::actions()
                 .child(
@@ -622,8 +712,10 @@ fn drawer_head(
         .justify_between()
         .child(content)
         .child(
-            text(move || if open.get() { "⌃" } else { "⌄" })
-                .text_size(px(11.0))
+            text(move || if open.get() { "\u{e70e}" } else { "\u{e70d}" })
+                .font_family("Segoe MDL2 Assets")
+                .text_size(px(12.0))
+                .accessibility_elements_hidden(true)
                 .text_color(ui::subtle),
         )
 }
@@ -648,7 +740,6 @@ fn exits(screen: Signal<Screen>) -> impl IntoElement {
                     text(exit)
                         .flex_1()
                         .min_w(px(0.0))
-                        .font_family("Consolas")
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_size(px(14.0))
                         .number_of_lines(1),
@@ -686,7 +777,7 @@ fn exits(screen: Signal<Screen>) -> impl IntoElement {
                             (!s.view.exit_switchable).then(|| "连接后可切换节点".to_owned())
                         })
                     },
-                    11.0,
+                    12.0,
                     ui::subtle,
                 ))
         }))
@@ -704,7 +795,7 @@ fn exit_row(
     let title = if automatic {
         "自动优选".to_owned()
     } else {
-        id.clone()
+        node_name(&id).to_owned()
     };
     view()
         .focusable(switchable)
@@ -764,7 +855,7 @@ fn exit_row(
                 .text_size(px(12.0))
                 .text_color(move || if switchable { ui::fg() } else { ui::subtle() }),
         )
-        .child(automatic.then(|| text("推荐").text_size(px(11.0)).text_color(ui::muted)))
+        .child(automatic.then(|| text("推荐").text_size(px(12.0)).text_color(ui::muted)))
         .into_element()
 }
 
@@ -833,7 +924,11 @@ where
     act(screen, f);
 }
 
-fn account(screen: Signal<Screen>, tint: Memo<Tint>) -> impl IntoElement {
+fn account(
+    screen: Signal<Screen>,
+    tint: Memo<Tint>,
+    pending: Signal<Option<u64>>,
+) -> impl IntoElement {
     let a = move |f: fn(&segue_app_core::account::AccountView) -> bool| {
         move || screen.with(|s| f(&s.account))
     };
@@ -843,7 +938,6 @@ fn account(screen: Signal<Screen>, tint: Memo<Tint>) -> impl IntoElement {
     let email = signal(String::new());
     let code = signal(String::new());
     let devices_open = signal(false);
-    let pending = signal(None::<u64>);
     // Signing out closes the device list.
     effect(move || {
         if !signed_in() {
@@ -873,6 +967,13 @@ fn account(screen: Signal<Screen>, tint: Memo<Tint>) -> impl IntoElement {
     let load = move || {
         pending.set(None);
         account_act(screen, |c| async move { c.load_devices().await });
+    };
+    let error_line = move || {
+        ui::line(
+            move || screen.with(|s| s.account.error.clone()),
+            12.0,
+            ui::danger,
+        )
     };
     ui::section()
         .style_when(
@@ -926,6 +1027,8 @@ fn account(screen: Signal<Screen>, tint: Memo<Tint>) -> impl IntoElement {
                             .disabled(locked),
                         ),
                 )
+                // Keep failures above the scrollable list so stale rows never hide them.
+                .child(error_line())
                 .child(when(devices_open, move || devices(screen, tint, pending)))
                 .child(when(
                     move || {
@@ -1046,14 +1149,10 @@ fn account(screen: Signal<Screen>, tint: Memo<Tint>) -> impl IntoElement {
                     })
                 })
             },
-            11.0,
+            12.0,
             ui::subtle,
         ))
-        .child(ui::line(
-            move || screen.with(|s| s.account.error.clone()),
-            11.0,
-            ui::danger,
-        ))
+        .child(when(move || !signed_in(), error_line))
 }
 
 fn last_used(seconds: u64) -> String {
@@ -1103,7 +1202,7 @@ fn devices(
                             _ => String::new(),
                         }))
                     })
-                    .text_size(px(11.0))
+                    .text_size(px(12.0))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(move || if full() { ui::warning() } else { ui::muted() }),
                 )
@@ -1138,7 +1237,7 @@ fn devices(
                     Some(_) => None,
                 })
             },
-            11.0,
+            12.0,
             ui::subtle,
         ))
 }
@@ -1215,10 +1314,10 @@ fn device_row(
                                 .px(px(5.0))
                                 .rounded(px(4.0))
                                 .bg(ui::surface)
-                                .child(text("本机").text_size(px(10.0)).text_color(ui::muted))
+                                .child(text("本机").text_size(px(12.0)).text_color(ui::muted))
                         })),
                 )
-                .child(text(detail).text_size(px(10.5)).text_color(ui::subtle)),
+                .child(text(detail).text_size(px(12.0)).text_color(ui::subtle)),
         )
         .child(buttons)
         .into_element()
@@ -1226,7 +1325,7 @@ fn device_row(
 
 // --- Diagnostics -------------------------------------------------------------
 
-fn connection_details(v: &CoreView) -> View {
+fn connection_details(v: &CoreView, diagnostic: bool) -> View {
     let path = v.path.as_ref();
     let carrier = path.and_then(|p| p.carrier.as_ref());
     let rtt = path.and_then(|p| p.srtt_ms);
@@ -1246,13 +1345,34 @@ fn connection_details(v: &CoreView) -> View {
                     .number_of_lines(1),
             )
     };
-    let mut details = view()
-        .mt(px(12.0))
-        .gap(px(6.0))
-        .text_size(px(12.0))
-        .child(row("AI 保护", v.rules.into()));
+    let mut details = view().mt(px(12.0)).gap(px(6.0)).text_size(px(13.0));
+    if diagnostic || v.rules != "本机隧道规则已生效" {
+        details = details.child(row("AI 保护", v.rules.into()));
+    }
+    if !diagnostic {
+        if let Some(node) = &v.current_node {
+            let role = match carrier.and_then(|c| c.rung) {
+                Some(0) => "主线路",
+                Some(_) => "备用线路",
+                None => "暂无数据",
+            };
+            details = details
+                .child(row("当前节点", node_name(node).into()))
+                .child(row(
+                    "延迟",
+                    rtt.map_or_else(|| "暂无数据".into(), |n| format!("{n} ms")),
+                ))
+                .child(row("新连接线路", role.into()));
+        }
+        return details;
+    }
+    if let Some(a) = &v.alert {
+        for reason in [&a.error, &a.reason, &a.detail].into_iter().flatten() {
+            details = details.child(text(reason.clone()).text_color(ui::danger));
+        }
+    }
     if let Some(node) = &v.current_node {
-        details = details.child(row("当前节点", node.clone()));
+        details = details.child(row("节点标识", node.clone()));
     }
     if measured {
         let delay = rtt.map_or_else(|| "暂无数据".into(), |n| format!("{n} ms"));
@@ -1293,7 +1413,7 @@ fn connection_details(v: &CoreView) -> View {
     details.child(
         text("上次获取的本机状态，未验证 AI 服务看到的出口。")
             .text_color(ui::muted)
-            .text_size(px(11.0)),
+            .text_size(px(12.0)),
     )
 }
 
@@ -1325,11 +1445,12 @@ fn diagnostics(screen: Signal<Screen>, tint: Memo<Tint>) -> impl IntoElement {
             .child(heading(details, "连接详情"))
             .child(heading(open, "设置与诊断")))
         .child(when(details, move || {
-            dynamic(move || screen.with(|s| connection_details(&s.view)))
+            dynamic(move || screen.with(|s| connection_details(&s.view,false)))
         }))
         .child(when(open, move || {
             view()
                 .mt(px(8.0))
+                .child(dynamic(move ||screen.with(|s|connection_details(&s.view,true).mb(px(10.)))))
                 .child(dynamic(move || {
                     let rows = screen.with(|s| s.view.health.clone());
                     view().children(rows.into_iter().map(|row| {
@@ -1339,10 +1460,10 @@ fn diagnostics(screen: Signal<Screen>, tint: Memo<Tint>) -> impl IntoElement {
                             .justify_between()
                             .gap(px(8.0))
                             .mb(px(8.0))
-                            .child(text(row.label).text_size(px(11.5)).text_color(ui::muted))
+                            .child(text(row.label).text_size(px(12.0)).text_color(ui::muted))
                             .child(
                                 text(row.value)
-                                    .text_size(px(11.5))
+                                    .text_size(px(12.0))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(move || match tone {
                                         Tone::Ok => ui::accent(tint.get()),
@@ -1390,7 +1511,7 @@ fn diagnostics(screen: Signal<Screen>, tint: Memo<Tint>) -> impl IntoElement {
                                     s.bg(move || ui::accent(tint.get())).border_color(move || ui::accent(tint.get()))
                                 })
                         })
-                        .indicator(text(move || if telemetry.get() { "✓" } else { "" }).text_size(px(10.0)).text_color(ui::white))
+                        .indicator(text(move || if telemetry.get() { "✓" } else { "" }).text_size(px(12.0)).text_color(ui::white))
                         .child(
                             view()
                                 .flex_1()
@@ -1398,7 +1519,7 @@ fn diagnostics(screen: Signal<Screen>, tint: Memo<Tint>) -> impl IntoElement {
                                 .child(text("自动发送错误报告").text_size(px(12.0)).font_weight(FontWeight::SEMIBOLD))
                                 .child(
                                     text("只发送错误代码、版本号与连接状态，不含访问的网站、IP、邮箱或文件路径")
-                                        .text_size(px(11.0))
+                                        .text_size(px(12.0))
                                         .text_color(ui::muted),
                                 ),
                         ),
@@ -1408,8 +1529,7 @@ fn diagnostics(screen: Signal<Screen>, tint: Memo<Tint>) -> impl IntoElement {
 
 // --- Footer ------------------------------------------------------------------
 
-fn footer(screen: Signal<Screen>, tint: Memo<Tint>) -> impl IntoElement {
-    let armed = signal(false);
+fn footer(screen: Signal<Screen>, tint: Memo<Tint>, armed: Signal<bool>) -> impl IntoElement {
     let on = move || screen.with(|s| s.view.switch_on);
     view()
         .child(
@@ -1417,15 +1537,9 @@ fn footer(screen: Signal<Screen>, tint: Memo<Tint>) -> impl IntoElement {
                 .flex_row()
                 .items_center()
                 .gap(px(7.0))
-                .px(px(14.0))
+                .px(px(18.0))
                 .py(px(10.0))
-                .child(
-                    text("关闭窗口后仍在托盘运行")
-                        .flex_1()
-                        .number_of_lines(1)
-                        .text_size(px(11.5))
-                        .text_color(ui::muted),
-                )
+                .justify_end()
                 .child(ui::btn(
                     move || {
                         SharedString::from(if armed.get() {
@@ -1434,7 +1548,7 @@ fn footer(screen: Signal<Screen>, tint: Memo<Tint>) -> impl IntoElement {
                             "退出托盘图标"
                         })
                     },
-                    Kind::Link,
+                    Kind::Quiet,
                     tint,
                     move || {
                         if armed.get_untracked() {
@@ -1450,23 +1564,49 @@ fn footer(screen: Signal<Screen>, tint: Memo<Tint>) -> impl IntoElement {
                 .flex_row()
                 .gap(px(6.0))
                 .items_center()
-                .px(px(14.0))
+                .px(px(18.0))
                 .py(px(8.0))
                 .bg(move || if on() { ui::warn_wash() } else { ui::surface() })
                 .child(
                     text(move || {
                         if on() {
-                            "退出托盘图标不会解除 AI 保护锁，如需彻底关闭请先断开保护。"
+                            "退出图标不会断开连接或解除 AI 保护。"
                         } else {
                             "确认退出托盘图标？随时可从开始菜单重新打开 Segue。"
                         }
                     })
                     .flex_1()
-                    .text_size(px(11.0))
+                    .text_size(px(12.0))
                     .text_color(move || if on() { ui::warning() } else { ui::muted() }),
                 )
                 .child(ui::btn("取消", Kind::Link, tint, move || {
                     armed.set(false)
                 }))
         }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn panel_stays_inside_the_work_area_in_logical_points() {
+        let area = |x, y, w, h| Bounds {
+            origin: point(px(x), px(y)),
+            size: size(px(w), px(h)),
+        };
+        let primary = area(0., 0., 1280., 752.);
+        assert_eq!(placement(primary, None, 379.), area(924., 365., 348., 379.));
+        let tray = area(1018., 758., 24., 24.);
+        assert_eq!(
+            placement(primary, Some(tray), 800.),
+            area(856., 184., 348., 560.)
+        );
+        // A scaled secondary monitor to the left with a top taskbar.
+        let compact = area(-800., 32., 800., 418.);
+        assert_eq!(
+            placement(compact, Some(area(-37., 2., 20., 20.)), 500.),
+            area(-356., 40., 348., 402.)
+        );
+    }
 }
