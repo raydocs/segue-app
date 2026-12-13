@@ -968,6 +968,13 @@ fn account(
         pending.set(None);
         account_act(screen, |c| async move { c.load_devices().await });
     };
+    let error_line = move || {
+        ui::line(
+            move || screen.with(|s| s.account.error.clone()),
+            12.0,
+            ui::danger,
+        )
+    };
     ui::section()
         .style_when(
             move || !screen.with(|s| s.account.configured),
@@ -1020,6 +1027,8 @@ fn account(
                             .disabled(locked),
                         ),
                 )
+                // Keep failures above the scrollable list so stale rows never hide them.
+                .child(error_line())
                 .child(when(devices_open, move || devices(screen, tint, pending)))
                 .child(when(
                     move || {
@@ -1143,11 +1152,7 @@ fn account(
             12.0,
             ui::subtle,
         ))
-        .child(ui::line(
-            move || screen.with(|s| s.account.error.clone()),
-            12.0,
-            ui::danger,
-        ))
+        .child(when(move || !signed_in(), error_line))
 }
 
 fn last_used(seconds: u64) -> String {
