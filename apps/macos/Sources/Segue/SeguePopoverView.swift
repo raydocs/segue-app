@@ -174,8 +174,8 @@ struct SeguePopoverView: View {
             .padding(.horizontal, 18)
             .padding(.top, 14)
             if showsPond {
-                ShallowPond(state: model.isCancelling ? .connecting : visualState)
-                    .frame(width: 348, height: 144)
+                Image(nsImage: Pond.surfaceImage)
+                    .overlay { ShallowPond(state: model.isCancelling ? .connecting : visualState) }
                     .accessibilityHidden(true)
                     .overlay { pondSwitch }
             }

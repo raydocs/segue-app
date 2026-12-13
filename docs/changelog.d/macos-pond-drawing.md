@@ -1,0 +1,1 @@
+- The macOS menu uses less CPU and memory while the fish move. Animation timing and mouse interactions stay the same.

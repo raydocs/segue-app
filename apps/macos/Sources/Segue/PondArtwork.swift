@@ -17,8 +17,12 @@ private let ink = 0x172E35
 private let paper = 0xFFFDF7
 private let cinnabar = 0xEC4924
 private let jade = 0x488189
+private let water = color(jade).cgColor
 private func dot(_ c: CGContext, _ p: CGPoint, _ r: Double, _ hue: Int, _ alpha: Double = 1) {
     c.setFillColor(color(hue, alpha).cgColor)
+    dot(c, p, r)
+}
+private func dot(_ c: CGContext, _ p: CGPoint, _ r: Double) {
     c.fillEllipse(in: CGRect(x: p.x - r, y: p.y - r, width: 2 * r, height: 2 * r))
 }
 private struct Seed {
@@ -59,21 +63,20 @@ func world(_ distance: Double) -> CGPoint {
 }
 
 private struct Pixel {
-    let v: Double, code: Int, shade: Int
+    let v: Double, shade: Int, slot: Int
 }
 // Build a deterministic cross section of glyphs once. At draw time each
 // section bends along the orbit and Core Text draws one batch per shade.
 private struct Koi {
     let font: CTFont
-    let glyph: [CGGlyph]
+    let chars: [[CGGlyph]]
     let palette: [CGColor]
     let fish: [[Pixel]]
     init(dark: Bool, night: Bool) {
         font = CTFontCreateWithName("Menlo-Bold" as CFString, dark ? 3.3 : 3.65, nil)
         var ids = [CGGlyph](repeating: 0, count: 128)
-        let chars = (0..<128).map { UniChar($0) }
-        CTFontGetGlyphsForCharacters(font, chars, &ids, 128)
-        glyph = ids
+        let ascii = (0..<128).map { UniChar($0) }
+        CTFontGetGlyphsForCharacters(font, ascii, &ids, 128)
         let ink = night ? 0xBBDCD9 : 0x1B3741
         let red = night ? 0xFF6C40 : 0xF24118
         let hot = dark ? ink : red
@@ -84,6 +87,7 @@ private struct Koi {
         ].map { $0.cgColor }
         var rng = Seed(seed: dark ? 131 : 421)
         var slices = [[Pixel]]()
+        var batches = [[CGGlyph]](repeating: [], count: palette.count)
         let profile = [
             1.8, 5.0, 7.6, 9, 10.2, 10.9, 11.6, 11.8, 11.6, 11.3, 11, 10.6, 10.3, 9.9, 9.6, 9.2, 8.7, 8.3, 7.9, 7.4,
             6.9, 6.5, 6, 5.6, 5.2, 4.9, 4.6, 4.1, 3.8, 3.45, 3.1, 2.85, 2.55, 2.2, 2.15, 2.35,
@@ -130,11 +134,15 @@ private struct Koi {
                         shade = r > 0.9 ? 3 : (a > outer - 3 ? 0 : 1)
                     }
                 }
-                if code > 0 { slice.append(.init(v: v, code: code, shade: shade)) }
+                if code > 0 {
+                    slice.append(.init(v: v, shade: shade, slot: batches[shade].count))
+                    batches[shade].append(ids[code])
+                }
             }
             slices.append(slice)
         }
         fish = slices
+        chars = batches
     }
     func draw(
         _ c: CGContext, head: Double, phase: Double, power: Double, scale: Double, alpha: Double, turn: Double,
@@ -146,8 +154,9 @@ private struct Koi {
         c.textMatrix = .identity
         c.saveGState()
         c.scaleBy(x: 1, y: -1)
-        var chars = [[CGGlyph]](repeating: [], count: palette.count)
-        var positions = [[CGPoint]](repeating: [], count: palette.count)
+        var positions = chars.map { [CGPoint](repeating: .zero, count: $0.count) }
+        let finMotion = power * 0.13 * sin(phase - 0.8)
+        let tailMotion = 0.55 * sin(phase * 0.52)
         func bound(_ x: Double, _ y: Double) -> CGPoint {
             let low = 44.0
             let high = 165 - 3 * smooth((74 - abs(x - 174)) / 20)
@@ -165,7 +174,7 @@ private struct Koi {
             let dx = cos(theta)
             let dy = sin(theta)
             let w = u / 101
-            let flick = power * (1.05 + 9.6 * w * w) * sin(phase - 6.4 * w + 0.55 * sin(phase * 0.52))
+            let flick = power * (1.05 + 9.6 * w * w) * sin(phase - 6.4 * w + tailMotion)
             let bend = 4.4 * sin(5.4 * w - 1.1) + flick + turn * pow(1 - w, 3) + lean * sin(w * 3.6)
             let x = 174 + p.x - dy * bend + lift * 0.45
             // Shorten the leap near the top edge before placing the fins.
@@ -174,11 +183,10 @@ private struct Koi {
             let rise = lift * (1 + 0.19 * sin(4 * w + phase * 0.3))
             let y = depth - min(rise, max(0, depth - 47))
             for part in slice {
-                let flare = 1 + power * 0.13 * sin(phase - 0.8) * smooth((abs(part.v) - 8) / 8)
+                let flare = 1 + finMotion * smooth((abs(part.v) - 8) / 8)
                 let v = part.v * scale * flare * (1 + lift * 0.009)
                 let pos = bound(x - dy * v - 1.03, y + dx * v + 1.22)
-                chars[part.shade].append(glyph[part.code])
-                positions[part.shade].append(point(pos.x, -pos.y))
+                positions[part.shade][part.slot] = point(pos.x, -pos.y)
             }
             if i == 5 {
                 for sign in [-1.0, 1.0] { eyes.append(bound(x - dy * sign * 9.3 * scale, y + dx * sign * 9.3 * scale)) }
@@ -200,10 +208,14 @@ private struct Koi {
 private let dayFish = [Koi(dark: false, night: false), Koi(dark: true, night: false)]
 private let nightFish = [Koi(dark: false, night: true), Koi(dark: true, night: true)]
 private func wave(
-    _ c: CGContext, _ center: CGPoint, _ rx: Double, _ ry: Double, _ strength: Double, _ tint: Int, _ seed: Double = 0
+    _ c: CGContext, _ center: CGPoint, _ rx: Double, _ ry: Double, _ strength: Double, _ seed: Double = 0
 ) {
     guard strength > 0 else { return }
     let n = max(22, Int(1.62 * rx))
+    c.saveGState()
+    defer { c.restoreGState() }
+    c.setFillColor(water)
+    c.setStrokeColor(water)
     c.setLineCap(.round)
     c.setLineWidth(0.8)
     for i in 0..<n {
@@ -212,10 +224,10 @@ private func wave(
         if opacity < 0.08 || sin(29.7 * Double(i) + 1.98 * seed) > 0.95 { continue }
         let x = center.x + rx * cos(a)
         let y = center.y + ry * sin(a) + 0.8 * sin(a * 4 + seed)
+        c.setAlpha(opacity)
         if i % 5 < 2 {
-            dot(c, point(x, y), 0.63, tint, opacity)
+            dot(c, point(x, y), 0.63)
         } else {
-            c.setStrokeColor(color(tint, opacity).cgColor)
             let w = 0.72 * sin(a)
             let h = 0.43 * cos(a)
             c.move(to: point(x - w, y + h))
@@ -269,7 +281,7 @@ extension Pond {
     func ripple(_ c: CGContext, _ p: CGPoint, _ time: Double, _ size: Double) {
         for age in [time, time - 0.15] where age > 0 && age < 0.92 {
             let k = 1 - pow(1 - age / 0.92, 1.6)
-            wave(c, p, 4 + size * k, 3 + size * k * 0.44, 0.95 * (1 - k), jade)
+            wave(c, p, 4 + size * k, 3 + size * k * 0.44, 0.95 * (1 - k))
         }
     }
 
@@ -364,12 +376,15 @@ extension Pond {
             }
             let h = clamp(da / 0.94)
             let r = radius + 32 * (1 - pow(1 - h, 1.8))
-            wave(c, mid, r, r * 0.42, 1 - h, jade, 0.4)
-            if h > 0.18 { wave(c, mid, r - 8, (r - 8) * 0.38, (1 - h) * 0.54, jade) }
+            wave(c, mid, r, r * 0.42, 1 - h, 0.4)
+            if h > 0.18 { wave(c, mid, r - 8, (r - 8) * 0.38, (1 - h) * 0.54) }
         }
     }
     func wakeTrail(_ c: CGContext, _ head: Double, _ phase: Double, _ size: Double, _ energy: Double) {
         guard energy > 0.01 else { return }
+        c.saveGState()
+        defer { c.restoreGState() }
+        c.setFillColor(water)
         for i in 0..<26 {
             let k = Double(i) / 25
             let s = head - size * (86 + 54 * k)
@@ -377,12 +392,13 @@ extension Pond {
             let q = world(s - 4)
             let angle: Double = atan2(p.y - q.y, p.x - q.x)
             let w = sin(phase - 5.8 - 4.2 * k) * (7 - 4 * k) * energy
+            let v = 0.67 + 0.28 * sin(phase + Double(i) * 1.7)
+            c.setAlpha(energy * (1 - k) * v)
             for side in [-1.0, 1.0] {
                 let a = w + side * (8 + 9 * k)
-                let v = 0.67 + 0.28 * sin(phase + Double(i) * 1.7)
                 let x = Double(p.x) - sin(angle) * a
                 let y = Double(p.y) + cos(angle) * a
-                if y < 161 && y > 43 { dot(c, point(x, y), 0.77 + 0.34 * v, jade, energy * (1 - k) * v) }
+                if y < 161 && y > 43 { dot(c, point(x, y), 0.77 + 0.34 * v) }
             }
         }
     }
