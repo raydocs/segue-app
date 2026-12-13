@@ -22,7 +22,7 @@ pub fn line(conflict: &Conflict) -> String {
             "{who} 正在接管网络（防火墙中有 {what}，会拦下 Segue 的隧道）。请退出或暂停它，或关闭它的“断网保护／Kill Switch”，然后再连接 Segue。"
         ),
         DNS_BLOCK => format!(
-            "{who} 拦截了 DNS（防火墙中有 {what}），Segue 连上后 AI 域名也无法解析。请关闭 {who} 的“严格路由”（Strict Route），或退出它，然后重新连接 Segue。"
+            "{who} 拦截了 DNS。请关闭 {who} 的“严格路由”（Strict Route），或退出该程序。"
         ),
         SYSTEM_PROXY => format!(
             "{who} 正在接管网络（系统代理 {what}）。请关闭它的“系统代理”模式或退出它。"
@@ -34,7 +34,7 @@ pub fn line(conflict: &Conflict) -> String {
             "{who} 改写了系统 DNS（{what}）。请关闭它的 DNS 接管或 TUN 模式，或退出它。"
         ),
         NRPT_RULE => format!(
-            "{who} 为 {what} 写入了 DNS 规则（NRPT），Segue 无法启用 AI 锁。请退出它或关闭它的 DNS 接管，然后重新连接。"
+            "{who} 为 {what} 写入了 DNS 规则（NRPT），Segue 无法启用 AI 保护。请退出它或关闭它的 DNS 接管，然后重新连接。"
         ),
         _ => format!("{who} 正在接管网络。请退出或暂停它，然后再连接 Segue。"),
     }
@@ -70,7 +70,7 @@ pub fn failure_reason(code: &str, conflicts: &[Conflict]) -> Option<String> {
         .cloned()
         .collect();
     Some(description(&rules).unwrap_or_else(|| {
-        format!("另一个程序已为 AI 域名写入 DNS 规则（NRPT），Segue 无法启用 AI 锁。请退出其他 VPN 或代理程序，或关闭它的 DNS 接管，然后重新连接。（{head}）")
+        format!("另一个程序已为 AI 域名写入 DNS 规则（NRPT），Segue 无法启用 AI 保护。请退出其他 VPN 或代理程序，或关闭它的 DNS 接管，然后重新连接。（{head}）")
     }))
 }
 
@@ -96,7 +96,7 @@ mod tests {
         let rule = Conflict::new(NRPT_RULE, None, "openai.com");
         assert_eq!(
             failure_reason("nrpt_rule_foreign", &[tun.clone(), rule]).unwrap(),
-            "另一个 VPN 或代理程序 为 openai.com 写入了 DNS 规则（NRPT），Segue 无法启用 AI 锁。请退出它或关闭它的 DNS 接管，然后重新连接。"
+            "另一个 VPN 或代理程序 为 openai.com 写入了 DNS 规则（NRPT），Segue 无法启用 AI 保护。请退出它或关闭它的 DNS 接管，然后重新连接。"
         );
         assert!(failure_reason("nrpt_rule_foreign", &[])
             .unwrap()

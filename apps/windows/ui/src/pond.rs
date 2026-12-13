@@ -8,8 +8,8 @@ use nsh_core::element::desktop::current_window;
 use nsh_core::prelude::*;
 use segue_client::Phase;
 
-const REST: f32 = 78.0;
 const LAP: f32 = TAU * 82.0;
+const REST: [f32; 2] = [88., 88. + LAP * 0.42];
 
 #[derive(Clone, Copy, PartialEq)]
 struct Reaction {
@@ -22,8 +22,9 @@ struct Reaction {
 struct Scene {
     phase: Phase,
     start: Option<Instant>,
-    origin: f32,
-    target: f32,
+    origin: [f32; 2],
+    offset: [f32; 2],
+    reopened: Option<Instant>,
     surfaced: Option<Instant>,
     diving: usize,
     reaction: Option<Reaction>,
@@ -44,18 +45,21 @@ impl Scene {
             phase,
             start: None,
             origin: REST,
-            target: REST,
+            offset: [0.; 2],
+            reopened: None,
             surfaced: None,
             diving: 0,
             reaction: None,
         };
-        if reduced {
+        if reduced || phase == Phase::Failed {
             return scene;
         }
         // A window opened on an existing tunnel starts at rest.
         let Some(old) = previous else {
             if phase == Phase::Off {
                 scene.start = Some(now);
+            } else if phase == Phase::Connected {
+                scene.reopened = Some(now);
             }
             return scene;
         };
@@ -63,24 +67,15 @@ impl Scene {
             return scene;
         }
         scene.start = Some(now);
-        scene.surfaced = if old.phase == Phase::Off {
-            Some(now)
+        let emerging = matches!(old.phase, Phase::Off | Phase::Failed);
+        scene.surfaced = if emerging { Some(now) } else { old.surfaced };
+        scene.origin[0] = if emerging { -36. } else { old.head(0, now) };
+        if phase == Phase::Off && !emerging {
+            scene.diving = if old.phase == Phase::Connected { 2 } else { 1 };
+            scene.origin[1] = old.head(1, now);
         } else {
-            old.surfaced
-        };
-        scene.origin = if old.phase == Phase::Off {
-            18.0
-        } else {
-            old.head(now)
-        };
-        scene.target = match phase {
-            Phase::Off => {
-                scene.diving = if old.phase == Phase::Connected { 2 } else { 1 };
-                scene.origin + 58.0
-            }
-            Phase::Connected => REST + LAP,
-            _ => scene.origin + 185.0,
-        };
+            scene.origin[1] -= 91.;
+        }
         scene
     }
 
@@ -90,22 +85,27 @@ impl Scene {
         } else if self.phase == Phase::Off {
             3.1
         } else {
-            3.7
+            4.4
         };
         age(now, self.start) < seconds
+            || age(now, self.reopened) < 1.05
             || self
                 .reaction
                 .is_some_and(|r| age(now, Some(r.at)) < if r.jump { 2.1 } else { 1.45 })
     }
 
-    fn head(self, now: Instant) -> f32 {
-        let duration = if self.diving > 0 { 0.95 } else { 3.65 };
-        let t = (age(now, self.start) / duration).min(1.0);
-        let travel = t * (0.66 + t * (1.68 - 1.34 * t));
-        let mut s = self.origin
-            + (self.target - self.origin) * travel
-            + 10.0 * (22.0 * t).sin() * (PI * t).sin().powi(2);
-        if let Some(r) = self.reaction {
+    fn head(self, i: usize, now: Instant) -> f32 {
+        let t = age(now, self.start);
+        if self.diving > 0 {
+            return self.origin[i] + 34. * ease(t / 0.95);
+        }
+        let travel = if i == 0 {
+            ease(t / 3.85)
+        } else {
+            ease((t - 0.48) / 3.92)
+        };
+        let mut s = self.origin[i] + (REST[i] - self.origin[i]) * travel + self.offset[i];
+        if let Some(r) = self.reaction.filter(|r| r.fish == i) {
             let a = age(now, Some(r.at));
             s += if r.jump {
                 -9.0 * ease(a / 0.25) + 95.0 * ease((a - 0.23) / 0.92)
@@ -113,16 +113,15 @@ impl Scene {
                 25.0 * ease(a / 0.86)
             };
         }
-        s.rem_euclid(LAP)
+        s
     }
 
     fn nearest(self, now: Instant, x: f32, y: f32) -> (usize, f32) {
         let mut hit = (0, f32::INFINITY);
-        let head = self.head(now);
         for i in 0..2 {
+            let head = self.head(i, now);
             for k in 0..18 {
-                let (u, v) =
-                    orbit(head + i as f32 * LAP / 2.0 - k as f32 * if i == 0 { 5.0 } else { 4.2 });
+                let (u, v) = orbit(head - k as f32 * if i == 0 { 5.0 } else { 4.2 });
                 let distance = (x - u).hypot(y - v);
                 if distance < hit.1 {
                     hit = (i, distance);
@@ -165,7 +164,7 @@ pub fn water(phase: Memo<Option<Phase>>) -> impl IntoElement {
         if s.active(now) {
             let task = spawn(async move {
                 while s.active(Instant::now()) {
-                    timer(Duration::from_millis(50)).await;
+                    timer(Duration::from_millis(33)).await;
                     frame.set(Instant::now());
                 }
             });
@@ -202,11 +201,12 @@ pub fn water(phase: Memo<Option<Phase>>) -> impl IntoElement {
             return;
         }
         ready.with(|v| *v = false);
-        let head = s.head(now);
-        s.reaction = None;
-        let shift = head - s.head(now);
-        s.origin += shift;
-        s.target += shift;
+        if let Some(previous) = s.reaction {
+            let i = previous.fish;
+            let head = s.head(i, now);
+            s.reaction = None;
+            s.offset[i] += head - s.head(i, now);
+        }
         s.reaction = Some(Reaction {
             at: now,
             fish,
@@ -258,7 +258,7 @@ fn orbit(distance: f32) -> (f32, f32) {
     // Speed up the narrow ends of the oval so the tail keeps its length.
     let t = distance / 82.0;
     let a = t + 0.19 * (2.0 * t).sin() + 0.04 * (4.0 * t).sin();
-    (156.0 - 111.0 * a.cos(), 72.0 - 44.0 * a.sin())
+    (156.0 - 111.0 * a.cos(), 72.0 - 56.0 * a.sin())
 }
 
 fn wave(mut p: Painter, x: f32, y: f32, r: f32, h: f32, alpha: f32) -> Painter {
@@ -351,18 +351,24 @@ fn draw(s: Scene, now: Instant, night: bool) -> Painter {
         return p;
     }
     let count = match s.phase {
+        Phase::Failed => 0,
         Phase::Connected => 2,
         Phase::Off => s.diving,
         _ => 1,
     };
     for i in 0..count {
-        let head = s.head(now) + i as f32 * LAP / 2.0;
+        let head = s.head(i, now);
+        let t = if i == 1 && s.diving == 0 {
+            (t - 0.48).max(0.)
+        } else {
+            t
+        };
         let fade = if s.diving > 0 {
             1.0 - ease(t / 0.94)
         } else if i == 0 {
             ease(age(now, s.surfaced) / 0.78)
         } else {
-            ease((t - 0.12) / 0.78)
+            ease(t / 0.78)
         };
         let reaction = s.reaction.filter(|r| r.fish == i);
         let touch = age(now, reaction.map(|r| r.at));
@@ -385,7 +391,12 @@ fn draw(s: Scene, now: Instant, night: bool) -> Painter {
                 .fill()
                 .restore();
         }
-        for u in [t, touch, if jump { touch - 0.98 } else { 10.0 }] {
+        let ripple = if i == 0 {
+            t.min(age(now, s.reopened))
+        } else {
+            t
+        };
+        for u in [ripple, touch, if jump { touch - 0.98 } else { 10.0 }] {
             if (0.0..1.05).contains(&u) {
                 let k = 1.0 - (1.0 - u / 1.05).powi(2);
                 p = wave(p, x, y, 5.0 + 45.0 * k, 3.0 + 18.0 * k, (1.0 - k) * 0.7);
@@ -470,8 +481,10 @@ fn draw(s: Scene, now: Instant, night: bool) -> Painter {
                 let y = y + angle.cos() * v * size;
                 let y = if y < 14.0 {
                     14.0 - 11.0 * ((14.0 - y) / 11.0).tanh()
+                } else if y > 132. {
+                    132. + 9. * ((y - 132.) / 9.).tanh()
                 } else {
-                    y.min(141.0)
+                    y
                 };
                 (x - angle.sin() * v * size, y)
             };
@@ -537,3 +550,27 @@ const SCALES: &[&str] = &[
     "+:+", "xx", "+x", "xx", "/xx", "/xx\\", "//xx\\", "+/xx+\\", "/+xx+x\\", "x/+x x+\\x", "/+x: :X+\\",
     "/x+   +x\\", "x+/   \\+x", "/+     +x\\", "x:      +x", "/        +",
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_new_connection_starts_the_staggered_swim() {
+        let now = Instant::now();
+        let off = Scene::enter(None, Phase::Off, false, now);
+        let connected = Scene::enter(Some(off), Phase::Connected, false, now);
+        let early = now + Duration::from_millis(350);
+        assert!(connected.head(0, early) > connected.head(0, now));
+        assert_eq!(connected.head(1, early), connected.head(1, now));
+        let settled = now + Duration::from_secs(5);
+        assert!(!connected.active(settled));
+        let reopened = Scene::enter(None, Phase::Connected, false, now);
+        assert!(reopened.active(now));
+        assert!(!reopened.active(now + Duration::from_millis(1100)));
+        for i in 0..2 {
+            assert_eq!(reopened.head(i, now), connected.head(i, settled));
+        }
+        assert!(!Scene::enter(Some(off), Phase::Connected, true, now).active(now));
+    }
+}

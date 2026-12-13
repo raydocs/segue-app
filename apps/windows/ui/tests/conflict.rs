@@ -11,6 +11,9 @@ fn a_dns_block_shows_in_the_window() -> Result<(), String> {
     let mut app = Headless::start(EngineConfig::new(Root::of::<segue_windows_ui::App>())).unwrap();
     app.wait_for("已连接，但 AI 域名无法解析")?;
     app.wait_for("需要处理")?;
+    app.press("已处理，重新检测")?;
+    app.wait_for("断开")?;
+    assert!(!app.shows("AI 保护已生效"));
     let texts = app.screen().texts();
     assert!(
         texts.iter().any(|t| t.starts_with("Clash Verge 拦截了 DNS")

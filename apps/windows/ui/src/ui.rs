@@ -12,14 +12,62 @@ pub enum Tint {
 }
 
 impl Tint {
+    pub fn for_view(v: &segue_app_core::model::View) -> Self {
+        if v.dns_blocked || v.alert.as_ref().is_some_and(|a| a.danger) {
+            Tint::Red
+        } else {
+            Self::of(v.phase)
+        }
+    }
+
     pub fn of(phase: Phase) -> Self {
         match phase {
-            Phase::Off | Phase::Preparing | Phase::Disarming => Tint::Grey,
-            Phase::Connecting | Phase::ProtectedOffline => Tint::Amber,
+            Phase::Off => Tint::Grey,
+            Phase::Preparing | Phase::Disarming | Phase::Connecting | Phase::ProtectedOffline => {
+                Tint::Amber
+            }
             Phase::Failed => Tint::Red,
             _ => Tint::Blue,
         }
     }
+}
+
+/// A white status mark over waves on an opaque field stays legible on
+/// either taskbar. The system scales this 2× source to the notification area.
+pub fn tray_icon(tint: Tint) -> Vec<u8> {
+    let field = match tint {
+        Tint::Grey => [81, 94, 102, 255],
+        Tint::Amber => [158, 81, 8, 255],
+        Tint::Blue => [0, 107, 99, 255],
+        Tint::Red => [188, 46, 23, 255],
+    };
+    let mut pixels = Vec::with_capacity(32 * 32 * 4);
+    for y in 0..32 {
+        for x in 0..32 {
+            let (x, y) = (x as f32 + 0.5, y as f32 + 0.5);
+            let edge = ((x - 16.).abs() - 9.)
+                .max(0.)
+                .hypot(((y - 16.).abs() - 9.).max(0.));
+            let mark = match tint {
+                Tint::Grey => (9.0..23.0).contains(&x) && (y - 11.).abs() < 2.,
+                Tint::Amber => ((x - 16.).hypot(y - 11.) - 5.).abs() < 1.7,
+                Tint::Blue => (7.0..25.0).contains(&x) && (y + (x - 14.).abs() - 16.).abs() < 2.6,
+                Tint::Red => {
+                    (x - 16.).abs() < 2. && ((4.0..13.0).contains(&y) || (15.0..19.0).contains(&y))
+                }
+            };
+            let wave =
+                (5.0..27.0).contains(&x) && (y - 24. - 1.6 * ((x - 16.) * 0.31).sin()).abs() < 1.6;
+            pixels.extend(if edge > 7. {
+                [0; 4]
+            } else if mark || wave {
+                [255; 4]
+            } else {
+                field
+            });
+        }
+    }
+    pixels
 }
 
 /// `0xRRGGBBAA` in light appearance and in dark.
@@ -47,10 +95,10 @@ pub fn fg() -> AdaptiveColor {
     c(0x14242aff, 0xf3f4f6ff)
 }
 pub fn muted() -> AdaptiveColor {
-    c(0x00000094, 0xffffffa8)
+    c(0x4c595aff, 0xccd7d6ff)
 }
 pub fn subtle() -> AdaptiveColor {
-    c(0x00000099, 0xffffffaa)
+    c(0x596464ff, 0xc1cecdff)
 }
 pub fn surface() -> AdaptiveColor {
     c(0x00000009, 0xffffff0e)
@@ -62,7 +110,7 @@ pub fn danger() -> AdaptiveColor {
     c(0xc71a40ff, 0xfa7085ff)
 }
 pub fn warning() -> AdaptiveColor {
-    c(0xb55905ff, 0xfabf24ff)
+    c(0x8b4206ff, 0xfabf24ff)
 }
 pub fn sel_bg() -> AdaptiveColor {
     same(0x2563eb1a)
@@ -83,7 +131,7 @@ pub fn confirm_bg() -> AdaptiveColor {
     same(0xf5405e1f)
 }
 pub fn solid_danger() -> AdaptiveColor {
-    same(0xf5405eff)
+    same(0xb1233aff)
 }
 pub fn warn_wash() -> AdaptiveColor {
     same(0xf59e0a1f)
@@ -94,7 +142,7 @@ pub fn white() -> AdaptiveColor {
 
 pub fn accent(t: Tint) -> AdaptiveColor {
     match t {
-        Tint::Blue => c(0x2663ebff, 0x94c4fcff),
+        Tint::Blue => c(0x006a62ff, 0x8eddd3ff),
         Tint::Amber => warning(),
         Tint::Red => danger(),
         Tint::Grey => muted(),
@@ -109,6 +157,7 @@ pub enum Kind {
     Danger,
     SolidDanger,
     Link,
+    Quiet,
     LinkDanger,
 }
 
@@ -125,6 +174,7 @@ pub fn btn(
         Kind::SolidDanger => white(),
         Kind::Link if tint.get() == Tint::Blue => accent(Tint::Blue),
         Kind::Link => fg(),
+        Kind::Quiet => muted(),
         Kind::Plain => fg(),
     };
     let b = button()
@@ -135,7 +185,7 @@ pub fn btn(
         .disabled_style(|s| s.opacity(0.5))
         .child(text(label).text_size(px(12.0)).text_color(label_color));
     match kind {
-        Kind::Link | Kind::LinkDanger => b.py(px(3.0)).hover(|s| s.bg(surface)),
+        Kind::Link | Kind::LinkDanger | Kind::Quiet => b.py(px(3.0)).hover(|s| s.bg(surface)),
         _ => b
             .px(px(10.0))
             .py(px(5.0))
@@ -148,7 +198,7 @@ pub fn btn(
                 _ => hairline(),
             })
             .bg(move || match kind {
-                Kind::Accent => same(0x185bd4ff),
+                Kind::Accent => solid_red(),
                 Kind::Danger => danger_wash(),
                 Kind::SolidDanger => solid_danger(),
                 _ => surface(),
