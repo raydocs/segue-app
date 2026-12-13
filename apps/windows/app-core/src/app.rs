@@ -884,7 +884,9 @@ mod tests {
         let email = std::env::var("SEGUE_TELEMETRY_E2E_EMAIL")
             .unwrap_or_else(|_| "win-e2e@example.com".into());
         let config = crate::cloud::CloudConfig::read(&dir.join("cloud.json")).expect("cloud.json");
-        let transport = crate::cloud::CloudTransport::new(&config).expect("transport");
+        let transport =
+            crate::cloud::CloudTransport::new(&config, &tokio::runtime::Handle::current())
+                .expect("transport");
         let account = Account::new(
             Some(config),
             Some(Box::new(transport)),
@@ -920,10 +922,6 @@ mod tests {
         // (`cloud_CATALOG_UNAVAILABLE`) verify_code ran into.
         assert!(sent >= 3, "sent {sent}");
         assert!(app.telemetry().queued().is_empty());
-        // The cloud transport owns a runtime, which must not drop in async code.
-        tokio::task::spawn_blocking(move || drop(app))
-            .await
-            .unwrap();
     }
 
     #[tokio::test(start_paused = true)]

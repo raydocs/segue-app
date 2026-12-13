@@ -844,6 +844,11 @@ impl Account {
             Failure::Http(code) if code == "INVALID_OR_EXPIRED_CODE" || code == "INVALID_CODE" => {
                 "验证码不正确或已过期，请重新输入或重新发送。".into()
             }
+            Failure::Http(code)
+                if code == "CATALOG_UNAVAILABLE" || code == "POLICY_UNAVAILABLE" =>
+            {
+                "云端配置暂不可用，请稍后再同步。".into()
+            }
             Failure::Http(code) => format!("云端拒绝了请求（{code}）。"),
             Failure::Transport => "无法连接 Segue 云服务，请检查网络。".into(),
             Failure::Undecodable => "无法理解云端的回复。".into(),
