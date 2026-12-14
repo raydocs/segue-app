@@ -158,12 +158,12 @@ pub fn install_both(bin_dir: &Path, extra: &[&str]) -> io::Result<()> {
 /// `%ProgramData%\Segue` DACL: SYSTEM and Administrators full access inherited
 /// by everything inside; Built-in Users get traverse-only (`FX`, not inherited,
 /// no `FILE_LIST_DIRECTORY`) on the folder itself so they can open
-/// `*.last-failure.json` by path without listing or reading other files.
+/// `current` and `*.last-failure.json` by path without listing or reading other files.
 pub const STATE_DIR_SDDL: &str = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;FX;;;BU)";
 
-/// Explicit protected DACL for `*.last-failure.json`: SYSTEM and Administrators
+/// Explicit protected DACL for `current` and `*.last-failure.json`: SYSTEM and Administrators
 /// full access, Built-in Users read-only (`FR`).
-pub const LAST_FAILURE_FILE_SDDL: &str = "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FR;;;BU)";
+const USER_READABLE_FILE_SDDL: &str = "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FR;;;BU)";
 
 /// `%ProgramData%\Segue\dumps`, where Windows Error Reporting writes
 /// minidumps as the crashing process's own account. `Segue.exe` runs as the
@@ -196,10 +196,10 @@ fn apply_sddl(path: &Path, sddl: &str) -> io::Result<()> {
     })
 }
 
-/// Grants Built-in Users read-only access to one file (`*.last-failure.json`),
+/// Grants Built-in Users read-only access to one file,
 /// keeping write/delete restricted to SYSTEM and Administrators.
 pub fn allow_users_read(path: &Path) -> io::Result<()> {
-    apply_sddl(path, LAST_FAILURE_FILE_SDDL)
+    apply_sddl(path, USER_READABLE_FILE_SDDL)
 }
 
 /// `%ProgramData%\Segue`: SYSTEM and Administrators only (inherited by

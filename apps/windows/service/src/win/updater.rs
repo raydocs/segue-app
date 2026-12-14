@@ -235,6 +235,12 @@ pub fn write_pointer_movefile_ex(current_path: &Path, build: &str) -> io::Result
         writeln!(f, "{build}")?;
         f.sync_all()?;
     }
+    // The unelevated tray checks current before it relaunches. Publish the
+    // build number with its read-only ACL already in place, including rollback.
+    if let Err(err) = scm::allow_users_read(&tmp) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
     let src = wide(&tmp);
     let dst = wide(current_path);
     let ok = unsafe {
@@ -916,13 +922,17 @@ mod tests {
     fn movefile_ex_atomic_pointer_and_shell_link_round_trip_on_windows() {
         let dir = std::env::temp_dir().join(format!("segue-win-ptr-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        scm::protect_state_dir(&dir).unwrap();
 
         let current = dir.join("current");
-        write_pointer_movefile_ex(&current, "41").unwrap();
-        assert_eq!(fs::read_to_string(&current).unwrap().trim(), "41");
-        write_pointer_movefile_ex(&current, "42").unwrap();
-        assert_eq!(fs::read_to_string(&current).unwrap().trim(), "42");
+        for build in ["41", "42", "41"] {
+            write_pointer_movefile_ex(&current, build).unwrap();
+            scm::protect_state_dir(&dir).unwrap();
+            assert_eq!(fs::read_to_string(&current).unwrap().trim(), build);
+            let acl = read_file_sddl(&current);
+            assert!(acl.contains("(A;;FR;;;BU)"), "current: {acl}");
+            assert_eq!(acl.matches(";;;BU)").count(), 1, "current: {acl}");
+        }
 
         let app = dir.join("app").join("42").join("Segue.exe");
         fs::create_dir_all(app.parent().unwrap()).unwrap();

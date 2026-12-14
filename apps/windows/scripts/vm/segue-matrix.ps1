@@ -238,6 +238,10 @@ function Get-ShortcutTarget {
 
 function Assert-WholeBuild([string]$B) {
   Assert ((Current-Build) -eq $B) "current is '$(Current-Build)', expected $B"
+  # Setup runs elevated, but the tray verifies current as a standard user.
+  $acl = Get-Acl -LiteralPath (Join-Path $StateDir "current")
+  $users = @($acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]) | Where-Object { $_.IdentityReference.Value -eq "S-1-5-32-545" -and $_.AccessControlType -eq "Allow" })
+  Assert ($users.Count -eq 1 -and $users[0].FileSystemRights -eq [Security.AccessControl.FileSystemRights]"Read,Synchronize") "current must grant Users read only: $($acl.Sddl)"
   foreach ($svc in @("SegueService", "SegueRelease")) {
     $ip = Get-ImagePath $svc
     Assert ($ip -like "*\Segue\bin\$B\$svc.exe*") "$svc ImagePath $ip does not name build $B"
@@ -338,7 +342,7 @@ Row "install" {
 
 Row "install-state-dacl" {
   # Users get traverse only (FX, not inherited) so they can open the
-  # *.last-failure.json files; never list, read, or write.
+  # build number and *.last-failure.json files; never list the directory.
   $acl = Get-Acl -LiteralPath $StateDir
   $deny = [Security.AccessControl.FileSystemRights]"ListDirectory,CreateFiles,CreateDirectories,WriteAttributes,WriteExtendedAttributes,DeleteSubdirectoriesAndFiles,Delete,ChangePermissions,TakeOwnership"
   foreach ($ace in @($acl.Access | Where-Object { $_.IdentityReference -match "Users$|Everyone$|Authenticated Users$" -and $_.AccessControlType -eq "Allow" })) {
@@ -833,6 +837,24 @@ Row "reboot-armed" { Skip "reboot rows run by hand (docs/design/windows.md secti
 Row "reboot-clear" { Skip "reboot rows run by hand (docs/design/windows.md section 6); the script never reboots" }
 
 # ---- uninstall -----------------------------------------------------------
+
+Row "uninstall-missing-updater" {
+  $boot = Join-Path $StateDir "boot\segue-update.exe"
+  $active = Join-Path $SegueRoot ("bin\" + (Current-Build) + "\segue-update.exe")
+  $uninstaller = Join-Path $SegueRoot "uninstall.exe"
+  try {
+    foreach ($file in @($boot, $active)) { Move-Item -LiteralPath $file -Destination "$file.saved" }
+    $r = Invoke-Native $uninstaller @("/S", "_?=$SegueRoot")
+    Assert ($r.Code -eq 2) "missing cleanup tool: uninstall exit $($r.Code)"
+    Assert (Test-Path $UninstallKey) "failed uninstall removed the retry entry"
+    Assert (Test-Path -LiteralPath $uninstaller) "failed uninstall removed uninstall.exe"
+  } finally {
+    foreach ($file in @($boot, $active)) {
+      if (Test-Path -LiteralPath "$file.saved") { Move-Item -LiteralPath "$file.saved" -Destination $file }
+    }
+  }
+  "missing cleanup tools reported; uninstall can be retried"
+}
 
 Row "uninstall-armed" {
   if (-not (Get-Status).armed) { Arm-And-Hold }
