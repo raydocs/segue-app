@@ -221,9 +221,9 @@ cat >"$work/laptop.env" <<EOF
 $common
 KEYS_DIR=$work/keys
 EOF
-(cd "$work" && VALUES="$work/laptop.env" "$here/deploy.sh" cloud-json "$work/cloud.json" >/dev/null)
+(cd "$work" && VALUES="$work/laptop.env" "$here/deploy.sh" cloud-json "$work/segue-release/cloud.json" >/dev/null)
 node -e "
-const c = require('$work/cloud.json');
+const c = require('$work/segue-release/cloud.json');
 const ok = c.api_urls.join() === 'https://a.segue.test,https://b.segue.test,https://c.segue.test'
   && ['catalog','policy','ticket'].every(k => c[k + '_public_keys'].length === 2)
   && !/pkcs8|private|insecure/.test(JSON.stringify(c));
