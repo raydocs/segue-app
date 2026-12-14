@@ -106,10 +106,28 @@ cp values.env.example values.env && nano values.env    # 只需要 DOMAIN_A、DO
 
 生成的文件只有 `api_urls`（按 A、B、C 的顺序）和三类公钥各两把，不含 `allow_insecure_loopback`，也不含任何私钥（脚本发现私钥会拒绝生成）。macOS 打包时用 `apps/macos/scripts/package-macos.sh --cloud-json ~/segue-release/cloud.json`；Windows 客户端用同一个文件。记下输出的 sha256，发版时核对。
 
-## 8. 上线后的运维
+## 8. 开通第一个测试账号
 
-- **发布目录、规则、更新信息**：运维令牌在源站的 `/etc/segue-cloud/secrets/ops_auth_token`，复制到你电脑上一个权限 600 的文件里，然后
-  `pnpm ops publish-catalog --url https://DOMAIN_A --token-file <令牌文件> --file catalog.json --key-id 1 --key-file ~/segue-keys/catalog-1.pkcs8`（规则用 `publish-policy` 和 `policy-1.pkcs8`）。
+三个入口健康检查通过，只说明源站在运行。空库没有目录、规则和测试账号。先按[节点手册](../node/README.md)准备 `catalog.json`，再把源站 `/etc/segue-cloud/secrets/ops_auth_token` 安全复制到自己电脑的 `~/segue-keys/ops_auth_token`（权限 600）。以下命令在自己电脑的 `services/cloud` 目录运行。把示例地址和邮箱换成入口 A 和测试者的邮箱。
+
+```sh
+url=https://api.primary.example
+keys=~/segue-keys
+pnpm ops check-catalog --file catalog.json
+pnpm ops publish-catalog --url "$url" --token-file "$keys/ops_auth_token" \
+  --file catalog.json --key-id 1 --key-file "$keys/catalog-1.pkcs8"
+pnpm ops publish-policy --url "$url" --token-file "$keys/ops_auth_token" \
+  --file policy-preview.json --key-id 1 --key-file "$keys/policy-1.pkcs8"
+pnpm ops upsert-user --url "$url" --token-file "$keys/ops_auth_token" \
+  --email tester@beta.example --status active --plan beta --device-limit 2
+```
+
+首次演练的 `policy-preview.json` 可以用 `{"version":1,"ttl_hours":72}`，默认走 `overseas`，包含内置 AI 清单。正式发布前核对路由规则。记下两次发布返回的 `expires_at`，到期前分别递增目录 `revision` 和规则 `version` 并重新签发，目录还要更新 `issued_at` 和 `expires_at`。
+
+用已开通的邮箱登录，确认客户端拿到目录、规则和设备票据。未开通或已过期的账号请求验证码也会返回成功，但不会发邮件。`/api/v1/bootstrap` 返回 503 时，`CATALOG_UNAVAILABLE` 或 `POLICY_UNAVAILABLE` 分别表示目录或规则缺失或已过期。
+
+## 9. 上线后的运维
+
 - **发测试版**：每个平台一条命令，要准备的证书、公证凭据、Azure 签名和 GitHub secrets 见 [RELEASE.md](RELEASE.md)。
 - **中继同步**：中继配置里的 `cloud_sync.url` 填 `https://DOMAIN_A/api/v1/relay/sync`，令牌是源站上的 `/etc/segue-cloud/secrets/relay_sync_token`。
 - **日志**：`docker compose -p segue-origin logs -f cloud caddy`。
