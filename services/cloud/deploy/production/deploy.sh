@@ -246,6 +246,7 @@ make_cloud_json() {
   need KEYS_DIR
   local out="${2:-$PWD/cloud.json}"
   local tmp="$out.tmp"
+  mkdir -p "$(dirname "$out")"
   run_node "$here/make-cloud-json.mjs" --keys "$KEYS_DIR/public-keys.json" \
     --api-url "https://$DOMAIN_A" --api-url "https://$DOMAIN_B" --api-url "https://$DOMAIN_C" \
     $([[ "${ALLOW_PLACEHOLDER:-0}" == 1 ]] && echo --allow-placeholder) >"$tmp" || { rm -f "$tmp"; exit 1; }
