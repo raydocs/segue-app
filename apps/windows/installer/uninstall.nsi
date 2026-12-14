@@ -77,16 +77,26 @@ Section "Remove Segue" SecRemove
 
   ${If} $UpdaterPath != ""
     InitPluginsDir
+    ClearErrors
     CopyFiles /SILENT "$UpdaterPath" "$PLUGINSDIR\segue-update.exe"
+    ${If} ${Errors}
+      SetErrorLevel 1
+      Abort "Could not copy the Segue cleanup tool. Retry uninstall."
+    ${EndIf}
     DetailPrint "Running segue-update uninstall..."
     nsExec::ExecToLog '"$PLUGINSDIR\segue-update.exe" uninstall'
     Pop $0
-    ${If} $0 != 0
+    ${If} $0 == "error"
+      SetErrorLevel 1
+      Abort "Could not start the Segue cleanup tool. Retry uninstall."
+    ${ElseIf} $0 != 0
       SetErrorLevel $0
       Abort "segue-update uninstall failed (exit code $0)."
     ${EndIf}
   ${Else}
-    DeleteRegKey HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\Segue"
+    ; Keep the uninstall entry: services and network rules can still be active.
+    SetErrorLevel 2
+    Abort "Segue cleanup tool missing. Reinstall Segue, then retry uninstall."
   ${EndIf}
 
   ; segue.nsi's crash-dump keys. The dumps themselves stay with logs\.
