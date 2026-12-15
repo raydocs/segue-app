@@ -123,7 +123,7 @@ final class Pond: NSView {
             let emerging = previous == .off || previous == .error
             redSurfaced = emerging ? t : surfaced
             switch next {
-            case .connecting, .guarding:
+            case .connecting, .guarding, .verifying:
                 origin[0] = emerging ? -36 : positions[0]
             case .connected:
                 origin[0] = emerging ? -36 : positions[0]

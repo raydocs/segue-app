@@ -467,6 +467,9 @@ public final class ConnectionModel: ObservableObject {
     public func applicationWillQuit() {
         pollingStopped = true
         pollGeneration &+= 1
+        // Socket reads can outlive cancellation. Discard an outstanding poll,
+        // but never invalidate a user action waiting for its helper reply.
+        if !isBusy { readSerial &+= 1 }
         pollTask?.cancel()
         pollTask = nil
     }
@@ -489,12 +492,19 @@ public final class ConnectionModel: ObservableObject {
     }
 
     public func noteWake() {
+        // A Mac can wake on a different path without ever reporting a loss.
+        recoveryAfterRead = readSerial
+        recompute()
         closedSteps = 0
         restartPolling(refreshNow: true)
     }
 
+    public var isVerifyingConnection: Bool {
+        recoveryAfterRead != nil && !networkUnavailable && helperArmed
+    }
+
     public func noteNetworkChange(unavailable: Bool = false) {
-        if unavailable || networkUnavailable { recoveryAfterRead = readSerial }
+        if unavailable || recoveryAfterRead != nil { recoveryAfterRead = readSerial }
         networkUnavailable = unavailable
         // Losing the path invalidates the old tunnel immediately. A new
         // path alone never confirms it; wait for the next read-back.
@@ -1356,7 +1366,7 @@ public final class ConnectionModel: ObservableObject {
         let generation = pollGeneration
         pollTask?.cancel()
         pollTask = Task { @MainActor [weak self] in
-            guard let self else {
+            guard let self, generation == self.pollGeneration else {
                 return
             }
             if refreshNow {

@@ -6,6 +6,7 @@ import SegueKit
 enum MantaVisualState: Equatable, Sendable {
     case connected
     case connecting
+    case verifying
     case guarding
     case error
     case off
@@ -14,6 +15,7 @@ enum MantaVisualState: Equatable, Sendable {
         switch self {
         case .connected: return "AI 保护已生效"
         case .connecting: return "正在建立隧道"
+        case .verifying: return "正在确认保护状态"
         case .guarding: return "AI 访问已暂停"
         case .error: return "需要处理"
         case .off: return "保护已关闭"
@@ -42,7 +44,7 @@ enum MantaVisualState: Equatable, Sendable {
                     c.move(to: CGPoint(x: x, y: 6))
                     c.addLine(to: CGPoint(x: x, y: 12))
                 }
-            case .connecting:
+            case .connecting, .verifying:
                 c.strokeEllipse(in: CGRect(x: 18, y: 6, width: 6, height: 6))
             case .connected:
                 c.move(to: CGPoint(x: 17, y: 9))
@@ -85,7 +87,7 @@ enum MantaVisualState: Equatable, Sendable {
             return .error
         }
         if model.isGuarding {
-            return .guarding
+            return model.isVerifyingConnection ? .verifying : .guarding
         }
         if model.helperAvailability == .ready && !model.helperArmed {
             if let error = model.lastError, !isExpectedIdleKernelError(error, model: model) {

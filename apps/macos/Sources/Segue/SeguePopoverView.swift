@@ -47,6 +47,8 @@ struct SeguePopoverView: View {
             return ("AI 保护已开启", "AI 走专属节点，其他流量智能分流")
         case .connecting:
             return ("正在连接…", "连接完成前，AI 服务暂不可用")
+        case .verifying:
+            return ("正在确认保护状态…", "请等待确认后再使用 AI 服务")
         case .guarding:
             if preparing { return ("正在同步配置…", "同步完成后将重新连接") }
             if model.networkUnavailable {
@@ -712,7 +714,7 @@ struct SeguePopoverView: View {
     private var retryInHeader: Bool { visualState == .guarding && canOfferDirectReconnect }
 
     private var canOfferDirectReconnect: Bool {
-        guard !model.restoreNeedsConfirmation, !model.networkUnavailable, !helperUnavailable,
+        guard !model.restoreNeedsConfirmation, !model.networkUnavailable, visualState != .verifying, !helperUnavailable,
               !needsLogin, !model.isRevoked, !model.statusReadFailed else {
             return false
         }
