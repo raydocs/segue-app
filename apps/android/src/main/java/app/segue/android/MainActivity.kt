@@ -72,7 +72,7 @@ class MainActivity : ComponentActivity() {
     private val consent =
         registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {
             if (it.resultCode == RESULT_OK) prepare(authorized = true)
-            else denied("未允许 VPN 连接，尚未启动。")
+            else denied("未获授权，请检查始终开启或锁定模式。")
         }
     private val notifications =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { prepare() }
@@ -88,6 +88,9 @@ class MainActivity : ComponentActivity() {
         app.expireIfNeeded()
         if (app.state.value.phase != Phase.Authorizing) return
         if (!lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) return denied("授权已中断，请重试。")
+        app.checkVpn().problem?.let {
+            return denied(it)
+        }
         try {
             val request = VpnService.prepare(this)
             if (request == null) app.start()
@@ -97,21 +100,35 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun toggle() {
+    private fun act(screen: Screen) {
         app.expireIfNeeded()
-        val screen = app.state.value
-        if (screen.busy || screen.phase == Phase.Authorizing || screen.phase == Phase.Stopping)
-            return
+        // A second tap on the old confirmation must never become a disconnect.
         if (!screen.phase.idle) {
-            startService(
-                Intent(this, TunnelService::class.java)
-                    .setAction(TunnelService.STOP)
-                    .putExtra(TunnelService.RUN, screen.runId)
+            val current = app.state.value
+            if (
+                current.runId != screen.runId ||
+                    current.phase.idle ||
+                    current.phase == Phase.Authorizing ||
+                    current.phase == Phase.Stopping
             )
+                return
+            try {
+                checkNotNull(
+                    startService(
+                        Intent(this, TunnelService::class.java)
+                            .setAction(TunnelService.STOP)
+                            .putExtra(TunnelService.RUN, screen.runId)
+                    )
+                )
+                app.state.update { it.copy(phase = Phase.Stopping) }
+            } catch (_: RuntimeException) {
+                app.message("未能断开，请在系统 VPN 设置中断开。")
+            }
             return
         }
         if (
-            screen.nodes.isEmpty() ||
+            screen.busy ||
+                screen.nodes.isEmpty() ||
                 !app.state.compareAndSet(
                     screen,
                     screen.copy(phase = Phase.Authorizing, message = null),
@@ -123,6 +140,9 @@ class MainActivity : ComponentActivity() {
                 checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) !=
                     PackageManager.PERMISSION_GRANTED
         ) {
+            app.checkVpn().problem?.let {
+                return denied(it)
+            }
             try {
                 notifications.launch(Manifest.permission.POST_NOTIFICATIONS)
             } catch (_: RuntimeException) {
@@ -156,7 +176,7 @@ class MainActivity : ComponentActivity() {
                     isAppearanceLightNavigationBars = !stage.night
                 }
             }
-            Home(state, app, stage, requestedNight, { requestedNight = !requestedNight }, ::toggle)
+            Home(state, app, stage, requestedNight, { requestedNight = !requestedNight }, ::act)
         }
     }
 }
@@ -172,11 +192,11 @@ private fun Home(
     stage: PondStage,
     requestedNight: Boolean,
     changeTheme: () -> Unit,
-    toggle: () -> Unit,
+    act: (Screen) -> Unit,
 ) {
     val night = stage.night
     var still by rememberSaveable { mutableStateOf(false) }
-    var confirmLab by remember(actual.phase, actual.busy, actual.nodes) { mutableStateOf(false) }
+    var consent by remember(actual) { mutableStateOf<VpnCheck?>(null) }
     // A preview is local to this composition. It cannot obtain consent, write the account
     // state or outlive a change to the actual service phase.
     var demo by
@@ -236,10 +256,10 @@ private fun Home(
                 onSurfaceVariant = Color(0xff425f5f),
             )
     MaterialTheme(colorScheme = colors) {
-        if (confirmLab) {
-            LabConsent({ confirmLab = false }) {
-                confirmLab = false
-                toggle()
+        consent?.let { check ->
+            VpnConsent(check, { consent = null }) {
+                consent = null
+                act(actual)
             }
         }
         Surface(Modifier.fillMaxSize()) {
@@ -338,7 +358,8 @@ private fun Home(
                                     if (preview) demo = null
                                     else {
                                         stage.presses++
-                                        if (lab && state.phase.idle) confirmLab = true else toggle()
+                                        if (state.phase.idle) consent = app.checkVpn()
+                                        else act(actual)
                                     }
                                 }
                             }
@@ -469,7 +490,7 @@ private fun Home(
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun LabConsent(cancel: () -> Unit, proceed: () -> Unit) {
+private fun VpnConsent(check: VpnCheck, cancel: () -> Unit, proceed: () -> Unit) {
     ModalBottomSheet(
         onDismissRequest = cancel,
         sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
@@ -478,21 +499,34 @@ private fun LabConsent(cancel: () -> Unit, proceed: () -> Unit) {
         Column(full.padding(horizontal = 24.dp).padding(bottom = 16.dp)) {
             Column(Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState())) {
                 Text(
-                    "启用测试 VPN？",
+                    when (check) {
+                        VpnCheck.Active -> "已有 VPN 在运行"
+                        VpnCheck.Unknown -> "无法检查 VPN"
+                        VpnCheck.Clear -> if (lab) "启用测试 VPN？" else "启用 Segue VPN？"
+                    },
                     Modifier.semantics { heading() },
                     fontSize = 21.sp,
                     fontWeight = FontWeight.SemiBold,
                 )
                 Spacer(Modifier.height(12.dp))
                 Text(
-                    "授权会替换当前 VPN，其他应用可能直连。\n仅接管 Segue，无真实中继，不提供 AI 保护。",
+                    when (check) {
+                        VpnCheck.Active -> "Segue 未请求授权。请先在系统设置中检查当前 VPN。若已启用始终开启或锁定模式，请保留原有保护。"
+                        VpnCheck.Unknown -> "网络状态发生变化或暂时不可用。未请求授权，请稍后重试。"
+                        VpnCheck.Clear ->
+                            "授权可能替换其他 VPN，导致直连。若已启用 VPN、始终开启或锁定模式，请取消。\n" +
+                                if (lab) "仅接管 Segue，无真实中继，不提供 AI 保护。"
+                                else "本用户下其他应用的流量将按规则分流。断开或撤销后可能直连。"
+                    },
                     fontSize = 16.sp,
                     lineHeight = 22.sp,
                 )
             }
             Spacer(Modifier.height(18.dp))
-            Button(proceed, action) { Text("继续授权", fontSize = 17.sp) }
-            TextButton(cancel, full.heightIn(min = 52.dp)) { Text("取消", fontSize = 16.sp) }
+            if (check == VpnCheck.Clear) {
+                Button(proceed, action) { Text("继续授权", fontSize = 17.sp) }
+                TextButton(cancel, full.heightIn(min = 52.dp)) { Text("取消", fontSize = 16.sp) }
+            } else Button(cancel, action) { Text("知道了", fontSize = 17.sp) }
         }
     }
 }
@@ -882,7 +916,7 @@ private fun NodePicker(state: Screen, app: Segue, large: Boolean) {
     val colors = MaterialTheme.colorScheme
     fun name(node: String) = if (node == "auto") "自动选择" else node
     fun select(node: String) {
-        app.state.update { it.copy(selected = node) }
+        app.state.compareAndSet(state, state.copy(selected = node))
         choosing = false
     }
     if (choosing)

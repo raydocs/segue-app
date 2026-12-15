@@ -1,6 +1,7 @@
 package app.segue.android
 
 import android.app.*
+import android.content.Context
 import android.content.Intent
 import android.net.*
 import android.os.SystemClock
@@ -9,6 +10,28 @@ import java.util.concurrent.Semaphore
 import kotlin.concurrent.thread
 import kotlinx.coroutines.flow.update
 import org.xrayrust.mobile.applyXrayTunInterface
+
+internal enum class VpnCheck(val problem: String?) {
+    Clear(null),
+    Active("已有 VPN 在运行，请先在系统设置中检查。"),
+    Unknown("无法检查 VPN 状态，请稍后重试。"),
+}
+
+// A VPN can exclude this UID and not be the default network. Take a fresh snapshot at
+// each consent boundary; Android offers no atomic check or view of other profiles.
+@Suppress("DEPRECATION")
+internal fun Context.checkVpn(): VpnCheck {
+    return try {
+        val cm = getSystemService(ConnectivityManager::class.java)
+        for (network in cm.allNetworks) {
+            val caps = cm.getNetworkCapabilities(network) ?: return VpnCheck.Unknown
+            if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) return VpnCheck.Active
+        }
+        VpnCheck.Clear
+    } catch (_: RuntimeException) {
+        VpnCheck.Unknown
+    }
+}
 
 // Android may reuse the service. Never reuse a stop signal, probe or failure reason.
 internal class TunnelRun(val id: Int, private val isolated: Boolean, private val started: Long) {
@@ -174,6 +197,9 @@ class TunnelService : VpnService() {
         if (active != null) {
             if (intent?.action == STOP && active.id == id) stop(active)
         } else if (id != screen.runId || screen.phase != Phase.Starting || intent?.action == STOP) {
+            // Cancel can arrive in the UI before Android delivers the queued start.
+            if (id == screen.runId && screen.phase == Phase.Stopping)
+                app.state.compareAndSet(screen, screen.copy(phase = Phase.Off))
             stopSelf(startId)
         } else {
             val run = TunnelRun(id, lab, SystemClock.elapsedRealtime())
@@ -204,6 +230,15 @@ class TunnelService : VpnService() {
                         }
                     }
                 } else emptyList()
+            // These flags describe this service only, never another VPN provider.
+            if (isAlwaysOn || isLockdownEnabled) {
+                run.failure = "Segue 不支持始终开启或锁定模式，请检查系统 VPN 设置。"
+                return
+            }
+            checkVpn().problem?.let {
+                run.failure = it
+                return
+            }
             val builder =
                 Builder()
                     .setSession(if (lab) "Segue 测试" else "Segue")

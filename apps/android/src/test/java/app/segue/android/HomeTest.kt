@@ -2,7 +2,9 @@ package app.segue.android
 
 import android.content.Intent
 import android.graphics.Bitmap
+import android.net.ConnectivityManager
 import android.net.LinkProperties
+import android.net.NetworkCapabilities
 import android.os.SystemClock
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.semantics.LiveRegionMode
@@ -23,7 +25,10 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
+import org.robolectric.annotation.Implementation
+import org.robolectric.annotation.Implements
 import org.robolectric.shadows.ShadowNetwork
+import org.robolectric.shadows.ShadowNetworkCapabilities
 import org.robolectric.shadows.ShadowVpnService
 import org.robolectric.util.ReflectionHelpers
 
@@ -519,7 +524,7 @@ class HomeTest {
         shadowOf(app).denyPermissions(android.Manifest.permission.POST_NOTIFICATIONS)
         app.state.value = ready
         ui.onNodeWithText("连接").performClick()
-        ui.onNodeWithText("授权会替换当前 VPN", substring = true).assertIsDisplayed()
+        ui.onNodeWithText("授权可能替换其他 VPN", substring = true).assertIsDisplayed()
         val warning = ui.onNodeWithText("不提供 AI 保护", substring = true).assertIsDisplayed()
         val proceed = ui.onNodeWithText("继续授权").assertIsEnabled().assertIsDisplayed()
         assertTrue(
@@ -540,6 +545,181 @@ class HomeTest {
                 .requestedPermissions
                 .contains(android.Manifest.permission.POST_NOTIFICATIONS)
         )
+    }
+
+    @Test
+    @Config(qualifiers = "zh-rCN-w800dp-h1024dp-night-xhdpi")
+    fun tabletRecreationDropsStaleConsentAndNodeSelection() {
+        ui.waitUntil { !app.state.value.busy }
+        app.state.value = ready
+        ui.onNodeWithText("自动选择").performClick()
+        val staleSelect =
+            ui.onNodeWithText("lab-east")
+                .fetchSemanticsNode()
+                .config[androidx.compose.ui.semantics.SemanticsActions.OnClick]
+                .action!!
+        ui.onNodeWithText("lab-west").performClick()
+        ui.onNodeWithText("连接").performClick()
+        capture("tablet-warning")
+        ui.activityRule.scenario.recreate()
+        ui.onNodeWithText("继续授权").assertDoesNotExist()
+        ui.onNodeWithText("lab-west").assertIsDisplayed()
+        shadowOf(app).grantPermissions(android.Manifest.permission.POST_NOTIFICATIONS)
+        val request = Intent("app.segue.android.TEST_VPN_CONSENT")
+        ShadowVpnService.setPrepareResult(request)
+        ui.onNodeWithText("连接").performClick()
+        ui.onNodeWithText("继续授权").performClick()
+        val requestCode = shadowOf(ui.activity).nextStartedActivityForResult.requestCode
+        ui.runOnIdle { staleSelect() }
+        assertEquals("lab-west", app.state.value.selected)
+        // Simulate losing in-memory state while the system dialog owns the screen.
+        app.state.value = Screen()
+        ui.activityRule.scenario.recreate()
+        ShadowVpnService.setPrepareResult(null)
+        assertTrue(
+            ui.activity.activityResultRegistry.dispatchResult(
+                requestCode,
+                android.app.Activity.RESULT_OK,
+                null,
+            )
+        )
+        ui.onNodeWithText("登录 Segue").assertIsDisplayed()
+        assertNull(shadowOf(app).nextStartedService)
+        assertEquals(Screen(), app.state.value)
+        capture("tablet-cold")
+    }
+
+    @Implements(android.net.VpnService::class)
+    class ManagedVpn : ShadowVpnService() {
+        var alwaysOn = false
+        var lockdown = false
+
+        @Implementation fun isAlwaysOn() = alwaysOn
+
+        @Implementation fun isLockdownEnabled() = lockdown
+    }
+
+    @Test
+    @Config(shadows = [ManagedVpn::class])
+    fun managedModesAndLateConflictsStopBeforeEstablish() {
+        ui.waitUntil { !app.state.value.busy }
+        val cm = app.getSystemService(ConnectivityManager::class.java)
+        shadowOf(cm)
+            .setLinkProperties(
+                cm.activeNetwork,
+                LinkProperties().apply {
+                    setDnsServers(listOf(InetAddress.getByName("192.0.2.53")))
+                },
+            )
+        for (id in 1..3) {
+            val controller = Robolectric.buildService(TunnelService::class.java).create()
+            val service = controller.get()
+            val vpn = org.robolectric.shadow.api.Shadow.extract<ManagedVpn>(service)
+            vpn.alwaysOn = id == 1
+            vpn.lockdown = id == 2
+            if (id == 3) {
+                val caps = ShadowNetworkCapabilities.newInstance()
+                shadowOf(caps).addTransportType(NetworkCapabilities.TRANSPORT_VPN)
+                shadowOf(cm).setNetworkCapabilities(cm.activeNetwork, caps)
+            }
+            app.state.value = ready.copy(phase = Phase.Starting, runId = id)
+            service.onStartCommand(Intent().putExtra(TunnelService.RUN, id), 0, id)
+            ui.waitUntil(3000) { app.state.value.phase == Phase.Failed }
+            val reason = app.state.value.message.orEmpty()
+            assertTrue(reason, reason.contains(if (id == 3) "已有 VPN" else "锁定模式"))
+            assertTrue(shadowOf(service).isForegroundStopped)
+            assertEquals(0, service.checkTunnel(true))
+            if (id == 2) capture("managed")
+            controller.destroy()
+        }
+    }
+
+    @Test
+    @Config(sdk = [29, 35])
+    @Suppress("DEPRECATION")
+    fun visibleVpnBlocksBeforePermissionsAndDuringConsent() {
+        ui.waitUntil { !app.state.value.busy }
+        val cm = app.getSystemService(ConnectivityManager::class.java)
+        val network = ShadowNetwork.newInstance(77)
+        val caps = ShadowNetworkCapabilities.newInstance()
+        shadowOf(caps).addTransportType(NetworkCapabilities.TRANSPORT_VPN)
+        fun connectOther() {
+            shadowOf(cm).addNetwork(network, cm.activeNetworkInfo)
+            shadowOf(cm).setNetworkCapabilities(network, caps)
+            assertNotEquals(network, cm.activeNetwork)
+        }
+        app.state.value = ready
+        val activity = shadowOf(ui.activity)
+        shadowOf(cm).addNetwork(network, cm.activeNetworkInfo)
+        ui.onNodeWithText("连接").performClick()
+        ui.onNodeWithText("无法检查 VPN").assertIsDisplayed()
+        ui.onNodeWithText("继续授权").assertDoesNotExist()
+        capture("unknown-vpn")
+        ui.onNodeWithText("知道了").performClick()
+        connectOther()
+        ui.onNodeWithText("连接").performClick()
+        ui.onNodeWithText("已有 VPN 在运行").assertIsDisplayed()
+        ui.onNodeWithText("继续授权").assertDoesNotExist()
+        capture("other-vpn-${android.os.Build.VERSION.SDK_INT}")
+        ui.onNodeWithText("知道了").performClick()
+        assertNull(activity.lastRequestedPermission)
+        assertNull(activity.nextStartedActivityForResult)
+        assertEquals(ready, app.state.value)
+        shadowOf(cm).removeNetwork(network)
+        ui.onNodeWithText("连接").performClick()
+        connectOther()
+        ui.onNodeWithText("继续授权").performClick()
+        ui.onNodeWithText("已有 VPN", substring = true).assertIsDisplayed()
+        assertNull(activity.lastRequestedPermission)
+        assertNull(activity.nextStartedActivityForResult)
+        shadowOf(cm).removeNetwork(network)
+        shadowOf(app).grantPermissions(android.Manifest.permission.POST_NOTIFICATIONS)
+        val request = Intent("app.segue.android.TEST_VPN_CONSENT")
+        ShadowVpnService.setPrepareResult(request)
+        ui.onNodeWithText("重新授权").performClick()
+        ui.onNodeWithText("继续授权").performClick()
+        assertEquals(request.action, activity.nextStartedActivityForResult.intent.action)
+        connectOther()
+        ShadowVpnService.setPrepareResult(null)
+        activity.receiveResult(request, android.app.Activity.RESULT_OK, null)
+        ui.onNodeWithText("已有 VPN", substring = true).assertIsDisplayed()
+        assertNull(shadowOf(app).nextStartedService)
+    }
+
+    @Test
+    fun repeatedConfirmationAndCancelEachSendOneCommand() {
+        ui.waitUntil { !app.state.value.busy }
+        app.state.value = ready
+        shadowOf(app).grantPermissions(android.Manifest.permission.POST_NOTIFICATIONS)
+        ShadowVpnService.setPrepareResult(null)
+        fun repeatClick(text: String) {
+            val click =
+                ui.onNodeWithText(text)
+                    .fetchSemanticsNode()
+                    .config[androidx.compose.ui.semantics.SemanticsActions.OnClick]
+                    .action!!
+            ui.runOnIdle {
+                click()
+                click()
+            }
+        }
+        ui.onNodeWithText("连接").performClick()
+        repeatClick("继续授权")
+        val start = shadowOf(app).nextStartedService
+        assertNull(start.action)
+        assertNull(shadowOf(app).nextStartedService)
+        repeatClick("取消连接")
+        val stop = shadowOf(app).nextStartedService
+        assertEquals(TunnelService.STOP, stop.action)
+        assertNull(shadowOf(app).nextStartedService)
+        ui.onNode(hasText("正在断开") and hasClickAction()).assertIsNotEnabled()
+        val controller = Robolectric.buildService(TunnelService::class.java).create()
+        val service = controller.get()
+        service.onStartCommand(start, 0, 1)
+        service.onStartCommand(stop, 0, 2)
+        assertEquals(Phase.Off, app.state.value.phase)
+        assertFalse(shadowOf(service).isLastForegroundNotificationAttached)
+        controller.destroy()
     }
 
     @Test
