@@ -92,7 +92,7 @@ pub struct Model {
     pub restore_needs_confirmation: bool,
     pub busy: bool,
     pub connect_in_flight: bool,
-    read_serial: u64,
+    pub(crate) read_serial: u64,
     /// Telemetry events this model noticed; the app moves them to the queue.
     pub events: Vec<Event>,
     /// Click to first fully connected read-back.
@@ -238,10 +238,7 @@ impl Model {
             return;
         }
         match result {
-            Ok(status) => {
-                self.apply(status);
-                self.poll_error = None;
-            }
+            Ok(status) => self.apply(status),
             Err(error) => {
                 if let Some((message, _)) = self.note(error) {
                     self.poll_error = Some(message);
@@ -255,10 +252,7 @@ impl Model {
             return;
         }
         match result {
-            Ok(status) => {
-                self.apply(status);
-                self.poll_error = None;
-            }
+            Ok(status) => self.apply(status),
             Err(error) => {
                 if let Some((message, detail)) = self.note(error) {
                     self.action_error = Some(message);
@@ -279,6 +273,7 @@ impl Model {
         if clean {
             self.helper = None;
             self.kernel = None;
+            self.poll_error = None;
         }
         self.notice = Some(
             if clean {
@@ -296,6 +291,7 @@ impl Model {
     }
 
     fn apply(&mut self, status: HelperStatus) {
+        self.poll_error = None;
         let old_helper = self.helper.take();
         let old_kernel_state = self.kernel.as_ref().map(|k| k.state.clone());
         self.availability = Availability::Ready;
@@ -562,15 +558,17 @@ impl Model {
     }
 
     pub fn view(&self) -> View {
-        let h = self.helper.as_ref();
-        let k = self.kernel.as_ref();
+        // Keep the last intent for Disconnect, never old tunnel evidence.
+        let stale = self.poll_error.is_some();
+        let h = self.helper.as_ref().filter(|_| !stale);
+        let k = self.kernel.as_ref().filter(|_| !stale);
         let unavailable = matches!(
             self.availability,
             Availability::NotInstalled | Availability::VersionMismatch | Availability::Unauthorized
         );
-        let armed = h.is_some_and(|h| h.armed);
+        let armed = self.helper.as_ref().is_some_and(|h| h.armed);
         let held = h.is_some_and(|h| h.held);
-        let hold_unproved = self.availability == Availability::Ready && armed && !held;
+        let hold_unproved = !stale && self.availability == Availability::Ready && armed && !held;
         let helper_tun_name = h
             .and_then(|h| h.tun_interface.as_deref())
             .filter(|t| !t.is_empty());
@@ -578,7 +576,11 @@ impl Model {
         let helper_sees_tun = helper_tun_luid.is_some() || helper_tun_name.is_some();
         let revoked = k.is_some_and(|k| k.revoked);
         let kernel_connected = k.is_some_and(|k| k.state == "connected") && !revoked;
+        let layer = h.and_then(|h| h.ai_layer.as_deref());
+        let dns = h.and_then(|h| h.dns_mode.as_deref());
+        let on_guard = layer == Some(ai_layer::GUARD) || dns == Some(ai_layer::GUARD);
         let shows_connected = self.availability == Availability::Ready
+            && !on_guard
             && kernel_connected
             && helper_sees_tun
             && armed
@@ -592,15 +594,11 @@ impl Model {
             && (self.connect_in_flight
                 || kernel_starting
                 || k.is_some_and(|k| k.posture == "connecting"));
-        let layer = h.and_then(|h| h.ai_layer.as_deref());
-        let dns = h.and_then(|h| h.dns_mode.as_deref());
         let guarding = !unavailable
             && !shows_connected
             && !connecting
             && !revoked
-            && (armed
-                || layer == Some(ai_layer::GUARD)
-                || k.is_some_and(|k| k.state == "reconnecting"));
+            && (armed || on_guard || k.is_some_and(|k| k.state == "reconnecting"));
         let ai_list_error = h.and_then(|h| h.ai_list_error.as_deref());
         let degraded =
             layer == Some(ai_layer::DEGRADED) || ai_list_error.is_some() || hold_unproved;
@@ -621,9 +619,9 @@ impl Model {
         let conflicts = self.conflicts();
         // The tunnel is up, but another program blocks Segue's DNS, so AI
         // names do not resolve: never a plain "connected".
-        let dns_blocked = conflict::blocks_dns(&conflicts);
+        let dns_blocked = !stale && conflict::blocks_dns(&conflicts);
 
-        let phase = if unavailable || revoked || degraded {
+        let phase = if unavailable || revoked || degraded || stale {
             Phase::Failed
         } else if shows_connected {
             Phase::Connected
@@ -656,7 +654,7 @@ impl Model {
                 ("无法确认保护状态", "请重新检测".into())
             }
             Phase::Connected => (
-                "已保护连接",
+                "AI 保护已生效",
                 format!(
                     "AI 经 {} · 其他流量智能分流",
                     current_exit.map(node_name).unwrap_or("专属节点")
@@ -664,9 +662,9 @@ impl Model {
             ),
             Phase::Connecting => ("正在连接…", "连接完成前，AI 服务暂不可用".into()),
             Phase::ProtectedOffline if service_error == Some("kernel_reconnect_timeout") => {
-                ("隧道重连超时", "请检查网络后重新连接".into())
+                ("AI 访问已暂停", "联网后自动重试，停止将解除保护".into())
             }
-            Phase::ProtectedOffline => ("隧道重连中", "普通网页仍可使用，正在自动重试".into()),
+            Phase::ProtectedOffline => ("AI 访问已暂停", "正在自动重试，停止将解除保护".into()),
             Phase::Failed => match self.availability {
                 _ if revoked => (
                     "设备已吊销",
@@ -693,6 +691,7 @@ impl Model {
         };
 
         let (ai_badge, ai_detail): (&str, String) = match phase {
+            _ if stale => ("状态未知", "等待保护服务确认".into()),
             Phase::Connected if dns_blocked => ("解析被拦截", "AI 域名无法解析".into()),
             Phase::Connected => (
                 "隧道锁定",
@@ -708,6 +707,7 @@ impl Model {
             _ => ("已解除", "未拦截 AI 流量".into()),
         };
         let (ordinary_badge, ordinary_detail) = match phase {
+            _ if stale => ("状态未知", "请重新检测"),
             Phase::Connected => ("智能分流", "国内直连 · 海外加速"),
             Phase::Connecting | Phase::ProtectedOffline => ("直连可用", "未拖垮整机网络"),
             _ => ("系统默认", "全部直接连接"),
@@ -757,6 +757,7 @@ impl Model {
             }),
             Availability::Unauthorized => Some("保护服务没有接受这个应用。请重新运行 Segue 安装程序修复。".into()),
             _ if revoked => Some("此设备已被吊销。".into()),
+            _ if kernel_connected && on_guard && helper_sees_tun && armed && held => Some("保护服务正在拦截 AI 流量。".into()),
             _ if kernel_connected && !shows_connected => Some(
                 [
                     (!helper_sees_tun, "保护服务没有看到隧道。"),
@@ -781,6 +782,8 @@ impl Model {
                 || (armed && (degraded || (!shows_connected && !connecting))));
         let offer_restore = !confirm
             && (unavailable
+                || stale
+                || phase == Phase::ProtectedOffline
                 || kernel_failed
                 || degraded
                 || (error.is_some() && armed)
@@ -811,6 +814,7 @@ impl Model {
             HealthRow {
                 label: "系统保护服务 (SegueService)",
                 value: match self.availability {
+                    _ if stale => "未确认".into(),
                     Availability::Ready => format!("运行中 · v{PROTOCOL_VERSION}"),
                     Availability::NotInstalled => "未安装".into(),
                     Availability::VersionMismatch => "版本不匹配".into(),
@@ -818,6 +822,7 @@ impl Model {
                     Availability::Unknown => "检测中".into(),
                 },
                 tone: match self.availability {
+                    _ if stale => Tone::Warning,
                     Availability::Ready => Tone::Ok,
                     Availability::Unknown => Tone::Muted,
                     _ => Tone::Danger,
@@ -826,6 +831,7 @@ impl Model {
             HealthRow {
                 label: "AI 保护 / DNS (NRPT)",
                 value: match (layer, dns) {
+                    _ if stale => "未确认".into(),
                     (Some(layer), Some(dns)) => format!("{layer} · dns:{dns}"),
                     (Some(layer), None) => layer.into(),
                     _ if armed => "armed".into(),
@@ -833,7 +839,7 @@ impl Model {
                 },
                 tone: if degraded {
                     Tone::Danger
-                } else if layer == Some(ai_layer::TUNNEL) {
+                } else if layer == Some(ai_layer::TUNNEL) && !on_guard {
                     Tone::Ok
                 } else if layer == Some(ai_layer::GUARD) || armed {
                     Tone::Warning
@@ -872,11 +878,11 @@ impl Model {
         let switch_on = shows_connected || connecting || guarding || armed;
         let exits = k.map(|k| k.exits.clone()).unwrap_or_default();
         let rules = match self.availability {
+            _ if stale => "读取失败，状态未知",
             Availability::NotInstalled => "未安装保护服务",
             Availability::Unauthorized => "保护服务拒绝访问",
             Availability::VersionMismatch => "保护服务版本不匹配",
             Availability::Unknown => "等待保护服务回执",
-            _ if self.poll_error.is_some() => "读取失败，状态未知",
             _ if revoked => "设备已吊销",
             _ if ai_list_error.is_some() => "AI 名单异常",
             _ if degraded => "本机保护规则不完整",
@@ -884,7 +890,7 @@ impl Model {
             _ if dns_blocked => "其他程序拦截了 DNS",
             _ if kernel_failed => "内核异常，AI 访问暂停",
             _ if service_error == Some("kernel_reconnect_timeout") => "重连超时，AI 访问暂停",
-            _ if layer == Some(ai_layer::GUARD) => "隧道未就绪，AI 访问暂停",
+            _ if on_guard => "隧道未就绪，AI 访问暂停",
             _ if service_error.is_some() => "保护服务报错，请查看提示",
             _ if shows_connected
                 && layer == Some(ai_layer::TUNNEL)
@@ -907,7 +913,7 @@ impl Model {
             title: title.into(),
             subtitle,
             switch_on,
-            switch_disabled: self.busy || unavailable || confirm,
+            switch_disabled: self.busy || unavailable || confirm || (stale && !armed),
             busy: self.busy,
             ai_badge,
             ai_detail,
@@ -915,7 +921,7 @@ impl Model {
             ordinary_detail,
             exit,
             exit_choice: exit_choice.into(),
-            exit_switchable: shows_connected && !self.busy && !confirm,
+            exit_switchable: phase == Phase::Connected && !self.busy && !confirm,
             exits,
             alert,
             conflict: conflict::description(&conflicts),
@@ -1090,6 +1096,38 @@ mod tests {
     use super::*;
 
     #[test]
+    fn either_guard_overrides_a_connected_kernel_until_both_recover() {
+        use crate::protocol::{fixtures, Envelope};
+        let mut model = Model::default();
+        let mut status = Envelope::decode(fixtures::HELPER_STATUS.as_bytes())
+            .unwrap()
+            .status
+            .unwrap();
+        status.kernel_status_json = Some(fixtures::KERNEL_CONNECTED.into());
+        for (layer, dns) in [
+            (ai_layer::GUARD, ai_layer::KERNEL),
+            (ai_layer::TUNNEL, ai_layer::GUARD),
+        ] {
+            status.ai_layer = Some(layer.into());
+            status.dns_mode = Some(dns.into());
+            model.apply(status.clone());
+            let paused = model.view();
+            assert_eq!(paused.phase, Phase::ProtectedOffline, "{layer}/{dns}");
+            assert_eq!(paused.chip, "AI 访问已暂停");
+            assert_eq!(paused.rules, "隧道未就绪，AI 访问暂停");
+            assert!(paused.switch_on && !paused.exit_switchable && paused.current_node.is_none());
+            assert!(paused.alert.unwrap().offer_reconnect);
+            status.ai_layer = Some(ai_layer::TUNNEL.into());
+            status.dns_mode = Some(ai_layer::KERNEL.into());
+            model.apply(status.clone());
+            let recovered = model.view();
+            assert_eq!(recovered.chip, "AI 保护已生效");
+            assert_eq!(recovered.title, "AI 保护已生效");
+            assert!(recovered.exit_switchable);
+        }
+    }
+
+    #[test]
     fn path_uses_the_current_exit_and_drops_stale_or_missing_evidence() {
         use crate::protocol::{fixtures, Envelope};
         let mut model = Model::default();
@@ -1119,6 +1157,10 @@ mod tests {
         model.settle_poll(serial, Err(ClientError::TimedOut));
         assert!(model.view().path.is_none());
         assert_eq!(model.view().rules, "读取失败，状态未知");
+        let stale = model.view();
+        assert_eq!(stale.phase, Phase::Failed);
+        assert!(!stale.exit_switchable && stale.switch_on);
+        assert!(stale.alert.unwrap().offer_restore);
     }
 
     /// Each move of an exit's carrier ladder is one `carrier` event with

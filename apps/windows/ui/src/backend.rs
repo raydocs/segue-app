@@ -7,7 +7,7 @@ use std::future::Future;
 use std::sync::{Arc, OnceLock};
 
 use segue_app_core::account::{self, Account};
-use segue_app_core::app::{App, Screen};
+use segue_app_core::app::App;
 use segue_app_core::cloud::{self, CloudConfig, CloudTransport};
 use segue_app_core::{loopback_proxy, pipe, telemetry, update};
 use tokio::runtime::Runtime;
@@ -67,22 +67,23 @@ where
 /// Status is pushed, not polled: one `status_wait` stays open and a new
 /// screen comes only when the service's status changes. The update check
 /// and telemetry run beside it, never on a protection action's path.
-pub fn start_loops(screens: tokio::sync::mpsc::UnboundedSender<Screen>) {
+pub fn start_loops(changes: tokio::sync::mpsc::UnboundedSender<()>) {
     let rt = runtime();
     let status = core();
     rt.spawn(async move {
         let mut since = String::new();
         loop {
-            let (view, digest) = status.wait_status(&since).await;
-            if screens.send(status.screen(view)).is_err() {
+            let (_, digest) = status.wait_status(&since).await;
+            if changes.send(()).is_err() {
                 return;
             }
-            match digest {
-                Some(digest) if digest != since => since = digest,
-                // Unchanged after a full wait, or the service is down or
-                // too old for `status_wait`: try again soon.
-                _ => tokio::time::sleep(std::time::Duration::from_secs(2)).await,
+            // After an outage request a fresh snapshot, even if the service
+            // recovered to exactly the same state as before the failure.
+            let next = digest.unwrap_or_default();
+            if next.is_empty() || since == next {
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
             }
+            since = next;
         }
     });
     let updates = core();

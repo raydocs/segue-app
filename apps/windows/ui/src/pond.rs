@@ -9,7 +9,7 @@ use nsh_core::prelude::*;
 use segue_client::Phase;
 
 const LAP: f32 = TAU * 82.0;
-const REST: [f32; 2] = [88., 88. + LAP * 0.42];
+const REST: [f32; 2] = [88., LAP * 0.47];
 
 #[derive(Clone, Copy, PartialEq)]
 struct Reaction {
@@ -28,6 +28,7 @@ struct Scene {
     surfaced: Option<Instant>,
     diving: usize,
     reaction: Option<Reaction>,
+    ripple: Option<(Instant, f32, f32)>,
 }
 
 fn ease(t: f32) -> f32 {
@@ -50,8 +51,9 @@ impl Scene {
             surfaced: None,
             diving: 0,
             reaction: None,
+            ripple: None,
         };
-        if reduced || phase == Phase::Failed {
+        if reduced || matches!(phase, Phase::Failed | Phase::ProtectedOffline) {
             return scene;
         }
         // A window opened on an existing tunnel starts at rest.
@@ -67,7 +69,10 @@ impl Scene {
             return scene;
         }
         scene.start = Some(now);
-        let emerging = matches!(old.phase, Phase::Off | Phase::Failed);
+        let emerging = matches!(
+            old.phase,
+            Phase::Off | Phase::Failed | Phase::ProtectedOffline
+        );
         scene.surfaced = if emerging { Some(now) } else { old.surfaced };
         scene.origin[0] = if emerging { -36. } else { old.head(0, now) };
         if phase == Phase::Off && !emerging {
@@ -90,6 +95,9 @@ impl Scene {
         age(now, self.start) < seconds
             || age(now, self.reopened) < 1.05
             || self
+                .ripple
+                .is_some_and(|(at, _, _)| age(now, Some(at)) < 0.85)
+            || self
                 .reaction
                 .is_some_and(|r| age(now, Some(r.at)) < if r.jump { 2.1 } else { 1.45 })
     }
@@ -100,7 +108,7 @@ impl Scene {
             return self.origin[i] + 34. * ease(t / 0.95);
         }
         let travel = if i == 0 {
-            ease(t / 3.85)
+            0.61 * ease(t / 1.45) + 0.39 * ease((t - 2.05) / 1.67)
         } else {
             ease((t - 0.48) / 3.92)
         };
@@ -110,7 +118,7 @@ impl Scene {
             s += if r.jump {
                 -9.0 * ease(a / 0.25) + 95.0 * ease((a - 0.23) / 0.92)
             } else {
-                25.0 * ease(a / 0.86)
+                -7.0 * ease(a / 0.22) + 49.0 * ease((a - 0.22) / 1.12)
             };
         }
         s
@@ -121,7 +129,7 @@ impl Scene {
         for i in 0..2 {
             let head = self.head(i, now);
             for k in 0..18 {
-                let (u, v) = orbit(head - k as f32 * if i == 0 { 5.0 } else { 4.2 });
+                let (u, v) = orbit(i, head - k as f32 * if i == 0 { 5.0 } else { 4.2 });
                 let distance = (x - u).hypot(y - v);
                 if distance < hit.1 {
                     hit = (i, distance);
@@ -175,11 +183,25 @@ pub fn water(phase: Memo<Option<Phase>>) -> impl IntoElement {
         let Some(mut s) = scene.get_untracked() else {
             return;
         };
-        if reduce_motion() || s.phase != Phase::Connected {
+        if reduce_motion() || !matches!(s.phase, Phase::Off | Phase::Connected) {
             return;
         }
         let now = Instant::now();
-        let (fish, d) = s.nearest(now, e.position.x.0, e.position.y.0);
+        let (x, y) = (e.position.x.0, e.position.y.0);
+        if s.phase == Phase::Off {
+            if ((x - 174.) / 147.).hypot((y - 72.) / 58.) > 1. {
+                ready.with(|v| *v = true);
+                return;
+            }
+            if !jump && !ready.with(|v| *v) {
+                return;
+            }
+            ready.with(|v| *v = false);
+            s.ripple = Some((now, x, y));
+            scene.set(Some(s));
+            return;
+        }
+        let (fish, d) = s.nearest(now, x, y);
         if d > 40.0 {
             ready.with(|v| *v = true);
         }
@@ -212,6 +234,7 @@ pub fn water(phase: Memo<Option<Phase>>) -> impl IntoElement {
             fish,
             jump,
         });
+        s.ripple = Some((now, x, y));
         scene.set(Some(s));
     };
     view()
@@ -254,11 +277,18 @@ pub fn waves() -> impl IntoElement {
         .accessibility_elements_hidden(true)
 }
 
-fn orbit(distance: f32) -> (f32, f32) {
+fn orbit(i: usize, distance: f32) -> (f32, f32) {
     // Speed up the narrow ends of the oval so the tail keeps its length.
     let t = distance / 82.0;
     let a = t + 0.19 * (2.0 * t).sin() + 0.04 * (4.0 * t).sin();
-    (156.0 - 111.0 * a.cos(), 72.0 - 56.0 * a.sin())
+    if i == 0 {
+        (174.0 - 121.0 * a.cos(), 72.0 - 51.0 * a.sin())
+    } else {
+        (
+            174.0 - 107.0 * a.cos(),
+            72.0 + 45.0 * a.sin() + 9.0 * (2.0 * a).sin(),
+        )
+    }
 }
 
 fn wave(mut p: Painter, x: f32, y: f32, r: f32, h: f32, alpha: f32) -> Painter {
@@ -283,6 +313,7 @@ fn wave(mut p: Painter, x: f32, y: f32, r: f32, h: f32, alpha: f32) -> Painter {
 
 fn surface() -> Painter {
     let mut p = Painter::new()
+        .translate(18., 0.)
         .stroke_color(rgba(if dark() { 0x87cac87f } else { 0x47878d76 }))
         .line_width(0.9)
         .begin_path();
@@ -318,7 +349,42 @@ fn surface() -> Painter {
 fn draw(s: Scene, now: Instant, night: bool) -> Painter {
     let mut p = Painter::new();
     let t = age(now, s.start);
-    if s.phase == Phase::Off && s.diving == 0 {
+    if let Some((at, x, y)) = s.ripple {
+        let k = age(now, Some(at)) / 0.85;
+        if k < 1.0 {
+            let r = 4. + 35. * (1. - (1. - k).powi(2));
+            p = wave(p, x, y, r, r * 0.48, 0.8 * (1. - k));
+        }
+    }
+    if s.phase == Phase::Off && (s.diving == 0 || t >= 0.94) {
+        // Leave a few glints at rest, including with reduced motion. No
+        // repeating animation or timer is needed to keep the pond alive.
+        p = p.translate(18., 0.);
+        for (x, y, r) in [
+            (58., 61., 4.8),
+            (70., 52., 2.5),
+            (233., 82., 6.),
+            (247., 69., 3.2),
+            (252., 91., 1.8),
+        ] {
+            p = p
+                .global_alpha(ease((t - if s.diving == 0 { 0. } else { 0.94 }) / 0.25))
+                .fill_color(rgba(if night { 0x9cdedc25 } else { 0x97dada44 }))
+                .stroke_color(rgba(if night { 0x91d7d7bd } else { 0x48888bb5 }))
+                .line_width(0.9)
+                .begin_path()
+                .arc(x, y, r, 0., TAU)
+                .fill()
+                .stroke()
+                .stroke_color(rgba(0xffffffff))
+                .line_width(1.35)
+                .begin_path()
+                .arc(x, y, r * 0.63, 3.55, 4.8)
+                .stroke();
+        }
+        if s.diving > 0 {
+            return p;
+        }
         for (x, y, r, delay) in [
             (67.0, 68.0, 7.0, 0.09),
             (84.0, 82.0, 4.0, 0.47),
@@ -351,7 +417,7 @@ fn draw(s: Scene, now: Instant, night: bool) -> Painter {
         return p;
     }
     let count = match s.phase {
-        Phase::Failed => 0,
+        Phase::Failed | Phase::ProtectedOffline => 0,
         Phase::Connected => 2,
         Phase::Off => s.diving,
         _ => 1,
@@ -378,7 +444,7 @@ fn draw(s: Scene, now: Instant, night: bool) -> Painter {
         } else {
             0.0
         };
-        let (x, y) = orbit(head - 35.0);
+        let (x, y) = orbit(i, head - 35.0);
         if lift > 0.0 {
             p = p
                 .save()
@@ -396,7 +462,7 @@ fn draw(s: Scene, now: Instant, night: bool) -> Painter {
         } else {
             t
         };
-        for u in [ripple, touch, if jump { touch - 0.98 } else { 10.0 }] {
+        for u in [ripple, if jump { touch - 0.98 } else { 10.0 }] {
             if (0.0..1.05).contains(&u) {
                 let k = 1.0 - (1.0 - u / 1.05).powi(2);
                 p = wave(p, x, y, 5.0 + 45.0 * k, 3.0 + 18.0 * k, (1.0 - k) * 0.7);
@@ -409,7 +475,7 @@ fn draw(s: Scene, now: Instant, night: bool) -> Painter {
                 }
                 let k = u / 0.62;
                 p = p.global_alpha(1.0 - k * k).fill_color(rgba(0x488189ed));
-                for n in 0..16 {
+                for n in 0..7 {
                     let a = n as f32 * 2.4;
                     let r = 16.0 + (n * 7 % 27) as f32;
                     let v = y + k * a.sin() * r * 0.4 - 4.0 * k * (1.0 - k) * (12.0 + r * 0.45);
@@ -445,8 +511,8 @@ fn draw(s: Scene, now: Instant, night: bool) -> Painter {
             for k in 0..21 {
                 let tail = k as f32 / 20.0;
                 let q = head - size * (92.0 + 56.0 * tail);
-                let (x, y) = orbit(q);
-                let (u, v) = orbit(q + 1.0);
+                let (x, y) = orbit(i, q);
+                let (u, v) = orbit(i, q + 1.0);
                 let angle = (v - y).atan2(u - x);
                 for side in [-1.0, 1.0] {
                     let offset = side * (8.0 + 8.0 * tail) + 6.0 * (phase - 6.4 - 3.4 * tail).sin();
@@ -466,8 +532,8 @@ fn draw(s: Scene, now: Instant, night: bool) -> Painter {
         for (j, run) in SCALES.iter().enumerate() {
             let w = j as f32 / (SCALES.len() - 1) as f32;
             let q = head - w * 99.0 * size;
-            let (mut x, mut y) = orbit(q);
-            let (ax, ay) = orbit(q + 1.0);
+            let (mut x, mut y) = orbit(i, q);
+            let (ax, ay) = orbit(i, q + 1.0);
             let angle = (ay - y).atan2(ax - x);
             let bend = 4.4 * (5.4 * w - 1.1).sin()
                 + power * (1.0 + 9.6 * w * w) * (phase - 6.4 * w).sin()
@@ -520,7 +586,9 @@ fn draw(s: Scene, now: Instant, night: bool) -> Painter {
                 }
             }
         }
-        p = p.global_alpha(fade).line_width(1.0);
+        p = p
+            .global_alpha(if i == 0 { fade } else { fade * 0.79 })
+            .line_width(1.2);
         for (path, hue) in paths
             .into_iter()
             .zip([main, accent, (ink & 0xffffff00) | 0x8c])
@@ -572,5 +640,9 @@ mod tests {
             assert_eq!(reopened.head(i, now), connected.head(i, settled));
         }
         assert!(!Scene::enter(Some(off), Phase::Connected, true, now).active(now));
+        let paused = Scene::enter(Some(connected), Phase::ProtectedOffline, false, settled);
+        assert!(!paused.active(settled));
+        let stopped = Scene::enter(Some(paused), Phase::Off, false, settled);
+        assert_eq!(stopped.diving, 0);
     }
 }

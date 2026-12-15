@@ -277,6 +277,15 @@ impl App {
     /// call failed). While a user action is in flight its reply wins, as in
     /// [`App::refresh`].
     pub async fn wait_status(&self, since: &str) -> (View, Option<String>) {
+        // A long wait must neither supersede a short refresh nor undo an
+        // action completed while its reply was in transit.
+        let serial = {
+            let m = self.model();
+            if m.busy {
+                return (m.view(), None);
+            }
+            m.read_serial
+        };
         let request = Envelope::status_wait(since, STATUS_WAIT.as_millis() as u64);
         let reply = self
             .transport
@@ -290,11 +299,11 @@ impl App {
         let result = reply.map_err(pipe_error).and_then(|line| status_of(&line));
         let local = self.env.survey();
         let mut m = self.model();
-        if !m.busy {
-            let serial = m.begin_read();
-            m.set_local(local);
-            m.settle_poll(serial, result);
+        if m.busy || m.read_serial != serial {
+            return (m.view(), None);
         }
+        m.set_local(local);
+        m.settle_poll(serial, result);
         (m.view(), digest)
     }
 
@@ -869,7 +878,7 @@ mod tests {
             "{conflict}"
         );
         let plain = app("connected,clash_tun").refresh().await;
-        assert_eq!(plain.title, "已保护连接");
+        assert_eq!(plain.title, "AI 保护已生效");
     }
 
     /// End to end against `services/cloud/scripts/telemetry-e2e-cloud.ts`:
@@ -973,12 +982,23 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn restore_goes_to_segue_release_only_when_the_service_is_silent() {
         let wedged = app("wedged");
+        let pending = wedged.wait_status("");
+        tokio::pin!(pending);
+        tokio::select! {
+            biased;
+            _ = &mut pending => panic!("wedged service answered"),
+            _ = tokio::task::yield_now() => {}
+        }
+        let timeout = wedged.refresh().await;
+        assert!(timeout.alert.unwrap().offer_restore);
         assert!(
             !wedged.confirm_restore().await.busy,
             "no confirm step, no restore"
         );
         assert!(wedged.request_restore().restore_confirm);
         let restored = wedged.confirm_restore().await;
+        assert_eq!(restored.phase, Phase::Off);
+        assert_eq!(pending.await.0.phase, Phase::Off, "late wait undid Restore");
         assert_eq!(
             restored.alert.and_then(|a| a.notice).as_deref(),
             Some(RESTORED_NOTICE)
@@ -1010,7 +1030,11 @@ mod tests {
     async fn a_degraded_or_timed_out_tunnel_offers_the_retry_it_describes() {
         for scenario in ["degraded", "guard"] {
             let view = app(scenario).refresh().await;
-            assert!(view.subtitle.contains("重新连接"));
+            if scenario == "guard" {
+                assert_eq!(view.subtitle, "联网后自动重试，停止将解除保护");
+            } else {
+                assert!(view.subtitle.contains("重新连接"));
+            }
             let alert = view.alert.unwrap();
             assert!(alert.offer_reconnect && !alert.offer_recheck);
         }

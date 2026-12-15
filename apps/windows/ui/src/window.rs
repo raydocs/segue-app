@@ -44,7 +44,11 @@ pub fn quit_app() {
     nsh_core::element::desktop::quit();
 }
 
-pub fn panel(screen: Signal<Screen>, anchor: Signal<Option<Bounds<Points>>>) -> impl IntoElement {
+pub fn panel(
+    screen: Signal<Screen>,
+    anchor: Signal<Option<Bounds<Points>>>,
+    control: Control,
+) -> impl IntoElement {
     let tint = computed(move || screen.with(|s| Tint::for_view(&s.view)));
     let pending = signal(None::<u64>);
     let quitting = signal(false);
@@ -120,9 +124,9 @@ pub fn panel(screen: Signal<Screen>, anchor: Signal<Option<Bounds<Points>>>) -> 
         view()
             .on_layout(move |b: &Bounds<Points>| content_height.set(b.size.height.0.ceil()))
             .text_color(ui::fg)
-            .child(hero(screen, tint))
+            .child(hero(screen, tint, control))
             .child(confirm(screen, tint))
-            .child(alert(screen, tint))
+            .child(alert(screen, tint, control))
             .child(conflict(screen, tint))
             .child(dead_proxy(screen, tint))
             .child(update(screen, tint))
@@ -194,8 +198,8 @@ enum Request {
     Disconnecting,
 }
 
-fn hero(screen: Signal<Screen>, tint: Memo<Tint>) -> impl IntoElement {
-    let request = signal(Request::Idle);
+fn hero(screen: Signal<Screen>, tint: Memo<Tint>, control: Control) -> impl IntoElement {
+    let request = control.request;
     let phase = computed(move || {
         screen.with(|s| {
             if needs_login(s)
@@ -214,12 +218,17 @@ fn hero(screen: Signal<Screen>, tint: Memo<Tint>) -> impl IntoElement {
         })
     });
     let expanded = move || phase.get().is_some();
-    let status_color = move || match tint.get() {
-        Tint::Blue => ui::fg(),
-        other => ui::accent(other),
+    let offline = move || phase.get() == Some(Phase::ProtectedOffline);
+    let status_color = move || {
+        ui::accent(if control.pending() {
+            Tint::Amber
+        } else {
+            tint.get()
+        })
     };
     view()
-        .p(px(18.0))
+        .px(px(18.0))
+        .py(px(12.0))
         .gap(px(12.0))
         .style_when(expanded, |s| s.gap(px(0.0)))
         .border_b_1()
@@ -229,6 +238,7 @@ fn hero(screen: Signal<Screen>, tint: Memo<Tint>) -> impl IntoElement {
                 .flex_row()
                 .items_center()
                 .gap(px(6.0))
+                .h(px(22.0))
                 .child(pond::waves())
                 .child(
                     text("Segue")
@@ -237,25 +247,29 @@ fn hero(screen: Signal<Screen>, tint: Memo<Tint>) -> impl IntoElement {
                         .text_size(px(16.0)),
                 )
                 .child(
-                    text(move || match (phase.get(), tint.get()) {
-                        (Some(Phase::Connecting), _) | (_, Tint::Amber) => "[~]",
-                        (_, Tint::Blue) => "[+]",
-                        (_, Tint::Grey) => "[-]",
-                        (_, Tint::Red) => "[!]",
-                    })
-                    .font_family("Consolas")
-                    .text_size(px(13.0))
-                    .text_color(status_color)
-                    .accessibility_elements_hidden(true),
+                    view()
+                        .size(px(7.0))
+                        .rounded_full()
+                        .bg(status_color)
+                        .accessibility_elements_hidden(true),
                 )
                 .child(
-                    text(move || match request.get() {
-                        Request::Connecting if expanded() => "正在请求连接",
-                        Request::Cancelling if expanded() => "等待确认",
-                        _ => screen.with(|s| s.view.chip),
-                    })
-                    .text_size(px(12.0))
-                    .text_color(status_color),
+                    text(move || control.chip())
+                        .style_when(
+                            move || {
+                                offline()
+                                    || phase.get() == Some(Phase::Connected)
+                                    || phase.get() == Some(Phase::Off)
+                            },
+                            |s| s.hidden(),
+                        )
+                        .text_size(px(12.0))
+                        .text_color(status_color),
+                )
+                .child(
+                    ui::btn("立即重试", Kind::Link, tint, move || control.connect())
+                        .disabled(move || control.disabled() || control.pending())
+                        .style_when(move || !offline(), |s| s.hidden()),
                 ),
         )
         .child(
@@ -278,6 +292,7 @@ fn hero(screen: Signal<Screen>, tint: Memo<Tint>) -> impl IntoElement {
                                 Request::Cancelling if expanded() => {
                                     SharedString::from("正在取消…")
                                 }
+                                Request::Disconnecting => SharedString::from("正在断开…"),
                                 _ => SharedString::from(screen.with(|s| s.view.title.clone())),
                             })
                             .font_weight(FontWeight::SEMIBOLD)
@@ -293,7 +308,7 @@ fn hero(screen: Signal<Screen>, tint: Memo<Tint>) -> impl IntoElement {
                             text(move || {
                                 SharedString::from(screen.with(|s| match request.get() {
                                     Request::Connecting if expanded() => "等待保护服务确认".into(),
-                                    Request::Cancelling if expanded() => {
+                                    Request::Cancelling | Request::Disconnecting if expanded() => {
                                         "正在等待保护服务确认断开".into()
                                     }
                                     _ if needs_login(s) && s.view.phase == Phase::Off => {
@@ -311,9 +326,9 @@ fn hero(screen: Signal<Screen>, tint: Memo<Tint>) -> impl IntoElement {
                     view()
                         .items_center()
                         .justify_center()
-                        .style_when(expanded, |s| s.w_full().h(px(144.0)))
+                        .style_when(expanded, |s| s.w(px(348.0)).h(px(144.0)))
                         .child(pond::water(phase))
-                        .child(master_switch(screen, tint, phase, request)),
+                        .child(master_switch(screen, tint, phase, control)),
                 ),
         )
 }
@@ -329,81 +344,132 @@ fn disconnect(screen: Signal<Screen>, request: Signal<Request>) {
     );
 }
 
+#[derive(Clone, Copy)]
+pub struct Control {
+    screen: Signal<Screen>,
+    request: Signal<Request>,
+    cancelled: Stored<Arc<AtomicBool>>,
+}
+
+impl Control {
+    pub fn new(screen: Signal<Screen>) -> Self {
+        Self {
+            screen,
+            request: signal(Request::Idle),
+            cancelled: stored(Arc::new(AtomicBool::new(false))),
+        }
+    }
+
+    pub fn pending(self) -> bool {
+        self.request.get() != Request::Idle
+    }
+
+    pub fn chip(self) -> &'static str {
+        match self.request.get() {
+            Request::Connecting => "正在请求连接",
+            Request::Cancelling => "正在取消",
+            Request::Disconnecting => "正在断开",
+            Request::Idle => self.screen.with(|s| s.view.chip),
+        }
+    }
+
+    pub fn disabled(self) -> bool {
+        match self.request.get() {
+            Request::Connecting => self.screen.with(|s| s.view.restore_confirm),
+            Request::Cancelling | Request::Disconnecting => true,
+            Request::Idle => self
+                .screen
+                .with(|s| s.view.switch_disabled || needs_login(s) || s.account.working),
+        }
+    }
+
+    pub fn action(self) -> &'static str {
+        match self.request.get() {
+            Request::Cancelling | Request::Disconnecting => "等待",
+            Request::Connecting => "取消",
+            Request::Idle => self.screen.with(|s| match s.view.phase {
+                Phase::Connecting => "取消",
+                Phase::ProtectedOffline => "停止重试",
+                _ if s.view.switch_on => "断开",
+                _ => "连接",
+            }),
+        }
+    }
+
+    pub fn toggle(self) {
+        if self.disabled() {
+            return;
+        }
+        let Self {
+            screen,
+            request,
+            cancelled,
+        } = self;
+        if request.get() == Request::Connecting {
+            // A disarm must follow the arm reply, with its new generation.
+            cancelled.with(|c| c.store(true, Ordering::Release));
+            request.set(Request::Cancelling);
+        } else if screen.with(|s| s.view.switch_on) {
+            request.set(if screen.with(|s| s.view.phase == Phase::Connecting) {
+                Request::Cancelling
+            } else {
+                Request::Disconnecting
+            });
+            disconnect(screen, request);
+        } else {
+            self.connect();
+        }
+    }
+
+    fn connect(self) {
+        let Self {
+            screen,
+            request,
+            cancelled,
+        } = self;
+        request.set(Request::Connecting);
+        let cancelled = cancelled.with(|c| Arc::clone(c));
+        cancelled.store(false, Ordering::Release);
+        let core = backend::core();
+        backend::run(
+            async move {
+                let view = core.connect_if(|| !cancelled.load(Ordering::Acquire)).await;
+                core.screen(view)
+            },
+            move |s| {
+                if request.get() == Request::Cancelling && s.view.phase != Phase::Off {
+                    disconnect(screen, request);
+                } else {
+                    screen.set(s);
+                    request.set(Request::Idle);
+                }
+            },
+        );
+    }
+}
+
 fn master_switch(
     screen: Signal<Screen>,
     tint: Memo<Tint>,
     phase: Memo<Option<Phase>>,
-    request: Signal<Request>,
+    control: Control,
 ) -> impl IntoElement {
-    let cancelled = Arc::new(AtomicBool::new(false));
     let expanded = move || phase.get().is_some();
-    let disabled = move || match request.get() {
-        Request::Connecting => !expanded(),
-        Request::Cancelling | Request::Disconnecting => true,
-        Request::Idle => {
-            screen.with(|s| s.view.switch_disabled || needs_login(s) || s.account.working)
-        }
-    };
-    let active = move || screen.with(|s| s.view.switch_on);
-    let primary = move || !active() && phase.get() == Some(Phase::Off);
-    let action = move || match request.get() {
-        Request::Cancelling | Request::Disconnecting => "等待",
-        _ if phase.get() == Some(Phase::Connecting) => "取消",
-        _ if active() => "断开",
-        _ => "连接",
-    };
+    let primary = move || !screen.with(|s| s.view.switch_on) && phase.get() == Some(Phase::Off);
+    let action = move || control.action();
     switch()
         .checked(move || screen.with(|s| s.view.switch_on))
-        .disabled(disabled)
+        .disabled(move || control.disabled())
         .accessibility_label("AI 保护总开关")
-        .accessibility_hint(move || {
-            SharedString::from(if expanded() {
-                action()
-            } else if screen.with(|s| s.view.switch_on) {
-                "断开保护"
-            } else {
-                "开启保护"
-            })
-        })
-        .on_change(move |_: &bool| {
-            if disabled() {
-                return;
-            }
-            if request.get() == Request::Connecting {
-                // A disarm must follow the arm reply, with its new generation.
-                cancelled.store(true, Ordering::Release);
-                request.set(Request::Cancelling);
-            } else if screen.with(|s| s.view.switch_on) {
-                request.set(if phase.get() == Some(Phase::Connecting) {
-                    Request::Cancelling
-                } else {
-                    Request::Disconnecting
-                });
-                disconnect(screen, request);
-            } else {
-                request.set(Request::Connecting);
-                cancelled.store(false, Ordering::Release);
-                let cancelled = Arc::clone(&cancelled);
-                let core = backend::core();
-                backend::run(
-                    async move {
-                        let view = core.connect_if(|| !cancelled.load(Ordering::Acquire)).await;
-                        core.screen(view)
-                    },
-                    move |s| {
-                        if request.get() == Request::Cancelling && s.view.phase != Phase::Off {
-                            disconnect(screen, request);
-                        } else {
-                            screen.set(s);
-                            request.set(Request::Idle);
-                        }
-                    },
-                );
-            }
-        })
+        .accessibility_hint(move || SharedString::from(action()))
+        .on_change(move |_: &bool| control.toggle())
         .flex_none()
         .style_when(expanded, |s| {
             s.size(px(52.0))
+                .style_when(
+                    move || phase.get() == Some(Phase::ProtectedOffline),
+                    |s| s.size(px(62.0)),
+                )
                 .rounded_full()
                 .border_1()
                 .border_color(ui::cinnabar)
@@ -446,7 +512,13 @@ fn master_switch(
         })
         .child(
             text(action)
-                .text_size(px(14.0))
+                .text_size(move || {
+                    px(if phase.get() == Some(Phase::ProtectedOffline) {
+                        12.
+                    } else {
+                        14.
+                    })
+                })
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(move || {
                     if primary() {
@@ -491,20 +563,24 @@ fn conflict(screen: Signal<Screen>, tint: Memo<Tint>) -> impl IntoElement {
         )
 }
 
-fn alert(screen: Signal<Screen>, tint: Memo<Tint>) -> impl IntoElement {
+fn alert(screen: Signal<Screen>, tint: Memo<Tint>, control: Control) -> impl IntoElement {
     let a = move |f: fn(&segue_app_core::model::Alert) -> Option<String>| {
         move || screen.with(|s| s.view.alert.as_ref().and_then(f))
     };
     let offer = move |f: fn(&segue_app_core::model::Alert) -> bool| {
         move || !screen.with(|s| s.view.alert.as_ref().is_some_and(f))
     };
-    let busy = move || screen.with(|s| s.view.busy);
+    let busy = move || control.pending() || screen.with(|s| s.view.busy || s.account.working);
     band()
         .style_when(
             move || {
                 screen.with(|s| {
                     s.view.restore_confirm
-                        || s.view.dns_blocked
+                        || ((s.view.dns_blocked || s.view.phase == Phase::ProtectedOffline)
+                            && s.view
+                                .alert
+                                .as_ref()
+                                .is_none_or(|a| !a.danger && a.notice.is_none()))
                         || s.view.alert.as_ref().is_none_or(|a| {
                             a.notice.is_none()
                                 && a.warning.is_none()
@@ -541,7 +617,7 @@ fn alert(screen: Signal<Screen>, tint: Memo<Tint>) -> impl IntoElement {
             ui::actions()
                 .child(
                     ui::btn("重新连接", Kind::Accent, tint, move || {
-                        act(screen, |c| async move { c.connect().await })
+                        control.connect()
                     })
                     .disabled(busy)
                     .style_when(offer(|a| a.offer_reconnect), |s| s.hidden()),
@@ -674,11 +750,21 @@ fn confirm(screen: Signal<Screen>, tint: Memo<Tint>) -> impl IntoElement {
             move || !screen.with(|s| s.view.restore_confirm),
             |st| st.hidden(),
         )
-        .child(text("恢复网络会立即断开连接并解除 AI 保护，AI 流量可能直连。").text_size(px(12.0)))
+        .child(
+            text(move || {
+                if busy() {
+                    "正在解除保护并恢复网络…"
+                } else {
+                    "恢复后将断开保护，AI 流量可能直连。"
+                }
+            })
+            .text_size(px(13.0)),
+        )
         .child(
             ui::actions()
                 .child(
                     ui::btn("确认恢复网络", Kind::SolidDanger, tint, move || {
+                        screen.update(|s| s.view.busy = true);
                         act(screen, |c| async move { c.confirm_restore().await })
                     })
                     .disabled(busy),
@@ -1538,7 +1624,8 @@ fn footer(screen: Signal<Screen>, tint: Memo<Tint>, armed: Signal<bool>) -> impl
                 .items_center()
                 .gap(px(7.0))
                 .px(px(18.0))
-                .py(px(10.0))
+                .pt(px(4.0))
+                .pb(px(3.0))
                 .justify_end()
                 .child(ui::btn(
                     move || {
