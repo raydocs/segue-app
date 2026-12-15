@@ -1,0 +1,38 @@
+[workspace]
+
+[package]
+name = "segue-android"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+base64 = "0.22"
+jni = { version = "0.21", default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt", "time", "sync", "macros"] }
+segue-kernel = { git = "https://github.com/raydocs/segue-core", rev = "796ff9b22c29574e7d016ea1872187f60a2652a0" }
+segue-engine = { git = "https://github.com/raydocs/segue-core", rev = "796ff9b22c29574e7d016ea1872187f60a2652a0" }
+segue-transport = { git = "https://github.com/raydocs/segue-core", rev = "796ff9b22c29574e7d016ea1872187f60a2652a0" }
+segue-tun = { git = "https://github.com/raydocs/segue-core", rev = "796ff9b22c29574e7d016ea1872187f60a2652a0" }
+segue-client = { path = "../../../crates/segue-client" }
+
+[profile.release]
+strip = "symbols"
+
+# Keep the kernel's wire-compatible transport patches (workspace patches don't propagate).
+[patch.crates-io]
+quinn = { git = "https://github.com/raydocs/segue-core", rev = "796ff9b22c29574e7d016ea1872187f60a2652a0" }
+smoltcp = { git = "https://github.com/raydocs/segue-core", rev = "796ff9b22c29574e7d016ea1872187f60a2652a0" }
+blake3 = { git = "https://github.com/raydocs/segue-core", rev = "796ff9b22c29574e7d016ea1872187f60a2652a0" }
+h3 = { git = "https://github.com/raydocs/segue-core", rev = "796ff9b22c29574e7d016ea1872187f60a2652a0" }
+h3-quinn = { git = "https://github.com/raydocs/segue-core", rev = "796ff9b22c29574e7d016ea1872187f60a2652a0" }
+quinn-proto = { git = "https://github.com/raydocs/segue-core", rev = "796ff9b22c29574e7d016ea1872187f60a2652a0" }
+h2 = { git = "https://github.com/raydocs/segue-core", rev = "796ff9b22c29574e7d016ea1872187f60a2652a0" }
+gotatun-noise = { git = "https://github.com/raydocs/segue-core", rev = "796ff9b22c29574e7d016ea1872187f60a2652a0" }
+gotatun-packet = { git = "https://github.com/raydocs/segue-core", rev = "796ff9b22c29574e7d016ea1872187f60a2652a0" }
+rustls = { git = "https://github.com/raydocs/segue-core", rev = "796ff9b22c29574e7d016ea1872187f60a2652a0" }

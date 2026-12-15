@@ -1,0 +1,198 @@
+use super::Result;
+use base64::{engine::general_purpose::STANDARD, Engine};
+use segue_client::{
+    admit_catalog, admit_policy, admit_ticket, prepare, ExitClass, PolicyKeyRef, PrepareInput,
+    SequenceFloor, TrustedKey,
+};
+use segue_kernel::config::KernelConfig;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::{
+    fs,
+    io::Write,
+    os::unix::{fs::OpenOptionsExt, io::AsRawFd},
+    path::PathBuf,
+};
+
+#[derive(Deserialize)]
+struct Key {
+    key_id: u32,
+    public_key: String,
+}
+
+fn keys(raw: &[Key]) -> Result<Vec<TrustedKey>> {
+    raw.iter()
+        .map(|k| {
+            Ok(TrustedKey {
+                key_id: k.key_id,
+                public_key: STANDARD
+                    .decode(&k.public_key)?
+                    .try_into()
+                    .map_err(|_| "key length")?,
+            })
+        })
+        .collect()
+}
+
+#[derive(Deserialize)]
+struct Trust {
+    catalog_public_keys: Vec<Key>,
+    policy_public_keys: Vec<Key>,
+    ticket_public_keys: Vec<Key>,
+}
+
+#[derive(Deserialize)]
+struct Bootstrap {
+    device: Device,
+    server_time: u64,
+    catalog: Value,
+    policy: Value,
+    ticket: String,
+}
+
+#[derive(Deserialize)]
+struct Device {
+    device_id: u64,
+    install_id: String,
+    platform: String,
+}
+
+#[derive(Deserialize)]
+struct Input {
+    trust: Trust,
+    bootstrap: Bootstrap,
+    installation: String,
+    device: u64,
+    account: u64,
+    floors: Option<[(u64, String); 3]>,
+    directory: PathBuf,
+    exit: String,
+    v4: String,
+    v6: String,
+    mtu: usize,
+    resolvers: Vec<String>,
+}
+
+pub struct Plan {
+    pub view: Value,
+    pub until: u64,
+    pub exit: String,
+    pub v4: String,
+    pub v6: String,
+    pub mtu: usize,
+    directory: PathBuf,
+    input: PrepareInput,
+    ticket: String,
+    policy: Vec<u8>,
+}
+
+pub fn verify(data: &[u8], now: u64) -> Result<Plan> {
+    let req: Input = serde_json::from_slice(data)?;
+    let b = req.bootstrap;
+    let t = req.trust;
+    if b.device.device_id != req.device
+        || b.device.install_id != req.installation
+        || b.device.platform != "android"
+    {
+        return Err("wrong installation".into());
+    }
+    let now = now.max(b.server_time);
+    let floors = req
+        .floors
+        .map(|items| items.map(|(sequence, digest)| SequenceFloor { sequence, digest }));
+    let floor = |i: usize| floors.as_ref().map(|f| &f[i]);
+    let catalog = admit_catalog(
+        &serde_json::to_vec(&b.catalog)?,
+        now,
+        &keys(&t.catalog_public_keys)?,
+        floor(0),
+    )?;
+    let policy = admit_policy(
+        &serde_json::to_vec(&b.policy)?,
+        now,
+        b.server_time,
+        &keys(&t.policy_public_keys)?,
+        floor(1),
+    )?;
+    let ticket = admit_ticket(
+        b.ticket.as_bytes(),
+        now,
+        0,
+        &keys(&t.ticket_public_keys)?,
+        floor(2),
+        Some(req.device),
+    )?;
+    if ticket.view.account_id != req.account
+        || ![ExitClass::Ai, ExitClass::Overseas]
+            .iter()
+            .all(|c| ticket.view.exit_classes.contains(c))
+    {
+        return Err("wrong entitlement".into());
+    }
+    let until = ticket
+        .view
+        .not_after
+        .min(catalog.expires_at)
+        .min(policy.view.expires_at.ok_or("expiry")?);
+    let view = json!({"nodes": catalog.exits, "until": until, "floors": [
+        [catalog.revision,catalog.digest], [policy.version,policy.digest], [ticket.view.not_after,ticket.digest]]});
+    let input = PrepareInput {
+        listen: "127.0.0.1:1080".into(),
+        dns_listen: "127.0.0.1:5353".into(),
+        dns_domestic: req.resolvers,
+        nodes: catalog.nodes,
+        ai_route: catalog.ai_route,
+        public_keys: t
+            .policy_public_keys
+            .into_iter()
+            .map(|k| PolicyKeyRef {
+                key_id: k.key_id,
+                public_key: k.public_key,
+            })
+            .collect(),
+        policy_bundle_path: "candidate".into(),
+        policy_installed_path: "installed".into(),
+        ticket_path: String::new(),
+        fake_ip_state: "bindings".into(),
+        control_listen: None,
+        control_token_file: None,
+        enable_tun: false,
+    };
+    Ok(Plan {
+        view,
+        input,
+        until,
+        directory: req.directory,
+        exit: req.exit,
+        ticket: b.ticket,
+        policy: policy.bytes,
+        v4: req.v4,
+        v6: req.v6,
+        mtu: req.mtu,
+    })
+}
+
+impl Plan {
+    pub fn kernel(&self) -> Result<KernelConfig> {
+        let mut input = self.input.clone();
+        // The kernel reads ticket_file twice. Unlink before writing the bearer, even on crash.
+        let path = self.directory.join("ticket");
+        let mut file = fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .mode(0o600)
+            .open(&path)?;
+        fs::remove_file(path)?;
+        file.write_all(self.ticket.as_bytes())?;
+        input.ticket_path = format!("/proc/self/fd/{}", file.as_raw_fd());
+        let plan = prepare(&input)?;
+        fs::write(self.directory.join("candidate"), &self.policy)?;
+        let config = KernelConfig::parse_in(&plan.config_json, &self.directory)?;
+        let status = config.policy.status();
+        if !status.valid || status.version != self.view["floors"][1][0].as_u64() {
+            return Err("policy rejected".into());
+        }
+        Ok(config)
+    }
+}
