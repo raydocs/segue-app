@@ -50,10 +50,10 @@ struct SeguePopoverView: View {
         case .guarding:
             if preparing { return ("正在同步配置…", "同步完成后将重新连接") }
             if model.networkUnavailable {
-                return ("等待网络恢复", "AI 访问已暂停，联网后自动重试")
+                return ("等待网络恢复", "联网后自动重试，停止重试将关闭保护")
             }
             if model.helperLastError == "kernel_reconnect_timeout" {
-                return ("隧道重连超时", "AI 访问已暂停，请检查网络后重试")
+                return ("隧道重连超时", "请检查网络，停止重试将关闭保护")
             }
             return ("正在重新连接", "AI 访问已暂停，停止重试将关闭保护")
         case .error:
@@ -170,10 +170,18 @@ struct SeguePopoverView: View {
                 Image(systemName: "water.waves").foregroundStyle(warning).accessibilityHidden(true)
                 Text("Segue").font(.system(size: 15, weight: .bold, design: .rounded))
                 Spacer()
+            }
+            .overlay(alignment: .trailing) {
                 if retryInHeader {
-                    Button("立即重试", action: startConnection)
-                        .buttonStyle(.plain).font(.callout.weight(.semibold)).foregroundStyle(warning)
-                        .disabled(busy).help("保留保护并立即发起连接")
+                    Button(action: startConnection) {
+                        Label("立即重试", systemImage: "arrow.clockwise")
+                            .font(.callout.weight(.semibold)).foregroundStyle(.white)
+                            .padding(.horizontal, 11).frame(height: 26)
+                            .background(vermilion, in: Capsule())
+                            .contentShape(Capsule())
+                    }
+                    .buttonStyle(PondButtonStyle()).disabled(busy)
+                    .help("保留保护并立即发起连接")
                 }
             }
             .padding(.horizontal, 18)
@@ -213,19 +221,20 @@ struct SeguePopoverView: View {
         let active = switchIsOn && !cancel
         let stopRetry = active && visualState == .guarding
         let primary = !active && !cancel && visualState != .error
+        let accent = stopRetry ? Color.secondary : warning
         let paper = scheme == .dark ? Color(red: 0.08, green: 0.13, blue: 0.14) : Color(red: 1, green: 0.99, blue: 0.96)
         return Button(action: handlePowerToggle) {
             Text(model.isCancelling ? "等待" : cancel ? "取消" : stopRetry ? "停止\n重试" : active ? "断开" : "连接")
                 .multilineTextAlignment(.center)
                 .font(.system(size: stopRetry ? 12 : 14, weight: .semibold))
-                .foregroundStyle(primary ? Color.white : warning)
+                .foregroundStyle(primary ? Color.white : accent)
                 .frame(width: 50, height: 50)
                 .background(Circle().fill(primary ? vermilion : paper))
-                .overlay(Circle().strokeBorder(primary ? vermilion : warning, lineWidth: 1.5))
+                .overlay(Circle().strokeBorder(primary ? vermilion : accent, lineWidth: stopRetry ? 1 : 1.5))
                 .shadow(color: vermilion.opacity(primary ? 0.17 : 0), radius: 5, y: 2)
                 .contentShape(Circle())
         }
-        .buttonStyle(PondButtonStyle())
+        .buttonStyle(PondButtonStyle(quiet: stopRetry))
         .accessibilityLabel(cancel ? "取消连接" : stopRetry ? "停止重试并关闭保护" : active ? "断开保护" : "开启保护")
         .accessibilityValue(status.title)
         .disabled(model.isCancelling || (busy && !model.canCancelConnect && !preparing)
@@ -233,14 +242,15 @@ struct SeguePopoverView: View {
     }
 
     private struct PondButtonStyle: ButtonStyle {
+        var quiet = false
         @Environment(\.isEnabled) private var enabled
         @Environment(\.accessibilityReduceMotion) private var reduced
         @State private var hovering = false
 
         func makeBody(configuration: Configuration) -> some View {
             configuration.label
-                .opacity(enabled ? 1 : 0.55)
-                .scaleEffect(reduced || !enabled ? 1 : configuration.isPressed ? 0.95 : hovering ? 1.06 : 1)
+                .opacity(!enabled ? 0.55 : configuration.isPressed ? 0.72 : 1)
+                .scaleEffect(reduced || !enabled ? 1 : configuration.isPressed ? 0.94 : hovering && !quiet ? 1.04 : 1)
                 .animation(.easeOut(duration: 0.14), value: hovering)
                 .onHover { hovering = $0 }
         }

@@ -213,16 +213,16 @@ final class Pond: NSView {
     }
 
     override func mouseDown(with event: NSEvent) {
+        guard state == .off || state == .connected else { return }
         let t = now
+        skimWater(event, at: t)
         if let hit = nearest(event, at: t), hit.distance < 23 {
             react(to: hit.index, at: t, jumping: true)
-        } else if state == .off || state == .connected {
-            skimWater(event, at: t)
         }
     }
 
     private func skimWater(_ event: NSEvent, at t: Double) {
-        guard visible, !reduced, t - skim > 1.08 else { return }
+        guard visible, !reduced, event.type == .leftMouseDown || t - skim > 1.08 else { return }
         let p = convert(event.locationInWindow, from: nil)
         let x = p.x - bounds.midX, y = p.y - bounds.midY
         guard hypot(x / 146, y / 53) < 1, hypot(x, y) > 36 else { return }
@@ -267,7 +267,7 @@ final class Pond: NSView {
         c.translateBy(x: 0, y: -30)
         let t = now
         let age = t - started
-        if t - skim < 1.08 { ripple(c, contact, t - skim, 22) }
+        if t - skim < 1.08 { contactRipple(c, contact, t - skim) }
         if state == .off && diving == 0 && age < 3.1 { opening(c, age) }
         if state == .error || (state == .off && (diving == 0 || age > 1.25)) { return }
         let count = diving > 0 ? diving : state == .connected ? 2 : 1

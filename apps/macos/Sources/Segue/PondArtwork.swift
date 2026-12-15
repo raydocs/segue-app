@@ -127,11 +127,11 @@ private struct Koi {
                     shade = r > 0.25 ? 1 : 2
                 } else if i >= 35 {
                     let t = (u - 64) / 37
-                    let outer = 3.1 + 16 * pow(max(0, t), 0.89)
-                    let inner = max(0, 23 * (t - 0.47))
+                    let outer = 3.1 + 13 * pow(max(0, t), 0.89)
+                    let inner = max(0, 20 * (t - 0.38))
                     if a >= inner && a < outer && !(v < 0 && t > 0.9) {
-                        code = rng.glyph(v > 0 ? "/=-" : "\\=-")
-                        shade = a > outer - 3 ? 0 : 1
+                        code = Int(v > 0 ? UInt8(ascii: "/") : UInt8(ascii: "\\"))
+                        shade = a > outer - 2 ? 0 : 2
                     }
                 }
                 if code > 0 {
@@ -252,7 +252,6 @@ extension Pond {
         let phase = min((index == 0 ? 7.8 : 5.7) * age, 10 * shy, 9 * leap, 32) + Double(index) * 2
         wakeTrail(c, head, phase, size, energy * fade * 0.55)
         if age < 1.1 { ripple(c, world(head - 26), age, 45) }
-        if shy < 1.2 { ripple(c, world(head - 42), shy, 36) }
         if leap < 2.1 {
             let p = world(head - 28)
             ripple(c, p, leap - 0.98, 54)
@@ -287,6 +286,19 @@ extension Pond {
             let k = 1 - pow(1 - age / 0.92, 1.6)
             wave(c, p, 4 + size * k, 3 + size * k * 0.44, 0.95 * (1 - k))
         }
+    }
+
+    func contactRipple(_ c: CGContext, _ p: CGPoint, _ age: Double) {
+        ripple(c, p, age, 32)
+        guard age < 0.48 else { return }
+        let k = age / 0.48
+        c.saveGState()
+        c.setStrokeColor(water)
+        c.setAlpha(0.85 * (1 - k))
+        c.setLineWidth(1.5 - k)
+        let r = 5 + 22 * k
+        c.strokeEllipse(in: CGRect(x: p.x - r, y: p.y - r * 0.53, width: 2 * r, height: r * 1.06))
+        c.restoreGState()
     }
 
     static func surface(_ c: CGContext) {
