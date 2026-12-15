@@ -134,6 +134,9 @@ pub fn verify(data: &[u8], now: u64) -> Result<Plan> {
         .not_after
         .min(catalog.expires_at)
         .min(policy.view.expires_at.ok_or("expiry")?);
+    if now >= until {
+        return Err("expired bootstrap".into());
+    }
     let view = json!({"nodes": catalog.exits, "until": until, "floors": [
         [catalog.revision,catalog.digest], [policy.version,policy.digest], [ticket.view.not_after,ticket.digest]]});
     let input = PrepareInput {
@@ -190,9 +193,59 @@ impl Plan {
         fs::write(self.directory.join("candidate"), &self.policy)?;
         let config = KernelConfig::parse_in(&plan.config_json, &self.directory)?;
         let status = config.policy.status();
-        if !status.valid || status.version != self.view["floors"][1][0].as_u64() {
+        if status.source != "signed"
+            || !status.valid
+            || status.version != self.view["floors"][1][0].as_u64()
+        {
             return Err("policy rejected".into());
         }
         Ok(config)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn android_bootstrap_binds_every_signed_artifact_to_the_session() {
+        let keys: Value = serde_json::from_str(include_str!(
+            "../../../../crates/segue-client/vectors/cloud/keys.json"
+        ))
+        .unwrap();
+        let mut bundle: Value = serde_json::from_str(include_str!(
+            "../../../../crates/segue-client/vectors/cloud/bootstrap.json"
+        ))
+        .unwrap();
+        bundle["device"]["platform"] = json!("android");
+        let now = keys["now"].as_u64().unwrap();
+        let mut data = json!({
+            "installation": bundle["device"]["install_id"], "device": keys["active_device_id"],
+            "account": keys["account_id"], "trust": keys, "bootstrap": bundle,
+            "directory": ".", "exit": "auto", "resolvers": [], "mtu": 1500, "v4": "192.0.2.1", "v6": "2001:db8::1"
+        });
+        let admit = |v: &Value, t| verify(&serde_json::to_vec(v).unwrap(), t);
+        let plan = admit(&data, now).unwrap();
+        data["floors"] = plan.view["floors"].clone();
+        assert!(admit(&data, now).is_ok());
+        assert!(admit(&data, plan.until).is_err());
+        for i in 0..3 {
+            let mut rollback = data.clone();
+            rollback["floors"][i][0] = json!(rollback["floors"][i][0].as_u64().unwrap() + 1);
+            assert!(admit(&rollback, now).is_err());
+        }
+        for (path, bad) in [
+            ("/installation", json!("other")),
+            ("/account", json!(99)),
+            ("/device", json!(99)),
+            ("/bootstrap/device/platform", json!("macos")),
+            ("/bootstrap/ticket", json!("invalid")),
+            ("/bootstrap/catalog/sig", json!("AA==")),
+            ("/bootstrap/policy/sig", json!("AA==")),
+        ] {
+            let mut tampered = data.clone();
+            *tampered.pointer_mut(path).unwrap() = bad;
+            assert!(admit(&tampered, now).is_err(), "{path}");
+        }
     }
 }

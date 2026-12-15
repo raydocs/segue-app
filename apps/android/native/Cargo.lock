@@ -2025,6 +2025,8 @@ dependencies = [
  "segue-client",
  "segue-engine",
  "segue-kernel",
+ "segue-routing",
+ "segue-session",
  "segue-transport",
  "segue-tun",
  "serde",

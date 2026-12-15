@@ -14,7 +14,9 @@ base64 = "0.22"
 jni = { version = "0.21", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tokio = { version = "1", features = ["rt", "time", "sync", "macros"] }
+tokio = { version = "1", features = ["rt", "time", "sync", "macros", "io-util"] }
+segue-routing = { git = "https://github.com/raydocs/segue-core", rev = "796ff9b22c29574e7d016ea1872187f60a2652a0" }
+segue-session = { git = "https://github.com/raydocs/segue-core", rev = "796ff9b22c29574e7d016ea1872187f60a2652a0" }
 segue-kernel = { git = "https://github.com/raydocs/segue-core", rev = "796ff9b22c29574e7d016ea1872187f60a2652a0" }
 segue-engine = { git = "https://github.com/raydocs/segue-core", rev = "796ff9b22c29574e7d016ea1872187f60a2652a0" }
 segue-transport = { git = "https://github.com/raydocs/segue-core", rev = "796ff9b22c29574e7d016ea1872187f60a2652a0" }

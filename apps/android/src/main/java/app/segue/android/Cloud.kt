@@ -4,7 +4,6 @@ import android.content.Context
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.AtomicFile
-import org.json.JSONObject
 import java.io.File
 import java.io.IOException
 import java.net.HttpURLConnection
@@ -14,12 +13,15 @@ import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
+import org.json.JSONObject
 
 internal val lab = BuildConfig.BUILD_TYPE == "debug"
+
 internal class Rejected(val status: Int) : Exception()
 
 internal class Cloud(val trust: JSONObject) {
-    private val urls = trust.getJSONArray("api_urls").let { a -> List(a.length()) { a.getString(it) } }
+    private val urls =
+        trust.getJSONArray("api_urls").let { a -> List(a.length()) { a.getString(it) } }
 
     fun request(path: String, body: JSONObject? = null, access: String? = null): JSONObject {
         for ((index, url) in urls.withIndex()) {
@@ -52,7 +54,9 @@ internal class Cloud(val trust: JSONObject) {
             } catch (e: IOException) {
                 // A lost response to refresh may already have rotated the token.
                 if (body != null || index == urls.lastIndex) throw e
-            } finally { conn.disconnect() }
+            } finally {
+                conn.disconnect()
+            }
         }
         error("No sealed endpoint")
     }
@@ -62,11 +66,19 @@ internal class Vault(context: Context) {
     private val file = AtomicFile(File(context.noBackupFilesDir, "session"))
     private val key by lazy {
         val store = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
-        store.getKey("session", null) as? SecretKey ?: KeyGenerator.getInstance("AES", "AndroidKeyStore").run {
-            init(KeyGenParameterSpec.Builder("session", KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
-                .setBlockModes("GCM").setEncryptionPaddings("NoPadding").build())
-            generateKey()
-        }
+        store.getKey("session", null) as? SecretKey
+            ?: KeyGenerator.getInstance("AES", "AndroidKeyStore").run {
+                init(
+                    KeyGenParameterSpec.Builder(
+                            "session",
+                            KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT,
+                        )
+                        .setBlockModes("GCM")
+                        .setEncryptionPaddings("NoPadding")
+                        .build()
+                )
+                generateKey()
+            }
     }
 
     fun read(): JSONObject? {

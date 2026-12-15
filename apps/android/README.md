@@ -1,0 +1,46 @@
+# Segue for Android
+
+The ARM64 lab APK targets Android 10 or newer. **Engineering preview only.** Device acceptance is pending. It cannot reach a working relay, show a successful connection or protect AI traffic. Android permits only one VPN per user. Granting consent can replace an existing VPN, even though this build routes only its own app. Use an isolated test phone.
+
+## Try the lab build
+
+On a computer with Node 26, pnpm 10 and Android platform tools, run from the repository root:
+
+```sh
+pnpm --dir services/cloud install --frozen-lockfile
+pnpm --dir services/cloud build:node
+node apps/android/lab.mjs
+```
+
+Keep that terminal open. Connect a test phone with USB debugging enabled. In another terminal:
+
+```sh
+adb install -r apps/android/build/outputs/apk/debug/Segue-debug.apk
+adb reverse tcp:18764 tcp:18764
+```
+
+For a downloaded APK, substitute its path. Open **Segue 测试**, request a code for the prefilled `android@segue.example` and enter the six digits printed in the first terminal. The local Worker uses an in-memory database and synthetic contract keys. It never sends mail. Restarting it invalidates sessions. Run `adb reverse --remove tcp:18764` after testing.
+
+Different machines may generate different debug certificates. If Android rejects an update with `INSTALL_FAILED_UPDATE_INCOMPATIBLE`, uninstall only `app.segue.android.lab` first. This erases its local state.
+
+Sync, choose either lab node, tap Connect and accept Android's prompts. Check that touching the water does not disconnect, that the notification can cancel startup, and that revoking VPN access clears the running state. Allow a separate attempt to time out (about 30 seconds). Neither node should produce two fish. If notifications are disabled, use the app to stop.
+
+## Build and verify
+
+Use Linux x86-64 with JDK 17, [Gradle 8.11.1](https://services.gradle.org/distributions/gradle-8.11.1-bin.zip) (SHA-256 `f397b287023acdba1e9f6fc5ea72d22dd63669d59ed4a289a29b1a76eee151c6`), Android SDK 35 and build tools 35.0.0 (`ANDROID_HOME`), NDK r27c (`ANDROID_NDK_HOME`), Node and the repository's Rust 1.96 toolchain. From `apps/android`:
+
+```sh
+rustup target add aarch64-linux-android
+cargo test --manifest-path native/Cargo.toml --locked
+gradle assembleDebug testDebugUnitTest lintDebug
+```
+
+The `debug` variant uses a debug signing key but disables debugging and has its own application ID (`app.segue.android.lab`). Robolectric writes Compose previews under `build/screens`. Tests inject screen states; these are **not** device, VPN or relay evidence. The Rust workspace pins `raydocs/segue-core` and its transport patches independently of desktop builds. Gradle imports the interface constants from the same checkout. The generic mobile engine host does not handle Segue's session protocol, so JNI connects `segue-client` and `segue-kernel` directly to the borrowed raw-IP fd. Android owns and closes that fd.
+
+## Release boundary
+
+`gradle assembleRelease` requires `SEGUE_CLOUD_JSON` pointing to an operator-provided file outside the checkout. The shared production validator requires HTTPS and separate catalog, policy and ticket public key sets with spares. Test keys are forbidden. There is no runtime URL override, lab fallback or release signing key in this project.
+
+The release VPN excludes its own UID and routes IPv4 and IPv6 through the kernel for other apps in this Android profile. Two fish require a valid signed configuration, a running packet pump, connected kernel posture and an accepted relay control handshake for the selected exit. This confirms the relay, not access to any particular AI service. The kernel applies the routing policy. Android has no separate desktop-style firewall here.
+
+On a default network change the service retains the VPN interface and restarts the engine with fresh resolvers. Existing sessions may break. Invalid policy, ticket expiry or a rejected handshake pauses traffic while the interface remains open. Disconnect explicitly, sync and reconnect. Stopping the service, losing VPN consent or process death can restore direct routing. Always-on VPN and protection outside the running VPN are unsupported. Verify system consent, actual routing, Wi-Fi to cellular recovery, cancellation, revocation and leak behavior on a disposable device with an authorized relay before distribution.

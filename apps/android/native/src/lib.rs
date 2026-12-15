@@ -1,10 +1,12 @@
 mod admission;
+mod probe;
 
 use jni::{
     objects::{GlobalRef, JByteArray, JObject, JValue},
     sys::{jint, jstring},
     JNIEnv, JavaVM,
 };
+use probe::Proof;
 use segue_engine::{TunFdClosePolicy, TunFdConfig, TunFdPacketFormat, TunFdRuntime};
 use segue_kernel::{
     dial::EngineDialer, dns::SmartDns, fakeip::FakeIpPool, killswitch::Posture, policy::unix_now,
@@ -45,11 +47,26 @@ async fn run(env: &mut JNIEnv<'_>, service: JObject<'_>, fd: i32, input: &[u8]) 
     let config = plan.kernel()?;
     let vpn = Vpn(env.get_java_vm()?, env.new_global_ref(&service)?);
     let transport = TransportDialer::system_with_socket_protector(Some(Arc::new(vpn)))?;
-    let engine = EngineDialer::with_transport_dialer(&config.outbounds, Arc::new(transport))?;
+    let engine = Arc::new(EngineDialer::with_transport_dialer(
+        &config.outbounds,
+        Arc::new(transport),
+    )?);
+    let ticket = config
+        .segue
+        .values()
+        .next()
+        .ok_or("no session route")?
+        .ticket
+        .clone();
     let dialer = Arc::new(
-        KernelDialer::new(Arc::new(engine), config.exits, config.segue, config.home)
-            .with_warm_carrier(true)
-            .with_carrier_kinds(config.carrier_kinds),
+        KernelDialer::new(
+            engine.clone(),
+            config.exits.clone(),
+            config.segue,
+            config.home,
+        )
+        .with_warm_carrier(true)
+        .with_carrier_kinds(config.carrier_kinds),
     );
     dialer.set_exit(&plan.exit)?;
     let dns = config.dns.ok_or("missing DNS")?;
@@ -87,49 +104,68 @@ async fn run(env: &mut JNIEnv<'_>, service: JObject<'_>, fd: i32, input: &[u8]) 
     let mut stack_task = tokio::spawn(stack.run(endpoint.clone()));
     let mut probe = None;
     let mut next = Instant::now();
-    let mut confirmed = false;
+    let mut confirmed = None;
     let mut tick = time::interval(Duration::from_millis(500));
     let mut save = time::interval(segue_kernel::fakeip::SAVE_INTERVAL);
-    let result = loop {
-        tokio::select! {
-            _ = &mut stack_task => break Err("stack stopped".into()),
-            _ = save.tick() => { pool.save_durable().await?; },
-            _ = tick.tick() => {}
+    let result: Result<()> = async {
+        loop {
+            tokio::select! {
+                _ = &mut stack_task => break Err("stack stopped".into()),
+                _ = save.tick() => { pool.save_durable().await?; },
+                _ = tick.tick() => {}
+            }
+            let stats = endpoint.stats_now();
+            let status = dialer.status();
+            if stats.tun_fd_read_loop_exits + stats.tun_fd_write_loop_exits != 0
+                || status.revoked.is_some()
+                || !status.control_refused.is_empty()
+                || !config.policy.status().valid
+                || unix_now() >= plan.until
+            {
+                break Err("session invalid".into());
+            }
+            if probe
+                .as_ref()
+                .is_some_and(tokio::task::JoinHandle::is_finished)
+            {
+                confirmed = match probe.take().unwrap().await? {
+                    Proof::Accepted(name) => Some(name),
+                    Proof::Retry => None,
+                    Proof::Refused => break Err("relay refused session".into()),
+                };
+                next =
+                    Instant::now() + Duration::from_secs(if confirmed.is_some() { 60 } else { 5 });
+            }
+            if confirmed.is_some()
+                && (confirmed != status.current_exit || status.posture != Posture::Connected)
+            {
+                confirmed = None;
+                next = Instant::now();
+            }
+            let up = confirmed.is_some();
+            let signal = env
+                .call_method(&service, "checkTunnel", "(Z)I", &[JValue::Bool(up.into())])?
+                .i()?;
+            if signal == 0 {
+                break Ok(());
+            }
+            if probe.is_none() && Instant::now() >= next {
+                let d = dialer.clone();
+                let engine = engine.clone();
+                let exits = config.exits.clone();
+                let ticket = ticket.clone();
+                probe = Some(tokio::spawn(async move {
+                    time::timeout(
+                        Duration::from_secs(20),
+                        probe::probe(&d, &engine, &exits, &ticket),
+                    )
+                    .await
+                    .unwrap_or(Proof::Retry)
+                }));
+            }
         }
-        let stats = endpoint.stats_now();
-        let status = dialer.status();
-        if stats.tun_fd_read_loop_exits + stats.tun_fd_write_loop_exits != 0
-            || status.revoked.is_some()
-            || !status.control_refused.is_empty()
-            || !config.policy.status().valid
-            || unix_now() >= plan.until
-        {
-            break Err("session invalid".into());
-        }
-        if probe
-            .as_ref()
-            .is_some_and(tokio::task::JoinHandle::is_finished)
-        {
-            confirmed = probe.take().unwrap().await?;
-            next = Instant::now() + Duration::from_secs(if confirmed { 60 } else { 5 });
-        }
-        let up = confirmed && status.posture == Posture::Connected;
-        let signal = env
-            .call_method(&service, "checkTunnel", "(Z)I", &[JValue::Bool(up.into())])?
-            .i()?;
-        if signal == 0 {
-            break Ok(());
-        }
-        if probe.is_none() && Instant::now() >= next {
-            let d = dialer.clone();
-            probe = Some(tokio::spawn(async move {
-                matches!(
-                    time::timeout(Duration::from_secs(20), d.probe()).await,
-                    Ok(Ok(()))
-                )
-            }));
-        }
-    };
+    }
+    .await;
     if let Some(task) = probe {
         task.abort();
     }
