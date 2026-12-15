@@ -37,9 +37,11 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.*
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -470,6 +472,87 @@ private fun Login(state: Screen, app: Segue) {
     }
 }
 
+// Keep hyphens with the preceding word and preserve the exact identifier for accessibility.
+@Composable
+private fun NodeName(
+    name: String,
+    peers: List<String>,
+    selected: Boolean,
+    modifier: Modifier,
+    singleLine: Boolean = false,
+) {
+    val style =
+        LocalTextStyle.current.copy(
+            fontSize = 17.sp,
+            fontWeight =
+                when {
+                    singleLine -> FontWeight.Medium
+                    selected -> FontWeight.SemiBold
+                    else -> FontWeight.Normal
+                },
+            color =
+                if (singleLine) MaterialTheme.colorScheme.onSurfaceVariant
+                else LocalContentColor.current,
+        )
+    val measurer = rememberTextMeasurer()
+    var expanded by remember(name) { mutableStateOf(false) }
+    BoxWithConstraints(modifier) {
+        val width = constraints.maxWidth
+        val (fullName, summary) =
+            remember(name, peers, width, measurer, style, singleLine) {
+                fun fits(value: String) =
+                    measurer.measure(value, style, softWrap = false).size.width <= width
+                if (fits(name)) return@remember name to name
+                val lines = mutableListOf<String>()
+                var current = ""
+                val words = name.split('-')
+                for ((index, word) in words.withIndex()) {
+                    val part = if (index == words.lastIndex) word else "$word-"
+                    if (current.isNotEmpty() && !fits(current + part)) {
+                        lines.add(current)
+                        current = part
+                    } else current += part
+                }
+                lines.add(current)
+                val wrapped = if (singleLine) name else lines.joinToString("\n")
+                val first = words.first()
+                val tail =
+                    name.trimEnd('-').substringAfterLast('-') + name.takeLastWhile { it == '-' }
+                // Never hide the only difference between two choices.
+                val compact =
+                    if (
+                        (singleLine || lines.size > 2) &&
+                            words.size > 2 &&
+                            fits("$first-…-$tail") &&
+                            peers.isNotEmpty() &&
+                            peers.none {
+                                it != name && it.startsWith("$first-") && it.endsWith("-$tail")
+                            }
+                    )
+                        "$first-…-$tail"
+                    else wrapped
+                wrapped to compact
+            }
+        Column {
+            Text(
+                if (expanded) fullName else summary,
+                Modifier.clearAndSetSemantics { text = AnnotatedString(name) },
+                style = style,
+                maxLines = if (singleLine) 1 else Int.MAX_VALUE,
+                overflow = if (singleLine) TextOverflow.MiddleEllipsis else TextOverflow.Clip,
+            )
+            if (!singleLine && summary != fullName) {
+                TextButton(
+                    { expanded = !expanded },
+                    contentPadding = PaddingValues(horizontal = 4.dp),
+                ) {
+                    Text(if (expanded) "收起" else "查看全名")
+                }
+            }
+        }
+    }
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun Connect(
@@ -525,33 +608,28 @@ private fun Connect(
                                 .padding(horizontal = 16.dp, vertical = 12.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            Text(
-                                name(node),
-                                Modifier.weight(1f),
-                                fontSize = 17.sp,
-                                fontWeight =
-                                    if (selected) FontWeight.SemiBold else FontWeight.Normal,
-                            )
-                            if (selected)
-                                Canvas(Modifier.padding(start = 12.dp).size(22.dp)) {
-                                    val turn = Offset(size.width * .38f, size.height * .76f)
-                                    for (end in listOf(Offset(.12f, .51f), Offset(.9f, .23f))) {
-                                        drawLine(
-                                            colors.primary,
-                                            turn,
-                                            end * size.width,
-                                            2.dp.toPx(),
-                                            StrokeCap.Round,
-                                        )
-                                    }
+                            NodeName(name(node), state.nodes, selected, Modifier.weight(1f))
+                            Canvas(Modifier.padding(start = 12.dp).size(22.dp)) {
+                                if (!selected) return@Canvas
+                                val turn = Offset(size.width * .38f, size.height * .76f)
+                                for (end in listOf(Offset(.12f, .51f), Offset(.9f, .23f))) {
+                                    drawLine(
+                                        colors.primary,
+                                        turn,
+                                        end * size.width,
+                                        2.dp.toPx(),
+                                        StrokeCap.Round,
+                                    )
                                 }
+                            }
                         }
                     }
                 } else
-                    Text(
+                    NodeName(
                         name(state.selected),
+                        emptyList(),
+                        false,
                         Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
-                        fontSize = 17.sp,
                     )
             }
         }
@@ -583,14 +661,12 @@ private fun Connect(
                 stroke.width,
             )
         }
-        Text(
+        NodeName(
             if (state.nodes.isEmpty()) "暂无节点" else name(state.selected),
+            state.nodes,
+            false,
             Modifier.weight(1f, fill = false).padding(horizontal = 10.dp),
-            color = colors.onSurfaceVariant,
-            maxLines = 1,
-            overflow = TextOverflow.MiddleEllipsis,
-            fontSize = 17.sp,
-            fontWeight = FontWeight.Medium,
+            singleLine = true,
         )
         if (state.nodes.isNotEmpty())
             Canvas(Modifier.size(15.dp)) {

@@ -80,6 +80,7 @@ internal fun Pond(phase: Phase, night: Boolean, motion: Boolean, modifier: Modif
         }
     val dive = remember { Animatable(depth) }
     val bubble = remember { Animatable(1f) }
+    var spring by remember { mutableStateOf(Offset.Zero) }
     val ripple = remember { Animatable(1f) }
     val swim = remember { Animatable(1f) }
     var side by remember { mutableFloatStateOf(1f) }
@@ -106,10 +107,11 @@ internal fun Pond(phase: Phase, night: Boolean, motion: Boolean, modifier: Modif
         else ink.animateTo(target, tween(if (target == 1f) 1960 else 820, easing = LinearEasing))
         if (motion && phase == Phase.Off) {
             // A pair of breaths, then no frame requests until the next touch or state change.
-            repeat(2) {
-                delay(if (it == 0) 380 else 6700)
+            for (source in listOf(Offset(-68f, 17f), Offset(84f, -43f))) {
+                delay(if (source.x < 0) 560 else 1920)
+                spring = source
                 bubble.snapTo(0f)
-                bubble.animateTo(1f, tween(2100, easing = LinearEasing))
+                bubble.animateTo(1f, tween(2176, easing = LinearEasing))
             }
         }
     }
@@ -185,9 +187,9 @@ internal fun Pond(phase: Phase, night: Boolean, motion: Boolean, modifier: Modif
             val tap = (point - center) / unit
             translate(center.x, center.y) {
                 scale(unit, unit, Offset.Zero) {
-                    val air = if (show) 1 - red.value else max(1 - red.value, dive.value)
                     val touch = ripple.value
-                    if (air > 0f) bubbles(hue, bubble.value, air)
+                    if (motion && phase == Phase.Off && bubble.value < 1f)
+                        bubbleAt(spring, hue, bubble.value)
                     if (touch < 1f) rings(tap, hue, touch, 144f)
                 }
             }
@@ -195,7 +197,7 @@ internal fun Pond(phase: Phase, night: Boolean, motion: Boolean, modifier: Modif
     }
 }
 
-// Static display list. Draw the currents as broken contours, leaving the middle open for the koi.
+// Static display list. Only a touch, a bubble or the koi disturbs the current.
 private fun DrawScope.surface(night: Boolean, hue: Color) {
     if (size.minDimension <= 0) return
     val rng = Random(225)
@@ -258,23 +260,6 @@ private fun DrawScope.surface(night: Boolean, hue: Color) {
                 p,
             )
         }
-        for (i in 0..4) {
-            val r = 28f + 23 * i + i * i * 4f
-            val p = Offset(191f, 183f)
-            val strength = .57f - i * .105f
-            val path = Path()
-            for (k in 0..240) {
-                val a = k * PI_F / 120
-                val f = r * (1 + .025f * sin(5 * a + i * .65f) + .013f * cos(9 * a - i * .48f))
-                val q = p + Offset(cos(a) * f, sin(a) * f * .54f)
-                if (k == 0 || sin(6 * a + i * 2) < -.8f) path.moveTo(q.x, q.y)
-                else path.lineTo(q.x, q.y)
-                if (rng.nextFloat() < .22f)
-                    drawCircle(hue.copy(.63f * strength), .72f, q + Offset(0f, 3f))
-            }
-            drawPath(path, hue.copy(.52f * strength), style = Stroke(1.12f))
-            translate(0f, -2f) { drawPath(path, light.copy(.86f * strength), style = Stroke(1.5f)) }
-        }
     }
 }
 
@@ -299,13 +284,17 @@ private fun DrawScope.rings(p: Offset, hue: Color, age: Float, reach: Float) {
     }
 }
 
-private fun DrawScope.bubbles(hue: Color, age: Float, alpha: Float) {
-    fun bead(x: Float, y: Float, r: Float, opacity: Float = alpha) {
-        val p = Offset(x, y)
-        drawCircle(Color.White.copy(.13f * opacity), r, p)
-        drawCircle(hue.copy(.53f * opacity), r, p, style = Stroke(.78f))
+private fun DrawScope.bubbleAt(source: Offset, hue: Color, age: Float) {
+    val size = if (source.x < 0) 7f else 5f
+    if (age < .38f) {
+        val t = age / .38f
+        val p = source + Offset(-6 * sin(PI_F * t), (1 - t) * 24)
+        val opacity = min(t * 4, 1f) * min((1 - t) * 9, 1f)
+        val r = size * sqrt(t)
+        drawCircle(Color.White.copy(.28f * opacity), r, p)
+        drawCircle(hue.copy(.72f * opacity), r, p, style = Stroke(1f))
         drawArc(
-            Color.White.copy(.64f * opacity),
+            Color.White.copy(.96f * opacity),
             196f,
             62f,
             false,
@@ -314,24 +303,21 @@ private fun DrawScope.bubbles(hue: Color, age: Float, alpha: Float) {
             style = Stroke(max(.8f, r * .15f), cap = StrokeCap.Round),
         )
     }
-    bead(-31f, 14f, 4f)
-    bead(30f, -22f, 5.8f)
-    bead(38f, -33f, 2.3f)
-    bead(-96f, 52f, 2.4f)
-    if (age < 1f) {
-        for (i in 0..2) {
-            val t = (age - i * .17f) / .66f
-            if (t !in 0f..1f) continue
-            val rise = sin(PI_F * t).coerceAtLeast(0f)
-            bead(
-                -9f + 14 * i - 7 * rise,
-                16f - (57 - i * 12) * t,
-                (8 - i * 2) * rise + .2f,
-                alpha * rise,
-            )
-        }
-        rings(Offset(-9f, 10f), hue, age, 72f)
-    }
+    if (age < .35f) return
+    val t = (age - .35f) / .65f
+    val r = size * (1 + 9 * t * (2 - t))
+    val v = Offset(r, r * .43f)
+    val opacity = (1 - t).pow(2)
+    drawOval(hue.copy(.7f * opacity), source - v, Size(2 * v.x, 2 * v.y), style = Stroke(1.3f - t))
+    drawArc(
+        Color.White.copy(.92f * opacity),
+        16f,
+        125f,
+        false,
+        source - v - Offset(0f, 1.6f),
+        Size(2 * v.x, 2 * v.y),
+        style = Stroke(1.6f - t),
+    )
 }
 
 private fun DrawScope.splash(hue: Color, t: Float) {

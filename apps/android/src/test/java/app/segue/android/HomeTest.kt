@@ -129,13 +129,36 @@ class HomeTest {
         ui.onNodeWithText("同步配置").assertIsDisplayed().assertIsEnabled()
         ui.onNodeWithText("连接").assertDoesNotExist()
         val longName = "east-" + "long-region-".repeat(6)
-        app.state.value =
-            ready.copy(nodes = listOf(longName, longName + "west"), selected = longName)
+        val last = longName + "west"
+        val choices =
+            listOf(longName) + (1..9).map { "lab-north-$it" } + listOf(longName + "east", last)
+        app.state.value = ready.copy(nodes = choices, selected = longName)
         ui.onNodeWithText(longName).performClick()
         ui.onNode(hasText(longName) and isSelected()).performScrollTo().assertIsDisplayed()
         capture("narrow-sheet")
-        ui.onNodeWithText(longName + "west").performScrollTo().performClick()
-        assertEquals(longName + "west", app.state.value.selected)
+        ui.onNodeWithText(last).assertIsNotDisplayed()
+        ui.onNodeWithText(last).performScrollTo().assertIsDisplayed()
+        capture("narrow-last")
+        ui.onAllNodesWithText("查看全名").onLast().performClick()
+        ui.onNodeWithText("收起").performScrollTo().assertIsDisplayed()
+        capture("narrow-full")
+        assertEquals(longName, app.state.value.selected)
+        ui.onNodeWithText("收起").performClick()
+        ui.onNodeWithText(last).performScrollTo().performClick()
+        assertEquals(last, app.state.value.selected)
+        ui.onNodeWithText(last).performClick()
+        ui.onNode(hasText(last) and isSelected()).performScrollTo().assertIsDisplayed()
+        capture("narrow-selected")
+        ui.onNodeWithText("取消").performClick()
+        assertEquals(last, app.state.value.selected)
+        capture("narrow-cancelled")
+        val similar = listOf("pacific-long-north-region-01", "pacific-long-south-region-01")
+        app.state.value = ready.copy(nodes = similar, selected = similar.first())
+        ui.onNodeWithText(similar.first()).performClick()
+        ui.onNodeWithText("查看全名").assertDoesNotExist()
+        ui.onNodeWithText(similar.last()).performScrollTo().assertIsDisplayed()
+        capture("narrow-similar")
+        ui.onNodeWithText("取消").performClick()
         app.state.value =
             ready.copy(nodes = listOf(longName), selected = longName, phase = Phase.Recovering)
         capture("narrow-recovery")
@@ -151,6 +174,25 @@ class HomeTest {
         ui.onRoot().performTouchInput { swipeUp() }
         ui.waitForIdle()
         assertNull(shadowOf(app).nextStartedService)
+    }
+
+    @Test
+    fun bubblesLeaveNoTraceWhenIdle() {
+        ui.waitUntil { !app.state.value.busy }
+        app.state.value = ready.copy(phase = Phase.Failed)
+        ui.onNodeWithText("连接失败").assertIsDisplayed()
+        ui.mainClock.autoAdvance = false
+        app.state.value = ready
+        fun frameAfter(ms: Long): Bitmap {
+            ui.mainClock.advanceTimeBy(ms)
+            return ui.runOnIdle { ui.activity.window.decorView.drawToBitmap() }
+        }
+        val still = frameAfter(160)
+        assertFalse(still.sameAs(frameAfter(960)))
+        assertTrue(still.sameAs(frameAfter(2304)))
+        assertFalse(still.sameAs(frameAfter(1824)))
+        assertTrue(still.sameAs(frameAfter(2400)))
+        assertTrue(still.sameAs(frameAfter(3200)))
     }
 
     @Test
@@ -304,6 +346,10 @@ class HomeTest {
         ui.waitUntil { !app.state.value.busy }
         app.state.value = ready
         capture("dark-off")
+        ui.onNodeWithText("Lab · 接入").performClick()
+        ui.onNodeWithText("接入测试服务").assertIsDisplayed()
+        capture("dark-instructions")
+        ui.onNodeWithText("知道了").performClick()
         ui.onNodeWithText("自动选择").performClick()
         capture("dark-sheet")
         ui.onNodeWithText("取消").performClick()
