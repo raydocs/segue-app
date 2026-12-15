@@ -118,7 +118,7 @@ impl Scene {
             s += if r.jump {
                 -9.0 * ease(a / 0.25) + 95.0 * ease((a - 0.23) / 0.92)
             } else {
-                -7.0 * ease(a / 0.22) + 49.0 * ease((a - 0.22) / 1.12)
+                -13.0 * ease(a / 0.2) + 66.0 * ease((a - 0.2) / 1.12)
             };
         }
         s
@@ -352,8 +352,22 @@ fn draw(s: Scene, now: Instant, night: bool) -> Painter {
     if let Some((at, x, y)) = s.ripple {
         let k = age(now, Some(at)) / 0.85;
         if k < 1.0 {
-            let r = 4. + 35. * (1. - (1. - k).powi(2));
-            p = wave(p, x, y, r, r * 0.48, 0.8 * (1. - k));
+            for u in [k, k - 0.19] {
+                if (0.0..0.81).contains(&u) {
+                    let r = 4. + 35. * (1. - (1. - u / 0.81).powi(2));
+                    p = p
+                        .save()
+                        .translate(x, y)
+                        .scale(1., 0.64)
+                        .stroke_color(rgba(if night { 0x99efebff } else { 0x227d81ff }))
+                        .line_width(1.8)
+                        .global_alpha(0.9 - u)
+                        .begin_path()
+                        .arc(0., 0., r, 0., TAU)
+                        .stroke()
+                        .restore();
+                }
+            }
         }
     }
     if s.phase == Phase::Off && (s.diving == 0 || t >= 0.94) {
@@ -497,7 +511,7 @@ fn draw(s: Scene, now: Instant, night: bool) -> Painter {
         let lean = if jump {
             -13.0 * charge + 7.0 * lift
         } else {
-            11.0 * (PI * (touch / 1.35).min(1.0)).sin()
+            17.0 * (TAU * (touch / 1.35).min(1.0)).sin() * (1. - ease(touch / 1.35))
         };
         let power = (1.0 - ease((t - 2.3) / 1.35)).max(1.0 - ease((touch - 0.6) / 0.85));
         let phase = (7.6 * t).min(10.0 * touch) + 2.0 * i as f32;

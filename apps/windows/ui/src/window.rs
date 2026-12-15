@@ -265,11 +265,6 @@ fn hero(screen: Signal<Screen>, tint: Memo<Tint>, control: Control) -> impl Into
                         )
                         .text_size(px(12.0))
                         .text_color(status_color),
-                )
-                .child(
-                    ui::btn("立即重试", Kind::Link, tint, move || control.connect())
-                        .disabled(move || control.disabled() || control.pending())
-                        .style_when(move || !offline(), |s| s.hidden()),
                 ),
         )
         .child(
@@ -328,7 +323,37 @@ fn hero(screen: Signal<Screen>, tint: Memo<Tint>, control: Control) -> impl Into
                         .justify_center()
                         .style_when(expanded, |s| s.w(px(348.0)).h(px(144.0)))
                         .child(pond::water(phase))
-                        .child(master_switch(screen, tint, phase, control)),
+                        .child(master_switch(screen, tint, phase, control))
+                        // Neither target overlaps the switch that returns on recovery.
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(68.0))
+                                .style_when(move || !offline(), |s| s.hidden())
+                                .child(
+                                    ui::btn("立即重试", Kind::Accent, tint, move || {
+                                        if offline() && !control.pending() && !control.disabled() {
+                                            control.connect();
+                                        }
+                                    })
+                                    .w(px(96.))
+                                    .h(px(40.))
+                                    .rounded_full()
+                                    .disabled(move || control.pending() || control.disabled()),
+                                )
+                                .child(
+                                    ui::btn("停止重试", Kind::Quiet, tint, move || {
+                                        if offline() && !control.pending() {
+                                            control.toggle();
+                                        }
+                                    })
+                                    .w(px(96.))
+                                    .h(px(40.))
+                                    .rounded_full()
+                                    .disabled(move || control.pending() || control.disabled()),
+                                ),
+                        ),
                 ),
         )
 }
@@ -458,6 +483,10 @@ fn master_switch(
     let primary = move || !screen.with(|s| s.view.switch_on) && phase.get() == Some(Phase::Off);
     let action = move || control.action();
     switch()
+        .style_when(
+            move || phase.get() == Some(Phase::ProtectedOffline),
+            |s| s.hidden(),
+        )
         .checked(move || screen.with(|s| s.view.switch_on))
         .disabled(move || control.disabled())
         .accessibility_label("AI 保护总开关")
@@ -466,10 +495,6 @@ fn master_switch(
         .flex_none()
         .style_when(expanded, |s| {
             s.size(px(52.0))
-                .style_when(
-                    move || phase.get() == Some(Phase::ProtectedOffline),
-                    |s| s.size(px(62.0)),
-                )
                 .rounded_full()
                 .border_1()
                 .border_color(ui::cinnabar)
@@ -512,13 +537,7 @@ fn master_switch(
         })
         .child(
             text(action)
-                .text_size(move || {
-                    px(if phase.get() == Some(Phase::ProtectedOffline) {
-                        12.
-                    } else {
-                        14.
-                    })
-                })
+                .text_size(px(14.0))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(move || {
                     if primary() {
