@@ -52,10 +52,15 @@ internal class Koi(val black: Boolean) {
 
     fun hit(p: Offset, pad: Float = 0f) =
         (0..100 step 2).any { i ->
-            val radius =
-                if (i < 62) widths[i] + if (i in 17..30) 10 else 0
-                else 8 + 21 * smooth(63f, 95f, i.toFloat())
-            (p - spine[i]).getDistance() <= radius * scale + 8 + pad
+            if (i < 62) {
+                val radius = widths[i] + if (i in 17..30) 10 else 0
+                (p - spine[i]).getDistance() <= radius * scale + 8 + pad
+            } else {
+                // Test each ribbon, not the empty water between the two tips.
+                val center = lobe(i, 0f)
+                val reach = (lobe(i, 1f) - center) * scale + 6 + pad
+                signs.any { (p - at(i, it * center)).getDistance() <= reach }
+            }
         }
 
     fun touch(p: Offset) {
@@ -126,10 +131,10 @@ internal class Koi(val black: Boolean) {
             val u = -d / tp
             val hinge =
                 if (d < 0) -(.2f + .3f * tp) * u * (2 - u) else .54f * d / (1 - tp) * (1 + .3f * t)
-            val arch = -1.03f + 2.46f * smooth(-.1f, .75f, t)
+            val arch = -1.16f + 2.71f * smooth(-.1f, .75f, t)
             val climb = .61f + 1.28f * smooth(.12f, .65f, t)
             val plunge = -1.34f + .81f * smooth(.06f, .73f, t)
-            val whip = (.68f * sin(7.8f * p - 3.2f * t) - .76f) * smooth(.57f, 1f, t)
+            val whip = (.82f * sin(7.8f * p - 3.2f * t) - .76f) * smooth(.57f, 1f, t)
             val air = blend(blend(climb, arch, pitch), plunge, noseDown) + whip
             val swim =
                 rest - side * bend(ms - 220 * t) * hinge +
@@ -337,9 +342,12 @@ internal class Koi(val black: Boolean) {
                 }
             translate(8f, 15f + lift) {
                 scale(1 - .15f * height, 1 - .42f * height, spine[27]) {
-                    drawPath(body, shade.copy((if (night) .37f else .26f) + .26f * height))
-                    drawPath(body, shade.copy(.12f), style = Stroke(9 + 10 * height))
-                    if (height > 0) for (tail in tails) drawPath(tail, shade.copy(.32f * height))
+                    drawPath(body, shade.copy((if (night) .32f else .20f) + .20f * height))
+                    drawPath(body, shade.copy(.09f), style = Stroke(7 + 7 * height))
+                    if (height > 0) {
+                        drawPath(body, shade.copy(.075f * height), style = Stroke(26f * height))
+                        for (tail in tails) drawPath(tail, shade.copy(.23f * height))
+                    }
                 }
             }
             if (height > 0)

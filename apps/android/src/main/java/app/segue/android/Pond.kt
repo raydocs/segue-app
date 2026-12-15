@@ -1,6 +1,5 @@
 package app.segue.android
 
-import android.animation.ValueAnimator
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.tween
@@ -15,18 +14,9 @@ import androidx.compose.ui.graphics.drawscope.*
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.zIndex
-import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.compose.LocalLifecycleOwner
-import androidx.lifecycle.compose.currentStateAsState
 import kotlin.math.*
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-
-@Composable
-internal fun pondMotionEnabled(): Boolean {
-    val lifecycle by LocalLifecycleOwner.current.lifecycle.currentStateAsState()
-    return lifecycle == Lifecycle.State.RESUMED && ValueAnimator.areAnimatorsEnabled()
-}
 
 internal class Crest(private val pool: Pool, private val start: Offset, private val radius: Float) {
     fun center(ms: Float): Offset {
@@ -118,16 +108,17 @@ internal class PondStage(initialNight: Boolean) {
     var presses by mutableIntStateOf(0)
     private var top by mutableIntStateOf(0)
 
-    fun tap(pool: Pool, phase: Phase, dp: Offset) {
+    fun tap(pool: Pool, phase: Phase, dp: Offset): Boolean {
         val bottom = if (button == Offset.Zero) pool.h * .58f else button.y - radius - 8
-        if (dp.y < 78 || dp.y > bottom) return
+        if (dp.y < 78 || dp.y > bottom) return false
         val p = pool.local(dp)
         val active = phase == Phase.Starting || phase == Phase.Up
         fun within(s: Swimmer, pad: Float) =
             active && s.visible && s.lastAlpha > .36f && s.fish.hit(p - s.shift, pad)
-        val hit = fish.firstOrNull { within(it, 0f) }
+        val hit = fish[top].takeIf { within(it, 0f) } ?: fish[1 - top].takeIf { within(it, 0f) }
+        val leap = hit != null && hit.reaction.value >= 3050
         if (hit != null) {
-            if (hit.reaction.value >= 3050) {
+            if (leap) {
                 hit.fish.touch(p - hit.shift)
                 top = fish.indexOf(hit)
                 hit.touched++
@@ -135,6 +126,7 @@ internal class PondStage(initialNight: Boolean) {
         } else fish.filter { within(it, 22f) }.forEach { it.shove(p) }
         if (waves.size >= 4) waves.removeAt(0)
         waves.add(Ripple(dp, hit != null))
+        return leap
     }
 
     @Composable
@@ -176,9 +168,10 @@ internal class PondStage(initialNight: Boolean) {
             }
         }
         var played by remember(phase) { mutableStateOf(false) }
-        LaunchedEffect(motion, phase) {
+        val ready = image != null
+        LaunchedEffect(motion, phase, ready) {
             waves.clear()
-            if (phase == Phase.Off && motion && !played) {
+            if (phase == Phase.Off && ready && motion && !played) {
                 played = true
                 cold.snapTo(0f)
                 cold.animateTo(4080f, tween(4080, easing = LinearEasing))
@@ -213,9 +206,9 @@ internal class PondStage(initialNight: Boolean) {
                 world(pool) {
                     val age = cold.value
                     if (age < 4080) {
-                        bubble(139f, 251f, 9f, (age - 120) / 1790, hue)
-                        bubble(157f, 266f, 4.4f, (age - 480) / 1420, hue)
-                        bubble(278f, 306f, 6.7f, (age - 2160) / 1840, hue)
+                        bubble(139f, 251f, 11f, (age - 120) / 1790, hue)
+                        bubble(158f, 268f, 5.6f, (age - 480) / 1420, hue)
+                        bubble(278f, 306f, 8.4f, (age - 2160) / 1840, hue)
                     }
                     for (s in fish) {
                         val ms = s.reaction.value
@@ -232,7 +225,7 @@ internal class PondStage(initialNight: Boolean) {
                     val entering = dest && !s.visible
                     s.from = s.lastAlpha
                     s.visible = dest
-                    if (!motion || dest && !entering) {
+                    if (!motion || dest && !entering || s.fish.black && show && !dest) {
                         s.arrival.snapTo(2400f)
                         s.departure.snapTo(1290f)
                     } else if (dest) {
@@ -346,11 +339,17 @@ internal class PondStage(initialNight: Boolean) {
                 scale(density, density, Offset.Zero) {
                     for (w in waves) {
                         val t = w.age.value
-                        wave(w.p, hue, t, if (w.hit) 72f else 131f, if (w.hit) .6f else 1f, .56f)
+                        val spread = if (w.hit) 68f else min(126f, pool.w * .34f)
+                        wave(w.p, hue, t, spread, if (w.hit) .56f else .83f, .53f)
+                        if (t < .26f) {
+                            val light = 1 - t / .26f
+                            drawCircle(Color.White.copy(.72f * light), 2f + 5f * light, w.p)
+                            if (!w.hit) splash(w.p, hue, t * 3, .35f, false)
+                        }
                         if (!w.hit)
-                            repeat(70) { i ->
+                            repeat(44) { i ->
                                 val a = i * 2.4f
-                                val r = 135 * (1 - (1 - t).pow(2)) * (.9f + .2f * noise[i + 82])
+                                val r = spread * (1 - (1 - t).pow(2)) * (.9f + .2f * noise[i + 82])
                                 val j = i % 6
                                 text.color =
                                     hue.copy(
@@ -443,16 +442,20 @@ private fun DrawScope.wave(
 private fun DrawScope.bubble(x: Float, y: Float, r: Float, t: Float, hue: Color) {
     if (t <= 0 || t >= 1) return
     if (t >= .52f) {
-        wave(Offset(x, y), hue, (t - .52f) / .48f, 8 * r, .92f, .47f)
+        val burst = (t - .52f) / .48f
+        wave(Offset(x, y), hue, burst, 7 * r, .92f, .47f)
+        if (burst < .42f) splash(Offset(x, y), hue, burst * 2, r * .026f, false)
         return
     }
     val age = t / .52f
     val p = Offset(x + 5 * sin(age * 6) * (1 - age), y + 36 * (1 - age))
     val radius = r * smooth(0f, .46f, age) * (1 - .15f * smooth(.83f, 1f, age))
     if (radius < .04f) return
+    val shadow = p + Offset(radius * .24f, radius * .81f)
+    scale(1f, .35f, shadow) { drawCircle(hue.copy(.28f), radius, shadow) }
     drawCircle(
         Brush.radialGradient(
-            listOf(Color(0x03e1fffe), Color(0x22e9fffa), Color(0xa8ffffff)),
+            listOf(Color(0x1ce1fffe), Color(0x55338185), Color(0xd8ffffff)),
             p,
             radius,
         ),

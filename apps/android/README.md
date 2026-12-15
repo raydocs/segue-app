@@ -25,7 +25,9 @@ For a downloaded APK, substitute its path. Open **Segue 测试**, request a code
 
 Different machines may generate different debug certificates. If Android rejects an update with `INSTALL_FAILED_UPDATE_INCOMPATIBLE`, uninstall only `app.segue.android.lab` first. This erases its local state.
 
-Sync, choose either lab node, tap Connect and accept Android's prompts. Check that touching the water does not disconnect, that the notification can cancel startup, and that revoking VPN access clears the running state. Allow a separate attempt to time out (about 30 seconds). Neither node should produce two fish. If notifications are disabled, use the app to stop.
+Sync, choose either lab node and tap Connect. Check that **取消** dismisses the replacement warning without requesting Android permissions. Tap Connect again and choose **继续授权**. The pond stays empty while Android asks for consent. Decline the VPN request and check that **重新授权** repeats the warning. If the configuration expires during consent, sync again. Notification permission is optional; use the app to stop if notifications are disabled.
+
+Accept VPN consent on a separate attempt. Check that touching the water does not disconnect, that the notification can cancel startup, and that revoking VPN access clears the running state and offers **重新授权**. Allow another attempt to time out (about 30 seconds). Neither node should produce two fish.
 
 ## Build and verify
 

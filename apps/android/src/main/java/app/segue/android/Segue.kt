@@ -29,6 +29,8 @@ internal object Native {
 
 internal enum class Phase(val title: String) {
     Off("未连接"),
+    Authorizing("等待授权"),
+    Denied("需要授权"),
     Failed("连接失败"),
     Starting("正在连接"),
     Up("隧道已连接"),
@@ -38,7 +40,7 @@ internal enum class Phase(val title: String) {
     Stopping("正在断开");
 
     val idle
-        get() = this == Off || this == Failed
+        get() = this == Off || this == Failed || this == Denied
 }
 
 internal data class Screen(
@@ -245,7 +247,7 @@ class Segue : Application() {
         val old = state.value
         if (
             old.busy ||
-                !old.phase.idle ||
+                (!old.phase.idle && old.phase != Phase.Authorizing) ||
                 old.nodes.isEmpty() ||
                 old.validUntil > System.currentTimeMillis() / 1000
         )
@@ -259,7 +261,7 @@ class Segue : Application() {
     internal fun start() {
         expireIfNeeded()
         val old = state.value
-        if (old.busy || old.nodes.isEmpty() || !old.phase.idle) return
+        if (old.phase != Phase.Authorizing) return
         val id = ++nextRun
         state.value = old.copy(phase = Phase.Starting, runId = id, message = null)
         // Only launched from a visible activity after consent. A regular start lets us

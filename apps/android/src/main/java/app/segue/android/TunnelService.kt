@@ -33,6 +33,7 @@ internal class TunnelRun(val id: Int, private val isolated: Boolean, private val
     private var wasUp = false
     private var lastTick = started
 
+    @Synchronized
     fun stop(revoke: Boolean = false) {
         if (revoke) revoked = true
         stopped = true
@@ -49,8 +50,17 @@ internal class TunnelRun(val id: Int, private val isolated: Boolean, private val
         !stopped &&
             screen.runId == id &&
             generation == networkGeneration &&
+            !screen.phase.idle &&
+            screen.phase != Phase.Authorizing &&
             screen.phase != Phase.Held &&
             screen.phase != Phase.Stopping
+
+    fun pathPhase() =
+        when {
+            networkGeneration.servers.isEmpty() -> Phase.Waiting
+            wasUp -> Phase.Recovering
+            else -> Phase.Starting
+        }
 
     @Synchronized
     fun phase(confirmed: Boolean, now: Long): Phase? {
@@ -143,7 +153,16 @@ class TunnelService : VpnService() {
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setContentTitle("Segue · ${phase.title}")
-            .setContentText(if (lab) "仅接管 Segue，无真实中继，约 30 秒后关闭" else "仅在系统 VPN 有效时按规则分流")
+            .setContentText(
+                when {
+                    lab -> "仅接管 Segue，无真实中继，约 30 秒后关闭"
+                    phase == Phase.Waiting -> "网络恢复后自动重连"
+                    phase == Phase.Recovering -> "正在验证节点，尚未恢复连接"
+                    phase == Phase.Held -> "验证失败，请断开后同步配置"
+                    phase == Phase.Up -> "中继已确认，仅在 VPN 运行时按规则分流"
+                    else -> "正在验证节点连通性"
+                }
+            )
             .addAction(Notification.Action.Builder(null, "断开", stop).build())
             .build()
     }
@@ -228,12 +247,10 @@ class TunnelService : VpnService() {
     private fun forward(run: TunnelRun, fd: Int) {
         val cm = getSystemService(ConnectivityManager::class.java)
         val networks = DefaultPath { servers ->
-            run.invalidate(servers)
-            publish(
-                run,
-                if (servers.isEmpty()) Phase.Waiting else Phase.Recovering,
-                run.networkGeneration,
-            )
+            synchronized(run) {
+                run.invalidate(servers)
+                publish(run, run.pathPhase(), run.networkGeneration)
+            }
         }
         cm.registerDefaultNetworkCallback(networks)
         try {
@@ -265,31 +282,37 @@ class TunnelService : VpnService() {
     // Synchronous JNI callback. The fd owner must return before a new run starts.
     fun checkTunnel(confirmed: Boolean): Int {
         val run = current ?: return 0
-        val phase = run.phase(confirmed, SystemClock.elapsedRealtime())
-        if (phase == null) {
-            val path = run.networkGeneration
-            if (path.servers.isNotEmpty()) publish(run, Phase.Recovering, path)
-            return 0
+        synchronized(run) {
+            val phase = run.phase(confirmed, SystemClock.elapsedRealtime())
+            if (phase == null) {
+                if (run.engineGeneration != run.networkGeneration)
+                    publish(run, run.pathPhase(), run.networkGeneration)
+                return 0
+            }
+            publish(run, phase, run.engineGeneration)
+            return 1
         }
-        publish(run, phase, run.engineGeneration)
-        return 1
     }
 
     private fun publish(run: TunnelRun, phase: Phase, generation: TunnelRun.Path) {
-        if (app.state.value.phase != phase)
-            mainExecutor.execute {
-                if (
-                    current === run &&
-                        run.accepts(
-                            app.state.value,
-                            if (phase == Phase.Held) run.networkGeneration else generation,
-                        )
-                ) {
-                    app.state.update { it.copy(phase = phase) }
-                    if (notifications.areNotificationsEnabled())
-                        notifications.notify(1, notification(run.id, phase))
-                }
+        // Commit the verdict before the next JNI tick. Comparing against the UI before
+        // queuing an update could discard a newer loss of confirmation behind a pending Up.
+        synchronized(run) {
+            val old = app.state.value
+            val path = if (phase == Phase.Held) run.networkGeneration else generation
+            if (current !== run || old.phase == phase || !run.accepts(old, path)) return
+            if (!app.state.compareAndSet(old, old.copy(phase = phase))) return
+        }
+        mainExecutor.execute {
+            if (
+                current === run &&
+                    !run.stopped &&
+                    app.state.value.phase == phase &&
+                    notifications.areNotificationsEnabled()
+            ) {
+                notifications.notify(1, notification(run.id, phase))
             }
+        }
     }
 
     private fun stop(run: TunnelRun, revoke: Boolean = false) {
@@ -310,7 +333,12 @@ class TunnelService : VpnService() {
                 run.stopped -> null
                 else -> run.failure
             }
-        val phase = if (!run.stopped && reason != null) Phase.Failed else Phase.Off
+        val phase =
+            when {
+                run.revoked -> Phase.Denied
+                reason != null -> Phase.Failed
+                else -> Phase.Off
+            }
         app.state.update {
             if (it.runId == run.id) it.copy(phase = phase, message = reason) else it
         }
