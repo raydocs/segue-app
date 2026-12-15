@@ -58,12 +58,12 @@ fn content() -> impl IntoElement {
         win.on_close_press(move |_| w.hide());
     }
 
-    // Screens the service pushes, and a first read-back.
+    // Read the current state on delivery: a queued push may predate a click.
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     backend::start_loops(tx);
     spawn(async move {
-        while let Some(s) = rx.recv().await {
-            screen.set(s);
+        while rx.recv().await.is_some() {
+            screen.set(core.screen(core.view()));
         }
     });
     let refresh = move || {
@@ -75,11 +75,33 @@ fn content() -> impl IntoElement {
     refresh();
 
     let anchor = signal(None);
-    let status = computed(move || screen.with(|s| (Tint::for_view(&s.view), s.view.chip)));
+    let control = window::Control::new(screen);
+    let status = computed(move || {
+        screen.with(|s| {
+            (
+                if control.pending() {
+                    Tint::Amber
+                } else {
+                    Tint::for_view(&s.view)
+                },
+                control.chip(),
+                control.action(),
+                control.disabled(),
+                s.view.restore_disabled,
+            )
+        })
+    });
     effect(move || {
-        let (tint, chip) = status.get();
+        let (tint, chip, action, disabled, restore_disabled) = status.get();
         let win = win.clone();
         let w2 = win.clone();
+        let open = move || {
+            anchor.set(None);
+            ime::window_shown();
+            w2.show();
+            w2.focus();
+            refresh();
+        };
         set_tray(
             tray()
                 .icon(ImageSrc::rgba(32, 32, ui::tray_icon(tint)))
@@ -96,16 +118,28 @@ fn content() -> impl IntoElement {
                     }
                 })
                 .menu([
-                    MenuItem::new("打开 Segue").on_select(move || {
-                        anchor.set(None);
-                        ime::window_shown();
-                        w2.show();
-                        w2.focus();
-                        refresh();
+                    MenuItem::new(action).disabled(disabled).on_select(move || {
+                        // Never turn a menu opened on Connect into a Disconnect.
+                        if control.action() == action {
+                            control.toggle();
+                        }
                     }),
+                    MenuItem::new("打开 Segue").on_select(open.clone()),
+                    MenuItem::new("网络急救…")
+                        .disabled(restore_disabled || control.pending())
+                        .on_select(move || {
+                            if !control.pending()
+                                && !screen.with_untracked(|s| s.view.restore_disabled)
+                            {
+                                let core = backend::core();
+                                screen.set(core.screen(core.request_restore()));
+                                open();
+                            }
+                        }),
+                    MenuItem::separator(),
                     MenuItem::new("退出托盘图标").on_select(window::quit_app),
                 ]),
         );
     });
-    window::panel(screen, anchor)
+    window::panel(screen, anchor, control)
 }
