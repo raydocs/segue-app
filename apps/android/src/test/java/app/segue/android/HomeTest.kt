@@ -24,6 +24,7 @@ import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 import org.robolectric.shadows.ShadowNetwork
+import org.robolectric.util.ReflectionHelpers
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35], qualifiers = "zh-rCN-w390dp-h844dp-xhdpi")
@@ -115,9 +116,41 @@ class HomeTest {
         capture("narrow-recovery")
         ui.onNodeWithText("断开连接").assertIsDisplayed().assertIsEnabled()
         ui.onNodeWithContentDescription("更多操作").assertWidthIsAtLeast(48.dp)
+        val footer = ui.onNodeWithText("无真实中继", substring = true).getUnclippedBoundsInRoot()
+        assertTrue(footer.bottom <= ui.onRoot().getUnclippedBoundsInRoot().bottom)
+        ui.onNodeWithText(longName).assertHeightIsAtLeast(48.dp).performClick()
+        ui.onNode(hasText(longName) and hasAnyAncestor(isDialog())).assertIsDisplayed()
+        ui.onNodeWithText("知道了").performClick()
+        assertEquals(longName, app.state.value.selected)
         ui.onRoot().performTouchInput { swipeUp() }
         ui.waitForIdle()
         assertNull(shadowOf(app).nextStartedService)
+    }
+
+    @Test
+    fun reducedMotionKeepsThePondStillDuringTouch() {
+        ui.waitUntil { !app.state.value.busy }
+        fun durationScale(scale: Float) =
+            ReflectionHelpers.callStaticMethod<Unit>(
+                android.animation.ValueAnimator::class.java,
+                "setDurationScale",
+                ReflectionHelpers.ClassParameter.from(Float::class.javaPrimitiveType, scale),
+            )
+        durationScale(0f)
+        try {
+            ui.activityRule.scenario.recreate()
+            app.state.value = ready.copy(phase = Phase.Starting)
+            ui.onNodeWithText("取消连接").assertIsEnabled()
+            ui.mainClock.autoAdvance = false
+            val before = ui.runOnIdle { ui.activity.window.decorView.drawToBitmap() }
+            ui.onRoot().performTouchInput { click(Offset(width * .63f, height * .3f)) }
+            ui.mainClock.advanceTimeBy(640)
+            val after = ui.runOnIdle { ui.activity.window.decorView.drawToBitmap() }
+            assertTrue(before.sameAs(after))
+            assertNull(shadowOf(app).nextStartedService)
+        } finally {
+            durationScale(1f)
+        }
     }
 
     @Test

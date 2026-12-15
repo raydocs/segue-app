@@ -12,6 +12,8 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.*
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.PressInteraction
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.CircleShape
@@ -23,8 +25,12 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.res.painterResource
@@ -104,7 +110,7 @@ class MainActivity : ComponentActivity() {
 
 private val full = Modifier.fillMaxWidth()
 private val announce = Modifier.semantics { liveRegion = LiveRegionMode.Polite }
-private val action = Modifier.widthIn(max = 244.dp).fillMaxWidth().heightIn(min = 56.dp)
+private val action = full.heightIn(min = 60.dp)
 
 @Composable
 internal fun Home(
@@ -116,19 +122,19 @@ internal fun Home(
     val colors =
         if (night)
             darkColorScheme(
-                primary = Color(0xffa6d9ce),
-                onPrimary = Color(0xff133936),
-                surface = Color(0xff10242a),
-                onSurface = Color(0xfff1f2e9),
-                onSurfaceVariant = Color(0xffabc3c3),
+                primary = Color(0xffff8761),
+                onPrimary = Color(0xff261509),
+                surface = Color(0xff0c2025),
+                onSurface = Color(0xfff4f4ea),
+                onSurfaceVariant = Color(0xffabcbc7),
             )
         else
             lightColorScheme(
-                primary = Color(0xff165959),
+                primary = Color(0xffce401b),
                 onPrimary = Color.White,
-                surface = Color(0xfffffdf7),
+                surface = Color(0xfffaf9f1),
                 onSurface = Color(0xff172e35),
-                onSurfaceVariant = Color(0xff586e70),
+                onSurfaceVariant = Color(0xff466564),
             )
     MaterialTheme(colorScheme = colors) {
         Surface(Modifier.fillMaxSize()) {
@@ -137,85 +143,123 @@ internal fun Home(
                 contentAlignment = Alignment.TopCenter,
             ) {
                 val compact = maxHeight < 650.dp || LocalDensity.current.fontScale > 1.25f
-                val water = (maxHeight * (if (compact) .18f else .34f)).coerceIn(52.dp, 300.dp)
+                val narrow = maxWidth < 360.dp
+                val gutter = if (narrow) 20.dp else 28.dp
+                val press = remember { MutableInteractionSource() }
+                var origin by remember { mutableStateOf(Offset.Zero) }
+                val motion = pondMotionEnabled()
+                var wave by remember(motion) { mutableStateOf<PressInteraction.Press?>(null) }
+                LaunchedEffect(motion) {
+                    if (!motion) return@LaunchedEffect
+                    press.interactions.collect {
+                        if (it is PressInteraction.Press)
+                            wave = PressInteraction.Press(origin + it.pressPosition)
+                    }
+                }
                 Column(
-                    Modifier.widthIn(max = 540.dp)
+                    Modifier.widthIn(max = 600.dp)
                         .verticalScroll(rememberScrollState())
                         .heightIn(min = maxHeight),
                     horizontalAlignment = Alignment.CenterHorizontally,
                 ) {
                     Header(state, app)
-                    Spacer(
-                        Modifier.height(
-                            if (compact) 0.dp else this@BoxWithConstraints.maxHeight * .035f
+                    Pond(state.phase, night, motion, Modifier.weight(1f))
+                    Column(full.padding(horizontal = gutter)) {
+                        val title =
+                            when {
+                                state.signedIn && !state.busy && state.nodes.isEmpty() -> "需要同步"
+                                state.signedIn -> state.phase.title
+                                state.sentTo != null -> "输入验证码"
+                                else -> "登录 Segue"
+                            }
+                        val warning = state.message != null || state.phase == Phase.Held
+                        val large = LocalDensity.current.fontScale > 1.4f
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(
+                                title,
+                                announce.semantics { heading() }.weight(1f, false),
+                                fontSize =
+                                    when {
+                                        large -> 24.sp
+                                        compact -> 30.sp
+                                        else -> 38.sp
+                                    },
+                                lineHeight = if (compact) 34.sp else 46.sp,
+                                letterSpacing = (-.8).sp,
+                                fontWeight = FontWeight.Bold,
+                            )
+                            if (state.signedIn) {
+                                val dot =
+                                    when {
+                                        warning -> colors.primary
+                                        state.phase == Phase.Up ->
+                                            if (night) Color(0xff64edbf) else Color(0xff098164)
+                                        !state.phase.idle -> Color(0xffe58835)
+                                        else -> colors.onSurfaceVariant.copy(.48f)
+                                    }
+                                Canvas(Modifier.padding(start = 12.dp).size(18.dp)) {
+                                    drawCircle(dot.copy(alpha = .13f))
+                                    drawCircle(dot, 4.dp.toPx())
+                                }
+                            }
+                        }
+                        Spacer(Modifier.height(if (compact) 4.dp else 8.dp))
+                        val hint =
+                            when {
+                                state.message != null -> state.message
+                                !state.signedIn && state.sentTo == null ->
+                                    if (lab) "连接电脑后，用测试邮箱获取验证码" else "使用受邀邮箱获取验证码"
+                                !state.signedIn ->
+                                    if (lab) "在电脑测试服务中查看 6 位验证码" else "验证码已发送至 ${state.sentTo}"
+                                state.busy -> "正在同步配置…"
+                                lab && state.phase == Phase.Starting -> "正在尝试连接测试节点，约 30 秒后关闭"
+                                state.phase == Phase.Starting -> "正在验证节点连通性"
+                                state.phase == Phase.Waiting -> "请检查网络，恢复后会自动重连"
+                                state.phase == Phase.Recovering -> "正在重新验证节点，请稍候"
+                                state.phase == Phase.Held -> "验证失败，请断开后同步配置。断开将恢复直连。"
+                                state.phase == Phase.Up -> "中继已确认 · 已加载签名规则"
+                                state.phase == Phase.Stopping -> "正在释放 VPN 接口"
+                                state.nodes.isEmpty() -> "请同步配置以获取可用节点"
+                                large -> "已验证 ${state.nodes.size} 个节点配置"
+                                else -> "配置已验证，可选 ${state.nodes.size} 个节点"
+                            }
+                        Text(
+                            hint,
+                            announce,
+                            fontSize = if (large) 14.sp else 15.sp,
+                            lineHeight = if (compact) 20.sp else 23.sp,
+                            color = if (warning) colors.primary else colors.onSurfaceVariant,
                         )
-                    )
-                    Pond(state.phase, night, Modifier.height(water))
-                    val title =
-                        when {
-                            state.signedIn -> state.phase.title
-                            state.sentTo != null -> "输入验证码"
-                            else -> "登录 Segue"
-                        }
-                    Text(
-                        title,
-                        announce.semantics { heading() },
-                        fontSize = if (compact) 24.sp else 30.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = if (state.phase == Phase.Failed) colors.error else colors.onSurface,
-                    )
-                    Spacer(Modifier.height(8.dp))
-                    val hint =
-                        when {
-                            state.message != null -> state.message
-                            !state.signedIn && state.sentTo == null ->
-                                if (lab) "连接电脑后，用测试邮箱获取验证码" else "使用受邀邮箱获取验证码"
-                            !state.signedIn ->
-                                if (lab) "在电脑测试服务中查看 6 位验证码" else "验证码已发送至 ${state.sentTo}"
-                            state.busy -> "正在同步配置…"
-                            lab && state.phase == Phase.Starting -> "测试 VPN 将在约 30 秒后自动关闭"
-                            state.phase == Phase.Starting -> "正在验证节点连通性"
-                            state.phase == Phase.Waiting -> "网络恢复后将自动重新验证节点"
-                            state.phase == Phase.Recovering -> "正在重新验证节点，请稍候"
-                            state.phase == Phase.Held -> "验证失败，VPN 仍保留。断开将恢复直连。"
-                            state.phase == Phase.Up -> "中继已确认 · 已加载签名规则"
-                            state.phase == Phase.Stopping -> "正在释放 VPN 接口"
-                            state.nodes.isEmpty() -> "请同步配置以获取可用节点"
-                            else -> "配置已验证 · ${state.nodes.size} 个节点"
-                        }
-                    Text(
-                        hint,
-                        announce.padding(horizontal = 22.dp),
-                        textAlign = TextAlign.Center,
-                        fontSize = 15.sp,
-                        color = if (state.message != null) colors.error else colors.onSurfaceVariant,
-                    )
-                    Column(
-                        Modifier.widthIn(max = 390.dp)
-                            .padding(horizontal = 22.dp, vertical = if (compact) 8.dp else 22.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                    ) {
-                        if (state.signedIn) Connect(state, app, toggle) else Login(state, app)
+                        Spacer(Modifier.height(if (compact) 12.dp else 24.dp))
+                        if (state.signedIn)
+                            Connect(
+                                state,
+                                app,
+                                toggle,
+                                compact,
+                                press,
+                                action.onGloballyPositioned { origin = it.positionInRoot() },
+                            )
+                        else Login(state, app)
+                        Text(
+                            when {
+                                lab && !state.signedIn -> "工程预览 · 不会发送真实邮件"
+                                lab && (large || narrow) -> "仅接管 Segue\n无真实中继，无 AI 保护"
+                                lab -> "仅接管 Segue · 无真实中继及 AI 保护"
+                                else -> "仅在 VPN 运行时按规则分流 AI 流量。断开、撤销授权或系统结束服务后，不再阻止直连。"
+                            },
+                            full.padding(
+                                top = if (compact) 10.dp else 18.dp,
+                                bottom = if (compact) 14.dp else 28.dp,
+                            ),
+                            fontSize = 12.sp,
+                            lineHeight = 17.sp,
+                            color = colors.onSurfaceVariant,
+                            textAlign = TextAlign.Center,
+                        )
                     }
-                    Spacer(Modifier.weight(1f))
-                    Text(
-                        when {
-                            lab && !state.signedIn -> "工程预览 · 不会发送真实邮件"
-                            lab && LocalDensity.current.fontScale > 1.4f ->
-                                "仅接管 Segue\n无真实中继，无 AI 保护"
-                            lab -> "仅接管 Segue，不接管其他应用\n无真实中继，不提供 AI 保护"
-                            else -> "仅在 VPN 运行时按规则分流 AI 流量。断开、撤销授权或系统结束服务后，不再阻止直连。"
-                        },
-                        Modifier.padding(
-                            horizontal = 22.dp,
-                            vertical = if (compact) 12.dp else 24.dp,
-                        ),
-                        fontSize = 13.sp,
-                        lineHeight = 21.sp,
-                        color = colors.onSurfaceVariant,
-                        textAlign = TextAlign.Center,
-                    )
                 }
+                if (motion) ConnectWave(wave, night, Modifier.matchParentSize())
             }
         }
     }
@@ -229,7 +273,7 @@ private fun Header(state: Screen, app: Segue) {
     val colors = MaterialTheme.colorScheme
     val idle = state.phase.idle && !state.busy
     Row(
-        full.padding(start = 22.dp, end = 12.dp, top = 10.dp),
+        full.padding(start = 22.dp, end = 12.dp, top = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Icon(
@@ -247,13 +291,14 @@ private fun Header(state: Screen, app: Segue) {
         )
         Spacer(Modifier.weight(1f))
         if (lab)
-            TextButton({ instructions = true }) {
+            TextButton({ instructions = true }, Modifier.heightIn(min = 48.dp)) {
                 Text(
                     if (LocalDensity.current.fontScale > 1.4f) "Lab" else "Lab · 接入",
                     fontSize = 13.sp,
                     modifier =
-                        Modifier.background(colors.primary.copy(.07f), CircleShape)
+                        Modifier.background(colors.onSurface.copy(.055f), CircleShape)
                             .padding(12.dp, 5.dp),
+                    color = colors.onSurfaceVariant,
                 )
             }
         if (state.signedIn)
@@ -334,7 +379,12 @@ private fun Login(state: Screen, app: Segue) {
         if (otp) app.verify(code) else app.send(email.trim())
     }
     if (lab && !otp)
-        Text(email, Modifier.padding(vertical = 12.dp), color = MaterialTheme.colorScheme.primary)
+        Text(
+            email,
+            Modifier.padding(vertical = 12.dp),
+            color = MaterialTheme.colorScheme.onSurface,
+            fontWeight = FontWeight.Medium,
+        )
     else
         TextField(
             if (otp) code else email,
@@ -399,9 +449,15 @@ private fun Login(state: Screen, app: Segue) {
 }
 
 @Composable
-private fun Connect(state: Screen, app: Segue, toggle: () -> Unit) {
+private fun Connect(
+    state: Screen,
+    app: Segue,
+    toggle: () -> Unit,
+    compact: Boolean,
+    press: MutableInteractionSource,
+    modifier: Modifier,
+) {
     if (state.phase.idle && state.nodes.isEmpty() && !state.busy) {
-        Spacer(Modifier.height(16.dp))
         Button(app::sync, action) { Text("同步配置", fontSize = 17.sp) }
         return
     }
@@ -409,7 +465,14 @@ private fun Connect(state: Screen, app: Segue, toggle: () -> Unit) {
     val idle = state.phase.idle && !state.busy
     val colors = MaterialTheme.colorScheme
     fun name(node: String) = if (node == "auto") "自动选择" else node
-    if (choosing && idle)
+    if (choosing && !idle)
+        AlertDialog(
+            { choosing = false },
+            title = { Text("当前节点") },
+            text = { Text(name(state.selected), Modifier.verticalScroll(rememberScrollState())) },
+            confirmButton = { TextButton({ choosing = false }) { Text("知道了") } },
+        )
+    else if (choosing)
         AlertDialog(
             onDismissRequest = { choosing = false },
             title = { Text("选择节点") },
@@ -434,44 +497,86 @@ private fun Connect(state: Screen, app: Segue, toggle: () -> Unit) {
             },
         )
     val enabled = idle && state.nodes.isNotEmpty()
+    HorizontalDivider(color = colors.onSurface.copy(.17f))
     Row(
-        Modifier.heightIn(min = 48.dp)
-            .clickable(enabled, role = Role.Button, onClickLabel = "选择节点") { choosing = true }
-            .padding(horizontal = 16.dp),
+        full.heightIn(min = if (compact) 54.dp else 68.dp).clickable(
+            state.nodes.isNotEmpty(),
+            role = Role.Button,
+            onClickLabel = if (enabled) "选择节点" else "查看当前节点",
+        ) {
+            choosing = true
+        },
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Text("节点", color = colors.onSurfaceVariant, fontSize = 14.sp)
+        Canvas(Modifier.size(22.dp)) {
+            val stroke = Stroke(1.5.dp.toPx())
+            val hue = colors.onSurfaceVariant
+            drawCircle(hue, size.width * .45f, style = stroke)
+            drawOval(
+                hue,
+                Offset(size.width * .31f, size.height * .05f),
+                Size(size.width * .38f, size.height * .9f),
+                style = stroke,
+            )
+            drawLine(
+                hue,
+                Offset(size.width * .05f, center.y),
+                Offset(size.width * .95f, center.y),
+                stroke.width,
+            )
+        }
         Text(
             if (state.nodes.isEmpty()) "暂无节点" else name(state.selected),
-            Modifier.padding(horizontal = 10.dp).weight(1f, false),
-            color = colors.primary,
+            Modifier.weight(1f).padding(horizontal = 12.dp),
+            color = colors.onSurface,
             maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
+            overflow = TextOverflow.MiddleEllipsis,
+            fontSize = 17.sp,
             fontWeight = FontWeight.SemiBold,
         )
+        if (state.nodes.isNotEmpty() && LocalDensity.current.fontScale < 1.3f)
+            Text(if (enabled) "切换节点" else "当前节点", color = colors.onSurfaceVariant, fontSize = 13.sp)
         if (enabled)
-            Canvas(Modifier.size(12.dp)) {
-                val end = Offset(center.x, size.height * .73f)
-                for (x in listOf(0f, size.width)) drawLine(
-                    colors.primary,
-                    Offset(x, size.height * .27f),
-                    end,
+            Canvas(Modifier.padding(start = 8.dp).size(14.dp)) {
+                for (y in listOf(.16f, .84f)) drawLine(
+                    colors.onSurfaceVariant,
+                    Offset(size.width * .32f, size.height * y),
+                    Offset(size.width * .68f, center.y),
                     1.6.dp.toPx(),
                     StrokeCap.Round,
                 )
             }
     }
-    Spacer(Modifier.height(16.dp))
+    Spacer(Modifier.height(if (compact) 6.dp else 14.dp))
     if (state.phase.idle)
-        Button(toggle, action, enabled = enabled) {
-            Text(if (state.phase == Phase.Failed) "重新连接" else "连接", fontSize = 17.sp)
+        Button(toggle, modifier, enabled = enabled, interactionSource = press) {
+            val ink = LocalContentColor.current
+            Canvas(Modifier.padding(end = 10.dp).size(20.dp)) {
+                val stroke = 2.dp.toPx()
+                drawArc(
+                    ink,
+                    -55f,
+                    290f,
+                    false,
+                    Offset(stroke, stroke),
+                    Size(size.width - 2 * stroke, size.height - 2 * stroke),
+                    style = Stroke(stroke, cap = StrokeCap.Round),
+                )
+                drawLine(ink, Offset(center.x, stroke / 2), center, stroke, StrokeCap.Round)
+            }
+            Text(
+                if (state.phase == Phase.Failed || state.message != null) "重新连接" else "连接",
+                fontSize = 18.sp,
+                fontWeight = FontWeight.SemiBold,
+            )
         }
     else
         OutlinedButton(
             toggle,
             action,
             enabled = state.phase != Phase.Stopping,
-            border = BorderStroke(1.dp, colors.primary.copy(.58f)),
+            colors = ButtonDefaults.outlinedButtonColors(contentColor = colors.onSurface),
+            border = BorderStroke(1.3.dp, colors.onSurface.copy(.7f)),
         ) {
             Text(
                 when (state.phase) {
