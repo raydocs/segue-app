@@ -23,7 +23,7 @@ use std::fs;
 
 use sha2::{Digest, Sha256};
 
-use segue_helper::conflict::{nrpt_conflicts, TUN_DEFAULT};
+use segue_helper::conflict::{nrpt_conflicts, DNS_BLOCK, DNS_OVERRIDE, TUN_DEFAULT, TUN_ROUTE};
 use segue_helper::last_failure::{FailureReason, FailureStage};
 use segue_helper::nrpt::is_segue_key;
 use segue_helper::wfp;
@@ -164,7 +164,21 @@ impl<M: Machine> Service<M> {
                 }
                 diagnostics::event(&format!("disarm generation {}", body.generation));
             }
-            Request::StatusRead | Request::StatusWait(_) => {}
+            // A user rechecking a reported conflict must not get that same
+            // cached observation after the network has changed.
+            Request::StatusRead => {
+                if self.conflict_scan.as_ref().is_some_and(|(_, _, found)| {
+                    found.iter().any(|c| {
+                        matches!(
+                            c.kind.as_str(),
+                            TUN_DEFAULT | TUN_ROUTE | DNS_BLOCK | DNS_OVERRIDE
+                        )
+                    })
+                }) {
+                    self.routes_changed();
+                }
+            }
+            Request::StatusWait(_) => {}
             // The host serves it: it needs the caller's process.
             Request::UpdateRun(_) => {
                 return error_reply(RefusalCode::Internal, "update_run is served by the host");

@@ -387,6 +387,8 @@ fn competing_default_refuses_before_intent_and_returns_an_active_tunnel_to_guard
     assert!(rig.servers().is_empty());
     rig.world.borrow_mut().conflicts =
         vec![segue_helper::Conflict::new("tun_route", None, "subnet")];
+    assert_eq!(status(&mut svc)["conflicts"][0]["kind"], "tun_route");
+    assert_eq!(rig.kernel.lock().unwrap().launches, 0);
     assert_eq!(arm(&mut svc, 1)["status"]["armed"], true);
     rig.connect();
     assert_eq!(svc.tick(1000).tun_luid, Some(LUID));

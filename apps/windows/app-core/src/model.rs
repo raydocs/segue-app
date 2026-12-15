@@ -101,6 +101,7 @@ pub struct Model {
     /// Conflict kinds in the last read-back and survey, so each kind is
     /// reported once when it appears.
     conflict_kinds: Vec<String>,
+    pub(crate) route_rechecked: bool,
     exit_details: Vec<ExitDetail>,
 }
 
@@ -128,6 +129,7 @@ impl Default for Model {
             connect_started: None,
             reconnect_started: None,
             conflict_kinds: Vec::new(),
+            route_rechecked: false,
             exit_details: Vec::new(),
         }
     }
@@ -181,6 +183,7 @@ impl Model {
                     .flag("armed", armed),
             );
         }
+        self.route_rechecked &= kinds.iter().any(|k| k == conflict::TUN_DEFAULT);
         self.conflict_kinds = kinds;
     }
 
@@ -617,10 +620,18 @@ impl Model {
             .or_else(|| helper_tun_luid.map(|luid| format!("0x{luid:x}")));
         let error = self.action_error.as_deref().or(self.poll_error.as_deref());
         let conflicts = self.conflicts();
-        // The tunnel is up, but another program blocks Segue's DNS, so AI
-        // names do not resolve: never a plain "connected".
         let dns_blocked = !stale && conflict::blocks_dns(&conflicts);
         let competing = !stale && conflicts.iter().any(|c| c.kind == conflict::TUN_DEFAULT);
+        let ai_unconfirmed = shows_connected
+            && (!conflicts.is_empty()
+                || layer != Some(ai_layer::TUNNEL)
+                || dns != Some(ai_layer::KERNEL)
+                || service_error.is_some()
+                || h.is_some_and(|s| {
+                    !s.evidence.dns_readback
+                        || s.filters_exact == Some(false)
+                        || s.names_held == Some(false)
+                }));
 
         let phase = if unavailable || revoked || degraded || stale {
             Phase::Failed
@@ -639,7 +650,7 @@ impl Model {
         };
 
         let chip = match phase {
-            _ if competing || dns_blocked || error.is_some() => "需要处理",
+            _ if competing || dns_blocked || ai_unconfirmed || error.is_some() => "需要处理",
             Phase::Connected => "AI 保护已生效",
             Phase::Connecting => "正在建立隧道",
             Phase::ProtectedOffline => "AI 访问已暂停",
@@ -649,7 +660,10 @@ impl Model {
 
         let (title, subtitle): (&str, String) = match phase {
             Phase::Connected if dns_blocked => {
-                ("已连接，但 AI 域名无法解析", "请先解除 DNS 拦截".into())
+                ("AI 保护未确认", "隧道已连接，域名解析可能受限".into())
+            }
+            Phase::Connected if ai_unconfirmed => {
+                ("AI 保护未确认", "隧道已连接，请先暂停 AI 访问".into())
             }
             _ if self.poll_error.is_some() && !unavailable => {
                 ("无法确认保护状态", "请重新检测".into())
@@ -689,16 +703,18 @@ impl Model {
                     "系统保护服务拒绝了当前应用的签名授权".into(),
                 ),
                 _ if kernel_failed => ("内核服务异常", "AI 服务暂不可用，请重新连接".into()),
-                _ if competing && !armed => ("暂未连接", "其他 VPN 正在使用默认路由".into()),
                 _ => ("连接出现异常", "无法确认保护状态，请重新检测".into()),
             },
-            Phase::Off if competing => ("暂未连接", "其他 VPN 正在使用默认路由".into()),
+            Phase::Off if competing && self.route_rechecked => {
+                ("暂未连接", "仍有默认路由冲突，AI 保护未开启".into())
+            }
+            Phase::Off if competing => ("暂未连接", "默认路由冲突，AI 保护未开启".into()),
             _ => ("保护已关闭", "连接后，AI 将走专属节点".into()),
         };
 
         let (ai_badge, ai_detail): (&str, String) = match phase {
             _ if stale => ("状态未知", "等待保护服务确认".into()),
-            Phase::Connected if dns_blocked => ("解析被拦截", "AI 域名无法解析".into()),
+            Phase::Connected if ai_unconfirmed => ("未确认", "AI 流量路径尚未确认".into()),
             Phase::Connected => (
                 "隧道锁定",
                 current_exit.map_or("固定 IDC 出口".into(), |exit| {
@@ -708,12 +724,14 @@ impl Model {
             Phase::Connecting => ("先锁后连", "Guard 防泄漏拦截中".into()),
             Phase::ProtectedOffline => ("Guard 拦截", "空 NOERROR · 绝不直连".into()),
             Phase::Failed if degraded => ("护盾降级", "规则未完整生效".into()),
-            Phase::Failed if armed => ("内核级保持", "规则仍在保护中".into()),
+            Phase::Failed if held && on_guard => ("内核级保持", "AI 访问已暂停".into()),
+            Phase::Failed if armed => ("未确认", "请重新检测保护状态".into()),
             Phase::Failed => ("未就绪", "等待保护服务就绪".into()),
             _ => ("已解除", "未拦截 AI 流量".into()),
         };
         let (ordinary_badge, ordinary_detail) = match phase {
             _ if stale => ("状态未知", "请重新检测"),
+            _ if !conflicts.is_empty() => ("路径未确认", "普通流量可能经过其他出口"),
             Phase::Connected => ("智能分流", "国内直连 · 海外加速"),
             Phase::Connecting | Phase::ProtectedOffline => ("直连可用", "未拖垮整机网络"),
             _ => ("系统默认", "全部直接连接"),
@@ -781,6 +799,7 @@ impl Model {
             .then(|| "部分中继拒绝了控制通道，建议重新连接或更新 Segue。".to_owned());
         let confirm = self.restore_needs_confirmation;
         let offer_reconnect = !confirm
+            && !competing
             && !unavailable
             && !revoked
             && self.poll_error.is_none()
@@ -845,7 +864,7 @@ impl Model {
                 },
                 tone: if degraded {
                     Tone::Danger
-                } else if layer == Some(ai_layer::TUNNEL) && !on_guard {
+                } else if shows_connected && !ai_unconfirmed {
                     Tone::Ok
                 } else if layer == Some(ai_layer::GUARD) || armed {
                     Tone::Warning
@@ -893,7 +912,8 @@ impl Model {
             _ if ai_list_error.is_some() => "AI 名单异常",
             _ if degraded => "本机保护规则不完整",
             _ if !armed => "未开启",
-            _ if dns_blocked => "其他程序拦截了 DNS",
+            _ if dns_blocked => "DNS 解析可能受限",
+            _ if ai_unconfirmed => "等待规则确认",
             _ if kernel_failed => "内核异常，AI 访问暂停",
             _ if service_error == Some("kernel_reconnect_timeout") => "重连超时，AI 访问暂停",
             _ if on_guard => "隧道未就绪，AI 访问暂停",
@@ -914,7 +934,8 @@ impl Model {
             rules,
             current_node: current_node.map(str::to_owned),
             path: path.cloned(),
-            dns_blocked,
+            route_blocked: competing && matches!(phase, Phase::Off | Phase::ProtectedOffline),
+            ai_unconfirmed,
             chip,
             title: title.into(),
             subtitle,
@@ -930,7 +951,20 @@ impl Model {
             exit_switchable: phase == Phase::Connected && !self.busy && !confirm,
             exits,
             alert,
-            conflict: conflict::description(&conflicts),
+            conflict: if stale || (conflicts.is_empty() && !ai_unconfirmed) {
+                None
+            } else if competing {
+                Some("普通流量仍按系统设置选路。\n网络环境变化后，请重新检测。")
+            } else if dns_blocked {
+                Some("普通上网正常时，AI 域名也可能\n无法解析。请咨询网络管理员。")
+            } else if conflicts.is_empty() {
+                Some("尚未收到完整的保护状态。\n普通流量与 AI 流量分开处理。")
+            } else {
+                Some("普通流量可能经过其他出口。\n网络规则见「连接详情」。")
+            },
+            conflict_detail: (!stale)
+                .then(|| conflict::description(&conflicts))
+                .flatten(),
             dead_proxy,
             restore_confirm: confirm,
             restore_disabled: self.busy || confirm,
@@ -983,7 +1017,8 @@ pub struct View {
     pub rules: &'static str,
     pub current_node: Option<String>,
     pub path: Option<ExitDetail>,
-    pub dns_blocked: bool,
+    pub route_blocked: bool,
+    pub ai_unconfirmed: bool,
     pub chip: &'static str,
     pub title: String,
     pub subtitle: String,
@@ -1002,8 +1037,9 @@ pub struct View {
     /// The kernel's exits, without `auto`.
     pub exits: Vec<String>,
     pub alert: Option<Alert>,
-    /// Another VPN or proxy in Segue's way: one line each, what to turn off.
-    pub conflict: Option<String>,
+    /// The summary stays short; adapter and rule details belong in the drawer.
+    pub conflict: Option<&'static str>,
+    pub conflict_detail: Option<String>,
     /// A loopback system proxy with nothing listening, offered for clearing.
     pub dead_proxy: Option<String>,
     pub restore_confirm: bool,
@@ -1051,9 +1087,7 @@ fn service_error_copy(error: &ClientError) -> (String, Option<String>) {
 /// `HelperErrorCode` table plus the codes the Windows plan adds.
 pub fn refusal_copy(code: &str) -> String {
     let action = match code {
-        "tun_default" => {
-            "为避免与其他 VPN 的默认路由冲突，Segue 未启动新隧道。请在路由变更后重试。"
-        }
+        "tun_default" => "默认路由冲突，Segue 未启动新隧道。请在路由变更后重试。",
         "intent_write_failed" => {
             "未能保存 AI 保护意图，系统状态没有改变。请重试；仍失败时使用「急救恢复网络」。"
         }
@@ -1072,13 +1106,11 @@ pub fn refusal_copy(code: &str) -> String {
         "release_failed" => {
             "已清除 AI 保护意图，但系统规则暂未全部释放，后台正在重试；也可使用「急救恢复网络」。"
         }
-        "nrpt_rule_foreign" => {
-            "另一个程序已为 AI 域名写入 NRPT 规则，Segue 无法接管这些名称。请移除冲突规则后重试。"
-        }
+        "nrpt_rule_foreign" => "AI 域名已有 NRPT 规则，请向网络管理员确认。",
         "nrpt_overridden_by_policy" => {
             "组策略的 NRPT 表覆盖了本机规则，AI 域名锁无法生效。请联系管理员。"
         }
-        "guard_port_taken" => "本机 DNS 守卫地址已被其他程序占用。请关闭占用 53 端口的程序后重试。",
+        "guard_port_taken" => "本机 DNS 守卫地址已被占用。请向网络管理员确认端口设置。",
         "wintun_failed" => "无法创建 WinTun 虚拟网卡。请重新运行 Segue 安装程序修复。",
         "setup_rejected" => "下载的更新未通过校验，已丢弃，当前版本未改动。",
         "setup_busy" => "上一次更新仍在进行。请稍后再试。",
@@ -1155,6 +1187,8 @@ mod tests {
         model.apply(status);
         let view = model.view();
         assert_eq!(view.rules, "等待规则确认");
+        assert!(view.ai_unconfirmed);
+        assert_eq!(view.title, "AI 保护未确认");
         let path = view.path.unwrap();
         assert_eq!(path.name, "ny");
         assert_eq!(

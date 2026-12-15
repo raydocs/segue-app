@@ -264,10 +264,11 @@ impl App {
         let local = self.env.survey();
         let mut m = self.model();
         m.set_local(local);
-        m.settle_poll(serial, result);
         if explicit {
             m.busy = false;
+            m.route_rechecked = result.is_ok();
         }
+        m.settle_poll(serial, result);
         m.view()
     }
 
@@ -342,6 +343,14 @@ impl App {
         let result = self
             .fenced(generation, |g| Envelope::arm(ArmIntent::user_connect(g)))
             .await;
+        // A competing route can arrive after the last poll. Render the fresh
+        // machine state instead of stacking an arm error over the same warning.
+        let takeover = matches!(&result, Err(ClientError::Rejected { code, .. }) if code == crate::conflict::TUN_DEFAULT);
+        let readback = if takeover {
+            Some(self.service(Envelope::status_read()).await)
+        } else {
+            None
+        };
         let local = self.env.survey();
         let mut m = self.model();
         m.connect_in_flight = false;
@@ -350,7 +359,11 @@ impl App {
         if let Err(error) = &result {
             m.connect_failed(error);
         }
-        m.settle_action(serial, result);
+        if let Some(status) = readback {
+            m.settle_poll(serial, status);
+        } else {
+            m.settle_action(serial, result);
+        }
         m.view()
     }
 
@@ -836,13 +849,16 @@ mod tests {
         let app = app("refuse:tun_default");
         let before = app.refresh().await;
         assert_eq!(before.title, "暂未连接");
-        assert!(before.conflict.unwrap().contains("Tailscale"));
+        assert!(before.route_blocked && !before.conflict.unwrap().contains("Tailscale"));
         let after = app.connect().await;
         assert_eq!(after.title, "暂未连接");
         assert_eq!(after.chip, "需要处理");
+        assert!(after.alert.is_none() && after.route_blocked && !after.switch_on);
+        assert_eq!(app.recheck().await.conflict, before.conflict);
+        assert!(app.refresh().await.subtitle.starts_with("仍有默认路由冲突"));
     }
 
-    /// Another program's TUN takeover is shown with its name, reported once
+    /// A wide route is described without attribution, reported once
     /// as its kind only, and named as the reason of the failed connect.
     #[tokio::test]
     async fn a_conflict_is_shown_and_reported_by_kind_only() {
@@ -850,8 +866,7 @@ mod tests {
         let view = app.refresh().await;
         assert!(
             view.conflict
-                .as_deref()
-                .is_some_and(|c| c.starts_with("Clash Verge 的虚拟网卡 Mihomo 配置了大范围路由")),
+                .is_some_and(|c| c.contains("普通流量") && !c.contains("Clash")),
             "{:?}",
             view.conflict
         );
@@ -874,22 +889,19 @@ mod tests {
         );
     }
 
-    /// Clash Verge's strict route blocks Segue's DNS: connected, but the
-    /// window says AI names do not resolve and to check strict route.
+    /// Filter and route observations don't prove which application is responsible.
     #[tokio::test]
     async fn a_dns_block_is_never_shown_as_plain_connected() {
         let view = app("connected,clash_strict").refresh().await;
         assert_eq!(view.phase, Phase::Connected);
         assert_eq!(view.chip, "需要处理");
-        assert_eq!(view.title, "已连接，但 AI 域名无法解析");
-        let conflict = view.conflict.unwrap_or_default();
-        assert!(
-            conflict.starts_with("Clash Verge 拦截了 DNS")
-                && conflict.contains("检查 Clash Verge 的“严格路由”"),
-            "{conflict}"
-        );
+        assert_eq!(view.title, "AI 保护未确认");
+        assert!(view.conflict.unwrap().contains("解析"));
+        assert!(!view.conflict_detail.unwrap().contains("Clash"));
         let plain = app("connected,clash_tun").refresh().await;
-        assert_eq!(plain.title, "AI 保护已生效");
+        assert_eq!(plain.title, "AI 保护未确认");
+        assert!(plain.ai_unconfirmed && !plain.route_blocked && plain.switch_on);
+        assert_eq!(plain.rules, "等待规则确认");
     }
 
     /// End to end against `services/cloud/scripts/telemetry-e2e-cloud.ts`:

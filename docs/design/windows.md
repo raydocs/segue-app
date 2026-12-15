@@ -218,8 +218,14 @@ Only a type 53 virtual interface winning both halves of one family triggers
 is advisory. Tailnet and subnet routes alone do not block. This heuristic does
 not prove reachability or cover arbitrary partitions, policy routing or filters.
 
-Arm rescans before writing intent. Route changes through /8 and wake invalidate
-the scan; otherwise it is cached for ten seconds. An armed takeover withdraws
+Arm rescans before writing intent. Route changes through /8, wake and a status
+read after a route or DNS conflict invalidate the ten-second scan cache. The
+tray offers Recheck instead of Connect for a competing default. It reports
+adapter and rule observations in connection details without assigning blame.
+A connected tunnel alone cannot confirm AI protection: unresolved conflicts or
+missing tunnel and DNS evidence keep that claim out of the window and tray.
+
+An armed takeover withdraws
 the tunnel permit, returns names to Guard and stops our child without clearing
 intent. When the conflict clears, normal supervision resumes. Forced termination
 can leave physical exit host routes; never delete a pre-existing row on restart.
