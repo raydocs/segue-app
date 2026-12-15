@@ -15,7 +15,7 @@ import org.xrayrust.mobile.applyXrayTunInterface
 
 internal enum class VpnCheck(val problem: String?) {
     Clear(null),
-    Active("检测到 VPN，可能来自工作资料或私密空间。"),
+    Active("检测到 VPN（也可能来自工作资料或私密空间）"),
     Own("仍检测到 Segue VPN。若刚断开，请稍后重试。"),
     Unknown("无法检查 VPN 状态，请稍后重试。"),
 }

@@ -72,31 +72,32 @@ class MainActivity : ComponentActivity() {
     private val consent =
         registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {
             if (it.resultCode == RESULT_OK) prepare(authorized = true)
-            else denied("未获 VPN 授权，连接未启动。")
+            else stopAuthorization(Phase.Denied, "未获 VPN 授权，连接未启动。")
         }
     private val notifications =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { prepare() }
 
-    private fun denied(reason: String) {
+    private fun stopAuthorization(phase: Phase, reason: String) {
         app.state.update {
-            if (it.phase == Phase.Authorizing) it.copy(phase = Phase.Denied, message = reason)
-            else it
+            if (it.phase == Phase.Authorizing) it.copy(phase = phase, message = reason) else it
         }
     }
 
     private fun prepare(authorized: Boolean = false) {
         app.expireIfNeeded()
         if (app.state.value.phase != Phase.Authorizing) return
-        if (!lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) return denied("授权已中断，请重试。")
+        if (!lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED))
+            return stopAuthorization(Phase.Failed, "授权已中断，请重试。")
         app.checkVpn().problem?.let {
-            return denied(it)
+            return stopAuthorization(Phase.Failed, it)
         }
         try {
             val request = VpnService.prepare(this)
             if (request == null) app.start()
-            else if (!authorized) consent.launch(request) else denied("VPN 授权已失效，请重试。")
+            else if (!authorized) consent.launch(request)
+            else stopAuthorization(Phase.Denied, "VPN 授权已失效，请重试。")
         } catch (_: RuntimeException) {
-            denied("系统无法授权 VPN，请检查设备设置。")
+            stopAuthorization(Phase.Failed, "系统无法授权 VPN，请检查设备设置。")
         }
     }
 
@@ -141,7 +142,7 @@ class MainActivity : ComponentActivity() {
                     PackageManager.PERMISSION_GRANTED
         ) {
             app.checkVpn().problem?.let {
-                return denied(it)
+                return stopAuthorization(Phase.Failed, it)
             }
             try {
                 notifications.launch(Manifest.permission.POST_NOTIFICATIONS)
@@ -153,7 +154,7 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
-        if (isFinishing) denied("授权已中断，请重试。")
+        if (isFinishing) stopAuthorization(Phase.Failed, "授权已中断，请重试。")
         super.onDestroy()
     }
 
