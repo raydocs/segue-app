@@ -1,0 +1,15 @@
+[package]
+name = "segue-helper"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+# Segue's own code, all rights reserved (no open-source licence yet).
+license = "LicenseRef-Segue-Proprietary"
+repository.workspace = true
+publish = false
+description = "Portable core of Segue's privileged helper: intent file, generation fence, WFP rule model, NRPT renderer, last-failure files, refusal codes"
+
+[dependencies]
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+sha2.workspace = true

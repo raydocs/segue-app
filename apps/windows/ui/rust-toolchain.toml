@@ -1,0 +1,5 @@
+# NSH needs Rust 1.97 or later; the rest of the repository stays on 1.96.
+[toolchain]
+channel = "1.100.1"
+components = ["clippy", "rustfmt"]
+targets = ["x86_64-pc-windows-msvc"]

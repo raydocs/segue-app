@@ -1,10 +1,19 @@
 name: CI
 
-# Full CI runs on pull requests into main and feat/** integration branches, on
-# pushes to main, and by hand (`gh workflow run CI --ref <branch>`). The
-# self-hosted macos-xcode27 job is opt-in (`-f run_xcode27=true`) so PRs never
-# wait on an offline Mac mini runner.
+# Full CI runs on pull requests into main and into feat/** integration
+# branches (so lane PRs into feat/segue-windows are checked), on pushes to
+# main, and by hand (`gh workflow run CI --ref <branch>`). The self-hosted
+# macos-xcode27 job is opt-in (`-f run_xcode27=true`) so PRs never wait on an
+# offline Mac mini runner.
+#
+# Nightly, only `windows-installer` runs, so the Windows test matrix
+# (apps/windows/scripts/vm) turns red on a real leak even on days without a PR
+# (docs/design/windows.md section 7, W7). GitHub reads `schedule` only from the
+# default branch's copy of this file and runs it on that branch, so the nightly
+# starts once this file is on main.
 on:
+  schedule:
+    - cron: "17 9 * * *"
   pull_request:
     branches: [main, "feat/**"]
     paths-ignore: ["docs/**"]
@@ -25,7 +34,8 @@ concurrency:
   # Head branch, not github.ref. A push ref and the pull_request ref differ,
   # so both used to queue macos-xcode27. Cancel the older run, including one
   # still waiting on the self-hosted runner.
-  group: ci-${{ github.workflow }}-${{ github.head_ref || github.ref_name }}
+  # The nightly gets its own group so it never cancels a push run on main.
+  group: ci-${{ github.workflow }}-${{ github.event_name == 'schedule' && 'nightly' || github.head_ref || github.ref_name }}
   cancel-in-progress: true
 
 env:
@@ -33,6 +43,7 @@ env:
 
 jobs:
   rust:
+    if: github.event_name != 'schedule'
     strategy:
       fail-fast: false
       matrix:
@@ -50,8 +61,387 @@ jobs:
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Test
         run: cargo test --workspace --locked
+      # Compiles the cfg(windows) halves of the Windows crates on Linux.
+      # `check` does not link, so no MSVC toolchain is needed.
+      - name: Type-check the Windows crates
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          rustup target add x86_64-pc-windows-msvc
+          cargo check -p segue-helper -p segue-service -p segue-app-core --all-targets --locked --target x86_64-pc-windows-msvc
+
+  # The Windows tray app's UI is its own Cargo workspace on its own
+  # toolchain (Native Shell needs Rust 1.97+), so the `rust` job does not
+  # build it. Its UI-agnostic core,
+  # `segue-app-core`, is in the root workspace: the `rust` job runs its tests,
+  # on Windows including a round trip over a real named pipe.
+  windows-ui:
+    if: github.event_name != 'schedule'
+    runs-on: windows-latest
+    timeout-minutes: 40
+    defaults:
+      run:
+        working-directory: apps/windows/ui
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the pinned toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: apps/windows/ui
+      - name: Format
+        run: cargo fmt -- --check
+      - name: Lint
+        run: cargo clippy --all-targets --locked -- -D warnings
+      - name: Test
+        run: cargo test --locked
+      # Telemetry end to end: a throwaway local cloud (first cloud.json entry
+      # dead, so the client must fail over), a real sign-in, an injected
+      # intent_write_failed refusal, then the agent query that must find it.
+      - name: Install pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: "10"
+          run_install: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: pnpm
+          cache-dependency-path: services/cloud/pnpm-lock.yaml
+      - name: Telemetry end to end against a local cloud
+        shell: pwsh
+        run: |
+          $cloud = Resolve-Path ../../../services/cloud
+          $dir = Join-Path $env:RUNNER_TEMP "telemetry-e2e"
+          Push-Location $cloud
+          pnpm install --frozen-lockfile
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $server = Start-Process node -ArgumentList "scripts/telemetry-e2e-cloud.mjs","--dir",$dir,"--port","8788" `
+            -RedirectStandardOutput "$dir.out.log" -RedirectStandardError "$dir.err.log" -PassThru -NoNewWindow
+          Pop-Location
+          for ($i = 0; $i -lt 120 -and -not (Test-Path "$dir/ready.json"); $i++) { Start-Sleep 1 }
+          if (-not (Test-Path "$dir/ready.json")) { Get-Content "$dir.out.log","$dir.err.log"; throw "local cloud did not start" }
+          $env:SEGUE_TELEMETRY_E2E_DIR = $dir
+          Push-Location ../../..
+          cargo test --locked -p segue-app-core live_cloud_receives_an_injected_refusal -- --nocapture
+          $code = $LASTEXITCODE
+          Pop-Location
+          if ($code -ne 0) { exit $code }
+          Push-Location $cloud
+          $env:SEGUE_OPS_TOKEN = Get-Content "$dir/ops-token" -Raw
+          $summary = pnpm -s ops telemetry summary --url http://127.0.0.1:8788 --platform windows | Out-String
+          Pop-Location
+          Write-Output $summary
+          Stop-Process -Id $server.Id -Force
+          $groups = ($summary | ConvertFrom-Json).groups
+          if (-not ($groups | Where-Object { $_.kind -eq "refusal" -and $_.code -eq "intent_write_failed" -and $_.platform -eq "windows" })) {
+            throw "the ops summary did not find the injected Windows refusal"
+          }
+
+  # Builds SegueSetup.exe (NSIS + wintun.dll 0.14.1 + segue-update), signs
+  # inner binaries and the setup executable, and verifies every signature.
+  # Uses Azure Artifact Signing when vars.WINDOWS_ARTIFACT_SIGNING_ENABLED is
+  # 'true' on non-fork runs, and the dev test certificate otherwise.
+  windows-installer:
+    # Also the nightly matrix run (see `on.schedule`).
+    runs-on: windows-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      # Never on the nightly: the matrix runs only on the dev-signed setup.
+      USE_AZURE_SIGNING: ${{ vars.WINDOWS_ARTIFACT_SIGNING_ENABLED == 'true' && github.event_name != 'schedule' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Packaging script self-test
+        run: python apps/windows/installer/package.py --self-test
+      - name: Install the pinned toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+          workspaces: |
+            .
+            apps/windows/ui
+      - name: Ensure NSIS is installed
+        shell: pwsh
+        run: |
+          if (-not (Get-Command makensis -ErrorAction SilentlyContinue) -and -not (Test-Path "C:\Program Files (x86)\NSIS\makensis.exe")) {
+            choco install nsis -y --no-progress
+          }
+      - name: Build Windows services, updater, and tray UI
+        shell: pwsh
+        run: |
+          cargo build --release --locked -p segue-service
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # From its folder, so its rust-toolchain.toml applies.
+          Push-Location apps/windows/ui
+          cargo build --release --locked
+          $code = $LASTEXITCODE
+          Pop-Location
+          if ($code -ne 0) { exit $code }
+      # Unit tests never launch the tray app, so a crash on every launch
+      # would pass CI. Run the release Segue.exe for 10 s and fail if it exits
+      # or Windows logs an application crash for it.
+      - name: Launch the release tray app and check it stays up
+        shell: pwsh
+        run: |
+          $started = Get-Date
+          $out = Join-Path $env:RUNNER_TEMP "segue-launch"
+          $app = Start-Process -FilePath apps/windows/ui/target/release/Segue.exe -PassThru `
+            -RedirectStandardOutput "$out.out.log" -RedirectStandardError "$out.err.log"
+          Start-Sleep 10
+          $crashes = @(Get-WinEvent -FilterHashtable @{ LogName = "Application"; Id = 1000; StartTime = $started } -ErrorAction SilentlyContinue |
+            Where-Object { $_.Message -match "Segue\.exe" })
+          $exited = $app.HasExited
+          if (-not $exited) {
+            # Footprint for the before/after table: the exe, the process tree, private memory.
+            $p = Get-Process -Id $app.Id
+            $tree = @(Get-CimInstance Win32_Process | Where-Object { $_.ParentProcessId -eq $app.Id }).Count + 1
+            "Segue.exe {0:N0} bytes; {1} process(es); private {2:N1} MB; working set {3:N1} MB" -f `
+              (Get-Item apps/windows/ui/target/release/Segue.exe).Length, $tree, ($p.PrivateMemorySize64 / 1MB), ($p.WorkingSet64 / 1MB)
+          }
+          if ($exited) { $code = $app.ExitCode } else { Stop-Process -Id $app.Id -Force }
+          if ($exited -or $crashes.Count -gt 0) {
+            Get-Content "$out.out.log", "$out.err.log" -ErrorAction SilentlyContinue
+            $crashes | ForEach-Object { $_.Message }
+            if ($exited) { throw "Segue.exe exited within 10 s (exit $code)" }
+            throw "Windows logged an application crash for Segue.exe"
+          }
+          "Segue.exe stayed running for 10 s with no crash event"
+      - name: Prepare kernel binary and cloud.json for packaging check
+        id: kernel
+        shell: pwsh
+        env:
+          WINDOWS_CLOUD_JSON_VAR: ${{ vars.WINDOWS_CLOUD_JSON }}
+        run: |
+          $work = Join-Path $env:RUNNER_TEMP "segue-win-pkg"
+          New-Item -ItemType Directory -Path $work -Force | Out-Null
+          if ($env:SEGUE_KERNEL_EXE -and (Test-Path -LiteralPath $env:SEGUE_KERNEL_EXE)) {
+            $kernelPath = (Resolve-Path -LiteralPath $env:SEGUE_KERNEL_EXE).Path
+          } elseif ($env:USE_AZURE_SIGNING -eq "true") {
+            throw "Production Azure Artifact Signing requires SEGUE_KERNEL_EXE from segue-core."
+          } else {
+            $stubSrc = Join-Path $work "kernel_stub.rs"
+            $kernelPath = Join-Path $work "segue-kernel.exe"
+            Set-Content -LiteralPath $stubSrc -Value 'fn main() { std::process::exit(0); }'
+            rustc $stubSrc --edition 2021 -C opt-level=s -o $kernelPath
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+          $cloudPath = Join-Path $work "cloud.json"
+          if ($env:SEGUE_CLOUD_JSON -and (Test-Path -LiteralPath $env:SEGUE_CLOUD_JSON)) {
+            $cloudPath = (Resolve-Path -LiteralPath $env:SEGUE_CLOUD_JSON).Path
+          } elseif (-not [string]::IsNullOrWhiteSpace($env:WINDOWS_CLOUD_JSON_VAR)) {
+            [IO.File]::WriteAllText($cloudPath, $env:WINDOWS_CLOUD_JSON_VAR)
+          } elseif ($env:USE_AZURE_SIGNING -eq "true") {
+            throw "Production Azure Artifact Signing requires vars.WINDOWS_CLOUD_JSON (or SEGUE_CLOUD_JSON) from deploy.sh cloud-json."
+          } else {
+            $keys = Get-Content -LiteralPath "crates/segue-client/vectors/cloud/keys.json" -Raw | ConvertFrom-Json
+            $devCloud = [ordered]@{
+              api_urls = @("https://cloud.example.test")
+              catalog_public_keys = $keys.catalog_public_keys
+              policy_public_keys = $keys.policy_public_keys
+              ticket_public_keys = $keys.ticket_public_keys
+            } | ConvertTo-Json -Depth 5
+            [IO.File]::WriteAllText($cloudPath, $devCloud)
+          }
+
+          "work=$work" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "kernel=$kernelPath" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "cloud=$cloudPath" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "stage=$(Join-Path $work 'stage')" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "setup=$(Join-Path $work 'SegueSetup-0.1.0-1.exe')" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "pfx=$(Join-Path $work 'dev-test.pfx')" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+      - name: Stage payload and compile uninstaller
+        id: stage
+        shell: pwsh
+        run: |
+          $stageArgs = @(
+            "apps/windows/installer/package.py", "stage",
+            "--stage-dir", "${{ steps.kernel.outputs.stage }}",
+            "--build", "${{ github.run_number }}",
+            "--version", "0.1.0",
+            "--service-bin-dir", "target/release",
+            "--app-exe", "apps/windows/ui/target/release/Segue.exe",
+            "--kernel-exe", "${{ steps.kernel.outputs.kernel }}",
+            "--cloud-json", "${{ steps.kernel.outputs.cloud }}"
+          )
+          if ($env:USE_AZURE_SIGNING -eq "true") {
+            $stageArgs += "--release"
+          }
+          python @stageArgs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $files = (Get-Content -LiteralPath "${{ steps.kernel.outputs.stage }}\sign-inner.txt") -join ","
+          "inner_files=$files" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+      - name: Azure login for Artifact Signing
+        if: env.USE_AZURE_SIGNING == 'true'
+        uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      - name: Sign inner binaries with Azure Artifact Signing
+        if: env.USE_AZURE_SIGNING == 'true'
+        uses: azure/artifact-signing-action@v2
+        with:
+          endpoint: ${{ vars.AZURE_SIGNING_ENDPOINT }}
+          signing-account-name: ${{ vars.AZURE_SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ vars.AZURE_SIGNING_CERT_PROFILE }}
+          files: ${{ steps.stage.outputs.inner_files }}
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+      - name: Sign inner binaries with dev test certificate
+        if: env.USE_AZURE_SIGNING != 'true'
+        shell: pwsh
+        run: |
+          $files = Get-Content -LiteralPath "${{ steps.kernel.outputs.stage }}\sign-inner.txt"
+          ./apps/windows/installer/sign-dev.ps1 `
+            -Files $files `
+            -PfxPath "${{ steps.kernel.outputs.pfx }}" `
+            -TrustMachine
+      - name: Compile NSIS setup executable
+        shell: pwsh
+        run: |
+          $packArgs = @(
+            "apps/windows/installer/package.py", "pack",
+            "--stage-dir", "${{ steps.kernel.outputs.stage }}",
+            "--build", "${{ github.run_number }}",
+            "--version", "0.1.0",
+            "--out", "${{ steps.kernel.outputs.setup }}"
+          )
+          if ($env:USE_AZURE_SIGNING -ne "true") {
+            $packArgs += "--allow-dev"
+          }
+          python @packArgs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Sign setup executable with Azure Artifact Signing
+        if: env.USE_AZURE_SIGNING == 'true'
+        uses: azure/artifact-signing-action@v2
+        with:
+          endpoint: ${{ vars.AZURE_SIGNING_ENDPOINT }}
+          signing-account-name: ${{ vars.AZURE_SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ vars.AZURE_SIGNING_CERT_PROFILE }}
+          files: ${{ steps.kernel.outputs.setup }}
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+      - name: Sign setup executable with dev test certificate
+        if: env.USE_AZURE_SIGNING != 'true'
+        shell: pwsh
+        run: |
+          ./apps/windows/installer/sign-dev.ps1 `
+            -Files @("${{ steps.kernel.outputs.setup }}") `
+            -PfxPath "${{ steps.kernel.outputs.pfx }}"
+      - name: Verify Authenticode signatures and wintun.dll 0.14.1
+        shell: pwsh
+        run: |
+          ./apps/windows/installer/verify-signatures.ps1 `
+            -StageDir "${{ steps.kernel.outputs.stage }}" `
+            -SetupExe "${{ steps.kernel.outputs.setup }}"
+          python apps/windows/installer/package.py manifest `
+            --setup-exe "${{ steps.kernel.outputs.setup }}" `
+            --build "${{ github.run_number }}" `
+            --version 0.1.0 `
+            --url "https://downloads.example.test/SegueSetup-0.1.0-${{ github.run_number }}.exe" `
+            --out "${{ steps.kernel.outputs.work }}\release.json"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      # The tray app and the dev-signed setup, for checks on a real box.
+      - name: Keep the tray app and setup
+        if: env.USE_AZURE_SIGNING != 'true' && github.base_ref == 'feat/segue-windows'
+        uses: actions/upload-artifact@v4
+        with:
+          name: segue-windows-${{ github.run_number }}
+          retention-days: 7
+          path: |
+            apps/windows/ui/target/release/Segue.exe
+            ${{ steps.kernel.outputs.setup }}
+      # A second setup one build newer, from the same signed payload, for the
+      # matrix's no-UAC update through SegueService (update-run-service).
+      - name: Pack and sign the next build's setup for the matrix
+        id: next
+        if: env.USE_AZURE_SIGNING != 'true'
+        shell: pwsh
+        run: |
+          $next = ${{ github.run_number }} + 1
+          $out = Join-Path "${{ steps.kernel.outputs.work }}" "next\SegueSetup-0.1.0-$next.exe"
+          New-Item -ItemType Directory -Force -Path (Split-Path $out) | Out-Null
+          python apps/windows/installer/package.py pack `
+            --stage-dir "${{ steps.kernel.outputs.stage }}" `
+            --build "$next" `
+            --version 0.1.0 `
+            --allow-dev `
+            --out $out
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ./apps/windows/installer/sign-dev.ps1 `
+            -Files @($out) `
+            -PfxPath "${{ steps.kernel.outputs.pfx }}"
+          "setup=$out" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+      - name: Windows test matrix (W7) on the dev-signed setup
+        if: env.USE_AZURE_SIGNING != 'true'
+        shell: powershell
+        timeout-minutes: 40
+        env:
+          SEGUE_WIN_MATRIX: throwaway
+        run: |
+          ./apps/windows/scripts/vm/segue-matrix.ps1 `
+            -SetupExe "${{ steps.kernel.outputs.setup }}" `
+            -NextSetupExe "${{ steps.next.outputs.setup }}" `
+            -StageDir "${{ steps.kernel.outputs.stage }}" `
+            -PfxPath "${{ steps.kernel.outputs.pfx }}" `
+            -Build "${{ github.run_number }}" `
+            -WorkDir "${{ steps.kernel.outputs.work }}\matrix"
+          exit $LASTEXITCODE
+      # A failed row is often timing on the runner. Keep what explains it: the
+      # Segue logs and update result, and the SCM's start, stop, crash and
+      # automatic-restart events for the Segue services.
+      - name: Collect matrix evidence
+        if: failure() && env.USE_AZURE_SIGNING != 'true'
+        shell: powershell
+        run: |
+          $out = "${{ steps.kernel.outputs.work }}\matrix-evidence"
+          New-Item -ItemType Directory -Force -Path $out | Out-Null
+          foreach ($d in @("logs", "update")) {
+            $src = Join-Path $env:ProgramData "Segue\$d"
+            if (Test-Path -LiteralPath $src) { Copy-Item -Recurse -Force -LiteralPath $src -Destination (Join-Path $out $d) }
+          }
+          Get-WinEvent -FilterHashtable @{ LogName = "System"; ProviderName = "Service Control Manager"; StartTime = (Get-Date).AddHours(-2) } -ErrorAction SilentlyContinue |
+            Where-Object { $_.Message -match "Segue" } |
+            Select-Object TimeCreated, Id, ProcessId, Message |
+            Format-List | Out-File -Encoding utf8 (Join-Path $out "scm-events.txt")
+      - uses: actions/upload-artifact@v4
+        if: failure() && env.USE_AZURE_SIGNING != 'true'
+        with:
+          name: windows-matrix-evidence-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ steps.kernel.outputs.work }}\matrix-evidence
+            ${{ steps.kernel.outputs.work }}\matrix\*.json
+          if-no-files-found: ignore
+          retention-days: 14
+
+  # Production deploys the cloud from main, so services/cloud lands on main
+  # first and this branch carries a byte-identical copy (AGENTS.md). Red here
+  # means main moved on: copy it with
+  #   git rm -rq services/cloud && git checkout origin/main -- services/cloud
+  # in its own PR into feat/segue-windows.
+  cloud-matches-main:
+    if: github.base_ref == 'feat/segue-windows' || github.head_ref == 'feat/segue-windows' || startsWith(github.head_ref, 'integrate/windows-') || (github.event_name == 'workflow_dispatch' && github.ref_name != 'main')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: services/cloud is byte-identical to origin/main
+        run: |
+          git fetch --quiet --depth=1 origin main
+          if ! git diff --quiet FETCH_HEAD HEAD -- services/cloud; then
+            git diff --stat FETCH_HEAD HEAD -- services/cloud
+            echo "::error::services/cloud differs from origin/main. Land cloud changes on main first, then copy them here (see AGENTS.md)."
+            exit 1
+          fi
 
   cloud:
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     defaults:
@@ -130,6 +520,7 @@ jobs:
         run: docker logs origin 2>&1 | tail -50 || true
 
   macos:
+    if: github.event_name != 'schedule'
     runs-on: macos-26
     timeout-minutes: 30
     steps:
@@ -176,4 +567,3 @@ jobs:
           python3 scripts/check-repo-hygiene.py
       - name: Build and test
         run: cd apps/macos && swift build && swift test
-

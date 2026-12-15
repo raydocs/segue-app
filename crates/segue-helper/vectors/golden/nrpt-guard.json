@@ -1,0 +1,134 @@
+[
+  {
+    "key": "{b49cb245-13a2-4cb5-d318-762d9a7b1ecb}",
+    "values": [
+      [
+        "Version",
+        {
+          "REG_DWORD": 2
+        }
+      ],
+      [
+        "Name",
+        {
+          "REG_MULTI_SZ": [
+            ".anthropic.com",
+            "anthropic.com"
+          ]
+        }
+      ],
+      [
+        "ConfigOptions",
+        {
+          "REG_DWORD": 8
+        }
+      ],
+      [
+        "GenericDNSServers",
+        {
+          "REG_SZ": "127.83.0.1"
+        }
+      ],
+      [
+        "IPSECCARestriction",
+        {
+          "REG_SZ": ""
+        }
+      ],
+      [
+        "Comment",
+        {
+          "REG_SZ": "managed by segue.ailock"
+        }
+      ]
+    ]
+  },
+  {
+    "key": "{b49cb245-13a2-4cb5-bb43-8e1309fd5686}",
+    "values": [
+      [
+        "Version",
+        {
+          "REG_DWORD": 2
+        }
+      ],
+      [
+        "Name",
+        {
+          "REG_MULTI_SZ": [
+            ".openai.com",
+            "openai.com"
+          ]
+        }
+      ],
+      [
+        "ConfigOptions",
+        {
+          "REG_DWORD": 8
+        }
+      ],
+      [
+        "GenericDNSServers",
+        {
+          "REG_SZ": "127.83.0.1"
+        }
+      ],
+      [
+        "IPSECCARestriction",
+        {
+          "REG_SZ": ""
+        }
+      ],
+      [
+        "Comment",
+        {
+          "REG_SZ": "managed by segue.ailock"
+        }
+      ]
+    ]
+  },
+  {
+    "key": "{b49cb245-13a2-4cb5-743e-483ae01f1fa2}",
+    "values": [
+      [
+        "Version",
+        {
+          "REG_DWORD": 2
+        }
+      ],
+      [
+        "Name",
+        {
+          "REG_MULTI_SZ": [
+            ".claude.ai",
+            "claude.ai"
+          ]
+        }
+      ],
+      [
+        "ConfigOptions",
+        {
+          "REG_DWORD": 8
+        }
+      ],
+      [
+        "GenericDNSServers",
+        {
+          "REG_SZ": "127.83.0.1"
+        }
+      ],
+      [
+        "IPSECCARestriction",
+        {
+          "REG_SZ": ""
+        }
+      ],
+      [
+        "Comment",
+        {
+          "REG_SZ": "managed by segue.ailock"
+        }
+      ]
+    ]
+  }
+]

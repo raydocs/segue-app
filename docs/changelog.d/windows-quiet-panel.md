@@ -1,0 +1,1 @@
+- The Windows tray window fits the current task. It puts protection and node selection first, keeps diagnostics collapsed, explains expired codes and DNS conflicts, and lets users refresh the device list before removing a device.
