@@ -73,7 +73,8 @@ class Segue : Application() {
     private var session: JSONObject? = null
     private var challenge = ""
     private var admitted: JSONObject? = null
-    private var nextRun = 0
+    // Do not reuse the first notification's stop action after process death.
+    private var nextRun = kotlin.random.Random.nextInt(Int.MAX_VALUE / 2)
 
     override fun onCreate() {
         super.onCreate()

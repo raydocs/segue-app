@@ -2,6 +2,8 @@
 
 The ARM64 lab APK targets Android 10 or newer. **Engineering preview only.** Device acceptance is pending. It cannot reach a working relay, show a successful connection or protect AI traffic. Android permits only one VPN per user. Granting consent can replace an existing VPN, even though this build routes only its own app. Use an isolated test phone.
 
+Both builds check the networks Android exposes before asking for permission, on return from system prompts and before configuring the tunnel. A visible VPN or an unreadable network stops the attempt. The service also refuses always-on and lockdown mode for Segue itself. Android does not give an ordinary app an atomic check for VPN replacement or access to other providers’ policy settings. If another VPN or a managed policy is in use, cancel rather than disabling that protection.
+
 ## Try the lab build
 
 To inspect the artwork without a server, open **Lab · 接入 → 双鱼模拟预览**. Tap empty water for ripples or touch either fish to make it jump. **Lab · 模拟 → 模拟切网** shows the waiting and reconnecting animation. **结束预览** returns to the previous screen. These transitions are local to the preview: they never request VPN access, change the selected node or establish a tunnel. Use the moon or sun to switch themes. **减少动态效果** and the system animation setting both suppress pond motion.
@@ -25,9 +27,11 @@ For a downloaded APK, substitute its path. Open **Segue 测试**, request a code
 
 Different machines may generate different debug certificates. If Android rejects an update with `INSTALL_FAILED_UPDATE_INCOMPATIBLE`, uninstall only `app.segue.android.lab` first. This erases its local state.
 
-Sync, choose either lab node and tap Connect. Check that **取消** dismisses the replacement warning without requesting Android permissions. Tap Connect again and choose **继续授权**. The pond stays empty while Android asks for consent. Decline the VPN request and check that **重新授权** repeats the warning. If the configuration expires during consent, sync again. Notification permission is optional; use the app to stop if notifications are disabled.
+Sync, choose either lab node and tap Connect. With a visible VPN, expect **已有 VPN 在运行** and only **知道了**, without system prompts. On a clean device, check that **取消** dismisses the warning without requesting Android permissions. Tap Connect again and choose **继续授权**. The pond stays empty while Android asks for consent. Decline the VPN request and check that **重新授权** repeats the warning. If the configuration expires during consent, sync again. Notification permission is optional; use the app to stop if notifications are disabled.
 
 Accept VPN consent on a separate attempt. Check that touching the water does not disconnect, that the notification can cancel startup, and that revoking VPN access clears the running state and offers **重新授权**. Allow another attempt to time out (about 30 seconds). Neither node should produce two fish.
+
+Activity recreation retains the running service and node. After process death Segue rechecks the saved login and syncs again, starting at automatic node selection. It never restores a connected verdict, resumes consent or restarts the VPN automatically. Confirm the node before reconnecting.
 
 ## Build and verify
 
