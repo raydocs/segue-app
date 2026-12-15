@@ -24,7 +24,8 @@ segue-tun = { git = "https://github.com/raydocs/segue-core", rev = "796ff9b22c29
 segue-client = { path = "../../../crates/segue-client" }
 
 [profile.release]
-strip = "symbols"
+opt-level = "s"
+lto = "thin"
 
 # Keep the kernel's wire-compatible transport patches (workspace patches don't propagate).
 [patch.crates-io]

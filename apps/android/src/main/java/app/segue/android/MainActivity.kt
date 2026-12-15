@@ -6,6 +6,7 @@ import android.content.pm.PackageManager
 import android.net.VpnService
 import android.os.Build
 import android.os.Bundle
+import android.os.SystemClock
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -32,10 +33,13 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.repeatOnLifecycle
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.update
 
@@ -53,6 +57,8 @@ class MainActivity : ComponentActivity() {
 
     private fun prepare(authorized: Boolean = false) {
         if (!lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) return
+        app.expireIfNeeded()
+        if (app.state.value.nodes.isEmpty()) return
         try {
             val request = VpnService.prepare(this)
             if (request == null) app.start()
@@ -63,7 +69,9 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun toggle() {
+        app.expireIfNeeded()
         val screen = app.state.value
+        if (screen.phase.idle && screen.nodes.isEmpty()) return
         if (!screen.phase.idle) {
             startService(
                 Intent(this, TunnelService::class.java)
@@ -77,6 +85,11 @@ class MainActivity : ComponentActivity() {
         ) {
             notifications.launch(Manifest.permission.POST_NOTIFICATIONS)
         } else prepare()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        app.expireIfNeeded()
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -124,7 +137,7 @@ internal fun Home(
                 contentAlignment = Alignment.TopCenter,
             ) {
                 val compact = maxHeight < 650.dp || LocalDensity.current.fontScale > 1.25f
-                val water = (maxHeight * (if (compact) .21f else .34f)).coerceAtMost(300.dp)
+                val water = (maxHeight * (if (compact) .18f else .34f)).coerceIn(52.dp, 300.dp)
                 Column(
                     Modifier.widthIn(max = 540.dp)
                         .verticalScroll(rememberScrollState())
@@ -162,11 +175,12 @@ internal fun Home(
                             state.busy -> "正在同步配置…"
                             lab && state.phase == Phase.Starting -> "测试 VPN 将在约 30 秒后自动关闭"
                             state.phase == Phase.Starting -> "正在验证节点连通性"
+                            state.phase == Phase.Waiting -> "网络恢复后将自动重新验证节点"
                             state.phase == Phase.Recovering -> "正在重新验证节点，请稍候"
                             state.phase == Phase.Held -> "验证失败，VPN 仍保留。断开将恢复直连。"
                             state.phase == Phase.Up -> "中继已确认 · 已加载签名规则"
                             state.phase == Phase.Stopping -> "正在释放 VPN 接口"
-                            state.nodes.isEmpty() -> "请在更多操作中同步配置"
+                            state.nodes.isEmpty() -> "请同步配置以获取可用节点"
                             else -> "配置已验证 · ${state.nodes.size} 个节点"
                         }
                     Text(
@@ -192,7 +206,10 @@ internal fun Home(
                             lab -> "仅接管 Segue，不接管其他应用\n无真实中继，不提供 AI 保护"
                             else -> "仅在 VPN 运行时按规则分流 AI 流量。断开、撤销授权或系统结束服务后，不再阻止直连。"
                         },
-                        Modifier.padding(horizontal = 22.dp, vertical = 24.dp),
+                        Modifier.padding(
+                            horizontal = 22.dp,
+                            vertical = if (compact) 12.dp else 24.dp,
+                        ),
                         fontSize = 13.sp,
                         lineHeight = 21.sp,
                         color = colors.onSurfaceVariant,
@@ -225,7 +242,7 @@ private fun Header(state: Screen, app: Segue) {
             "Segue",
             Modifier.padding(start = 7.dp),
             fontWeight = FontWeight.Bold,
-            fontSize = 23.sp,
+            fontSize = if (LocalDensity.current.fontScale > 1.4f) 19.sp else 23.sp,
             letterSpacing = (-.6).sp,
         )
         Spacer(Modifier.weight(1f))
@@ -241,7 +258,10 @@ private fun Header(state: Screen, app: Segue) {
             }
         if (state.signedIn)
             Box {
-                IconButton({ menu = true }, Modifier.semantics { contentDescription = "更多操作" }) {
+                IconButton(
+                    { menu = true },
+                    Modifier.size(48.dp).semantics { contentDescription = "更多操作" },
+                ) {
                     Canvas(Modifier.size(24.dp)) {
                         for (i in -1..1) drawCircle(
                             colors.onSurface,
@@ -342,11 +362,17 @@ private fun Login(state: Screen, app: Segue) {
         Text(if (state.busy) "请稍候…" else if (otp) "验证登录" else "发送验证码", fontSize = 17.sp)
     }
     if (otp) {
-        var remaining by remember { mutableIntStateOf(60) }
-        LaunchedEffect(remaining) {
-            if (remaining > 0) {
-                delay(1000)
-                remaining--
+        val lifecycle = LocalLifecycleOwner.current.lifecycle
+        fun secondsLeft() =
+            ((state.resendAt - SystemClock.elapsedRealtime() + 999) / 1000).coerceAtLeast(0).toInt()
+        var remaining by remember(state.resendAt) { mutableIntStateOf(secondsLeft()) }
+        LaunchedEffect(state.resendAt, lifecycle) {
+            lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+                remaining = secondsLeft()
+                while (remaining > 0) {
+                    delay(1000)
+                    remaining = secondsLeft()
+                }
             }
         }
         Row(full, horizontalArrangement = Arrangement.SpaceBetween) {
@@ -361,7 +387,6 @@ private fun Login(state: Screen, app: Segue) {
             }
             TextButton(
                 {
-                    remaining = 60
                     code = ""
                     app.send(checkNotNull(state.sentTo))
                 },
@@ -375,6 +400,11 @@ private fun Login(state: Screen, app: Segue) {
 
 @Composable
 private fun Connect(state: Screen, app: Segue, toggle: () -> Unit) {
+    if (state.phase.idle && state.nodes.isEmpty() && !state.busy) {
+        Spacer(Modifier.height(16.dp))
+        Button(app::sync, action) { Text("同步配置", fontSize = 17.sp) }
+        return
+    }
     var choosing by remember { mutableStateOf(false) }
     val idle = state.phase.idle && !state.busy
     val colors = MaterialTheme.colorScheme
@@ -415,6 +445,8 @@ private fun Connect(state: Screen, app: Segue, toggle: () -> Unit) {
             if (state.nodes.isEmpty()) "暂无节点" else name(state.selected),
             Modifier.padding(horizontal = 10.dp).weight(1f, false),
             color = colors.primary,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
             fontWeight = FontWeight.SemiBold,
         )
         if (enabled)
