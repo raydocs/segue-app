@@ -5,31 +5,22 @@ import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
-import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.foundation.interaction.PressInteraction
 import androidx.compose.foundation.layout.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.*
 import androidx.compose.ui.graphics.drawscope.*
-import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.layout.onGloballyPositioned
-import androidx.compose.ui.layout.positionInRoot
-import androidx.compose.ui.unit.dp
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.zIndex
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.currentStateAsState
 import kotlin.math.*
-import kotlin.random.Random
-import kotlinx.coroutines.delay
-
-private val Jade = Color(0xff226d71)
-private val Moon = Color(0xff92e0d6)
-private val Red = Color(0xffed461c)
-private const val PI_F = 3.1415927f
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 @Composable
 internal fun pondMotionEnabled(): Boolean {
@@ -37,303 +28,491 @@ internal fun pondMotionEnabled(): Boolean {
     return lifecycle == Lifecycle.State.RESUMED && ValueAnimator.areAnimatorsEnabled()
 }
 
-// No pointer handler on the overlay: the button remains the only connection control.
-@Composable
-internal fun ConnectWave(press: PressInteraction.Press?, night: Boolean, modifier: Modifier) {
-    if (press == null) return
-    var origin by remember { mutableStateOf(Offset.Zero) }
-    val wave = remember { Animatable(1f) }
-    LaunchedEffect(press) {
-        wave.snapTo(0f)
-        wave.animateTo(1f, tween(1280, easing = LinearEasing))
+internal class Crest(private val pool: Pool, private val start: Offset, private val radius: Float) {
+    fun center(ms: Float): Offset {
+        val u = span(0f, 619f, ms)
+        val t = smooth(0f, 1f, u)
+        val distance = if (pool.large) 77f else (radius + 89) / pool.unit
+        return start + Offset(15 * sin(PI_F * u) - 18 * t, -distance * (.32f * u + .68f * t))
     }
-    Canvas(modifier.onGloballyPositioned { origin = it.positionInRoot() }) {
-        repeat(3) { i ->
-            val t = (wave.value - i * .105f) / .79f
-            if (t in 0f..1f) {
-                val radius = size.height * .86f * (1 - (1 - t).pow(1.5f))
-                drawCircle(
-                    (if (night) Moon else Jade).copy(.44f * (1 - t)),
-                    radius,
-                    press.pressPosition - origin,
-                    style = Stroke((1.8f - t).dp.toPx()),
+
+    fun scale(ms: Float): Float {
+        val t = smooth(0f, 619f, ms)
+        return (1 - t) * (if (pool.large) 1f else 1 / pool.unit) + 2.31f * t
+    }
+
+    fun draw(scope: DrawScope, ms: Float, night: Boolean) =
+        with(scope) {
+            if (ms >= 660) return@with
+            val p = center(ms)
+            val s = scale(ms)
+            val color =
+                lerp(
+                    if (night) Color(0xffa2e4d5) else Color(0xff164f50),
+                    if (night) Color(0xffff9471) else Color(0xffe0431d),
+                    smooth(220f, 470f, ms),
                 )
-            }
-        }
-    }
-}
-
-@Composable
-internal fun Pond(phase: Phase, night: Boolean, motion: Boolean, modifier: Modifier) {
-    val show =
-        phase == Phase.Starting ||
-            phase == Phase.Up ||
-            phase == Phase.Recovering ||
-            phase == Phase.Waiting
-    val red = remember { Animatable(if (show) 1f else 0f) }
-    val ink = remember { Animatable(if (phase == Phase.Up) 1f else 0f) }
-    val depth =
-        when {
-            phase == Phase.Waiting -> .48f
-            show -> 0f
-            else -> 1f
-        }
-    val dive = remember { Animatable(depth) }
-    val bubble = remember { Animatable(1f) }
-    var spring by remember { mutableStateOf(Offset.Zero) }
-    val ripple = remember { Animatable(1f) }
-    val swim = remember { Animatable(1f) }
-    var side by remember { mutableFloatStateOf(1f) }
-    var point by remember { mutableStateOf(Offset.Zero) }
-    var taps by remember(motion, show) { mutableIntStateOf(0) }
-    var strokes by remember(motion) { mutableIntStateOf(0) }
-    LaunchedEffect(show, motion) {
-        if (!motion) red.snapTo(if (show) 1f else 0f)
-        else if (show && red.value < 1f) red.animateTo(1f, tween(2520, easing = LinearEasing))
-    }
-    // A network handoff changes depth without restarting the entry stroke.
-    LaunchedEffect(depth, motion) {
-        if (!motion || red.value == 0f || dive.value == depth) dive.snapTo(depth)
-        else dive.animateTo(depth, tween(1080))
-        if (!show) {
-            red.snapTo(0f)
-            strokes = 0
-        }
-    }
-    LaunchedEffect(phase, motion) {
-        bubble.snapTo(1f)
-        val target = if (phase == Phase.Up) 1f else 0f
-        if (!motion || ink.value == target) ink.snapTo(target)
-        else ink.animateTo(target, tween(if (target == 1f) 1960 else 820, easing = LinearEasing))
-        if (motion && phase == Phase.Off) {
-            // A pair of breaths, then no frame requests until the next touch or state change.
-            for (source in listOf(Offset(-68f, 17f), Offset(84f, -43f))) {
-                delay(if (source.x < 0) 560 else 1920)
-                spring = source
-                bubble.snapTo(0f)
-                bubble.animateTo(1f, tween(2176, easing = LinearEasing))
-            }
-        }
-    }
-    LaunchedEffect(taps, motion) {
-        if (motion && taps > 0) {
-            ripple.snapTo(0f)
-            ripple.animateTo(1f, tween(2100, easing = LinearEasing))
-        } else ripple.snapTo(1f)
-    }
-    LaunchedEffect(strokes, motion) {
-        if (motion && strokes > 0) {
-            swim.snapTo(0f)
-            swim.animateTo(1f, tween(1680, easing = LinearEasing))
-        } else swim.snapTo(1f)
-    }
-    val hue = if (night) Moon else Jade
-    val fish = remember { Koi() }
-    val companion = remember { Koi() }
-    Box(modifier.fillMaxWidth().clipToBounds()) {
-        Canvas(Modifier.matchParentSize().graphicsLayer()) { surface(night, hue) }
-        Canvas(
-            Modifier.matchParentSize().graphicsLayer {
-                alpha = (red.value * 3).coerceAtMost(1f) * (1 - dive.value)
-            }
-        ) {
-            if (red.value == 0f || size.minDimension <= 0) return@Canvas
-            val unit = min(size.width / 380f, size.height / 252f)
-            translate(center.x, center.y) {
-                scale(unit, unit, Offset.Zero) {
-                    val pair = ink.value
-                    val jump = if (strokes > 0 && strokes % 3 == 0) swim.value else 1f
-                    fish.draw(
-                        this,
-                        red.value,
-                        pair,
-                        swim.value,
-                        side,
-                        jump,
-                        dive.value,
-                        false,
-                        night,
-                    )
-                    if (phase == Phase.Up && pair > 0) {
-                        rotate(180f, Offset.Zero) {
-                            companion.draw(this, pair, 1f, swim.value, -side, 1f, 0f, true, night)
-                        }
-                    }
-                    if (jump < 1f) splash(hue, jump)
-                }
-            }
-        }
-        Canvas(
-            Modifier.matchParentSize().graphicsLayer().pointerInput(motion, phase) {
-                if (motion)
-                    detectTapGestures {
-                        point = it
-                        taps++
-                        if (!show || red.value == 0f || swim.value < 1f) return@detectTapGestures
-                        val unit = min(size.width / 380f, size.height / 252f)
-                        val p = (it - Offset(size.width * .5f, size.height * .5f)) / unit
-                        if (
-                            fish.hit(p) ||
-                                (phase == Phase.Up && ink.value > 0f && companion.hit(-p))
-                        ) {
-                            side = if (p.x > 0) -1f else 1f
-                            strokes++
-                        }
-                    }
-            }
-        ) {
-            if (size.minDimension <= 0) return@Canvas
-            val unit = min(size.width / 380f, size.height / 252f)
-            val tap = (point - center) / unit
-            translate(center.x, center.y) {
-                scale(unit, unit, Offset.Zero) {
-                    val touch = ripple.value
-                    if (motion && phase == Phase.Off && bubble.value < 1f)
-                        bubbleAt(spring, hue, bubble.value)
-                    if (touch < 1f) rings(tap, hue, touch, 144f)
-                }
-            }
-        }
-    }
-}
-
-// Static display list. Only a touch, a bubble or the koi disturbs the current.
-private fun DrawScope.surface(night: Boolean, hue: Color) {
-    if (size.minDimension <= 0) return
-    val rng = Random(225)
-    val deep = if (night) Color(0xff176064) else Color(0xff81c3bb)
-    val light = if (night) Moon else Color.White
-    drawRect(
-        Brush.verticalGradient(
-            0f to deep.copy(0f),
-            .25f to deep.copy(.33f),
-            .56f to deep.copy(.62f),
-            .78f to deep.copy(.32f),
-            1f to deep.copy(0f),
-        )
-    )
-    scale(size.width / 380, size.height / 360, Offset.Zero) {
-        repeat(32) { line ->
-            val y = line * 8.8f + 47
-            val band = sin(PI_F * line / 32)
             val path = Path()
-            for (i in 0..130) {
-                val x = i * 3f
-                val delta =
-                    (26 * sin(x * .014f + line * .087f) + 9 * sin(x * .029f - line * .106f) -
-                        .19f * (x - 190)) * band
-                val p = Offset(x, y + delta)
-                if (i == 0) path.moveTo(p.x, p.y) else path.lineTo(p.x, p.y)
-                val shine =
-                    (.5f + .5f * cos(.039f * x + line * .51f)) * band * (.2f + abs(x - 190) / 240)
-                if (rng.nextFloat() < .37f * shine) {
-                    val tint =
-                        when (rng.nextInt(30)) {
-                            0 -> Red
-                            in 1..12 -> hue
-                            else -> light
-                        }
-                    val q = p + Offset(0f, rng.nextFloat() * 6)
-                    drawLine(
-                        tint.copy(.72f * shine),
-                        q,
-                        q + Offset(1 + rng.nextFloat() * 3, -.55f),
-                        .9f,
-                        StrokeCap.Round,
+            for (i in -1..1) {
+                val y = i * 6.25f
+                path.moveTo(-12.5f, y)
+                path.cubicTo(-3.75f, y - 8.75f, 3.75f, y + 8.75f, 12.5f, y)
+            }
+            translate(p.x, p.y) {
+                scale(s, s, Offset.Zero) {
+                    drawPath(
+                        path,
+                        color,
+                        1 - smooth(361f, 654f, ms),
+                        style = Stroke(1.9f - .6f * smooth(170f, 590f, ms), cap = StrokeCap.Round),
                     )
                 }
             }
-            drawPath(
-                path,
-                (if (line % 4 == 0) light else hue).copy(
-                    (if (line % 4 == 0) .22f else .08f) * band
-                ),
-                style = Stroke(.62f),
-            )
         }
-        repeat(550) {
-            val p = Offset(rng.nextFloat() * 380, rng.nextFloat() * 360)
-            val a = sin(PI_F * p.y / 360).pow(2) * rng.nextFloat() * .7f
-            drawCircle(
-                if (it % 3 == 0) hue.copy(.36f * a) else light.copy(.84f * a),
-                .26f + rng.nextFloat() * .78f,
-                p,
+}
+
+private class Swimmer(black: Boolean) {
+    val fish = Koi(black)
+    val arrival = Animatable(2400f)
+    val departure = Animatable(1290f)
+    val reaction = Animatable(REST)
+    val lean = Animatable(1100f)
+    var shift = Offset.Zero
+    var away = Offset.Zero
+    var touched by mutableIntStateOf(0)
+    var missed by mutableIntStateOf(0)
+    var visible by mutableStateOf(false)
+    var lastAlpha = 0f
+    var from = 0f
+
+    fun alpha() =
+        if (!visible) from * (1 - smooth(0f, 495f, departure.value))
+        else if (fish.black) smooth(230f, 1070f, arrival.value)
+        else smooth(931f, 1570f, arrival.value)
+
+    fun shove(p: Offset) {
+        if (lean.value < 1100 || reaction.value < REST || lastAlpha < .36f) return
+        val delta = fish.middle - p
+        away = delta / max(1f, delta.getDistance())
+        missed++
+    }
+}
+
+private class Ripple(val p: Offset, val hit: Boolean) {
+    val age = Animatable(0f)
+}
+
+// No perpetual frame clock. Only changes in the business phase or a gesture start a finite tween.
+internal class PondStage(initialNight: Boolean) {
+    var night by mutableStateOf(initialNight)
+        private set
+
+    private val pulse = Animatable(790f)
+    private val fish = listOf(Swimmer(false), Swimmer(true))
+    val cancelAlpha
+        get() = smooth(180f, 340f, fish.first().arrival.value)
+
+    private val waves = mutableStateListOf<Ripple>()
+    var button by mutableStateOf(Offset.Zero)
+    var radius by mutableFloatStateOf(54f)
+    var presses by mutableIntStateOf(0)
+    private var top by mutableIntStateOf(0)
+
+    fun tap(pool: Pool, phase: Phase, dp: Offset) {
+        val bottom = if (button == Offset.Zero) pool.h * .58f else button.y - radius - 8
+        if (dp.y < 78 || dp.y > bottom) return
+        val p = pool.local(dp)
+        val active = phase == Phase.Starting || phase == Phase.Up
+        fun within(s: Swimmer, pad: Float) =
+            active && s.visible && s.lastAlpha > .36f && s.fish.hit(p - s.shift, pad)
+        val hit = fish.firstOrNull { within(it, 0f) }
+        if (hit != null) {
+            if (hit.reaction.value >= 3050) {
+                hit.fish.touch(p - hit.shift)
+                top = fish.indexOf(hit)
+                hit.touched++
+            }
+        } else fish.filter { within(it, 22f) }.forEach { it.shove(p) }
+        if (waves.size >= 4) waves.removeAt(0)
+        waves.add(Ripple(dp, hit != null))
+    }
+
+    @Composable
+    fun Draw(
+        pool: Pool,
+        phase: Phase,
+        requestedNight: Boolean,
+        motion: Boolean,
+        modifier: Modifier,
+    ) {
+        val density = LocalDensity.current.density
+        val image by
+            produceState<ImageBitmap?>(null, pool, requestedNight, density) {
+                if (pool.w <= 0 || pool.h <= 0) return@produceState
+                // Swap the controls and the water together so light text never sits on a light
+                // pool.
+                value =
+                    withContext(Dispatchers.Default) {
+                        Waterbed(pool, requestedNight).render(density).asImageBitmap()
+                    }
+                night = requestedNight
+            }
+        val crest =
+            remember(button, radius, pool) {
+                Crest(pool, pool.local(button - Offset(0f, 14f)), radius)
+            }
+        val show =
+            phase == Phase.Starting ||
+                phase == Phase.Up ||
+                phase == Phase.Recovering ||
+                phase == Phase.Waiting
+        val cold = remember { Animatable(4080f) }
+        val depth = remember { Animatable(0f) }
+        val hue = if (night) Color(0xffa2e4d5) else Color(0xff155c62)
+        val text = remember {
+            android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+                textSize = 9f
+                typeface = android.graphics.Typeface.MONOSPACE
+            }
+        }
+        var played by remember(phase) { mutableStateOf(false) }
+        LaunchedEffect(motion, phase) {
+            waves.clear()
+            if (phase == Phase.Off && motion && !played) {
+                played = true
+                cold.snapTo(0f)
+                cold.animateTo(4080f, tween(4080, easing = LinearEasing))
+            } else cold.snapTo(4080f)
+        }
+        LaunchedEffect(presses, motion) {
+            if (!motion) presses = 0
+            if (presses > 0 && motion && !pool.large) {
+                pulse.snapTo(0f)
+                pulse.animateTo(790f, tween(790, easing = LinearEasing))
+            } else pulse.snapTo(790f)
+        }
+        LaunchedEffect(phase, motion) {
+            val target = if (phase == Phase.Waiting) .48f else 0f
+            if (!motion || !show || depth.value == target) depth.snapTo(target)
+            else depth.animateTo(target, tween(880))
+        }
+        for (w in waves) key(w) {
+            LaunchedEffect(w) {
+                w.age.animateTo(1f, tween(if (w.hit) 1190 else 1710, easing = LinearEasing))
+                waves.remove(w)
+            }
+        }
+        Box(modifier) {
+            val layer = Modifier.matchParentSize().graphicsLayer()
+            Canvas(layer) {
+                image?.let {
+                    drawImage(it, dstSize = IntSize(size.width.toInt(), size.height.toInt()))
+                }
+            }
+            Canvas(layer) {
+                world(pool) {
+                    val age = cold.value
+                    if (age < 4080) {
+                        bubble(139f, 251f, 9f, (age - 120) / 1790, hue)
+                        bubble(157f, 266f, 4.4f, (age - 480) / 1420, hue)
+                        bubble(278f, 306f, 6.7f, (age - 2160) / 1840, hue)
+                    }
+                    for (s in fish) {
+                        val ms = s.reaction.value
+                        if (ms in TAKEOFF..REST)
+                            wave(s.fish.spring, hue, (ms - TAKEOFF) / 1430, 91f, .9f, .43f)
+                    }
+                }
+            }
+            fish.forEachIndexed { i, s ->
+                val other = fish[1 - i]
+                val dest = if (s.fish.black) phase == Phase.Up else show
+                val reactive = motion && dest && (phase == Phase.Starting || phase == Phase.Up)
+                LaunchedEffect(dest, motion) {
+                    val entering = dest && !s.visible
+                    s.from = s.lastAlpha
+                    s.visible = dest
+                    if (!motion || dest && !entering) {
+                        s.arrival.snapTo(2400f)
+                        s.departure.snapTo(1290f)
+                    } else if (dest) {
+                        s.departure.snapTo(1290f)
+                        if (!s.fish.black && phase != Phase.Starting) s.arrival.snapTo(2400f)
+                        else {
+                            s.arrival.snapTo(0f)
+                            val duration = if (s.fish.black) 1750 else 2350
+                            s.arrival.animateTo(
+                                duration.toFloat(),
+                                tween(duration, easing = LinearEasing),
+                            )
+                        }
+                    } else {
+                        s.arrival.snapTo(2400f)
+                        if (s.from > .002f) {
+                            s.departure.snapTo(0f)
+                            s.departure.animateTo(1290f, tween(1290, easing = LinearEasing))
+                        }
+                    }
+                }
+                LaunchedEffect(reactive, s.touched) {
+                    if (!reactive) {
+                        s.touched = 0
+                        s.reaction.snapTo(REST)
+                    } else if (s.touched > 0) {
+                        s.reaction.snapTo(0f)
+                        var landed = false
+                        s.reaction.animateTo(REST, tween(REST.toInt(), easing = LinearEasing)) {
+                            if (!landed && value >= LAND + 140) {
+                                landed = true
+                                other.shove(s.fish.landing)
+                            }
+                        }
+                    }
+                }
+                LaunchedEffect(reactive, s.missed) {
+                    if (!reactive) {
+                        s.missed = 0
+                        s.lean.snapTo(1100f)
+                    } else if (s.missed > 0) {
+                        s.lean.snapTo(0f)
+                        s.lean.animateTo(1100f, tween(1100, easing = LinearEasing))
+                    }
+                }
+                // Translate the neighbour's display list without repainting its scales.
+                Canvas(
+                    Modifier.matchParentSize().zIndex(if (top == i) 2f else 1f).graphicsLayer {
+                        val age = s.lean.value
+                        val ms = other.reaction.value
+                        val lean = 10 * smooth(0f, 300f, age) * (1 - smooth(400f, 1100f, age))
+                        val sway =
+                            smooth(TAKEOFF, 915f, ms) *
+                                (1 - smooth(1540f, 2520f, ms)) *
+                                smooth(0f, 390f, s.reaction.value)
+                        s.shift =
+                            s.away * lean +
+                                (if (i == 1) Offset(-31f, 28f) else Offset(21f, -8f)) * sway
+                        translationX = s.shift.x * pool.unit * density
+                        translationY = s.shift.y * pool.unit * density
+                    }
+                ) {
+                    val leaving = !dest && s.departure.value < 1290
+                    if (!dest && !leaving) {
+                        s.lastAlpha = 0f
+                        return@Canvas
+                    }
+                    val ms = s.reaction.value
+                    val arrival = s.arrival.value
+                    val entry =
+                        if (i == 0) span(650f, 2350f, arrival) else span(110f, 1750f, arrival)
+                    val opacity = s.alpha() * (1 - .67f * depth.value) * (1 - deep(ms))
+                    s.lastAlpha = opacity
+                    world(pool) {
+                        if (!leaving) s.fish.pose(entry, depth.value, ms)
+                        if (opacity > .002f) {
+                            val canvas = drawContext.canvas.nativeCanvas
+                            val isolate = opacity < 1 || ms in LAND..1990f
+                            if (isolate)
+                                canvas.saveLayerAlpha(
+                                    -20f,
+                                    -20f,
+                                    410f,
+                                    554f,
+                                    (opacity * 255).roundToInt(),
+                                )
+                            s.fish.draw(this, night, ms)
+                            if (isolate) canvas.restore()
+                        }
+                        if (leaving || arrival < (if (i == 0) 1830 else 1150))
+                            s.fish.lettering(
+                                this,
+                                night,
+                                if (leaving) s.departure.value else arrival,
+                                leaving,
+                                crest,
+                            )
+                    }
+                }
+            }
+            Canvas(layer.zIndex(3f)) {
+                world(pool) {
+                    for (s in fish) {
+                        val ms = s.reaction.value
+                        if (ms in TAKEOFF..REST)
+                            splash(s.fish.spring, hue, (ms - TAKEOFF) / 995, .79f, false)
+                        if (ms in LAND..REST)
+                            splash(s.fish.landing, hue, (ms - LAND) / 1500, 1.17f, true)
+                    }
+                }
+                scale(density, density, Offset.Zero) {
+                    for (w in waves) {
+                        val t = w.age.value
+                        wave(w.p, hue, t, if (w.hit) 72f else 131f, if (w.hit) .6f else 1f, .56f)
+                        if (!w.hit)
+                            repeat(70) { i ->
+                                val a = i * 2.4f
+                                val r = 135 * (1 - (1 - t).pow(2)) * (.9f + .2f * noise[i + 82])
+                                val j = i % 6
+                                text.color =
+                                    hue.copy(
+                                            (noise[i + 6] * sin(PI_F * sqrt(t)) * .85f)
+                                                .coerceAtLeast(0f)
+                                        )
+                                        .toArgb()
+                                drawContext.canvas.nativeCanvas.drawText(
+                                    "~.¸:-°",
+                                    j,
+                                    j + 1,
+                                    w.p.x + cos(a) * r,
+                                    w.p.y + sin(a) * r * .54f - cos(a) * r * .07f,
+                                    text,
+                                )
+                            }
+                    }
+                }
+            }
+        }
+    }
+
+    @Composable
+    fun Lift(pool: Pool, phase: Phase, modifier: Modifier) {
+        val crest =
+            remember(button, radius, pool) {
+                Crest(pool, pool.local(button - Offset(0f, 14f)), radius)
+            }
+        Canvas(modifier.graphicsLayer()) {
+            if (pulse.value < 790)
+                scale(density, density, Offset.Zero) {
+                    wave(
+                        button,
+                        if (night) Color(0xffa2e4d5) else Color(0xff155c62),
+                        pulse.value / 790,
+                        radius * 1.62f,
+                        .52f,
+                        1f,
+                    )
+                }
+            if (phase == Phase.Starting)
+                world(pool) { crest.draw(this, fish.first().arrival.value, night) }
+        }
+    }
+}
+
+private inline fun DrawScope.world(pool: Pool, block: DrawScope.() -> Unit) {
+    translate(pool.origin.x * density, pool.origin.y * density) {
+        scale(pool.unit * density, pool.unit * density, Offset.Zero, block)
+    }
+}
+
+private fun DrawScope.wave(
+    p: Offset,
+    hue: Color,
+    t: Float,
+    radius: Float,
+    opacity: Float,
+    ratio: Float,
+) {
+    if (t <= 0 || t >= 1) return
+    rotate(-4.6f, p) {
+        for (i in 0..2) {
+            val u = (t - i * .13f) / .74f
+            if (u <= 0 || u >= 1) continue
+            val r = 2 + radius * (1 - (1 - u).pow(2))
+            val v = Offset(r, r * ratio)
+            val size = Size(r * 2, v.y * 2)
+            val a = (1 - u) * opacity
+            drawOval(hue.copy(.86f * a), p - v, size, style = Stroke(1.7f - u))
+            drawOval(
+                Color.White.copy(.81f * a),
+                p - v - Offset(0f, 2f),
+                size,
+                style = Stroke(1.25f),
+            )
+            drawArc(
+                Color.White.copy(.63f * a),
+                28f,
+                113f,
+                false,
+                p - v - Offset(0f, 3f),
+                size,
+                style = Stroke(2.2f),
             )
         }
     }
 }
 
-private fun DrawScope.rings(p: Offset, hue: Color, age: Float, reach: Float) {
-    for (n in 0..2) {
-        val t = (age - n * .12f) / .76f
-        if (t !in 0f..1f) continue
-        val r = (1 - (1 - t).pow(2)) * reach + 2f
-        val v = Offset(r, r * .59f)
-        drawOval(
-            hue.copy(.78f * (1 - t)),
-            p - v,
-            Size(2 * v.x, 2 * v.y),
-            style = Stroke(1.4f - t * .8f),
-        )
-        drawOval(
-            Color.White.copy(.66f * (1 - t)),
-            p - v - Offset(0f, 2f),
-            Size(2 * v.x, 2 * v.y),
-            style = Stroke(1f),
-        )
+private fun DrawScope.bubble(x: Float, y: Float, r: Float, t: Float, hue: Color) {
+    if (t <= 0 || t >= 1) return
+    if (t >= .52f) {
+        wave(Offset(x, y), hue, (t - .52f) / .48f, 8 * r, .92f, .47f)
+        return
     }
-}
-
-private fun DrawScope.bubbleAt(source: Offset, hue: Color, age: Float) {
-    val size = if (source.x < 0) 7f else 5f
-    if (age < .38f) {
-        val t = age / .38f
-        val p = source + Offset(-6 * sin(PI_F * t), (1 - t) * 24)
-        val opacity = min(t * 4, 1f) * min((1 - t) * 9, 1f)
-        val r = size * sqrt(t)
-        drawCircle(Color.White.copy(.28f * opacity), r, p)
-        drawCircle(hue.copy(.72f * opacity), r, p, style = Stroke(1f))
-        drawArc(
-            Color.White.copy(.96f * opacity),
-            196f,
-            62f,
-            false,
-            p - Offset(r * .78f, r * .78f),
-            Size(1.56f * r, 1.56f * r),
-            style = Stroke(max(.8f, r * .15f), cap = StrokeCap.Round),
-        )
-    }
-    if (age < .35f) return
-    val t = (age - .35f) / .65f
-    val r = size * (1 + 9 * t * (2 - t))
-    val v = Offset(r, r * .43f)
-    val opacity = (1 - t).pow(2)
-    drawOval(hue.copy(.7f * opacity), source - v, Size(2 * v.x, 2 * v.y), style = Stroke(1.3f - t))
-    drawArc(
-        Color.White.copy(.92f * opacity),
-        16f,
-        125f,
-        false,
-        source - v - Offset(0f, 1.6f),
-        Size(2 * v.x, 2 * v.y),
-        style = Stroke(1.6f - t),
+    val age = t / .52f
+    val p = Offset(x + 5 * sin(age * 6) * (1 - age), y + 36 * (1 - age))
+    val radius = r * smooth(0f, .46f, age) * (1 - .15f * smooth(.83f, 1f, age))
+    if (radius < .04f) return
+    drawCircle(
+        Brush.radialGradient(
+            listOf(Color(0x03e1fffe), Color(0x22e9fffa), Color(0xa8ffffff)),
+            p,
+            radius,
+        ),
+        radius,
+        p,
     )
+    drawCircle(hue.copy(.8f), radius, p, style = Stroke(.89f))
+    val v = radius * .73f
+    drawArc(
+        Color.White,
+        197f,
+        62f,
+        false,
+        p - Offset(v, v),
+        Size(2 * v, 2 * v),
+        style = Stroke(radius * .18f),
+    )
+    drawCircle(Color.White, radius * .12f, p + Offset(.46f, .46f) * radius)
 }
 
-private fun DrawScope.splash(hue: Color, t: Float) {
-    val p = Offset(28f, 5f)
-    rings(p, hue, (t - .43f) * 1.8f, 124f)
-    val k = (t - .4f) * 2.8f
-    if (k !in 0f..1f) return
-    repeat(22) { n ->
-        val a = n * 2.4f
-        val distance = 44f + (n * 13) % 60
-        val q =
+private fun DrawScope.splash(p: Offset, hue: Color, t: Float, power: Float, rings: Boolean) {
+    if (t <= 0 || t >= 1) return
+    if (rings) wave(p, hue, t, 117 * power, .94f, .47f)
+    val u = t * 2.6f
+    if (u < 1) {
+        val path = Path()
+        val lift = sin(PI_F * u) * power
+        repeat(26) { i ->
+            val a = (i + noise[90 + i]) * 2 * PI_F / 26
+            val dx = cos(a)
+            val dy = sin(a) * .42f
+            val h = lift * (4 + noise[50 + i].pow(2) * 22)
+            val r = (16 + 44 * u) * power * (.83f + .31f * noise[i + 46])
+            val x = p.x + dx * r
+            val y = p.y + dy * r - dx * r * .08f
+            path.moveTo(x - 8 * dy, y + 3 * dx)
+            path.quadraticTo(x + dx * 4, y - h * .42f, x + dx * h * .76f, y - h)
+            path.quadraticTo(x + dx * 6, y - 2, x + 15 * dy, y - 5 * dx)
+            drawCircle(
+                Color.White.copy(.8f * lift),
+                1.4f * lift * noise[900 + i],
+                Offset(x + dx * h * .76f, y - h),
+            )
+        }
+        drawPath(path, Color(0xffd6fffb), .45f * lift)
+        drawPath(path, Color.White, .44f * lift, style = Stroke(.86f))
+    }
+    for (i in 0..38) {
+        val age = t * (1.65f + noise[i])
+        if (age >= 1) continue
+        val a = i * 2.4f
+        val d = (29 + noise[i + 80] * 66) * age * power
+        val pos =
             p +
                 Offset(
-                    cos(a) * distance * k,
-                    sin(a) * distance * k * .6f - 4 * k * (1 - k) * (15 + n * 2),
+                    cos(a) * d,
+                    sin(a) * d * .54f - 4 * age * (1 - age) * (8 + noise[i + 32] * 53) * power,
                 )
-        drawCircle((if (n % 3 == 0) Color.White else hue).copy(1 - k), 2.5f - k * 2, q)
+        val r = (1 - age) * (1 + noise[i + 156] * 2.7f) * sqrt(power)
+        drawCircle(hue.copy(.51f), r, pos + Offset(0f, 1f))
+        drawCircle(Color.White.copy(.87f), r, pos)
     }
 }
