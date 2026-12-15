@@ -33,7 +33,7 @@ final class Pond: NSView {
     private var now: Double { ProcessInfo.processInfo.systemUptime }
     private var started = -Double.infinity
     private var redSurfaced = -Double.infinity
-    private let rest = [88.0, 88 + orbit.lap * 0.42]
+    private let rest = [84.0, 207.0]
     private var origin = [0.0, 0.0]
     private var reopened = -Double.infinity
     private var diving = 0
@@ -127,7 +127,7 @@ final class Pond: NSView {
                 origin[0] = emerging ? -36 : positions[0]
             case .connected:
                 origin[0] = emerging ? -36 : positions[0]
-                origin[1] = rest[1] - 91
+                origin[1] = rest[1] - 137
             case .off:
                 if previous != nil && previous != .error {
                     diving = previous == .connected ? 2 : 1
@@ -141,8 +141,8 @@ final class Pond: NSView {
     }
 
     private func active(_ t: Double) -> Bool {
-        let duration = state == .off ? (diving > 0 ? 1.25 : 3.1) : 4.4
-        return t - started < duration || t - reopened < 1.08 || t - shy < 1.45 || t - leap < 2.1 || t - skim < 1.08
+        let duration = state == .off ? (diving > 0 ? 1.25 : 3.1) : state == .connected ? 5.3 : 4
+        return t - started < duration || t - reopened < 1.08 || t - shy < 2 || t - leap < 2.1 || t - skim < 1.08
     }
 
     private func wake() {
@@ -166,7 +166,9 @@ final class Pond: NSView {
         let age = t - started
         let start = origin[index]
         if diving > 0 { return start + 34 * smooth(age / 0.95) }
-        let travel = index == 0 ? smooth(age / 3.85) : smooth((age - 0.48) / 3.92)
+        let travel = index == 0
+            ? 0.64 * smooth(age / 1.6) + 0.36 * smooth((age - 1.95) / 1.95)
+            : 0.43 * smooth((age - 0.48) / 2.25) + 0.57 * smooth((age - 3.1) / 2.1)
         return start + (rest[index] - start) * travel + offset(index, at: t)
     }
 
@@ -174,7 +176,9 @@ final class Pond: NSView {
         guard touched == index else { return offsets[index] }
         let age = t - leap
         let jump = leap.isFinite ? -9 * smooth(age / 0.25) + 84 * smooth((age - 0.23) / 0.81) + 17 * smooth((age - 0.86) / 0.68) : 0
-        return offsets[index] + jump + (shy.isFinite ? 25 * smooth((t - shy) / 0.86) : 0)
+        let reaction = t - shy
+        let dart = -6 * smooth(reaction / 0.22) + 67 * smooth((reaction - 0.21) / 0.94) + 19 * smooth((reaction - 1) / 0.95)
+        return offsets[index] + jump + (shy.isFinite ? dart : 0)
     }
 
     private func nearest(_ event: NSEvent, at t: Double) -> (index: Int, distance: Double)? {
@@ -183,9 +187,10 @@ final class Pond: NSView {
         var closest = (0, Double.infinity)
         for index in 0...1 {
             let s = head(index, at: t)
+            let x = index == 0 ? location.x : bounds.width - location.x
             for k in stride(from: 0, to: 96, by: 5) {
-                let p = world(s - Double(k) * (index == 0 ? 1 : 0.83))
-                let d = hypot(p.x - location.x, p.y - 30 - location.y)
+                let p = world(s - Double(k) * (index == 0 ? 0.92 : 0.78))
+                let d = hypot(p.x - x, p.y - 30 - location.y)
                 if d < closest.1 { closest = (index, d) }
             }
         }
@@ -202,21 +207,22 @@ final class Pond: NSView {
         }
         guard let hit = nearest(event, at: t) else { return }
         if hit.distance > 40 { ready = true }
-        guard ready, hit.distance < 17, t - shy > 1.45 else { return }
+        guard ready, hit.distance < 24, t - shy > 2 else { return }
+        skimWater(event, at: t)
         react(to: hit.index, at: t, jumping: false)
     }
 
     override func mouseDown(with event: NSEvent) {
+        guard state == .off || state == .connected else { return }
         let t = now
+        skimWater(event, at: t)
         if let hit = nearest(event, at: t), hit.distance < 23 {
             react(to: hit.index, at: t, jumping: true)
-        } else if state == .off || state == .connected {
-            skimWater(event, at: t)
         }
     }
 
     private func skimWater(_ event: NSEvent, at t: Double) {
-        guard visible, !reduced, t - skim > 1.08 else { return }
+        guard visible, !reduced, event.type == .leftMouseDown || t - skim > 1.08 else { return }
         let p = convert(event.locationInWindow, from: nil)
         let x = p.x - bounds.midX, y = p.y - bounds.midY
         guard hypot(x / 146, y / 53) < 1, hypot(x, y) > 36 else { return }
@@ -261,11 +267,15 @@ final class Pond: NSView {
         c.translateBy(x: 0, y: -30)
         let t = now
         let age = t - started
-        if t - skim < 1.08 { ripple(c, contact, t - skim, 22) }
+        if t - skim < 1.08 { contactRipple(c, contact, t - skim) }
         if state == .off && diving == 0 && age < 3.1 { opening(c, age) }
         if state == .error || (state == .off && (diving == 0 || age > 1.25)) { return }
         let count = diving > 0 ? diving : state == .connected ? 2 : 1
         for i in 0..<count {
+            if i == 1 {
+                c.translateBy(x: bounds.width, y: 0)
+                c.scaleBy(x: -1, y: 1)
+            }
             let s = head(i, at: t)
             let surfaced = i == 0 ? t - redSurfaced : age - 0.48
             let fade = diving > 0 ? 1 - smooth(age / 0.9) : smooth(surfaced / 0.78)
