@@ -13,8 +13,10 @@ pub enum Tint {
 
 impl Tint {
     pub fn for_view(v: &segue_app_core::model::View) -> Self {
-        if v.dns_blocked || v.alert.as_ref().is_some_and(|a| a.danger) {
+        if v.alert.as_ref().is_some_and(|a| a.danger) {
             Tint::Red
+        } else if v.ai_unconfirmed || v.route_blocked {
+            Tint::Amber
         } else {
             Self::of(v.phase)
         }

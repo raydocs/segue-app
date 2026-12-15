@@ -257,9 +257,10 @@ fn hero(screen: Signal<Screen>, tint: Memo<Tint>, control: Control) -> impl Into
                     text(move || control.chip())
                         .style_when(
                             move || {
-                                offline()
-                                    || phase.get() == Some(Phase::Connected)
-                                    || phase.get() == Some(Phase::Off)
+                                !screen.with(|s| s.view.ai_unconfirmed || s.view.route_blocked)
+                                    && (offline()
+                                        || phase.get() == Some(Phase::Connected)
+                                        || phase.get() == Some(Phase::Off))
                             },
                             |s| s.hidden(),
                         )
@@ -291,13 +292,7 @@ fn hero(screen: Signal<Screen>, tint: Memo<Tint>, control: Control) -> impl Into
                                 _ => SharedString::from(screen.with(|s| s.view.title.clone())),
                             })
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_size(move || {
-                                px(if screen.with(|s| s.view.dns_blocked) {
-                                    18.0
-                                } else {
-                                    21.0
-                                })
-                            }),
+                            .text_size(px(21.0)),
                         )
                         .child(
                             text(move || {
@@ -324,6 +319,19 @@ fn hero(screen: Signal<Screen>, tint: Memo<Tint>, control: Control) -> impl Into
                         .style_when(expanded, |s| s.w(px(348.0)).h(px(144.0)))
                         .child(pond::water(phase))
                         .child(master_switch(screen, tint, phase, control))
+                        .child(
+                            ui::btn("重新检测", Kind::Accent, tint, move || {
+                                control.recheck()
+                            })
+                            .w(px(96.))
+                            .h(px(40.))
+                            .rounded_full()
+                            .disabled(move || control.pending() || control.disabled())
+                            .style_when(
+                                move || !screen.with(|s| s.view.route_blocked && !s.view.switch_on),
+                                |s| s.hidden(),
+                            ),
+                        )
                         // Neither target overlaps the switch that returns on recovery.
                         .child(
                             view()
@@ -332,11 +340,29 @@ fn hero(screen: Signal<Screen>, tint: Memo<Tint>, control: Control) -> impl Into
                                 .gap(px(68.0))
                                 .style_when(move || !offline(), |s| s.hidden())
                                 .child(
-                                    ui::btn("立即重试", Kind::Accent, tint, move || {
-                                        if offline() && !control.pending() && !control.disabled() {
-                                            control.connect();
-                                        }
-                                    })
+                                    ui::btn(
+                                        move || {
+                                            if screen.with(|s| s.view.route_blocked) {
+                                                "重新检测"
+                                            } else {
+                                                "立即重试"
+                                            }
+                                        },
+                                        Kind::Accent,
+                                        tint,
+                                        move || {
+                                            if offline()
+                                                && !control.pending()
+                                                && !control.disabled()
+                                            {
+                                                if screen.with(|s| s.view.route_blocked) {
+                                                    control.recheck();
+                                                } else {
+                                                    control.connect();
+                                                }
+                                            }
+                                        },
+                                    )
                                     .w(px(96.))
                                     .h(px(40.))
                                     .rounded_full()
@@ -416,6 +442,7 @@ impl Control {
                 Phase::Connecting => "取消",
                 Phase::ProtectedOffline => "停止重试",
                 _ if s.view.switch_on => "断开",
+                _ if s.view.route_blocked => "重新检测",
                 _ => "连接",
             }),
         }
@@ -441,9 +468,15 @@ impl Control {
                 Request::Disconnecting
             });
             disconnect(screen, request);
+        } else if screen.with(|s| s.view.route_blocked) {
+            self.recheck();
         } else {
             self.connect();
         }
+    }
+
+    fn recheck(self) {
+        act(self.screen, |c| async move { c.recheck().await });
     }
 
     fn connect(self) {
@@ -484,7 +517,10 @@ fn master_switch(
     let action = move || control.action();
     switch()
         .style_when(
-            move || phase.get() == Some(Phase::ProtectedOffline),
+            move || {
+                phase.get() == Some(Phase::ProtectedOffline)
+                    || screen.with(|s| s.view.route_blocked && !s.view.switch_on)
+            },
             |s| s.hidden(),
         )
         .checked(move || screen.with(|s| s.view.switch_on))
@@ -564,20 +600,35 @@ fn band() -> View {
 }
 
 fn conflict(screen: Signal<Screen>, tint: Memo<Tint>) -> impl IntoElement {
-    let s = move || screen.with(|s| s.view.conflict.clone());
     band()
+        .flex_row()
+        .items_center()
+        .min_h(px(61.))
         .style_when(
-            move || s().is_none() || screen.with(|s| s.view.restore_confirm),
+            move || {
+                screen.with(|s| {
+                    s.view.conflict.is_none()
+                        || s.view.restore_confirm
+                        || s.view.alert.as_ref().is_some_and(|a| a.danger)
+                })
+            },
             |st| st.hidden(),
         )
-        .child(ui::line(s, 13., ui::warning))
         .child(
-            ui::actions().child(
-                ui::btn("已处理，重新检测", Kind::Accent, tint, move || {
-                    act(screen, |c| async move { c.recheck().await })
-                })
-                .disabled(move || screen.with(|s| s.view.busy))
-                .style_when(move || screen.with(|s| !s.view.dns_blocked), |s| s.hidden()),
+            text(move || screen.with(|s| s.view.conflict.unwrap_or_default()))
+                .flex_1()
+                .min_w(px(0.))
+                .text_size(px(13.))
+                .text_color(ui::warning),
+        )
+        .child(
+            ui::btn("重新检测", Kind::Plain, tint, move || {
+                act(screen, |c| async move { c.recheck().await })
+            })
+            .disabled(move || screen.with(|s| s.view.busy))
+            .style_when(
+                move || screen.with(|s| !s.view.ai_unconfirmed),
+                |s| s.hidden(),
             ),
         )
 }
@@ -595,7 +646,7 @@ fn alert(screen: Signal<Screen>, tint: Memo<Tint>, control: Control) -> impl Int
             move || {
                 screen.with(|s| {
                     s.view.restore_confirm
-                        || ((s.view.dns_blocked || s.view.phase == Phase::ProtectedOffline)
+                        || ((s.view.ai_unconfirmed || s.view.phase == Phase::ProtectedOffline)
                             && s.view
                                 .alert
                                 .as_ref()
@@ -1455,6 +1506,9 @@ fn connection_details(v: &CoreView, diagnostic: bool) -> View {
         details = details.child(row("AI 保护", v.rules.into()));
     }
     if !diagnostic {
+        if let Some(detail) = &v.conflict_detail {
+            details = details.child(text(detail.clone()).text_color(ui::muted));
+        }
         if let Some(node) = &v.current_node {
             let role = match carrier.and_then(|c| c.rung) {
                 Some(0) => "主线路",

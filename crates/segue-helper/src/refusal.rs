@@ -70,6 +70,7 @@ codes!(RefusalCode {
     /// Intent is clear; the layer release failed and is being retried.
     ReleaseFailed => "release_failed",
     // Windows.
+    TunDefault => "tun_default",
     /// Another program's NRPT rule names an armed suffix; that name is not held.
     NrptRuleForeign => "nrpt_rule_foreign",
     /// A Group Policy NRPT table exists, so Windows ignores local rules.

@@ -23,6 +23,8 @@ use crate::wfp::PROVIDER_KEY;
 /// Another virtual adapter holds the default route or a public route of /8
 /// or shorter: a TUN mode such as Clash's, or a full-tunnel VPN.
 pub const TUN_ROUTE: &str = "tun_route";
+/// A tunnel wins both halves of one address family without Segue.
+pub const TUN_DEFAULT: &str = "tun_default";
 /// A system (WinINet) proxy points at a live local listener.
 pub const SYSTEM_PROXY: &str = "system_proxy";
 /// The automatic proxy (PAC) URL is served by a live local listener.
@@ -175,6 +177,10 @@ pub struct RouteEntry {
     pub description: String,
     /// A WinTun, TUN, tunnel or PPP interface rather than a network card.
     pub virtual_adapter: bool,
+    /// Only a confirmed tunnel can block connection, not e.g. virtual Ethernet.
+    pub tunnel: bool,
+    /// Route plus family-specific interface metric, if both are available.
+    pub cost: Option<u64>,
     /// The program that created the adapter, when the machine says (a
     /// WinTun adapter belongs to the process that made it).
     pub program: Option<String>,
@@ -201,17 +207,46 @@ pub fn is_takeover_route(destination: IpAddr, prefix: u8) -> bool {
     }
 }
 
-/// One conflict per virtual adapter other than Segue's that holds a
-/// takeover route.
+/// Compare defaults and split defaults without our own /1s, so starting
+/// Segue first doesn't hide another VPN. Ties and missing costs are advisory.
+fn winner(routes: &[RouteEntry], own: Option<u64>, v4: bool, high: bool) -> Option<u64> {
+    let candidates = routes.iter().filter(|r| {
+        Some(r.luid) != own
+            && r.destination.is_ipv4() == v4
+            && r.prefix <= 1
+            && (r.prefix == 0
+                || match r.destination {
+                    IpAddr::V4(a) => a.octets()[0] >= 128,
+                    IpAddr::V6(a) => a.octets()[0] >= 128,
+                } == high)
+    });
+    let prefix = candidates.clone().map(|r| r.prefix).max()?;
+    let mut best = u64::MAX;
+    let mut luid = None;
+    for r in candidates.filter(|r| r.prefix == prefix) {
+        let cost = r.cost?;
+        if cost < best {
+            best = cost;
+            luid = Some(r.luid);
+        } else if cost == best && luid != Some(r.luid) {
+            luid = None;
+        }
+    }
+    luid
+}
+
+/// One conflict per virtual adapter other than Segue's.
 pub fn tun_conflicts(routes: &[RouteEntry], own_luid: Option<u64>) -> Vec<Conflict> {
+    let defaults = [true, false].map(|v4| {
+        let low = winner(routes, own_luid, v4, false)?;
+        (winner(routes, own_luid, v4, true) == Some(low)).then_some(low)
+    });
     let mut seen: Vec<u64> = Vec::new();
     let mut found = Vec::new();
     for route in routes {
         if !route.virtual_adapter
             || Some(route.luid) == own_luid
             || seen.contains(&route.luid)
-            || is_segue_name(&route.alias)
-            || is_segue_name(&route.description)
             || !is_takeover_route(route.destination, route.prefix)
         {
             continue;
@@ -221,7 +256,12 @@ pub fn tun_conflicts(routes: &[RouteEntry], own_luid: Option<u64>) -> Vec<Confli
             .program
             .clone()
             .or_else(|| adapter_owner(&route.description, &route.alias));
-        found.push(Conflict::new(TUN_ROUTE, owner, route.alias.clone()));
+        let kind = if route.tunnel && defaults.contains(&Some(route.luid)) {
+            TUN_DEFAULT
+        } else {
+            TUN_ROUTE
+        };
+        found.push(Conflict::new(kind, owner, route.alias.clone()));
     }
     found
 }
@@ -521,6 +561,52 @@ mod tests {
     }
 
     #[test]
+    fn a_tunnel_must_win_both_halves_in_the_same_family() {
+        let row = |luid, ip: &str, prefix, cost| RouteEntry {
+            luid,
+            destination: ip.parse().unwrap(),
+            prefix,
+            cost: Some(cost),
+            alias: "tun".into(),
+            description: String::new(),
+            program: None,
+            virtual_adapter: luid != 1,
+            tunnel: luid != 1,
+        };
+        let blocked = |rows: &[RouteEntry]| {
+            tun_conflicts(rows, Some(9))
+                .iter()
+                .any(|c| c.kind == TUN_DEFAULT)
+        };
+        let mut rows = vec![
+            row(1, "0.0.0.0", 0, 20),
+            row(2, "100.64.0.0", 10, 1),
+            row(2, "fd7a:115c:a1e0::", 48, 1),
+            row(2, "192.0.2.0", 24, 1),
+        ];
+        assert!(tun_conflicts(&rows, None).is_empty());
+        rows.push(row(2, "0.0.0.0", 0, 30));
+        assert!(!blocked(&rows));
+        rows[0].cost = Some(30);
+        assert!(!blocked(&rows));
+        rows[0].cost = Some(31);
+        assert!(blocked(&rows));
+        rows[0].cost = None;
+        assert!(!blocked(&rows));
+        rows.push(row(2, "128.0.0.0", 1, 50));
+        rows.push(row(2, "::", 1, 50));
+        assert!(!blocked(&rows));
+        rows.push(row(9, "8000::", 1, 1));
+        rows.push(row(2, "8000::", 1, 50));
+        assert!(blocked(&rows));
+        rows.pop();
+        rows.push(row(2, "0.0.0.0", 1, 50));
+        assert!(blocked(&rows));
+        rows.push(row(1, "0.0.0.0", 1, 49));
+        assert!(!blocked(&rows));
+    }
+
+    #[test]
     fn virtual_adapters_with_takeover_routes_are_named() {
         let route = |luid, dest: IpAddr, prefix, alias: &str, desc: &str, virt| RouteEntry {
             luid,
@@ -529,6 +615,8 @@ mod tests {
             alias: alias.into(),
             description: desc.into(),
             virtual_adapter: virt,
+            tunnel: virt,
+            cost: None,
             program: None,
         };
         let v4 = |a, b, c, d| IpAddr::V4(Ipv4Addr::new(a, b, c, d));

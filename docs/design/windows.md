@@ -204,12 +204,33 @@ Mac. A block-all is never persisted.
 
 ### 2.4 Arm, disarm, watchdog
 
-- **Arm:** persist intent → WFP → NRPT → start the kernel.
+- **Arm:** check competing routes → persist intent → WFP → NRPT → start the kernel.
 - **Disarm** (user action only): clear intent → delete Segue NRPT rules and
   read back → delete Segue WFP objects by provider key → flush the resolver
   cache. Names are released before CIDRs.
 - **Watchdog:** stops the kernel 12 s after it loses its exit
   (`WAIT_DEADLINE`) and never touches intent.
+
+The Windows service compares active IPv4 and IPv6 defaults and split defaults,
+excluding Segue by LUID. Longest prefix wins, then route plus interface metric.
+Only a type 53 virtual interface winning both halves of one family triggers
+`tun_default`. A tie, unknown cost, a single broad route, system proxy or PAC
+is advisory. Tailnet and subnet routes alone do not block. This heuristic does
+not prove reachability or cover arbitrary partitions, policy routing or filters.
+
+Arm rescans before writing intent. Route changes through /8, wake and a status
+read after a route or DNS conflict invalidate the ten-second scan cache. The
+tray offers Recheck instead of Connect for a competing default. It reports
+adapter and rule observations in connection details without assigning blame.
+A connected tunnel alone cannot confirm AI protection: unresolved conflicts or
+missing tunnel and DNS evidence keep that claim out of the window and tray.
+
+An armed takeover withdraws
+the tunnel permit, returns names to Guard and stops our child without clearing
+intent. When the conflict clears, normal supervision resumes. Forced termination
+can leave physical exit host routes; never delete a pre-existing row on restart.
+New Windows TUN bundles use an ephemeral loopback proxy port instead of 1080;
+older bundles need a sync. DNS and the control API keep their existing addresses.
 
 ### 2.5 Stated leaks
 
