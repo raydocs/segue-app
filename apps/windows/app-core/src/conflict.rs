@@ -16,7 +16,7 @@ pub fn line(conflict: &Conflict) -> String {
     let who = conflict.owner.as_deref().unwrap_or(SOMEONE);
     let what = &conflict.detail;
     match conflict.kind.as_str() {
-        TUN_DEFAULT => format!("{who} 的虚拟网卡 {what} 正在使用默认路由。Segue 暂不连接，请检查出口节点或全局 TUN 设置。"),
+        TUN_DEFAULT => format!("{who} 正在使用默认路由。请检查出口节点或全局 TUN 设置。"),
         TUN_ROUTE => format!("{who} 的虚拟网卡 {what} 配置了大范围路由，部分流量可能经过它。"),
         WFP_BLOCK => format!(
             "{who} 的防火墙中有 {what}，可能影响 Segue 的隧道。请向网络管理员确认。"

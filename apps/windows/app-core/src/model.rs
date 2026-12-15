@@ -620,6 +620,7 @@ impl Model {
         // The tunnel is up, but another program blocks Segue's DNS, so AI
         // names do not resolve: never a plain "connected".
         let dns_blocked = !stale && conflict::blocks_dns(&conflicts);
+        let competing = !stale && conflicts.iter().any(|c| c.kind == conflict::TUN_DEFAULT);
 
         let phase = if unavailable || revoked || degraded || stale {
             Phase::Failed
@@ -638,7 +639,7 @@ impl Model {
         };
 
         let chip = match phase {
-            _ if dns_blocked || error.is_some() => "需要处理",
+            _ if competing || dns_blocked || error.is_some() => "需要处理",
             Phase::Connected => "AI 保护已生效",
             Phase::Connecting => "正在建立隧道",
             Phase::ProtectedOffline => "AI 访问已暂停",
@@ -661,6 +662,9 @@ impl Model {
                 ),
             ),
             Phase::Connecting => ("正在连接…", "连接完成前，AI 服务暂不可用".into()),
+            Phase::ProtectedOffline if competing => {
+                ("AI 访问已暂停", "路由冲突解除后自动重试".into())
+            }
             Phase::ProtectedOffline if service_error == Some("kernel_reconnect_timeout") => {
                 ("AI 访问已暂停", "联网后自动重试，停止将解除保护".into())
             }
@@ -685,8 +689,10 @@ impl Model {
                     "系统保护服务拒绝了当前应用的签名授权".into(),
                 ),
                 _ if kernel_failed => ("内核服务异常", "AI 服务暂不可用，请重新连接".into()),
+                _ if competing && !armed => ("暂未连接", "其他 VPN 正在使用默认路由".into()),
                 _ => ("连接出现异常", "无法确认保护状态，请重新检测".into()),
             },
+            Phase::Off if competing => ("暂未连接", "其他 VPN 正在使用默认路由".into()),
             _ => ("保护已关闭", "连接后，AI 将走专属节点".into()),
         };
 
@@ -1046,7 +1052,7 @@ fn service_error_copy(error: &ClientError) -> (String, Option<String>) {
 pub fn refusal_copy(code: &str) -> String {
     let action = match code {
         "tun_default" => {
-            "另一个 VPN 正在使用默认路由。请先确认是否需要保留它的出口节点或全局隧道，再重试。"
+            "为避免与其他 VPN 的默认路由冲突，Segue 未启动新隧道。请在路由变更后重试。"
         }
         "intent_write_failed" => {
             "未能保存 AI 保护意图，系统状态没有改变。请重试；仍失败时使用「急救恢复网络」。"

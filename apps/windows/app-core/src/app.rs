@@ -831,6 +831,17 @@ mod tests {
         assert!(kinds.iter().any(|k| k.starts_with("health:")), "{kinds:?}");
     }
 
+    #[tokio::test]
+    async fn a_known_default_conflict_is_not_an_unknown_protection_state() {
+        let app = app("refuse:tun_default");
+        let before = app.refresh().await;
+        assert_eq!(before.title, "暂未连接");
+        assert!(before.conflict.unwrap().contains("Tailscale"));
+        let after = app.connect().await;
+        assert_eq!(after.title, "暂未连接");
+        assert_eq!(after.chip, "需要处理");
+    }
+
     /// Another program's TUN takeover is shown with its name, reported once
     /// as its kind only, and named as the reason of the failed connect.
     #[tokio::test]
