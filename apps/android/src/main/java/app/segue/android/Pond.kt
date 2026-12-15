@@ -127,6 +127,7 @@ internal fun Pond(phase: Phase, night: Boolean, motion: Boolean, modifier: Modif
     }
     val hue = if (night) Moon else Jade
     val fish = remember { Koi() }
+    val companion = remember { Koi() }
     Box(modifier.fillMaxWidth().clipToBounds()) {
         Canvas(Modifier.matchParentSize().graphicsLayer()) { surface(night, hue) }
         Canvas(
@@ -153,7 +154,7 @@ internal fun Pond(phase: Phase, night: Boolean, motion: Boolean, modifier: Modif
                     )
                     if (phase == Phase.Up && pair > 0) {
                         rotate(180f, Offset.Zero) {
-                            fish.draw(this, pair, 1f, swim.value, -side, 1f, 0f, true, night)
+                            companion.draw(this, pair, 1f, swim.value, -side, 1f, 0f, true, night)
                         }
                     }
                     if (jump < 1f) splash(hue, jump)
@@ -161,13 +162,19 @@ internal fun Pond(phase: Phase, night: Boolean, motion: Boolean, modifier: Modif
             }
         }
         Canvas(
-            Modifier.matchParentSize().graphicsLayer().pointerInput(motion, show) {
+            Modifier.matchParentSize().graphicsLayer().pointerInput(motion, phase) {
                 if (motion)
                     detectTapGestures {
                         point = it
                         taps++
-                        if (show && swim.value == 1f) {
-                            side = if (it.x > size.width * .5f) -1f else 1f
+                        if (!show || red.value == 0f || swim.value < 1f) return@detectTapGestures
+                        val unit = min(size.width / 380f, size.height / 252f)
+                        val p = (it - Offset(size.width * .5f, size.height * .5f)) / unit
+                        if (
+                            fish.hit(p) ||
+                                (phase == Phase.Up && ink.value > 0f && companion.hit(-p))
+                        ) {
+                            side = if (p.x > 0) -1f else 1f
                             strokes++
                         }
                     }
@@ -295,42 +302,35 @@ private fun DrawScope.rings(p: Offset, hue: Color, age: Float, reach: Float) {
 private fun DrawScope.bubbles(hue: Color, age: Float, alpha: Float) {
     fun bead(x: Float, y: Float, r: Float, opacity: Float = alpha) {
         val p = Offset(x, y)
-        drawCircle(hue.copy(.15f * opacity), r, p + Offset(1f, r * .23f))
-        drawCircle(
-            Brush.radialGradient(
-                listOf(
-                    Color.White.copy(.7f * opacity),
-                    hue.copy(.08f * opacity),
-                    hue.copy(.52f * opacity),
-                ),
-                p - Offset(r * .18f, r * .15f),
-                r * 1.2f,
-            ),
-            r,
-            p,
-        )
-        drawCircle(hue.copy(.8f * opacity), r, p, style = Stroke(.85f))
+        drawCircle(Color.White.copy(.13f * opacity), r, p)
+        drawCircle(hue.copy(.53f * opacity), r, p, style = Stroke(.78f))
         drawArc(
-            Color.White.copy(.94f * opacity),
-            188f,
-            86f,
+            Color.White.copy(.64f * opacity),
+            196f,
+            62f,
             false,
             p - Offset(r * .78f, r * .78f),
             Size(1.56f * r, 1.56f * r),
             style = Stroke(max(.8f, r * .15f), cap = StrokeCap.Round),
         )
-        drawCircle(Color.White.copy(opacity), r * .13f, p + Offset(.5f * r, .35f * r))
     }
-    val rise = sin(PI_F * age).coerceAtLeast(0f)
-    bead(0f, -4f - 4 * rise, 14f)
-    bead(22f, -29f, 6f)
-    bead(-21f, 7f, 4.2f)
-    bead(41f, -39f, 2f)
-    bead(-96f, 52f, 3f)
-    bead(106f, -80f, 3.8f)
+    bead(-31f, 14f, 4f)
+    bead(30f, -22f, 5.8f)
+    bead(38f, -33f, 2.3f)
+    bead(-96f, 52f, 2.4f)
     if (age < 1f) {
-        bead(-13f - 8 * rise, 8f - 56 * age, 8f * rise + .2f, alpha * rise)
-        rings(Offset.Zero, hue, age, 90f)
+        for (i in 0..2) {
+            val t = (age - i * .17f) / .66f
+            if (t !in 0f..1f) continue
+            val rise = sin(PI_F * t).coerceAtLeast(0f)
+            bead(
+                -9f + 14 * i - 7 * rise,
+                16f - (57 - i * 12) * t,
+                (8 - i * 2) * rise + .2f,
+                alpha * rise,
+            )
+        }
+        rings(Offset(-9f, 10f), hue, age, 72f)
     }
 }
 

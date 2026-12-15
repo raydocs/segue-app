@@ -23,6 +23,13 @@ internal class Koi {
 
     private fun at(i: Int, v: Float) = spine[i] + normal[i] * v
 
+    // Test the last painted pose in pond coordinates, with a little room for a fingertip.
+    fun hit(point: Offset): Boolean {
+        val scale = normal[0].getDistance()
+        if (scale == 0f) return false
+        return (0..57 step 3).any { i -> (point - spine[i]).getDistance() <= width(i) * scale + 8f }
+    }
+
     private fun band(start: Int, end: Int, edge: (Int, Float) -> Float): Path {
         ribbon.rewind()
         val first = at(start, edge(start, -1f))
@@ -66,8 +73,8 @@ internal class Koi {
                     (if (dark) .88f else 1f)
             val head =
                 Offset(
-                    100f + 17 * pair - 190 * remaining + side * 46 * dart + 47 * dive,
-                    -74f + 9 * pair + 143 * remaining - 26 * lift + 12 * dart + 65 * dive * dive,
+                    100f + 17 * pair - 190 * remaining + side * (65 - 29 * pair) * dart + 47 * dive,
+                    -74f + 9 * pair + 143 * remaining - 26 * lift - 17 * dart + 65 * dive * dive,
                 )
             var p = head
             for (i in spine.indices) {

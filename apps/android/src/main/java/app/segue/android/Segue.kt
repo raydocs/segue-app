@@ -113,7 +113,7 @@ class Segue : Application() {
                     else -> message("请求未完成，请稍后重试。")
                 }
             } catch (_: IOException) {
-                message(if (lab) "未连上测试服务。请检查电脑上的服务和 USB 转发。" else "网络不可用，请检查后重试。")
+                message(if (lab) "测试服务未连接\n检查服务和 USB 转发" else "网络不可用，请检查后重试。")
             } catch (_: Exception) {
                 message("无法验证配置或保存登录，请重试。")
             } catch (_: LinkageError) {

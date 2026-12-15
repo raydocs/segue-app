@@ -41,7 +41,15 @@ class HomeTest {
         ui.waitForIdle()
         val out = File("build/screens/$name.png")
         out.parentFile!!.mkdirs()
-        val bitmap = ui.runOnIdle { ui.activity.window.decorView.drawToBitmap() }
+        val bitmap =
+            ui.runOnIdle {
+                val page = ui.activity.window.decorView.drawToBitmap()
+                val dialog = org.robolectric.shadows.ShadowDialog.getLatestDialog()
+                if (dialog?.isShowing == true) {
+                    dialog.window!!.decorView.draw(android.graphics.Canvas(page))
+                }
+                page
+            }
         out.outputStream().use { bitmap.compress(Bitmap.CompressFormat.PNG, 100, it) }
     }
 
@@ -60,18 +68,28 @@ class HomeTest {
         ui.onNodeWithText("自动选择").performClick()
         ui.onNodeWithText("lab-east").performClick()
         assertEquals("lab-east", app.state.value.selected)
+        ui.onNodeWithText("lab-east").performClick()
+        ui.onNode(hasText("lab-east") and isSelected()).assertIsDisplayed()
+        ui.onNodeWithText("lab-west").assertIsNotSelected()
+        capture("node-sheet")
+        ui.onNodeWithText("取消").performClick()
+        assertEquals("lab-east", app.state.value.selected)
+        ui.onNodeWithText("连接").assertIsEnabled()
         app.state.value = app.state.value.copy(phase = Phase.Starting)
         ui.onNodeWithText("取消连接").assertIsDisplayed()
         capture("starting")
         app.state.value = ready.copy(phase = Phase.Up)
-        ui.onNodeWithText("隧道已连接").assertIsDisplayed()
+        ui.onNodeWithText("双鱼模拟预览").assertIsDisplayed()
+        ui.onNodeWithText("未连接").assertIsNotEnabled()
+        ui.onNodeWithText("中继已确认", substring = true).assertDoesNotExist()
+        ui.onNodeWithText("隧道已连接").assertDoesNotExist()
         capture("connected-preview")
         ui.onRoot().performTouchInput { click(Offset(width * .35f, height * .25f)) }
         ui.waitForIdle()
         assertEquals(Phase.Up, app.state.value.phase)
         assertNull(shadowOf(app).nextStartedService)
         app.state.value = ready.copy(phase = Phase.Recovering)
-        ui.onNodeWithText("隧道已连接").assertDoesNotExist()
+        ui.onNodeWithText("双鱼模拟预览").assertDoesNotExist()
         capture("recovering")
         app.state.value = ready.copy(phase = Phase.Held)
         capture("held")
@@ -106,11 +124,18 @@ class HomeTest {
         ui.waitUntil { !app.state.value.busy }
         ui.runOnIdle { org.robolectric.RuntimeEnvironment.setFontScale(2f) }
         ui.activityRule.scenario.recreate()
-        app.state.value = Screen(signedIn = true, message = "未连上测试服务。请检查电脑上的服务和 USB 转发。")
+        app.state.value = Screen(signedIn = true, message = "测试服务未连接\n检查服务和 USB 转发")
         capture("offline")
         ui.onNodeWithText("同步配置").assertIsDisplayed().assertIsEnabled()
         ui.onNodeWithText("连接").assertDoesNotExist()
         val longName = "east-" + "long-region-".repeat(6)
+        app.state.value =
+            ready.copy(nodes = listOf(longName, longName + "west"), selected = longName)
+        ui.onNodeWithText(longName).performClick()
+        ui.onNode(hasText(longName) and isSelected()).performScrollTo().assertIsDisplayed()
+        capture("narrow-sheet")
+        ui.onNodeWithText(longName + "west").performScrollTo().performClick()
+        assertEquals(longName + "west", app.state.value.selected)
         app.state.value =
             ready.copy(nodes = listOf(longName), selected = longName, phase = Phase.Recovering)
         capture("narrow-recovery")
@@ -120,10 +145,47 @@ class HomeTest {
         assertTrue(footer.bottom <= ui.onRoot().getUnclippedBoundsInRoot().bottom)
         ui.onNodeWithText(longName).assertHeightIsAtLeast(48.dp).performClick()
         ui.onNode(hasText(longName) and hasAnyAncestor(isDialog())).assertIsDisplayed()
+        capture("narrow-current")
         ui.onNodeWithText("知道了").performClick()
         assertEquals(longName, app.state.value.selected)
         ui.onRoot().performTouchInput { swipeUp() }
         ui.waitForIdle()
+        assertNull(shadowOf(app).nextStartedService)
+    }
+
+    @Test
+    fun onlyTouchingTheKoiMovesItAndItReturnsToRest() {
+        ui.waitUntil { !app.state.value.busy }
+        app.state.value = ready.copy(phase = Phase.Starting)
+        ui.onNodeWithText("取消连接").assertIsDisplayed()
+        ui.mainClock.autoAdvance = false
+        fun frame() = ui.runOnIdle { ui.activity.window.decorView.drawToBitmap() }
+        fun tap(x: Float) {
+            ui.onRoot().performTouchInput { click(Offset(width * x, height * .285f)) }
+            ui.mainClock.advanceTimeByFrame()
+            ui.waitForIdle()
+            ui.mainClock.advanceTimeBy(784)
+        }
+        // The red head is on the right, beyond the reach of a ripple from the left bank.
+        fun head(image: Bitmap) =
+            Bitmap.createBitmap(
+                image,
+                image.width * 2 / 3,
+                image.height / 5,
+                image.width / 6,
+                image.height / 8,
+            )
+        val still = frame()
+        tap(.18f)
+        val water = frame()
+        assertFalse(still.sameAs(water))
+        assertTrue(head(still).sameAs(head(water)))
+        ui.mainClock.advanceTimeBy(1800)
+        ui.waitForIdle()
+        tap(.67f)
+        assertFalse(head(still).sameAs(head(frame())))
+        ui.mainClock.advanceTimeBy(1800)
+        assertTrue(still.sameAs(frame()))
         assertNull(shadowOf(app).nextStartedService)
     }
 
@@ -242,6 +304,9 @@ class HomeTest {
         ui.waitUntil { !app.state.value.busy }
         app.state.value = ready
         capture("dark-off")
+        ui.onNodeWithText("自动选择").performClick()
+        capture("dark-sheet")
+        ui.onNodeWithText("取消").performClick()
         app.state.value = ready.copy(phase = Phase.Up)
         capture("dark-preview")
         app.state.value = ready.copy(phase = Phase.Waiting)
