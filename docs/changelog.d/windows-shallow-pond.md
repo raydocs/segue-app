@@ -1,0 +1,1 @@
+- The Windows tray now puts Connect, Cancel and Disconnect at the center of a quiet ASCII pond. The fish settle after each interaction, stop when hidden and respect Windows animation settings. Sign-in and recovery keep the compact layout.

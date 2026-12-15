@@ -44,7 +44,7 @@ Rules 1–9 are `macos.md`'s, unchanged. Each has a Windows test.
 | 2 No process owns protection | Persistent WFP objects live in BFE and NRPT lives in the registry. A starting service converges from `ai-lock.intent`. |
 | 3 Never write proxy or per-adapter DNS | Segue writes only its own WFP provider and its own NRPT keys: no adapter DNS, no WinINet proxy, no DoH flags. |
 | 4 No stored "verified" flag | Status reads WFP enumeration, NRPT keys, the adapter LUID and kernel control on each request. |
-| 5 Last-failure files, logs never discarded | `%ProgramData%\Segue\<service>.last-failure.json`; stdout and stderr to `%ProgramData%\Segue\logs\`; both in the diagnostics zip. |
+| 5 Last-failure files, logs never discarded | `%ProgramData%\Segue\<service>.last-failure.json`; stdout and stderr to `%ProgramData%\Segue\logs\`; both in the diagnostics zip. Windows Error Reporting writes a minidump of a crashing `SegueService.exe`, `segue-kernel.exe` or `Segue.exe` to `%ProgramData%\Segue\dumps\` (the installer's `LocalDumps` keys, 3 per process); the newest the exporting user may read go in the zip (their own `Segue.exe` dumps; every dump for an elevated administrator), and telemetry sends only a `crash` event with the process and exception code. |
 | 6 One refusal code, one action | Same `HelperErrorCode` table, plus `nrpt_rule_foreign`, `nrpt_overridden_by_policy`, `guard_port_taken`, `wintun_failed`. |
 | 7 An update consumes nothing | Same `admit_release` with no floor; the same build reinstalls. |
 | 8 An update never gates IPC | The pipe handler never reads update files. |
@@ -60,7 +60,7 @@ crates/segue-kernel/         (segue-core) Windows tun mode: adapter, addresses, 
 crates/segue-helper/         intent, generations, WFP rule model, NRPT renderer,
                              last-failure; portable, tested on Linux
 apps/windows/service/        SegueService, SegueRelease, segue-update
-apps/windows/ui/             Tauri shell, unprivileged
+apps/windows/ui/             Native Shell window and tray, unprivileged
 apps/windows/installer/      setup .exe
 apps/windows/scripts/vm/     VM matrix
 ```
@@ -221,7 +221,7 @@ turns red only on a leak this design does not admit.
 ## 3. Processes
 
 ```
-Segue.exe          Tauri UI, logged-in user, medium integrity
+Segue.exe          Native Shell UI, logged-in user, medium integrity
    |  named pipe \\.\pipe\segue-service   (same JSON envelopes as service.sock)
    v
 SegueService.exe   LocalSystem, SCM auto-start, depends on BFE, recovery 5/10/30 s
@@ -239,14 +239,20 @@ SegueRelease.exe   second LocalSystem service; Restore without the main service
 | `segue-release` LaunchDaemon | `SegueRelease`, own pipe; kills the main service's job first |
 | Unix socket, `getpeereid`, `LOCAL_PEERTOKEN`, code requirement | Pipe DACL (SYSTEM, Administrators, the installing user's SID) and `PIPE_REJECT_REMOTE_CLIENTS`; then `GetNamedPipeClientProcessId`, hold the process handle, token SID equals the `allowed-sid` file, image path equals the installed `Segue.exe`, `WinVerifyTrust` publisher equals the service's own |
 | `kern.bootsessionuuid` for long-lived rights | Boot ID from a volatile registry key |
-| `/Library/Application Support/Segue/`, 0700 | `%ProgramData%\Segue\`: SYSTEM and Administrators write; Users read only `*.last-failure.json` |
+| `/Library/Application Support/Segue/`, 0700 | `%ProgramData%\Segue\`: SYSTEM and Administrators write; Users read only `*.last-failure.json`, and may add crash dumps to `dumps\` but read only their own |
 | `/Library/Logs/Segue/*.log` | `%ProgramData%\Segue\logs\*.log` |
 | utun, `PF_ROUTE`, `IP_BOUND_IF` | WinTun (fixed GUID), `CreateIpForwardEntry2`, `IP_UNICAST_IF` |
 
-The service, not the UI, links `segue-client` and owns the kernel plan, as
-the Mac helper does with `install_bundle`. The UI links `segue-client` only
-for status types and user copy. Before every spawn the service checks that
-`segue-kernel.exe` carries its own Authenticode publisher.
+Both link `segue-client`. The UI signs in as the user (refresh token in
+Credential Manager), admits `/bootstrap` (catalog, policy, ticket, rule 9),
+prepares the kernel plan and sends it as `install_bundle`, as the Mac app
+does. The service trusts none of it: before writing anything it checks the
+policy and ticket again with the keys in the `cloud.json` shipped beside it
+(signature, expiry, rollback floor, rule 9), requires the extra AI list to
+name everything the signed policy adds, and sets the kernel config's DNS
+address, policy keys and policy and ticket files itself. Before every spawn
+the service checks that `segue-kernel.exe` carries its own Authenticode
+publisher.
 
 The pipe envelopes and verbs are the Mac's, read in place from
 `apps/macos/Tests/SegueKitTests/Fixtures/helper-*.json`, so a protocol
@@ -285,7 +291,42 @@ swapped atomically the way `rename(2)` swaps a symlink. The Mac's property
    five-field body, the same signing key and context, published with
    `publish-release --platform windows`. The Mac route is untouched.
 
+6. **In the tray app.** `Segue.exe` reads the Windows feed at launch and
+   every 6 hours and admits it with `admit_release` under the policy keys in
+   its `cloud.json`. A newer build shows 更新并重启, with a stronger notice
+   below `minimumBuild`. Right after a check finds it, in the background,
+   the app downloads the setup into `%LOCALAPPDATA%\Segue\updates\<build>\`
+   (a feed URL on the cloud's `/downloads/` path comes from each
+   `cloud.json` entry in turn, 6 s per entry like API calls, until one
+   serves the signed sha256), reopens it shared for reading only and keeps
+   that handle, checks the sha256 and that its Authenticode publisher equals
+   the running `Segue.exe`'s, and removes other build folders. Nothing runs
+   until the click. On click the app sends `update_run` on the service pipe with the signed release envelope
+   and the open file handle; a service too old for `update_run` makes it fall
+   back to running the setup elevated. Setup does the swap, health check and
+   rollback above. The app
+   starts `app\<build>\Segue.exe` and quits only when `current` names the
+   new build. A copy outside `%ProgramFiles%\Segue\app\<build>\` or an
+   unsigned one never offers an update.
+
 Updates install on click; automatic after a month (Mac decision 7).
+
+7. **`update_run`: no UAC on update.** `SegueService` runs as SYSTEM, so it
+   runs the setup itself (`setup_run.rs`, `win/setup.rs`). Only the
+   installed `Segue.exe` of an allowed user reaches the verb (the caller
+   check), and nothing it sends is trusted. The service admits the release
+   under the policy keys of its own `cloud.json` and requires a build above
+   its own before it reads any bytes; duplicates the caller's file handle
+   with the caller's own access (`DUPLICATE_SAME_ACCESS`, disk files only),
+   never opening a path the caller names; copies it, capped at 512 MiB, into
+   `%ProgramData%\Segue\setup\` (SYSTEM and Administrators only); and
+   checks the sha256 and the Authenticode publisher (the service's own) of
+   that copy through a handle that denies writes and deletes until the
+   process exists. The setup runs with `/S` only, TEMP inside that folder,
+   one at a time (`setup_busy`); `segue-update` refuses a lower build again.
+   Refusals are `setup_rejected`. The service hands back a wait-only
+   process handle; the app reads the exit code and `current` as before. A
+   first install still runs behind UAC.
 
 ## 5. Signing
 
@@ -368,9 +409,8 @@ Settled by the owner, 2026-12-08:
 2. **Start now.** W0, W1, W2 and W5 start now. W4's cloud change waits for
    the Mac release feed to merge.
 3. **Tauri UI**, written fresh.
-4. **No Tono handling** (`macos.md` §7, owner, 2026-12-10). Segue for
-   Windows is a separate app and does not detect, migrate, take over or
-   uninstall Tono.
+4. **No Tono handling** (owner, 2026-12-10). Segue for Windows is a
+   separate app and does not detect, migrate, take over or uninstall Tono.
 5. **Signing.** The publisher is in the US, so Segue for Windows signs with
    Azure Artifact Signing ($9.99/month plus a paid Azure subscription),
    from GitHub Actions (§5).
@@ -383,9 +423,18 @@ Settled by the owner, 2026-12-08:
 Assumed without asking: x64 only, Windows 10 22H2 and Windows 11, no
 Microsoft Store, no per-app filtering.
 
-## 9. A PC that still has Tono
+## 9. Dead loopback proxy, and a PC that still has Tono
+
+An app that sets a loopback WinINet proxy and quits without undoing it leaves
+web pages unable to load. The tray app, running as the user, reads the
+proxy; when every entry is loopback and nothing listens on any listed port,
+it offers a button that turns `ProxyEnable` off after checking again
+(`apps/windows/app-core/src/loopback_proxy.rs`). A proxy with a
+listener, such as Clash Verge, is left alone. `SegueService` never writes
+WinINet settings (rule 3).
 
 Segue has no Tono-specific code. Tono's WFP filters and NRPT rules are
-foreign objects to Segue's normal checks: an NRPT rule Segue does not own
-for an AI name is `nrpt_rule_foreign`, and Tono's block-all sublayer, when
-armed, can veto Segue's tunnel permit. The user uninstalls Tono themselves.
+foreign objects to Segue's normal checks: an NRPT rule Segue does not own for
+an armed AI name is `nrpt_rule_foreign`, and Tono's block-all sublayer, while
+Tono is armed, can veto Segue's tunnel permit. The user uninstalls Tono
+themselves.
