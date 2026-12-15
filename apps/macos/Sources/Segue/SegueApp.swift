@@ -282,9 +282,10 @@ private final class SystemEventBridge {
             }
         })
         let monitor = NWPathMonitor()
-        monitor.pathUpdateHandler = { [model] _ in
+        monitor.pathUpdateHandler = { [model] path in
+            let unavailable = path.status == .unsatisfied
             Task { @MainActor in
-                model.noteNetworkChange()
+                model.noteNetworkChange(unavailable: unavailable)
             }
         }
         monitor.start(queue: DispatchQueue(label: "segue.network-path"))

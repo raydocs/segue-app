@@ -14,7 +14,7 @@ enum MantaVisualState: Equatable, Sendable {
         switch self {
         case .connected: return "AI 保护已生效"
         case .connecting: return "正在建立隧道"
-        case .guarding: return "隧道重连中，AI 访问已暂停"
+        case .guarding: return "AI 访问已暂停"
         case .error: return "需要处理"
         case .off: return "保护已关闭"
         }
@@ -37,7 +37,12 @@ enum MantaVisualState: Equatable, Sendable {
             case .off:
                 c.move(to: CGPoint(x: 18, y: 9))
                 c.addLine(to: CGPoint(x: 24, y: 9))
-            case .guarding, .connecting:
+            case .guarding:
+                for x in [19.0, 23.0] {
+                    c.move(to: CGPoint(x: x, y: 6))
+                    c.addLine(to: CGPoint(x: x, y: 12))
+                }
+            case .connecting:
                 c.strokeEllipse(in: CGRect(x: 18, y: 6, width: 6, height: 6))
             case .connected:
                 c.move(to: CGPoint(x: 17, y: 9))

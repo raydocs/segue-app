@@ -64,6 +64,29 @@ final class ConnectionModelTests: XCTestCase {
         XCTAssertTrue(model.showsConnected)
     }
 
+    func testNetworkPollDuringDisarmDoesNotDiscardTheDisconnectReply() async throws {
+        let fake = FakeControlClient()
+        let helper = FakeHelper()
+        let model = makeModel(client: fake, helper: helper)
+        let connected = try Fixtures.status("status-connected")
+        let disconnected = try Fixtures.status("status-disconnected")
+        let up = Self.helperStatus(armed: true, utun: true)
+        let down = Self.helperStatus(armed: false, utun: false)
+        helper.statusHandler = { up }
+        fake.statusHandler = { connected }
+        await model.refresh()
+        XCTAssertTrue(model.showsConnected)
+        helper.disarmHandler = { _ in
+            await model.pollRefresh()
+            return down
+        }
+        fake.disconnectHandler = { disconnected }
+        await model.disconnect()
+        XCTAssertFalse(model.helperArmed)
+        XCTAssertFalse(model.showsConnected)
+        XCTAssertEqual(model.kernelState, .disconnected)
+    }
+
     func testCancelDuringArmWaitsForTheArmedGenerationAndDisconnectsOnce() async throws {
         let fake = FakeControlClient()
         let helper = FakeHelper()
@@ -385,6 +408,26 @@ final class ConnectionModelTests: XCTestCase {
         XCTAssertFalse(parts.model.statusReadFailed)
     }
 
+    func testReturningPathNeedsReadbackAndNeverRearms() async throws {
+        let parts = try await connectFully()
+        parts.model.noteNetworkChange(unavailable: true)
+        XCTAssertFalse(parts.model.showsConnected)
+        await parts.model.refresh()
+        XCTAssertTrue(parts.model.isGuarding)
+        XCTAssertFalse(parts.model.showsConnected)
+        parts.model.noteNetworkChange(unavailable: false)
+        XCTAssertFalse(parts.model.showsConnected)
+        let read = parts.helper.statusHandler
+        parts.helper.statusHandler = { throw HelperClientError.transport }
+        await parts.model.refresh()
+        XCTAssertFalse(parts.model.showsConnected, "A kernel reply cannot confirm the pre-outage helper snapshot")
+        parts.helper.statusHandler = read
+        await parts.model.refresh()
+        XCTAssertTrue(parts.model.showsConnected)
+        XCTAssertEqual(parts.helper.armIntents.count, 1)
+        XCTAssertTrue(parts.helper.disarmIntents.isEmpty)
+    }
+
     func testPollingBacksOffWhenMenuCloses() async throws {
         XCTAssertEqual(ConnectionModel.openPollInterval, 2)
         let clock = ManualPollClock()
@@ -421,7 +464,7 @@ final class ConnectionModelTests: XCTestCase {
         model.noteWake()
         let afterWake = await clock.nextInterval()
         XCTAssertEqual(afterWake, 4)
-        model.noteNetworkChange()
+        model.noteNetworkChange(unavailable: false)
         let afterNetwork = await clock.nextInterval()
         XCTAssertEqual(afterNetwork, 4)
     }
@@ -604,8 +647,20 @@ final class ConnectionModelTests: XCTestCase {
         status.dnsMode = AILayerState.kernel
         await model.refresh()
         XCTAssertEqual(model.ruleSummary, "本机隧道规则已生效")
+        status.aiLayer = AILayerState.guardMode
+        await model.refresh()
+        XCTAssertFalse(model.showsConnected)
+        XCTAssertTrue(model.isGuarding)
+        status.aiLayer = AILayerState.tunnel
+        status.dnsMode = AILayerState.guardMode
+        await model.refresh()
+        XCTAssertFalse(model.showsConnected)
+        status.dnsMode = AILayerState.kernel
+        await model.refresh()
+        XCTAssertTrue(model.showsConnected)
         status.held = false
         await model.refresh()
+        XCTAssertFalse(model.showsConnected)
         XCTAssertEqual(model.ruleSummary, "本机保护规则不完整")
         XCTAssertEqual(fake.statusCalls, 0)
     }

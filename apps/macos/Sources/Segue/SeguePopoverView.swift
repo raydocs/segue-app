@@ -49,10 +49,13 @@ struct SeguePopoverView: View {
         case .connecting:
             return ("正在连接…", "连接完成前，AI 服务暂不可用", "[~]", visualState.summary, warning)
         case .guarding:
-            if model.helperLastError == "kernel_reconnect_timeout" {
-                return ("隧道重连超时", "请检查网络后重新连接", "[~]", "AI 访问已暂停", warning)
+            if model.networkUnavailable {
+                return ("等待网络恢复", "联网后自动检测隧道", "[~]", visualState.summary, warning)
             }
-            return ("隧道重连中", "普通网页仍可使用，正在自动重试", "[~]", "AI 访问已暂停", warning)
+            if model.helperLastError == "kernel_reconnect_timeout" {
+                return ("隧道重连超时", "请检查网络后重新连接", "[~]", visualState.summary, warning)
+            }
+            return ("隧道重连中", "正在自动重试，连接恢复前请暂停使用 AI", "[~]", visualState.summary, warning)
         case .error:
             let title: String
             let detail: String
@@ -88,6 +91,7 @@ struct SeguePopoverView: View {
                 return ("正在检测保护状态…", "", "[...]", "检测中", .secondary)
             }
             if preparing { return ("正在同步配置…", "同步完成后将开始连接", "[~]", "未开启", .secondary) }
+            if model.networkUnavailable { return ("保护已关闭", "网络不可用，请联网后再连接", "[-]", "未开启", .secondary) }
             return ("保护已关闭", needsLogin ? "登录后即可开启保护" : "连接后，AI 将走专属节点", "[-]", "未开启", .secondary)
         }
     }
@@ -218,10 +222,25 @@ struct SeguePopoverView: View {
                 .shadow(color: vermilion.opacity(primary ? 0.17 : 0), radius: 5, y: 2)
                 .contentShape(Circle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(PondButtonStyle())
         .accessibilityLabel(cancel ? "取消连接" : active ? "断开保护" : "开启保护")
         .accessibilityValue(status.title)
-        .disabled(model.isCancelling || (busy && !model.canCancelConnect && !preparing))
+        .disabled(model.isCancelling || (busy && !model.canCancelConnect && !preparing)
+            || (!active && !cancel && (model.networkUnavailable || model.isRevoked)))
+    }
+
+    private struct PondButtonStyle: ButtonStyle {
+        @Environment(\.isEnabled) private var enabled
+        @Environment(\.accessibilityReduceMotion) private var reduced
+        @State private var hovering = false
+
+        func makeBody(configuration: Configuration) -> some View {
+            configuration.label
+                .opacity(enabled ? 1 : 0.55)
+                .scaleEffect(reduced || !enabled ? 1 : configuration.isPressed ? 0.95 : hovering ? 1.06 : 1)
+                .animation(.easeOut(duration: 0.14), value: hovering)
+                .onHover { hovering = $0 }
+        }
     }
 
     @ViewBuilder private var exits: some View {
@@ -462,8 +481,8 @@ struct SeguePopoverView: View {
                     Button(installButtonTitle) { Task { await installer.install(helper: model.helperAvailability) } }
                         .buttonStyle(.borderedProminent).disabled(!installCanHelp)
                 } else if canOfferDirectReconnect {
-                    Button("重新连接") { Task { await model.connect() } }
-                        .buttonStyle(.borderedProminent)
+                    Button("重新连接", action: startConnection)
+                        .buttonStyle(.borderedProminent).disabled(busy)
                 } else {
                     Button("重新检测") { Task { await model.refresh() } }
                         .buttonStyle(.borderedProminent)
@@ -678,7 +697,8 @@ struct SeguePopoverView: View {
     }
 
     private var canOfferDirectReconnect: Bool {
-        guard !model.restoreNeedsConfirmation, !helperUnavailable, !model.isRevoked, !model.statusReadFailed else {
+        guard !model.restoreNeedsConfirmation, !model.networkUnavailable, !helperUnavailable,
+              !needsLogin, !model.isRevoked, !model.statusReadFailed else {
             return false
         }
         return (model.showsConnected && model.hasControlRefusal)
@@ -765,22 +785,27 @@ struct SeguePopoverView: View {
                 await model.disconnect()
             }
         } else {
-            powerActionInFlight = true
-            Task {
-                defer { powerActionInFlight = false }
-                if account.hasCloudConfiguration && !account.isSignedIn {
-                    account.noteSignInRequiredForConnect()
-                    return
-                }
-                if account.isSignedIn && account.mustSyncBeforeConnect() {
-                    preparing = true
-                    let synced = await account.syncBootstrap()
-                    guard preparing else { return }
-                    preparing = false
-                    guard synced else { return }
-                }
-                await model.connect()
+            startConnection()
+        }
+    }
+
+    private func startConnection() {
+        guard !busy, !model.networkUnavailable else { return }
+        if needsLogin {
+            account.noteSignInRequiredForConnect()
+            return
+        }
+        powerActionInFlight = true
+        Task {
+            defer { powerActionInFlight = false }
+            if account.isSignedIn && account.mustSyncBeforeConnect() {
+                preparing = true
+                let synced = await account.syncBootstrap()
+                guard preparing else { return }
+                preparing = false
+                guard synced, !model.networkUnavailable else { return }
             }
+            await model.connect()
         }
     }
 
