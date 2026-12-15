@@ -37,8 +37,20 @@ class HomeTest {
     private val ready =
         Screen(signedIn = true, nodes = listOf("lab-west", "lab-east"), validUntil = Long.MAX_VALUE)
 
+    // The off-thread watercolour pass is independent of the Compose test clock.
+    private fun awaitWater() {
+        val view = ui.activity.window.decorView
+        ui.waitUntil(5000) {
+            val image = ui.runOnIdle { view.drawToBitmap() }
+            val painted = image.getPixel(image.width / 4, image.height / 3) != image.getPixel(1, 1)
+            image.recycle()
+            painted
+        }
+    }
+
     private fun capture(name: String) {
         ui.waitForIdle()
+        awaitWater()
         val out = File("build/screens/$name.png")
         out.parentFile!!.mkdirs()
         val bitmap =
@@ -58,6 +70,7 @@ class HomeTest {
         ui.waitUntil { !app.state.value.busy }
         capture("login")
         ui.onNodeWithText("Lab · 接入").performClick()
+        ui.onNodeWithText("接入测试服务").performClick()
         ui.onNodeWithText("adb reverse tcp:18764 tcp:18764", substring = true).assertExists()
         ui.onNodeWithText("知道了").performClick()
         app.state.value = Screen(sentTo = "android@segue.example")
@@ -79,8 +92,8 @@ class HomeTest {
         ui.onNodeWithText("取消连接").assertIsDisplayed()
         capture("starting")
         app.state.value = ready.copy(phase = Phase.Up)
-        ui.onNodeWithText("双鱼模拟预览").assertIsDisplayed()
-        ui.onNodeWithText("未连接").assertIsNotEnabled()
+        ui.onNodeWithText("双鱼预览").assertIsDisplayed()
+        ui.onNodeWithText("仅模拟，VPN 未连接").assertIsDisplayed()
         ui.onNodeWithText("中继已确认", substring = true).assertDoesNotExist()
         ui.onNodeWithText("隧道已连接").assertDoesNotExist()
         capture("connected-preview")
@@ -89,7 +102,7 @@ class HomeTest {
         assertEquals(Phase.Up, app.state.value.phase)
         assertNull(shadowOf(app).nextStartedService)
         app.state.value = ready.copy(phase = Phase.Recovering)
-        ui.onNodeWithText("双鱼模拟预览").assertDoesNotExist()
+        ui.onNodeWithText("双鱼预览").assertDoesNotExist()
         capture("recovering")
         app.state.value = ready.copy(phase = Phase.Held)
         capture("held")
@@ -177,21 +190,65 @@ class HomeTest {
     }
 
     @Test
+    fun labPreviewIsLocalAndCanEndBeforeOrAfterSimulatedHandoff() {
+        ui.waitUntil { !app.state.value.busy }
+        val original = app.state.value
+        fun start() {
+            ui.onNodeWithText("Lab · 接入").performClick()
+            ui.waitForIdle()
+            ui.mainClock.autoAdvance = false
+            ui.onNodeWithText("双鱼模拟预览").performClick()
+            ui.mainClock.advanceTimeByFrame()
+            ui.waitForIdle()
+        }
+        start()
+        ui.mainClock.advanceTimeBy(320)
+        ui.onNodeWithText("模拟连接，VPN 未连接").assertIsDisplayed()
+        ui.onNodeWithText("结束预览").performClick()
+        ui.mainClock.advanceTimeBy(3000)
+        ui.onNodeWithText("登录 Segue").assertIsDisplayed()
+        ui.mainClock.autoAdvance = true
+        start()
+        ui.mainClock.advanceTimeBy(4300)
+        ui.onNodeWithText("双鱼预览").assertIsDisplayed()
+        ui.mainClock.autoAdvance = true
+        ui.onNodeWithText("Lab · 模拟").performClick()
+        ui.waitForIdle()
+        ui.mainClock.autoAdvance = false
+        ui.onNodeWithText("模拟切网").performClick()
+        ui.mainClock.advanceTimeByFrame()
+        ui.waitForIdle()
+        ui.mainClock.advanceTimeBy(256)
+        ui.onNodeWithText("等待网络").assertIsDisplayed()
+        ui.mainClock.advanceTimeBy(1800)
+        ui.onNodeWithText("正在重连").assertIsDisplayed()
+        ui.mainClock.advanceTimeBy(2000)
+        ui.onNodeWithText("双鱼预览").assertIsDisplayed()
+        ui.onNodeWithText("结束预览").performClick()
+        ui.mainClock.autoAdvance = true
+        ui.onNodeWithText("登录 Segue").assertIsDisplayed()
+        assertEquals(original, app.state.value)
+        assertNull(shadowOf(ui.activity).lastRequestedPermission)
+        assertNull(shadowOf(app).nextStartedService)
+    }
+
+    @Test
     fun bubblesLeaveNoTraceWhenIdle() {
         ui.waitUntil { !app.state.value.busy }
         app.state.value = ready.copy(phase = Phase.Failed)
         ui.onNodeWithText("连接失败").assertIsDisplayed()
+        awaitWater()
         ui.mainClock.autoAdvance = false
         app.state.value = ready
         fun frameAfter(ms: Long): Bitmap {
             ui.mainClock.advanceTimeBy(ms)
             return ui.runOnIdle { ui.activity.window.decorView.drawToBitmap() }
         }
-        val still = frameAfter(160)
-        assertFalse(still.sameAs(frameAfter(960)))
-        assertTrue(still.sameAs(frameAfter(2304)))
-        assertFalse(still.sameAs(frameAfter(1824)))
-        assertTrue(still.sameAs(frameAfter(2400)))
+        val still = frameAfter(96)
+        assertFalse(still.sameAs(frameAfter(784)))
+        assertTrue(still.sameAs(frameAfter(1184)))
+        assertFalse(still.sameAs(frameAfter(768)))
+        assertTrue(still.sameAs(frameAfter(1600)))
         assertTrue(still.sameAs(frameAfter(3200)))
     }
 
@@ -200,6 +257,7 @@ class HomeTest {
         ui.waitUntil { !app.state.value.busy }
         app.state.value = ready.copy(phase = Phase.Starting)
         ui.onNodeWithText("取消连接").assertIsDisplayed()
+        awaitWater()
         ui.mainClock.autoAdvance = false
         fun frame() = ui.runOnIdle { ui.activity.window.decorView.drawToBitmap() }
         fun tap(x: Float) {
@@ -227,6 +285,8 @@ class HomeTest {
         tap(.67f)
         assertFalse(head(still).sameAs(head(frame())))
         ui.mainClock.advanceTimeBy(1800)
+        assertFalse(still.sameAs(frame()))
+        ui.mainClock.advanceTimeBy(800)
         assertTrue(still.sameAs(frame()))
         assertNull(shadowOf(app).nextStartedService)
     }
@@ -245,6 +305,7 @@ class HomeTest {
             ui.activityRule.scenario.recreate()
             app.state.value = ready.copy(phase = Phase.Starting)
             ui.onNodeWithText("取消连接").assertIsEnabled()
+            awaitWater()
             ui.mainClock.autoAdvance = false
             val before = ui.runOnIdle { ui.activity.window.decorView.drawToBitmap() }
             ui.onRoot().performTouchInput { click(Offset(width * .63f, height * .3f)) }
@@ -346,7 +407,9 @@ class HomeTest {
         ui.waitUntil { !app.state.value.busy }
         app.state.value = ready
         capture("dark-off")
-        ui.onNodeWithText("Lab · 接入").performClick()
+        ui.onNodeWithText("Lab · 选项").performClick()
+        capture("dark-options")
+        ui.onNodeWithText("接入测试服务").performClick()
         ui.onNodeWithText("接入测试服务").assertIsDisplayed()
         capture("dark-instructions")
         ui.onNodeWithText("知道了").performClick()

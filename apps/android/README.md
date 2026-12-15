@@ -4,6 +4,8 @@ The ARM64 lab APK targets Android 10 or newer. **Engineering preview only.** Dev
 
 ## Try the lab build
 
+To inspect the artwork without a server, open **Lab · 接入 → 双鱼模拟预览**. Tap empty water for ripples or touch either fish to make it jump. **Lab · 模拟 → 模拟切网** shows the waiting and reconnecting animation. **结束预览** returns to the previous screen. These transitions are local to the preview: they never request VPN access, change the selected node or establish a tunnel. Use the moon or sun to switch themes. **减少动态效果** and the system animation setting both suppress pond motion.
+
 On a computer with Node 26, pnpm 10 and Android platform tools, run from the repository root:
 
 ```sh
