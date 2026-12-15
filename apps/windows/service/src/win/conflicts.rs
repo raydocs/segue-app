@@ -21,9 +21,10 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::NetworkManagement::IpHelper::{
     ConvertInterfaceLuidToGuid, FreeMibTable, GetAdaptersAddresses, GetExtendedUdpTable,
-    GetIfEntry2, GetIpForwardTable2, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_MULTICAST,
-    GAA_FLAG_SKIP_UNICAST, IP_ADAPTER_ADDRESSES_LH, MIB_IF_ROW2, MIB_IPFORWARD_TABLE2,
-    MIB_UDP6TABLE_OWNER_PID, MIB_UDPTABLE_OWNER_PID, UDP_TABLE_OWNER_PID,
+    GetIfEntry2, GetIpForwardTable2, GetIpInterfaceEntry, GAA_FLAG_SKIP_ANYCAST,
+    GAA_FLAG_SKIP_MULTICAST, GAA_FLAG_SKIP_UNICAST, IP_ADAPTER_ADDRESSES_LH, MIB_IF_ROW2,
+    MIB_IPFORWARD_TABLE2, MIB_IPINTERFACE_ROW, MIB_UDP6TABLE_OWNER_PID, MIB_UDPTABLE_OWNER_PID,
+    UDP_TABLE_OWNER_PID,
 };
 use windows_sys::Win32::NetworkManagement::Ndis::NET_LUID_LH;
 use windows_sys::Win32::Networking::WinSock::{
@@ -80,6 +81,9 @@ fn routes() -> Vec<RouteEntry> {
     let count = unsafe { (*table).NumEntries } as usize;
     let rows = unsafe { std::slice::from_raw_parts((*table).Table.as_ptr(), count) };
     for row in rows {
+        if row.ValidLifetime == 0 || row.DestinationPrefix.PrefixLength > 8 {
+            continue;
+        }
         let luid = unsafe { row.InterfaceLuid.Value };
         let Some(destination) = inet(&row.DestinationPrefix.Prefix) else {
             continue;
@@ -89,13 +93,33 @@ fn routes() -> Vec<RouteEntry> {
             alias,
             description,
             virtual_adapter,
+            tunnel,
             program,
         }) = info.clone()
         else {
             continue;
         };
+        // SAFETY: GetIpInterfaceEntry reads Family and InterfaceLuid and
+        // fills the rest of this plain data row on success.
+        let mut ip: MIB_IPINTERFACE_ROW = unsafe { std::mem::zeroed() };
+        ip.Family = if destination.is_ipv4() {
+            AF_INET
+        } else {
+            AF_INET6
+        };
+        ip.InterfaceLuid = row.InterfaceLuid;
+        let cost = if unsafe { GetIpInterfaceEntry(&mut ip) } == NO_ERROR {
+            if ip.Connected == 0 {
+                continue;
+            }
+            Some(u64::from(ip.Metric) + u64::from(row.Metric))
+        } else {
+            None
+        };
         out.push(RouteEntry {
             luid,
+            tunnel,
+            cost,
             destination,
             prefix: row.DestinationPrefix.PrefixLength,
             alias,
@@ -113,6 +137,7 @@ struct Interface {
     alias: String,
     description: String,
     virtual_adapter: bool,
+    tunnel: bool,
     /// For a virtual adapter, the program that created it.
     program: Option<String>,
 }
@@ -136,6 +161,7 @@ fn interface(luid: u64) -> Option<Interface> {
         alias,
         description,
         virtual_adapter,
+        tunnel: row.Type == 53,
         program: virtual_adapter.then(|| creator(luid)).flatten(),
     })
 }

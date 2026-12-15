@@ -54,6 +54,7 @@ static STOP: AtomicBool = AtomicBool::new(false);
 /// Set when a physical default route appears or changes; the service loop
 /// reads and clears it.
 static ROUTE_CHANGED: AtomicBool = AtomicBool::new(false);
+static PATH_CHANGED: AtomicBool = AtomicBool::new(false);
 /// How much later than `TICK_MS` a tick may arrive before it counts as a
 /// wake from sleep.
 const WAKE_GAP: Duration = Duration::from_secs(5);
@@ -69,6 +70,9 @@ fn watch_default_route() {
         row: *const MIB_IPFORWARD_ROW2,
         kind: MIB_NOTIFICATION_TYPE,
     ) {
+        if !row.is_null() && (*row).DestinationPrefix.PrefixLength <= 8 {
+            PATH_CHANGED.store(true, Ordering::SeqCst);
+        }
         if kind != MibDeleteInstance && !row.is_null() && (*row).DestinationPrefix.PrefixLength == 0
         {
             ROUTE_CHANGED.store(true, Ordering::SeqCst);
@@ -381,12 +385,15 @@ fn service_body() -> std::io::Result<()> {
             .is_ok_and(|gap| gap > Duration::from_millis(TICK_MS) + WAKE_GAP);
         last_tick = tick;
         let route_changed = ROUTE_CHANGED.swap(false, Ordering::SeqCst);
+        let path_changed = PATH_CHANGED.swap(false, Ordering::SeqCst);
         let now = started.elapsed().as_millis() as u64;
         let mut service = service.lock().unwrap_or_else(|p| p.into_inner());
         if slept {
             service.system_woke();
         } else if route_changed {
             service.network_may_have_recovered();
+        } else if path_changed {
+            service.routes_changed();
         }
         let status = service.tick(now);
         drop(service);

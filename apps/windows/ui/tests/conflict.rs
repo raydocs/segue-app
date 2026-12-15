@@ -17,7 +17,7 @@ fn a_dns_block_shows_in_the_window() -> Result<(), String> {
     let texts = app.screen().texts();
     assert!(
         texts.iter().any(|t| t.starts_with("Clash Verge 拦截了 DNS")
-            && t.contains("关闭 Clash Verge 的“严格路由”")),
+            && t.contains("检查 Clash Verge 的“严格路由”")),
         "{texts:?}"
     );
     assert!(!texts.iter().any(|t| t.contains("Meta")), "{texts:?}");

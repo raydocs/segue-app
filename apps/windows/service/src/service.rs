@@ -23,7 +23,7 @@ use std::fs;
 
 use sha2::{Digest, Sha256};
 
-use segue_helper::conflict::nrpt_conflicts;
+use segue_helper::conflict::{nrpt_conflicts, TUN_DEFAULT};
 use segue_helper::last_failure::{FailureReason, FailureStage};
 use segue_helper::nrpt::is_segue_key;
 use segue_helper::wfp;
@@ -131,6 +131,17 @@ impl<M: Machine> Service<M> {
         let disarmed = matches!(request, Request::Disarm(_));
         match request {
             Request::Arm(body) => {
+                self.routes_changed();
+                let own = self.machine.tunnel_luid();
+                if self.tunnel_conflict(own) {
+                    if self.core.intent().armed {
+                        self.converge();
+                    }
+                    return error_reply(
+                        RefusalCode::TunDefault,
+                        "another tunnel owns the default path",
+                    );
+                }
                 let arm = ArmRequest {
                     generation: body.generation,
                     intent: body.intent,
@@ -139,8 +150,6 @@ impl<M: Machine> Service<M> {
                     return error_reply(code, "arm refused");
                 }
                 diagnostics::event(&format!("arm generation {}", body.generation));
-                // Name whatever is in the way in this arm's own reply.
-                self.conflict_scan = None;
                 // A user's connect may start a kernel that settled, failed
                 // or was paused.
                 self.supervisor.release_settled();
@@ -210,7 +219,7 @@ impl<M: Machine> Service<M> {
                 "intent is clear but the AI layer could not be released yet",
             );
         }
-        if kernel_json.is_some() {
+        if kernel_json.is_some() && self.supervisor.is_alive() {
             status.kernel_status_json = kernel_json;
         }
         status_reply(&status)
@@ -222,6 +231,14 @@ impl<M: Machine> Service<M> {
     /// it answers with the last converge's read-back.
     pub fn tick(&mut self, now_ms: u64) -> StatusBody {
         let recovered = self.recover_when_routable(now_ms);
+        // Don't relaunch a crashed child into a new takeover.
+        if self.core.intent().armed && self.supervisor.wanted() {
+            let own = self.machine.tunnel_luid();
+            if self.tunnel_conflict(own) {
+                self.last_tick = None;
+                return self.converge();
+            }
+        }
         let mut moved = match self.supervisor.tick(now_ms) {
             TickEvent::Nothing => false,
             TickEvent::BudgetSpent => {
@@ -295,7 +312,13 @@ impl<M: Machine> Service<M> {
     /// next ticks wait up to [`ROUTE_WAIT_MS`] for a usable physical route
     /// first; a kernel started before that fails its own route lookup.
     pub fn network_may_have_recovered(&mut self) {
+        self.routes_changed();
         self.recovery.get_or_insert(None);
+    }
+
+    pub fn routes_changed(&mut self) {
+        self.conflict_scan = None;
+        self.last_tick = None;
     }
 
     /// The machine woke from sleep: the running kernel hears it at once
@@ -345,9 +368,18 @@ impl<M: Machine> Service<M> {
     }
 
     pub fn converge(&mut self) -> StatusBody {
-        let inputs = self.inputs();
+        let mut inputs = self.inputs();
         let armed = self.core.intent().armed;
-        let desired = self.desired(&inputs);
+        let blocked = self.tunnel_conflict(inputs.tunnel.live_luid) && armed;
+        if blocked {
+            inputs.kernel = None;
+            inputs.tunnel.kernel_alive = false;
+            inputs.tunnel.published_luid = None;
+        }
+        let mut desired = self.desired(&inputs);
+        if blocked {
+            desired.kernel = KernelWant::Stop;
+        }
         if !armed || inputs.list.is_ok() {
             self.apply_layer(&desired, armed);
         }
@@ -366,7 +398,7 @@ impl<M: Machine> Service<M> {
             }
             _ => {}
         }
-        self.status(&inputs, guard_ok)
+        self.status(&inputs, &desired, guard_ok)
     }
 
     fn inputs(&mut self) -> Inputs {
@@ -496,8 +528,7 @@ impl<M: Machine> Service<M> {
     }
 
     /// The read-back after the writes.
-    fn status(&mut self, inputs: &Inputs, guard_ok: bool) -> StatusBody {
-        let desired = self.desired(inputs);
+    fn status(&mut self, inputs: &Inputs, desired: &Desired, guard_ok: bool) -> StatusBody {
         let wfp = self.machine.wfp_read();
         let nrpt = self.machine.nrpt_read();
         let conflicts = self.conflicts(inputs, nrpt.as_ref().ok());
@@ -509,7 +540,7 @@ impl<M: Machine> Service<M> {
             nrpt_local: nrpt.as_ref().map(|s| s.local.clone()).unwrap_or_default(),
             nrpt_policy_rules: nrpt.map(|s| s.policy_rules).unwrap_or_default(),
         };
-        let mut layer = self.core.status(&desired, &observed);
+        let mut layer = self.core.status(desired, &observed);
         if !wfp_ok || provider_left {
             layer.filters_exact = false;
             layer.held = false;
@@ -557,7 +588,7 @@ impl<M: Machine> Service<M> {
             armed: layer.armed,
             generation: layer.generation,
             held,
-            rules_digest: rules_digest(&desired),
+            rules_digest: rules_digest(desired),
             evidence: StatusEvidence {
                 tcp_proof_ms: None,
                 dns_readback: layer.names_held,
@@ -580,14 +611,7 @@ impl<M: Machine> Service<M> {
         }
     }
 
-    /// Foreign NRPT rules for locked suffixes, from the table just read,
-    /// then the machine's scan, reused for [`CONFLICT_SCAN_MS`].
-    fn conflicts(
-        &mut self,
-        inputs: &Inputs,
-        nrpt: Option<&crate::machine::NrptState>,
-    ) -> Vec<Conflict> {
-        let own = inputs.tunnel.live_luid;
+    fn tunnel_conflict(&mut self, own: Option<u64>) -> bool {
         let fresh = self.conflict_scan.as_ref().is_some_and(|(at, luid, _)| {
             *luid == own && at.elapsed().as_millis() < u128::from(CONFLICT_SCAN_MS)
         });
@@ -595,6 +619,16 @@ impl<M: Machine> Service<M> {
             let found = self.machine.conflicts(own);
             self.conflict_scan = Some((std::time::Instant::now(), own, found));
         }
+        self.conflict_scan
+            .as_ref()
+            .is_some_and(|(_, _, found)| found.iter().any(|c| c.kind == TUN_DEFAULT))
+    }
+
+    fn conflicts(
+        &self,
+        inputs: &Inputs,
+        nrpt: Option<&crate::machine::NrptState>,
+    ) -> Vec<Conflict> {
         let mut conflicts = match (inputs.list.as_ref(), nrpt) {
             (Ok(list), Some(state)) => nrpt_conflicts(list.suffixes(), &state.local),
             _ => Vec::new(),

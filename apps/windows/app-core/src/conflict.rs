@@ -6,7 +6,8 @@
 //! off. Segue never changes the other program's settings.
 
 pub use segue_helper::conflict::{
-    Conflict, DNS_BLOCK, DNS_OVERRIDE, NRPT_RULE, PAC_PROXY, SYSTEM_PROXY, TUN_ROUTE, WFP_BLOCK,
+    Conflict, DNS_BLOCK, DNS_OVERRIDE, NRPT_RULE, PAC_PROXY, SYSTEM_PROXY, TUN_DEFAULT, TUN_ROUTE,
+    WFP_BLOCK,
 };
 
 const SOMEONE: &str = "另一个 VPN 或代理程序";
@@ -15,20 +16,19 @@ pub fn line(conflict: &Conflict) -> String {
     let who = conflict.owner.as_deref().unwrap_or(SOMEONE);
     let what = &conflict.detail;
     match conflict.kind.as_str() {
-        TUN_ROUTE => format!(
-            "{who} 正在接管网络（虚拟网卡 {what} 占用了默认路由）。请退出或暂停它，或关闭它的 TUN／虚拟网卡模式，然后再连接 Segue。"
-        ),
+        TUN_DEFAULT => format!("{who} 的虚拟网卡 {what} 正在使用默认路由。Segue 暂不连接，请检查出口节点或全局 TUN 设置。"),
+        TUN_ROUTE => format!("{who} 的虚拟网卡 {what} 配置了大范围路由，部分流量可能经过它。"),
         WFP_BLOCK => format!(
-            "{who} 正在接管网络（防火墙中有 {what}，会拦下 Segue 的隧道）。请退出或暂停它，或关闭它的“断网保护／Kill Switch”，然后再连接 Segue。"
+            "{who} 的防火墙中有 {what}，可能影响 Segue 的隧道。请向网络管理员确认。"
         ),
         DNS_BLOCK => format!(
-            "{who} 拦截了 DNS。请关闭 {who} 的“严格路由”（Strict Route），或退出该程序。"
+            "{who} 拦截了 DNS。请检查 {who} 的“严格路由”（Strict Route）和 DNS 策略，或联系网络管理员。"
         ),
         SYSTEM_PROXY => format!(
-            "{who} 正在接管网络（系统代理 {what}）。请关闭它的“系统代理”模式或退出它。"
+            "{who} 设置了系统代理（{what}），使用该代理的应用可能走其他出口。"
         ),
         PAC_PROXY => format!(
-            "{who} 正在接管网络（自动代理 PAC {what}）。请关闭它的“系统代理”模式或退出它。"
+            "{who} 设置了自动代理 PAC（{what}），部分请求可能走其他出口。"
         ),
         DNS_OVERRIDE => format!(
             "{who} 改写了系统 DNS（{what}）。请关闭它的 DNS 接管或 TUN 模式，或退出它。"
@@ -89,8 +89,8 @@ mod tests {
         let wfp = Conflict::new(WFP_BLOCK, None, "3 条拦截规则");
         assert_eq!(
             description(&[tun.clone(), tun.clone(), wfp]).unwrap(),
-            "Clash Verge 正在接管网络（虚拟网卡 Mihomo 占用了默认路由）。请退出或暂停它，或关闭它的 TUN／虚拟网卡模式，然后再连接 Segue。\n\
-             另一个 VPN 或代理程序 正在接管网络（防火墙中有 3 条拦截规则，会拦下 Segue 的隧道）。请退出或暂停它，或关闭它的“断网保护／Kill Switch”，然后再连接 Segue。"
+            "Clash Verge 的虚拟网卡 Mihomo 配置了大范围路由，部分流量可能经过它。\n\
+             另一个 VPN 或代理程序 的防火墙中有 3 条拦截规则，可能影响 Segue 的隧道。请向网络管理员确认。"
         );
         assert_eq!(description(&[]), None);
         let rule = Conflict::new(NRPT_RULE, None, "openai.com");

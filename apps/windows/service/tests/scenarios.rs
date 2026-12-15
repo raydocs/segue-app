@@ -375,6 +375,41 @@ const DURABLE: usize = 14;
 // ---- rows -----------------------------------------------------------------
 
 #[test]
+fn competing_default_refuses_before_intent_and_returns_an_active_tunnel_to_guard() {
+    let rig = Rig::new("competing-default");
+    let mut svc = rig.start();
+    let takeover = segue_helper::Conflict::new("tun_default", Some("Example VPN".into()), "tun");
+    status(&mut svc);
+    rig.world.borrow_mut().conflicts.push(takeover.clone());
+    assert_eq!(arm(&mut svc, 1)["error"]["code"], "tun_default");
+    assert_eq!(status(&mut svc)["armed"], false);
+    assert_eq!(rig.kernel.lock().unwrap().launches, 0);
+    assert!(rig.servers().is_empty());
+    rig.world.borrow_mut().conflicts =
+        vec![segue_helper::Conflict::new("tun_route", None, "subnet")];
+    assert_eq!(arm(&mut svc, 1)["status"]["armed"], true);
+    rig.connect();
+    assert_eq!(svc.tick(1000).tun_luid, Some(LUID));
+    rig.world.borrow_mut().conflicts.push(takeover);
+    svc.routes_changed();
+    let guarded = svc.tick(2000);
+    assert!(guarded.armed && guarded.held && guarded.kernel_status_json.is_none());
+    assert_eq!(guarded.tun_luid, None);
+    assert_eq!(guarded.ai_layer, segue_helper::AiLayer::Guard);
+    assert!(!rig.lifetimes().contains_key(&Lifetime::Session));
+    assert_eq!(rig.servers(), BTreeSet::from([GUARD_DNS.to_string()]));
+    svc.system_woke();
+    svc.tick(3000);
+    assert_eq!(rig.kernel.lock().unwrap().launches, 1);
+    rig.world.borrow_mut().conflicts.clear();
+    svc.network_may_have_recovered();
+    svc.tick(4000);
+    assert_eq!(rig.kernel.lock().unwrap().launches, 2);
+    rig.connect();
+    assert_eq!(svc.tick(5000).tun_luid, Some(LUID));
+}
+
+#[test]
 fn armed_holds_on_the_guard_then_moves_names_to_the_kernel_once_connected() {
     let rig = Rig::new("armed");
     let mut svc = rig.start();

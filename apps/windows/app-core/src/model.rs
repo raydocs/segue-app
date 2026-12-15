@@ -1045,6 +1045,9 @@ fn service_error_copy(error: &ClientError) -> (String, Option<String>) {
 /// `HelperErrorCode` table plus the codes the Windows plan adds.
 pub fn refusal_copy(code: &str) -> String {
     let action = match code {
+        "tun_default" => {
+            "另一个 VPN 正在使用默认路由。请先确认是否需要保留它的出口节点或全局隧道，再重试。"
+        }
         "intent_write_failed" => {
             "未能保存 AI 保护意图，系统状态没有改变。请重试；仍失败时使用「急救恢复网络」。"
         }

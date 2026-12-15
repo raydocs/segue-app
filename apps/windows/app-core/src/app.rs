@@ -840,7 +840,7 @@ mod tests {
         assert!(
             view.conflict
                 .as_deref()
-                .is_some_and(|c| c.starts_with("Clash Verge 正在接管网络（虚拟网卡 Mihomo")),
+                .is_some_and(|c| c.starts_with("Clash Verge 的虚拟网卡 Mihomo 配置了大范围路由")),
             "{:?}",
             view.conflict
         );
@@ -864,7 +864,7 @@ mod tests {
     }
 
     /// Clash Verge's strict route blocks Segue's DNS: connected, but the
-    /// window says AI names do not resolve and to turn off strict route.
+    /// window says AI names do not resolve and to check strict route.
     #[tokio::test]
     async fn a_dns_block_is_never_shown_as_plain_connected() {
         let view = app("connected,clash_strict").refresh().await;
@@ -874,7 +874,7 @@ mod tests {
         let conflict = view.conflict.unwrap_or_default();
         assert!(
             conflict.starts_with("Clash Verge 拦截了 DNS")
-                && conflict.contains("关闭 Clash Verge 的“严格路由”"),
+                && conflict.contains("检查 Clash Verge 的“严格路由”"),
             "{conflict}"
         );
         let plain = app("connected,clash_tun").refresh().await;

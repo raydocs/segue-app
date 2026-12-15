@@ -139,6 +139,12 @@ fn kernel_config(text: &str, trust: &Trust) -> Result<String, Refusal> {
     let Ok(Value::Object(mut config)) = serde_json::from_str::<Value>(text) else {
         return Err(invalid("kernel config is not a JSON object"));
     };
+    // The Windows TUN client doesn't consume the local proxy listener.
+    if config.get("tun").is_some_and(Value::is_object)
+        && config.get("listen").and_then(Value::as_str) == Some("127.0.0.1:1080")
+    {
+        config.insert("listen".into(), Value::String("127.0.0.1:0".into()));
+    }
     let Value::Object(dns) = config
         .entry("dns")
         .or_insert_with(|| Value::Object(Map::new()))
@@ -347,6 +353,7 @@ mod tests {
 
     fn kernel() -> String {
         json!({
+            "tun": {}, "listen": "127.0.0.1:1080",
             "dns": {"listen": "127.0.0.1:5353", "upstream": ["192.0.2.53"]},
             "exits": [],
             "policy": {"ai_route": "ai", "bundle": "C:\\Users\\Public\\evil.bundle",
@@ -480,6 +487,7 @@ mod tests {
         let written: Value =
             serde_json::from_str(&fs::read_to_string(paths.kernel_config()).unwrap()).unwrap();
         assert_eq!(written["dns"]["listen"], "127.83.0.2:53");
+        assert_eq!(written["listen"], "127.0.0.1:0");
         assert_eq!(
             written["dns"]["upstream"][0], "192.0.2.53",
             "other dns keys kept"

@@ -330,7 +330,13 @@ impl State {
                 status.kernel = Some(kernel("stopped", None, None, None));
             }
         }
-        if self.clash_tun {
+        if matches!(&self.scenario, Scenario::Refuse(code) if code == "tun_default") {
+            status.conflicts = vec![crate::conflict::Conflict::new(
+                crate::conflict::TUN_DEFAULT,
+                Some("Tailscale".into()),
+                "Tailscale",
+            )];
+        } else if self.clash_tun {
             status.conflicts = vec![crate::conflict::Conflict::new(
                 crate::conflict::TUN_ROUTE,
                 Some("Clash Verge".into()),
