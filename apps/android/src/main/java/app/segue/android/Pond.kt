@@ -34,6 +34,7 @@ internal fun Pond(phase: Phase, night: Boolean, modifier: Modifier) {
             Phase.Off,
             Phase.Failed,
             Phase.Stopping,
+            Phase.Waiting,
             Phase.Held -> 0
             Phase.Starting,
             Phase.Recovering -> 1

@@ -15,8 +15,11 @@ if (mode === 'debug') {
   const { api_urls, ...keys } = read(process.env.SEGUE_CLOUD_JSON);
   config = buildCloudJson({ apiUrls: api_urls, keys });
   const synthetic = new Set(Object.values(labKeys).flat().map(k => k.public_key));
-  if (KEY_CLASSES.some(name => config[name].some(k => synthetic.has(k.public_key)))) {
-    throw Error('Release cannot trust lab keys');
+  for (const { public_key } of KEY_CLASSES.flatMap(name => config[name])) {
+    if (Buffer.from(public_key, 'base64').toString('base64') !== public_key) {
+      throw Error('Release requires canonical base64 public keys');
+    }
+    if (synthetic.has(public_key)) throw Error('Release cannot trust lab keys');
   }
 }
 fs.mkdirSync(`build/cloud/${mode}`, { recursive: true });

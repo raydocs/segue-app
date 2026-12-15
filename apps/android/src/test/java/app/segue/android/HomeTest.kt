@@ -2,13 +2,18 @@ package app.segue.android
 
 import android.content.Intent
 import android.graphics.Bitmap
+import android.net.LinkProperties
+import android.os.SystemClock
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import androidx.compose.ui.unit.dp
 import androidx.core.view.drawToBitmap
+import androidx.lifecycle.Lifecycle
 import java.io.File
+import java.net.InetAddress
 import org.junit.Assert.*
 import org.junit.Rule
 import org.junit.Test
@@ -18,6 +23,7 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
+import org.robolectric.shadows.ShadowNetwork
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35], qualifiers = "zh-rCN-w390dp-h844dp-xhdpi")
@@ -27,7 +33,8 @@ class HomeTest {
     private val app
         get() = ui.activity.application as Segue
 
-    private val ready = Screen(signedIn = true, nodes = listOf("lab-west", "lab-east"))
+    private val ready =
+        Screen(signedIn = true, nodes = listOf("lab-west", "lab-east"), validUntil = Long.MAX_VALUE)
 
     private fun capture(name: String) {
         ui.waitForIdle()
@@ -93,6 +100,27 @@ class HomeTest {
     }
 
     @Test
+    @Config(qualifiers = "zh-rCN-w320dp-h568dp-xhdpi")
+    fun offlineRetryAndDisconnectFitNarrowScreen() {
+        ui.waitUntil { !app.state.value.busy }
+        ui.runOnIdle { org.robolectric.RuntimeEnvironment.setFontScale(2f) }
+        ui.activityRule.scenario.recreate()
+        app.state.value = Screen(signedIn = true, message = "未连上测试服务。请检查电脑上的服务和 USB 转发。")
+        capture("offline")
+        ui.onNodeWithText("同步配置").assertIsDisplayed().assertIsEnabled()
+        ui.onNodeWithText("连接").assertDoesNotExist()
+        val longName = "east-" + "long-region-".repeat(6)
+        app.state.value =
+            ready.copy(nodes = listOf(longName), selected = longName, phase = Phase.Recovering)
+        capture("narrow-recovery")
+        ui.onNodeWithText("断开连接").assertIsDisplayed().assertIsEnabled()
+        ui.onNodeWithContentDescription("更多操作").assertWidthIsAtLeast(48.dp)
+        ui.onRoot().performTouchInput { swipeUp() }
+        ui.waitForIdle()
+        assertNull(shadowOf(app).nextStartedService)
+    }
+
+    @Test
     @Config(qualifiers = "zh-rCN-w360dp-h640dp-xhdpi")
     fun primaryActionFitsSmallScreenAtLargeType() {
         ui.waitUntil { !app.state.value.busy }
@@ -108,6 +136,74 @@ class HomeTest {
     }
 
     @Test
+    fun resumeChecksTicketAndResendDeadlinesWithoutRestartingVpn() {
+        ui.waitUntil { !app.state.value.busy }
+        val scenario = ui.activityRule.scenario
+        app.state.value =
+            Screen(
+                sentTo = "android@segue.example",
+                resendAt = SystemClock.elapsedRealtime() + 10_000,
+            )
+        ui.onNodeWithText("重新发送", substring = true).assertIsNotEnabled()
+        scenario.moveToState(Lifecycle.State.CREATED)
+        org.robolectric.shadows.ShadowSystemClock.advanceBy(java.time.Duration.ofSeconds(11))
+        scenario.moveToState(Lifecycle.State.RESUMED)
+        ui.onNodeWithText("重新发送").assertIsEnabled()
+        app.state.value = ready
+        scenario.moveToState(Lifecycle.State.CREATED)
+        app.state.value = ready.copy(validUntil = System.currentTimeMillis() / 1000)
+        scenario.moveToState(Lifecycle.State.RESUMED)
+        ui.onNodeWithText("配置已过期，请重新同步。").assertIsDisplayed()
+        ui.onNodeWithText("同步配置").assertIsEnabled()
+        capture("expired")
+        assertNull(shadowOf(app).nextStartedService)
+    }
+
+    @Test
+    @Config(sdk = [29, 35])
+    fun handoffWaitsForCurrentDnsAndIgnoresLateCallbacks() {
+        val wifi = ShadowNetwork.newInstance(1)
+        val cell = ShadowNetwork.newInstance(2)
+        fun dns(ip: String) =
+            LinkProperties().apply { setDnsServers(listOf(InetAddress.getByName(ip))) }
+        val first = dns("192.0.2.1")
+        val second = dns("2001:db8::2")
+        val run = TunnelRun(1, false, 0)
+        val path = DefaultPath { run.invalidate(it) }
+        path.onAvailable(wifi)
+        path.onLinkPropertiesChanged(wifi, first)
+        assertEquals(first.dnsServers, run.networkGeneration.servers)
+        run.engineGeneration = run.networkGeneration
+        assertEquals(Phase.Up, run.phase(true, 100))
+        path.onAvailable(cell)
+        assertTrue(run.networkGeneration.servers.isEmpty())
+        assertNull(run.phase(true, 200))
+        path.onLinkPropertiesChanged(cell, second)
+        val current = run.networkGeneration
+        path.onLost(wifi)
+        path.onLinkPropertiesChanged(wifi, first)
+        path.onLinkPropertiesChanged(cell, second)
+        assertSame(current, run.networkGeneration)
+        assertEquals(second.dnsServers, current.servers)
+        path.onBlockedStatusChanged(cell, true)
+        path.onLinkPropertiesChanged(cell, first)
+        assertTrue(run.networkGeneration.servers.isEmpty())
+        path.onBlockedStatusChanged(cell, false)
+        assertEquals(first.dnsServers, run.networkGeneration.servers)
+        run.engineGeneration = run.networkGeneration
+        assertEquals(Phase.Recovering, run.phase(false, 300))
+        assertEquals(Phase.Up, run.phase(true, 400))
+        assertNull(run.phase(true, 60_400))
+        assertNotSame(run.engineGeneration, run.networkGeneration)
+        path.onLost(cell)
+        assertTrue(run.networkGeneration.servers.isEmpty())
+        run.wake.drainPermits()
+        run.stop(revoke = true)
+        assertTrue(run.wake.tryAcquire())
+        assertTrue(run.revoked)
+    }
+
+    @Test
     @Config(qualifiers = "zh-rCN-w390dp-h844dp-night-xhdpi")
     fun darkPreview() {
         ui.waitUntil { !app.state.value.busy }
@@ -115,6 +211,10 @@ class HomeTest {
         capture("dark-off")
         app.state.value = ready.copy(phase = Phase.Up)
         capture("dark-preview")
+        app.state.value = ready.copy(phase = Phase.Waiting)
+        ui.onNodeWithText("等待网络").assertIsDisplayed()
+        ui.onNodeWithText("断开连接").assertIsEnabled()
+        capture("waiting")
     }
 
     @Test
@@ -133,12 +233,30 @@ class HomeTest {
     }
 
     @Test
+    fun labWithoutResolversStopsForegroundAndOffersRetry() {
+        ui.waitUntil { !app.state.value.busy }
+        val controller = Robolectric.buildService(TunnelService::class.java).create()
+        val service = controller.get()
+        app.state.value = ready.copy(phase = Phase.Starting, runId = 1)
+        service.onStartCommand(Intent().putExtra(TunnelService.RUN, 1), 0, 1)
+        ui.waitUntil(3000) { app.state.value.phase == Phase.Failed }
+        assertTrue(shadowOf(service).isForegroundStopped)
+        ui.onNodeWithText("没有可用的网络或 DNS", substring = true).assertIsDisplayed()
+        ui.onNodeWithText("重新连接").assertIsEnabled()
+        capture("no-dns")
+        controller.destroy()
+    }
+
+    @Test
     fun startupStopAndRevokeNeverPublishConnected() {
         ui.waitUntil { !app.state.value.busy }
         val controller = Robolectric.buildService(TunnelService::class.java).create()
         val service = controller.get()
+        // Looking up the Activity through the rule drains queued main-thread callbacks,
+        // including the offline worker's finish. Dispatch the start/stop burst first.
+        val state = app.state
         for (id in 1..3) {
-            app.state.value = ready.copy(phase = Phase.Starting, runId = id)
+            state.value = ready.copy(phase = Phase.Starting, runId = id)
             service.onStartCommand(Intent().putExtra(TunnelService.RUN, id), 0, id)
             assertTrue(shadowOf(service).isLastForegroundNotificationAttached)
             assertEquals(1, shadowOf(service).lastForegroundNotification.actions.size)
@@ -147,9 +265,9 @@ class HomeTest {
                 0,
                 id,
             )
-            assertEquals(Phase.Starting, app.state.value.phase)
+            assertEquals(Phase.Starting, state.value.phase)
             assertEquals(1, service.checkTunnel(true))
-            if (id == 2) service.onRevoke()
+            if (id == 2) kotlin.concurrent.thread { service.onRevoke() }.join()
             else
                 service.onStartCommand(
                     Intent(TunnelService.STOP).putExtra(TunnelService.RUN, id),
@@ -157,10 +275,15 @@ class HomeTest {
                     id,
                 )
             assertEquals(0, service.checkTunnel(true))
-            ui.waitUntil(3000) { app.state.value.phase == Phase.Off }
+            ui.waitUntil(3000) {
+                shadowOf(android.os.Looper.getMainLooper()).idle()
+                state.value.phase == Phase.Off
+            }
             assertTrue(shadowOf(service).isForegroundStopped)
-            if (id == 2) assertTrue(app.state.value.message.orEmpty().contains("撤销"))
-            else assertNull(app.state.value.message)
+            if (id == 2) {
+                assertTrue(state.value.message.orEmpty().contains("撤销"))
+                capture("revoked")
+            } else assertNull(state.value.message)
         }
         controller.destroy()
     }

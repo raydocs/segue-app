@@ -3,6 +3,7 @@ package app.segue.android
 import android.app.Application
 import android.content.Intent
 import android.os.Build
+import android.os.SystemClock
 import android.system.Os
 import java.io.File
 import java.io.IOException
@@ -31,6 +32,7 @@ internal enum class Phase(val title: String) {
     Failed("连接失败"),
     Starting("正在连接"),
     Up("隧道已连接"),
+    Waiting("等待网络"),
     Recovering("正在重连"),
     Held("流量已暂停"),
     Stopping("正在断开");
@@ -42,7 +44,9 @@ internal enum class Phase(val title: String) {
 internal data class Screen(
     val signedIn: Boolean = false,
     val sentTo: String? = null,
+    val resendAt: Long = 0,
     val nodes: List<String> = emptyList(),
+    val validUntil: Long = 0,
     val selected: String = "auto",
     val phase: Phase = Phase.Off,
     val runId: Int = 0,
@@ -67,7 +71,6 @@ class Segue : Application() {
     private var session: JSONObject? = null
     private var challenge = ""
     private var admitted: JSONObject? = null
-    private var until = 0L
     private var nextRun = 0
 
     override fun onCreate() {
@@ -136,7 +139,7 @@ class Segue : Application() {
                     device().put("email", email).put("client_platform", "android"),
                 )
                 .getString("challengeId")
-        state.update { it.copy(sentTo = email) }
+        state.update { it.copy(sentTo = email, resendAt = SystemClock.elapsedRealtime() + 60_000) }
     }
 
     internal fun changeEmail() = state.update { it.copy(sentTo = null, message = null) }
@@ -201,13 +204,16 @@ class Segue : Application() {
         val floors = view.getJSONArray("floors")
         check(prefs.edit().putString(floorKey, floors.toString()).commit())
         admitted = request.put("floors", floors)
-        until = view.getLong("until")
         val nodes =
             view.getJSONArray("nodes").let { a ->
                 List(a.length()) { a.getJSONObject(it).getString("name") }
             }
         state.update {
-            it.copy(nodes = nodes, selected = it.selected.takeIf(nodes::contains) ?: "auto")
+            it.copy(
+                nodes = nodes,
+                validUntil = view.getLong("until"),
+                selected = it.selected.takeIf(nodes::contains) ?: "auto",
+            )
         }
     }
 
@@ -235,10 +241,25 @@ class Segue : Application() {
         File(noBackupFilesDir, "kernel").deleteRecursively()
     }
 
+    internal fun expireIfNeeded() {
+        val old = state.value
+        if (
+            old.busy ||
+                !old.phase.idle ||
+                old.nodes.isEmpty() ||
+                old.validUntil > System.currentTimeMillis() / 1000
+        )
+            return
+        state.compareAndSet(
+            old,
+            old.copy(nodes = emptyList(), phase = Phase.Off, message = "配置已过期，请重新同步。"),
+        )
+    }
+
     internal fun start() {
+        expireIfNeeded()
         val old = state.value
         if (old.busy || old.nodes.isEmpty() || !old.phase.idle) return
-        if (until <= System.currentTimeMillis() / 1000) return message("配置已过期，请先同步。")
         val id = ++nextRun
         state.value = old.copy(phase = Phase.Starting, runId = id, message = null)
         // Only launched from a visible activity after consent. A regular start lets us

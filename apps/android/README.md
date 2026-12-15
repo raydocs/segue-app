@@ -37,10 +37,26 @@ gradle assembleDebug testDebugUnitTest lintDebug
 
 The `debug` variant uses a debug signing key but disables debugging and has its own application ID (`app.segue.android.lab`). Robolectric writes Compose previews under `build/screens`. Tests inject screen states; these are **not** device, VPN or relay evidence. The Rust workspace pins `raydocs/segue-core` and its transport patches independently of desktop builds. Gradle imports the interface constants from the same checkout. The generic mobile engine host does not handle Segue's session protocol, so JNI connects `segue-client` and `segue-kernel` directly to the borrowed raw-IP fd. Android owns and closes that fd.
 
+Both variants use R8 and resource shrinking. Keep `build/outputs/mapping/<variant>/mapping.txt` and `build/symbols/libsegue_android.so.dbg` privately with each APK's SHA-256 **before rebuilding**. Use R8 retrace for managed crashes. For native crashes match the ELF build ID (`llvm-readelf -n`) and use `llvm-symbolizer --obj=...` on the library-relative PC. The sidecar contains function symbols, not source-level debug information. The APK retains unwind tables and directly loadable 16 KiB-aligned ARM64 libraries.
+
+## Minimum integration setup
+
+1. Confirm the operator's HTTPS API origin(s), valid TLS, shared account database, mail delivery and an invited account with device capacity. An accepted mail request alone doesn't prove delivery. Under `/api/v1`, Android posts `auth/email/start` with `client_platform=android`, then `auth/email/verify` with the same installation ID. It uses `auth/refresh` and `auth/logout` with the installation ID and refresh token. Do not replay a refresh after a lost response.
+2. Publish a signed, unexpired catalog and policy. Authenticated `GET bootstrap` must return both, the matching Android device, server time and a device ticket with AI and overseas exit classes. Keep clocks synchronized. A missing or expired publication yields HTTP 503. The client rejects rollback, invalid signatures and account or device mismatches.
+3. Confirm a reachable [relay](../../services/cloud/deploy/node/README.md) matching the catalog, with ticket verification and revocation sync in place. A working API or a list of VPS addresses alone doesn't establish this.
+4. Use the existing [operator key set](../../services/cloud/deploy/production/README.md) from `keygen-offline.sh`, never regenerate keys for the app. On a trusted workstation, from `services/cloud`, generate **public configuration only**:
+
+```sh
+node deploy/production/make-cloud-json.mjs --values "$VALUES_ENV" \
+  --keys "$PUBLIC_KEYS_JSON" --out "$SEGUE_CLOUD_JSON"
+```
+
+`--values` takes the three configured domains. For a single approved origin substitute `--api-url "$API_ORIGIN"` (without `/api/v1`). Verify the resulting domains and public keys out of band. Pass only the absolute path to this JSON to the Android build, never operator credentials, server settings or signing secrets. A separate authorized Android signer and an isolated test device are required for acceptance.
+
 ## Release boundary
 
 `gradle assembleRelease` requires `SEGUE_CLOUD_JSON` pointing to an operator-provided file outside the checkout. The shared production validator requires HTTPS and separate catalog, policy and ticket public key sets with spares. Test keys are forbidden. There is no runtime URL override, lab fallback or release signing key in this project.
 
 The release VPN excludes its own UID and routes IPv4 and IPv6 through the kernel for other apps in this Android profile. Two fish require a valid signed configuration, a running packet pump, connected kernel posture and an accepted relay control handshake for the selected exit. This confirms the relay, not access to any particular AI service. The kernel applies the routing policy. Android has no separate desktop-style firewall here.
 
-On a default network change the service retains the VPN interface and restarts the engine with fresh resolvers. Existing sessions may break. Invalid policy, ticket expiry or a rejected handshake pauses traffic while the interface remains open. Disconnect explicitly, sync and reconnect. Stopping the service, losing VPN consent or process death can restore direct routing. Always-on VPN and protection outside the running VPN are unsupported. Verify system consent, actual routing, Wi-Fi to cellular recovery, cancellation, revocation and leak behavior on a disposable device with an authorized relay before distribution.
+On a default network change the release service retains the VPN interface, waits for unblocked network access and fresh resolvers, then restarts the engine. Existing sessions may break. A full minute without engine callbacks invalidates the prior relay confirmation. Lab uses only the pre-VPN resolvers and fails early if none are available. Invalid policy, ticket expiry or a rejected handshake pauses release traffic while the interface remains open. Disconnect explicitly, sync and reconnect. Stopping the service, losing VPN consent or process death can restore direct routing. Always-on VPN and protection outside the running VPN are unsupported. Verify system consent, actual routing, Wi-Fi to cellular recovery, cancellation, revocation and leak behavior on a disposable device with an authorized relay before distribution.
