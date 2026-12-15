@@ -24,6 +24,7 @@ import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 import org.robolectric.shadows.ShadowNetwork
+import org.robolectric.shadows.ShadowVpnService
 import org.robolectric.util.ReflectionHelpers
 
 @RunWith(RobolectricTestRunner::class)
@@ -313,6 +314,10 @@ class HomeTest {
             val after = ui.runOnIdle { ui.activity.window.decorView.drawToBitmap() }
             assertTrue(before.sameAs(after))
             assertNull(shadowOf(app).nextStartedService)
+            ui.mainClock.autoAdvance = true
+            ui.onNodeWithText("Lab · 选项").performClick()
+            ui.onNodeWithText("减少动态效果 · 系统已开启").assertIsNotEnabled()
+            capture("reduced")
         } finally {
             durationScale(1f)
         }
@@ -369,7 +374,9 @@ class HomeTest {
         val run = TunnelRun(1, false, 0)
         val path = DefaultPath { run.invalidate(it) }
         path.onAvailable(wifi)
+        assertEquals(Phase.Waiting, run.pathPhase())
         path.onLinkPropertiesChanged(wifi, first)
+        assertEquals(Phase.Starting, run.pathPhase())
         assertEquals(first.dnsServers, run.networkGeneration.servers)
         run.engineGeneration = run.networkGeneration
         assertEquals(Phase.Up, run.phase(true, 100))
@@ -377,6 +384,7 @@ class HomeTest {
         assertTrue(run.networkGeneration.servers.isEmpty())
         assertNull(run.phase(true, 200))
         path.onLinkPropertiesChanged(cell, second)
+        assertEquals(Phase.Recovering, run.pathPhase())
         val current = run.networkGeneration
         path.onLost(wifi)
         path.onLinkPropertiesChanged(wifi, first)
@@ -484,7 +492,7 @@ class HomeTest {
             assertEquals(0, service.checkTunnel(true))
             ui.waitUntil(3000) {
                 shadowOf(android.os.Looper.getMainLooper()).idle()
-                state.value.phase == Phase.Off
+                state.value.phase == if (id == 2) Phase.Denied else Phase.Off
             }
             assertTrue(shadowOf(service).isForegroundStopped)
             if (id == 2) {
@@ -492,6 +500,82 @@ class HomeTest {
                 capture("revoked")
             } else assertNull(state.value.message)
         }
+        controller.destroy()
+    }
+
+    @Test
+    fun refusalAndLostConsentAllowRetryButCannotStartTheService() {
+        ui.waitUntil { !app.state.value.busy }
+        app.state.value = ready
+        shadowOf(app).grantPermissions(android.Manifest.permission.POST_NOTIFICATIONS)
+        val request = Intent("app.segue.android.TEST_VPN_CONSENT")
+        ShadowVpnService.setPrepareResult(request)
+        val activity = shadowOf(ui.activity)
+        ui.onNodeWithText("连接").performClick()
+        assertEquals(request.action, activity.nextStartedActivityForResult.intent.action)
+        ui.onNodeWithText("等待确认").assertIsNotEnabled()
+        ui.onNodeWithText("取消连接").assertDoesNotExist()
+        capture("authorizing")
+        activity.receiveResult(request, android.app.Activity.RESULT_CANCELED, null)
+        capture("denied")
+        ui.onNodeWithText("重新授权").assertIsEnabled().performClick()
+        assertEquals(request.action, activity.nextStartedActivityForResult.intent.action)
+        activity.receiveResult(request, android.app.Activity.RESULT_OK, null)
+        ui.onNodeWithText("授权已失效", substring = true).assertIsDisplayed()
+        assertNull(shadowOf(app).nextStartedService)
+        capture("consent-lost")
+        ui.onNodeWithText("重新授权").performClick()
+        ShadowVpnService.setPrepareResult(null)
+        activity.receiveResult(request, android.app.Activity.RESULT_OK, null)
+        ui.onNodeWithText("取消连接").assertIsDisplayed()
+        assertEquals(
+            TunnelService::class.java.name,
+            shadowOf(app).nextStartedService.component!!.className,
+        )
+        assertNull(shadowOf(app).nextStartedService)
+    }
+
+    @Test
+    fun expiredConfigurationWhileAwaitingConsentRequiresSync() {
+        ui.waitUntil { !app.state.value.busy }
+        app.state.value = ready
+        shadowOf(app).grantPermissions(android.Manifest.permission.POST_NOTIFICATIONS)
+        val request = Intent("app.segue.android.TEST_VPN_CONSENT")
+        ShadowVpnService.setPrepareResult(request)
+        ui.onNodeWithText("连接").performClick()
+        ui.onNodeWithText("等待确认").assertIsNotEnabled()
+        app.state.value = app.state.value.copy(validUntil = System.currentTimeMillis() / 1000)
+        ShadowVpnService.setPrepareResult(null)
+        shadowOf(ui.activity).receiveResult(request, android.app.Activity.RESULT_OK, null)
+        ui.onNodeWithText("配置已过期，请重新同步。").assertIsDisplayed()
+        ui.onNodeWithText("同步配置").assertIsEnabled()
+        assertNull(shadowOf(app).nextStartedService)
+    }
+
+    @Test
+    fun lossOfConfirmationBeforeMainThreadDrainsCannotLeaveTwoFish() {
+        ui.waitUntil { !app.state.value.busy }
+        val controller = Robolectric.buildService(TunnelService::class.java).create()
+        val service = controller.get()
+        val run = TunnelRun(7, false, SystemClock.elapsedRealtime())
+        ReflectionHelpers.setField(service, "current", run)
+        val state = app.state
+        state.value = ready.copy(runId = 7, phase = Phase.Recovering)
+        kotlin.concurrent
+            .thread {
+                service.checkTunnel(true)
+                service.checkTunnel(false)
+            }
+            .join()
+        shadowOf(android.os.Looper.getMainLooper()).idle()
+        assertEquals(Phase.Recovering, state.value.phase)
+        service.checkTunnel(true)
+        shadowOf(android.os.Looper.getMainLooper()).idle()
+        assertEquals(Phase.Up, state.value.phase)
+        run.invalidate()
+        assertEquals(0, service.checkTunnel(true))
+        shadowOf(android.os.Looper.getMainLooper()).idle()
+        assertEquals(Phase.Waiting, state.value.phase)
         controller.destroy()
     }
 

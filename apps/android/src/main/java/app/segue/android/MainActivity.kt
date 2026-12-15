@@ -8,6 +8,7 @@ import android.net.VpnService
 import android.os.Build
 import android.os.Bundle
 import android.os.SystemClock
+import android.view.HapticFeedbackConstants
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
@@ -41,6 +42,7 @@ import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInWindow
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.text.AnnotatedString
@@ -57,6 +59,7 @@ import androidx.core.view.WindowCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.compose.currentStateAsState
 import androidx.lifecycle.repeatOnLifecycle
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.update
@@ -68,41 +71,69 @@ class MainActivity : ComponentActivity() {
     private val consent =
         registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {
             if (it.resultCode == RESULT_OK) prepare(authorized = true)
-            else app.message("未授予 VPN 权限，连接已取消。")
+            else denied("未允许 VPN 连接，尚未启动。")
         }
     private val notifications =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { prepare() }
 
+    private fun denied(reason: String) {
+        app.state.update {
+            if (it.phase == Phase.Authorizing) it.copy(phase = Phase.Denied, message = reason)
+            else it
+        }
+    }
+
     private fun prepare(authorized: Boolean = false) {
-        if (!lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) return
         app.expireIfNeeded()
-        if (app.state.value.nodes.isEmpty()) return
+        if (app.state.value.phase != Phase.Authorizing) return
+        if (!lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) return denied("授权已中断，请重试。")
         try {
             val request = VpnService.prepare(this)
             if (request == null) app.start()
-            else if (!authorized) consent.launch(request) else app.message("VPN 权限已失效，请重新连接。")
+            else if (!authorized) consent.launch(request) else denied("VPN 授权已失效，请重试。")
         } catch (_: RuntimeException) {
-            app.message("系统无法授权 VPN，请检查设备设置。")
+            denied("系统无法授权 VPN，请检查设备设置。")
         }
     }
 
     private fun toggle() {
         app.expireIfNeeded()
         val screen = app.state.value
-        if (screen.phase.idle && screen.nodes.isEmpty()) return
+        if (screen.busy || screen.phase == Phase.Authorizing || screen.phase == Phase.Stopping)
+            return
         if (!screen.phase.idle) {
             startService(
                 Intent(this, TunnelService::class.java)
                     .setAction(TunnelService.STOP)
                     .putExtra(TunnelService.RUN, screen.runId)
             )
-        } else if (
+            return
+        }
+        if (
+            screen.nodes.isEmpty() ||
+                !app.state.compareAndSet(
+                    screen,
+                    screen.copy(phase = Phase.Authorizing, message = null),
+                )
+        )
+            return
+        if (
             Build.VERSION.SDK_INT >= 33 &&
                 checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) !=
                     PackageManager.PERMISSION_GRANTED
         ) {
-            notifications.launch(Manifest.permission.POST_NOTIFICATIONS)
+            try {
+                notifications.launch(Manifest.permission.POST_NOTIFICATIONS)
+            } catch (_: RuntimeException) {
+                // Notification access is optional. VPN consent is not.
+                prepare()
+            }
         } else prepare()
+    }
+
+    override fun onDestroy() {
+        if (isFinishing) denied("授权已中断，请重试。")
+        super.onDestroy()
     }
 
     override fun onResume() {
@@ -159,7 +190,10 @@ private fun Home(
             )
         else actual
     BackHandler(demo != null) { demo = null }
-    LaunchedEffect(demo) {
+    val lifecycle by LocalLifecycleOwner.current.lifecycle.currentStateAsState()
+    val resumed = lifecycle == Lifecycle.State.RESUMED
+    LaunchedEffect(demo, resumed) {
+        if (!resumed) return@LaunchedEffect
         when (demo) {
             Phase.Starting -> {
                 delay(2400)
@@ -214,7 +248,8 @@ private fun Home(
                         compact -> 21.dp
                         else -> 31.dp
                     }
-                val motion = pondMotionEnabled() && !still
+                val motion = resumed && ValueAnimator.areAnimatorsEnabled() && !still
+                val view = LocalView.current
                 val pool =
                     remember(maxWidth, maxHeight, large) {
                         Pool(maxWidth.value, maxHeight.value, large)
@@ -227,7 +262,11 @@ private fun Home(
                         .pointerInput(pool, state.phase, motion) {
                             if (motion)
                                 detectTapGestures {
-                                    stage.tap(pool, state.phase, it / this.density)
+                                    if (stage.tap(pool, state.phase, it / this.density)) {
+                                        view.performHapticFeedback(
+                                            HapticFeedbackConstants.CLOCK_TICK
+                                        )
+                                    }
                                 }
                         },
                     contentAlignment = Alignment.TopCenter,
@@ -349,11 +388,13 @@ private fun Home(
                                                     if (lab) "在电脑测试服务中查看 6 位验证码"
                                                     else "验证码已发送至 ${state.sentTo}"
                                                 state.busy -> "正在同步配置…"
+                                                state.phase == Phase.Authorizing ->
+                                                    "请在系统提示中确认 VPN 连接"
                                                 lab && state.phase == Phase.Starting ->
                                                     "测试连接约 30 秒后关闭"
                                                 state.phase == Phase.Starting -> "正在验证节点连通性"
-                                                state.phase == Phase.Waiting -> "网络恢复后自动重连"
-                                                state.phase == Phase.Recovering -> "正在重新验证节点"
+                                                state.phase == Phase.Waiting -> "网络不可用，恢复后自动重连"
+                                                state.phase == Phase.Recovering -> "正在验证节点，尚未恢复连接"
                                                 state.phase == Phase.Held ->
                                                     "验证失败，请断开后同步配置。断开将恢复直连。"
                                                 state.phase == Phase.Up -> "中继已确认 · 已加载签名规则"
@@ -580,9 +621,14 @@ private fun Header(
                     else option("双鱼模拟预览", idle) { simulate(Phase.Starting) }
                     option("接入测试服务") { instructions = true }
                 }
+                val systemMotion = ValueAnimator.areAnimatorsEnabled()
                 option(
-                    if (still) "减少动态效果 · 开" else "减少动态效果 · 关",
-                    ValueAnimator.areAnimatorsEnabled(),
+                    when {
+                        !systemMotion -> "减少动态效果 · 系统已开启"
+                        still -> "减少动态效果 · 开"
+                        else -> "减少动态效果 · 关"
+                    },
+                    systemMotion,
                 ) {
                     reduce()
                 }
@@ -926,10 +972,13 @@ private fun ConnectionKey(
     val idle = state.phase.idle
     val starting = state.phase == Phase.Starting
     val enabled =
-        if (idle) !state.busy && state.nodes.isNotEmpty() else state.phase != Phase.Stopping
+        if (idle) !state.busy && state.nodes.isNotEmpty()
+        else state.phase != Phase.Stopping && state.phase != Phase.Authorizing
     val label =
         when {
             preview -> "结束预览"
+            state.phase == Phase.Authorizing -> "等待确认"
+            state.phase == Phase.Denied -> "重新授权"
             starting -> "取消连接"
             state.phase == Phase.Stopping -> "正在断开"
             !idle -> "断开连接"
@@ -1016,7 +1065,7 @@ private fun ConnectionKey(
         contentAlignment = Alignment.Center,
     ) {
         val icon: @Composable () -> Unit = {
-            if (idle)
+            if (idle || state.phase == Phase.Authorizing)
                 Icon(
                     painterResource(R.drawable.waves),
                     null,

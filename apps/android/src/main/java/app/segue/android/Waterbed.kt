@@ -113,8 +113,9 @@ internal class Waterbed(private val pool: Pool, private val night: Boolean) {
             canvas.scale(unit, unit)
             val margin = max(0f, w / (2 * unit) - 195)
             with(canvas) {
-                wash(12 - margin, 313f, 259f, 146f, 0x00333e, if (night) .71f else .55f, -28f)
+                wash(24 - margin, 299f, 232f, 125f, 0x00333e, if (night) .57f else .36f, -28f)
                 wash(121f, 138f, 238f, 62f, if (night) 0x4d9990 else 0xfffee1, .57f, -41f)
+                if (!night) wash(46f, 180f, 143f, 86f, 0xfffce2, .44f, -31f)
                 wash(318f, 350f, 183f, 64f, if (night) 0x47a9a0 else 0xcdf9e4, .42f, -44f)
                 wash(
                     187f,
@@ -126,11 +127,11 @@ internal class Waterbed(private val pool: Pool, private val night: Boolean) {
                     -46f,
                 )
                 currents()
-                reflection(137f, 266f, 85f, .78f)
-                reflection(137f, 266f, 34f, .93f)
-                reflection(284f, 354f, 34f, .56f)
-                translate(margin + 6, 98 * span(.77f, .38f, unit) - 5)
-                wash(372f, 124f, 164f, 90f, 0x0b3841, if (night) .66f else .42f, -20f)
+                reflection(139f, 251f, 79f, .53f)
+                reflection(139f, 251f, 31f, .74f)
+                reflection(278f, 306f, 28f, .39f)
+                translate(margin + 20, 98 * span(.77f, .38f, unit) - 11)
+                wash(372f, 124f, 151f, 83f, 0x0b3841, if (night) .52f else .26f, -20f)
                 reflection(361f, 103f, 115f, .66f)
                 pad(315f, 85f, 28f, -29f, 2.6f, 1)
                 pad(392f, 101f, 63f, -12f, 2.5f, 0)
@@ -158,14 +159,14 @@ internal class Waterbed(private val pool: Pool, private val night: Boolean) {
             val width = ceil(w / 1.9f).toInt()
             val height = ceil(h / 1.9f).toInt()
             val pixels = IntArray(width * height)
-            val bottom = h - if (large) 236 else if (h < 700) 123 else 158
+            val bottom = h - if (large) 236 else if (h < 700) 139 else 197
             for (j in 0 until height) {
                 val screenY = j * h / height
                 val y = (screenY - origin.y) / unit
                 val band =
-                    smooth(62f, 180f, screenY) *
+                    smooth(72f, if (h < 700) 163f else 208f, screenY) *
                         smooth(bottom, bottom - if (large) 70 else 148, screenY) *
-                        (.32f + .68f * smooth(-83f, 105f, y) * smooth(587f, 395f, y))
+                        (.19f + .81f * smooth(-83f, 105f, y) * smooth(540f, 370f, y))
                 for (i in 0 until width) {
                     val x = (i * w / width - origin.x) / unit
                     val value = if (band == 0f) 0f else pigmentAt(x, y) * band
