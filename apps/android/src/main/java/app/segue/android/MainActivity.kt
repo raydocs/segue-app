@@ -125,6 +125,8 @@ internal fun Home(
                 primary = Color(0xffff8761),
                 onPrimary = Color(0xff261509),
                 surface = Color(0xff0c2025),
+                surfaceContainer = Color(0xff162f34),
+                surfaceContainerHigh = Color(0xff1b383c),
                 onSurface = Color(0xfff4f4ea),
                 onSurfaceVariant = Color(0xffabcbc7),
             )
@@ -133,6 +135,8 @@ internal fun Home(
                 primary = Color(0xffce401b),
                 onPrimary = Color.White,
                 surface = Color(0xfffaf9f1),
+                surfaceContainer = Color(0xfffaf9f1),
+                surfaceContainerHigh = Color(0xfffaf9f1),
                 onSurface = Color(0xff172e35),
                 onSurfaceVariant = Color(0xff466564),
             )
@@ -468,6 +472,7 @@ private fun Connect(
     if (choosing && !idle)
         AlertDialog(
             { choosing = false },
+            modifier = Modifier.padding(horizontal = 16.dp),
             title = { Text("当前节点") },
             text = { Text(name(state.selected), Modifier.verticalScroll(rememberScrollState())) },
             confirmButton = { TextButton({ choosing = false }) { Text("知道了") } },
@@ -475,6 +480,7 @@ private fun Connect(
     else if (choosing)
         AlertDialog(
             onDismissRequest = { choosing = false },
+            modifier = Modifier.padding(horizontal = 16.dp),
             title = { Text("选择节点") },
             confirmButton = { TextButton({ choosing = false }) { Text("取消") } },
             text = {
