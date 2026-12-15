@@ -30,6 +30,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
@@ -175,6 +176,7 @@ private fun Home(
 ) {
     val night = stage.night
     var still by rememberSaveable { mutableStateOf(false) }
+    var confirmLab by remember(actual.phase, actual.busy, actual.nodes) { mutableStateOf(false) }
     // A preview is local to this composition. It cannot obtain consent, write the account
     // state or outlive a change to the actual service phase.
     var demo by
@@ -234,6 +236,12 @@ private fun Home(
                 onSurfaceVariant = Color(0xff425f5f),
             )
     MaterialTheme(colorScheme = colors) {
+        if (confirmLab) {
+            LabConsent({ confirmLab = false }) {
+                confirmLab = false
+                toggle()
+            }
+        }
         Surface(Modifier.fillMaxSize()) {
             BoxWithConstraints(
                 Modifier.safeDrawingPadding().imePadding(),
@@ -330,7 +338,7 @@ private fun Home(
                                     if (preview) demo = null
                                     else {
                                         stage.presses++
-                                        toggle()
+                                        if (lab && state.phase.idle) confirmLab = true else toggle()
                                     }
                                 }
                             }
@@ -348,6 +356,7 @@ private fun Home(
                                         val title =
                                             when {
                                                 preview && state.phase == Phase.Up -> "双鱼预览"
+                                                preview && state.phase == Phase.Starting -> "模拟连接中"
                                                 state.signedIn &&
                                                     !state.busy &&
                                                     state.nodes.isEmpty() -> "需要同步"
@@ -376,10 +385,9 @@ private fun Home(
                                             when {
                                                 preview ->
                                                     when (state.phase) {
-                                                        Phase.Starting -> "模拟连接，VPN 未连接"
                                                         Phase.Waiting -> "模拟切换至移动网络"
                                                         Phase.Recovering -> "模拟重新验证节点"
-                                                        else -> "仅模拟，VPN 未连接"
+                                                        else -> null
                                                     }
                                                 state.message != null -> state.message
                                                 !state.signedIn && state.sentTo == null ->
@@ -455,6 +463,36 @@ private fun Home(
                     if (motion) stage.Lift(pool, state.phase, Modifier.matchParentSize())
                 }
             }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun LabConsent(cancel: () -> Unit, proceed: () -> Unit) {
+    ModalBottomSheet(
+        onDismissRequest = cancel,
+        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+        containerColor = MaterialTheme.colorScheme.surfaceContainer,
+    ) {
+        Column(full.padding(horizontal = 24.dp).padding(bottom = 16.dp)) {
+            Column(Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState())) {
+                Text(
+                    "启用测试 VPN？",
+                    Modifier.semantics { heading() },
+                    fontSize = 21.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                Spacer(Modifier.height(12.dp))
+                Text(
+                    "授权会替换当前 VPN，其他应用可能直连。\n仅接管 Segue，无真实中继，不提供 AI 保护。",
+                    fontSize = 16.sp,
+                    lineHeight = 22.sp,
+                )
+            }
+            Spacer(Modifier.height(18.dp))
+            Button(proceed, action) { Text("继续授权", fontSize = 17.sp) }
+            TextButton(cancel, full.heightIn(min = 52.dp)) { Text("取消", fontSize = 16.sp) }
         }
     }
 }
@@ -766,6 +804,7 @@ private fun NodeName(
     selected: Boolean,
     modifier: Modifier,
     singleLine: Boolean = false,
+    inspect: (() -> Unit)? = null,
 ) {
     val style =
         LocalTextStyle.current.copy(
@@ -781,7 +820,6 @@ private fun NodeName(
                 else LocalContentColor.current,
         )
     val measurer = rememberTextMeasurer()
-    var expanded by remember(name) { mutableStateOf(false) }
     BoxWithConstraints(modifier) {
         val width = constraints.maxWidth
         val (fullName, summary) =
@@ -821,18 +859,15 @@ private fun NodeName(
             }
         Column {
             Text(
-                if (expanded) fullName else summary,
+                summary,
                 Modifier.clearAndSetSemantics { text = AnnotatedString(name) },
                 style = style,
                 maxLines = if (singleLine) 1 else Int.MAX_VALUE,
                 overflow = if (singleLine) TextOverflow.MiddleEllipsis else TextOverflow.Clip,
             )
-            if (!singleLine && summary != fullName) {
-                TextButton(
-                    { expanded = !expanded },
-                    contentPadding = PaddingValues(horizontal = 4.dp),
-                ) {
-                    Text(if (expanded) "收起" else "查看全名")
+            if (inspect != null && summary != fullName) {
+                TextButton(inspect, contentPadding = PaddingValues(horizontal = 4.dp)) {
+                    Text("查看全名")
                 }
             }
         }
@@ -846,6 +881,10 @@ private fun NodePicker(state: Screen, app: Segue, large: Boolean) {
     val idle = state.phase.idle && !state.busy
     val colors = MaterialTheme.colorScheme
     fun name(node: String) = if (node == "auto") "自动选择" else node
+    fun select(node: String) {
+        app.state.update { it.copy(selected = node) }
+        choosing = false
+    }
     if (choosing)
         ModalBottomSheet(
             onDismissRequest = { choosing = false },
@@ -853,60 +892,97 @@ private fun NodePicker(state: Screen, app: Segue, large: Boolean) {
             containerColor = colors.surfaceContainer,
             scrimColor = Color(0xff08282b).copy(.36f),
         ) {
+            val listScroll = rememberScrollState()
+            var inspecting by remember { mutableStateOf<String?>(null) }
+            val detail = inspecting
             Row(
                 full.padding(start = 28.dp, end = 16.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
-                    if (idle) "选择节点" else "当前节点",
+                    if (detail != null) "节点全名" else if (idle) "选择节点" else "当前节点",
                     Modifier.weight(1f).semantics { heading() },
                     fontSize = 21.sp,
                     fontWeight = FontWeight.SemiBold,
                 )
-                TextButton({ choosing = false }) { Text(if (idle) "取消" else "知道了") }
+                if (detail != null) TextButton({ inspecting = null }) { Text("返回") }
+                else TextButton({ choosing = false }) { Text(if (idle) "取消" else "知道了") }
             }
-            Column(full.padding(12.dp, 16.dp).verticalScroll(rememberScrollState())) {
-                if (idle) {
-                    for (node in listOf("auto") + state.nodes) {
-                        val selected = node == state.selected
-                        Row(
-                            full
-                                .clip(RoundedCornerShape(16.dp))
-                                .background(
-                                    if (selected) colors.primaryContainer else Color.Transparent
+            HorizontalDivider(color = colors.primary.copy(.14f))
+            if (detail != null) {
+                NodeName(
+                    detail,
+                    emptyList(),
+                    false,
+                    full.weight(1f).verticalScroll(rememberScrollState()).padding(24.dp),
+                )
+                Box(full.padding(16.dp)) {
+                    Button({ select(detail) }, action) {
+                        Text(if (state.selected == detail) "已选中" else "选择此节点", fontSize = 16.sp)
+                    }
+                }
+            } else
+                Column(
+                    full
+                        .padding(12.dp)
+                        .drawWithContent {
+                            drawContent()
+                            val edge = 22.dp.toPx()
+                            val paper = colors.surfaceContainer
+                            val clear = paper.copy(0f)
+                            fun fade(y: Float, from: Color, to: Color) {
+                                drawRect(
+                                    Brush.verticalGradient(listOf(from, to), y, y + edge),
+                                    topLeft = Offset(0f, y),
+                                    size = Size(size.width, edge),
                                 )
-                                .selectable(selected, role = Role.RadioButton) {
-                                    app.state.update { it.copy(selected = node) }
-                                    choosing = false
-                                }
-                                .heightIn(min = 60.dp)
-                                .padding(horizontal = 16.dp, vertical = 12.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            NodeName(name(node), state.nodes, selected, Modifier.weight(1f))
-                            Canvas(Modifier.padding(start = 12.dp).size(22.dp)) {
-                                if (!selected) return@Canvas
-                                val turn = Offset(size.width * .38f, size.height * .76f)
-                                for (end in listOf(Offset(.12f, .51f), Offset(.9f, .23f))) {
-                                    drawLine(
-                                        colors.primary,
-                                        turn,
-                                        end * size.width,
-                                        2.dp.toPx(),
-                                        StrokeCap.Round,
+                            }
+                            if (listScroll.canScrollBackward) fade(0f, paper, clear)
+                            if (listScroll.canScrollForward) fade(size.height - edge, clear, paper)
+                        }
+                        .verticalScroll(listScroll)
+                        .padding(vertical = 12.dp)
+                ) {
+                    if (idle) {
+                        for (node in listOf("auto") + state.nodes) {
+                            val selected = node == state.selected
+                            Row(
+                                full
+                                    .clip(RoundedCornerShape(16.dp))
+                                    .background(
+                                        if (selected) colors.primaryContainer else Color.Transparent
                                     )
+                                    .selectable(selected, role = Role.RadioButton) { select(node) }
+                                    .heightIn(min = 60.dp)
+                                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                NodeName(name(node), state.nodes, selected, Modifier.weight(1f)) {
+                                    inspecting = node
+                                }
+                                Canvas(Modifier.padding(start = 12.dp).size(22.dp)) {
+                                    if (!selected) return@Canvas
+                                    val turn = Offset(size.width * .38f, size.height * .76f)
+                                    for (end in listOf(Offset(.12f, .51f), Offset(.9f, .23f))) {
+                                        drawLine(
+                                            colors.primary,
+                                            turn,
+                                            end * size.width,
+                                            2.dp.toPx(),
+                                            StrokeCap.Round,
+                                        )
+                                    }
                                 }
                             }
                         }
-                    }
-                } else
-                    NodeName(
-                        name(state.selected),
-                        emptyList(),
-                        false,
-                        Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
-                    )
-            }
+                    } else
+                        NodeName(
+                            name(state.selected),
+                            emptyList(),
+                            false,
+                            Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
+                        )
+                }
         }
     val enabled = idle && state.nodes.isNotEmpty()
     Row(

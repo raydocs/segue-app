@@ -94,7 +94,8 @@ class HomeTest {
         capture("starting")
         app.state.value = ready.copy(phase = Phase.Up)
         ui.onNodeWithText("双鱼预览").assertIsDisplayed()
-        ui.onNodeWithText("仅模拟，VPN 未连接").assertIsDisplayed()
+        ui.onAllNodesWithText("VPN 未连接", substring = true).assertCountEquals(1)
+        ui.onNodeWithText("仅模拟 · VPN 未连接 · 无 AI 保护").assertIsDisplayed()
         ui.onNodeWithText("中继已确认", substring = true).assertDoesNotExist()
         ui.onNodeWithText("隧道已连接").assertDoesNotExist()
         capture("connected-preview")
@@ -154,11 +155,17 @@ class HomeTest {
         ui.onNodeWithText(last).performScrollTo().assertIsDisplayed()
         capture("narrow-last")
         ui.onAllNodesWithText("查看全名").onLast().performClick()
-        ui.onNodeWithText("收起").performScrollTo().assertIsDisplayed()
+        val detail = ui.onNodeWithText(last).assertIsDisplayed().getUnclippedBoundsInRoot()
+        val header = ui.onNodeWithText("节点全名").getUnclippedBoundsInRoot()
+        val select = ui.onNodeWithText("选择此节点").assertIsDisplayed().getUnclippedBoundsInRoot()
+        assertTrue(detail.top > header.bottom && detail.bottom < select.top)
+        ui.onNodeWithText("查看全名").assertDoesNotExist()
         capture("narrow-full")
         assertEquals(longName, app.state.value.selected)
-        ui.onNodeWithText("收起").performClick()
-        ui.onNodeWithText(last).performScrollTo().performClick()
+        ui.onNodeWithText("返回").performClick()
+        ui.onNodeWithText(last).assertIsDisplayed()
+        ui.onAllNodesWithText("查看全名").onLast().performClick()
+        ui.onNodeWithText("选择此节点").performClick()
         assertEquals(last, app.state.value.selected)
         ui.onNodeWithText(last).performClick()
         ui.onNode(hasText(last) and isSelected()).performScrollTo().assertIsDisplayed()
@@ -204,7 +211,7 @@ class HomeTest {
         }
         start()
         ui.mainClock.advanceTimeBy(320)
-        ui.onNodeWithText("模拟连接，VPN 未连接").assertIsDisplayed()
+        ui.onNodeWithText("模拟连接中").assertIsDisplayed()
         ui.onNodeWithText("结束预览").performClick()
         ui.mainClock.advanceTimeBy(3000)
         ui.onNodeWithText("登录 Segue").assertIsDisplayed()
@@ -504,6 +511,38 @@ class HomeTest {
     }
 
     @Test
+    @Config(qualifiers = "zh-rCN-w320dp-h568dp-xhdpi")
+    fun cancelLabWarningBeforeSystemPromptsKeepsThePondIdle() {
+        ui.waitUntil { !app.state.value.busy }
+        ui.runOnIdle { org.robolectric.RuntimeEnvironment.setFontScale(2f) }
+        ui.activityRule.scenario.recreate()
+        shadowOf(app).denyPermissions(android.Manifest.permission.POST_NOTIFICATIONS)
+        app.state.value = ready
+        ui.onNodeWithText("连接").performClick()
+        ui.onNodeWithText("授权会替换当前 VPN", substring = true).assertIsDisplayed()
+        val warning = ui.onNodeWithText("不提供 AI 保护", substring = true).assertIsDisplayed()
+        val proceed = ui.onNodeWithText("继续授权").assertIsEnabled().assertIsDisplayed()
+        assertTrue(
+            warning.getUnclippedBoundsInRoot().bottom < proceed.getUnclippedBoundsInRoot().top
+        )
+        capture("narrow-warning")
+        ui.onNodeWithText("取消").assertIsDisplayed().performClick()
+        ui.onNodeWithText("连接").assertIsEnabled()
+        assertEquals(ready, app.state.value)
+        assertNull(shadowOf(ui.activity).lastRequestedPermission)
+        assertNull(shadowOf(ui.activity).nextStartedActivityForResult)
+        assertNull(shadowOf(app).nextStartedService)
+        ui.onNodeWithText("连接").performClick()
+        ui.onNodeWithText("继续授权").performClick()
+        assertTrue(
+            shadowOf(ui.activity)
+                .lastRequestedPermission
+                .requestedPermissions
+                .contains(android.Manifest.permission.POST_NOTIFICATIONS)
+        )
+    }
+
+    @Test
     fun refusalAndLostConsentAllowRetryButCannotStartTheService() {
         ui.waitUntil { !app.state.value.busy }
         app.state.value = ready
@@ -512,6 +551,9 @@ class HomeTest {
         ShadowVpnService.setPrepareResult(request)
         val activity = shadowOf(ui.activity)
         ui.onNodeWithText("连接").performClick()
+        capture("warning")
+        assertNull(activity.nextStartedActivityForResult)
+        ui.onNodeWithText("继续授权").performClick()
         assertEquals(request.action, activity.nextStartedActivityForResult.intent.action)
         ui.onNodeWithText("等待确认").assertIsNotEnabled()
         ui.onNodeWithText("取消连接").assertDoesNotExist()
@@ -519,12 +561,14 @@ class HomeTest {
         activity.receiveResult(request, android.app.Activity.RESULT_CANCELED, null)
         capture("denied")
         ui.onNodeWithText("重新授权").assertIsEnabled().performClick()
+        ui.onNodeWithText("继续授权").performClick()
         assertEquals(request.action, activity.nextStartedActivityForResult.intent.action)
         activity.receiveResult(request, android.app.Activity.RESULT_OK, null)
         ui.onNodeWithText("授权已失效", substring = true).assertIsDisplayed()
         assertNull(shadowOf(app).nextStartedService)
         capture("consent-lost")
         ui.onNodeWithText("重新授权").performClick()
+        ui.onNodeWithText("继续授权").performClick()
         ShadowVpnService.setPrepareResult(null)
         activity.receiveResult(request, android.app.Activity.RESULT_OK, null)
         ui.onNodeWithText("取消连接").assertIsDisplayed()
@@ -543,6 +587,7 @@ class HomeTest {
         val request = Intent("app.segue.android.TEST_VPN_CONSENT")
         ShadowVpnService.setPrepareResult(request)
         ui.onNodeWithText("连接").performClick()
+        ui.onNodeWithText("继续授权").performClick()
         ui.onNodeWithText("等待确认").assertIsNotEnabled()
         app.state.value = app.state.value.copy(validUntil = System.currentTimeMillis() / 1000)
         ShadowVpnService.setPrepareResult(null)
