@@ -30,6 +30,7 @@ codes!(FailureStage {
     KernelRun => "kernel_run",
     Watchdog => "watchdog",
     BundleInstall => "bundle_install",
+    HelperInstall => "helper_install",
     Restore => "restore",
 });
 
@@ -60,6 +61,8 @@ codes!(FailureReason {
     DnsRestoreFailed => "dns_restore_failed",
     DnsSnapshotRemoveFailed => "dns_snapshot_remove_failed",
     PfReferenceReleaseFailed => "pf_reference_release_failed",
+    PublisherRejected => "publisher_rejected",
+    InstallerScriptFailed => "installer_script_failed",
     Unexpected => "unexpected",
     // Windows.
     PipeCreateFailed => "pipe_create_failed",
