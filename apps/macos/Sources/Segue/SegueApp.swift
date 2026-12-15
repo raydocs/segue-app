@@ -268,7 +268,7 @@ private final class SystemEventBridge {
             object: nil,
             queue: .main
         ) { [model] _ in
-            Task { @MainActor in
+            MainActor.assumeIsolated {
                 model.noteWake()
             }
         })
@@ -277,7 +277,7 @@ private final class SystemEventBridge {
             object: nil,
             queue: .main
         ) { [model] _ in
-            Task { @MainActor in
+            MainActor.assumeIsolated {
                 model.applicationWillQuit()
             }
         })

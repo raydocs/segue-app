@@ -428,6 +428,59 @@ final class ConnectionModelTests: XCTestCase {
         XCTAssertTrue(parts.helper.disarmIntents.isEmpty)
     }
 
+    func testWakeDuringReadRequiresANewSnapshot() async throws {
+        let parts = try await connectFully()
+        let read = parts.helper.statusHandler
+        parts.helper.statusHandler = {
+            await MainActor.run { parts.model.noteWake() }
+            return try await read()
+        }
+        await parts.model.refresh()
+        XCTAssertFalse(parts.model.showsConnected)
+        XCTAssertTrue(parts.model.isVerifyingConnection)
+        XCTAssertNil(parts.model.connectedSince)
+        parts.helper.statusHandler = {
+            await MainActor.run { parts.model.noteNetworkChange() }
+            return try await read()
+        }
+        await parts.model.refresh()
+        XCTAssertFalse(parts.model.showsConnected, "The first post-wake read preceded a path change")
+        parts.helper.statusHandler = { throw HelperClientError.transport }
+        await parts.model.refresh()
+        XCTAssertFalse(parts.model.showsConnected)
+        parts.helper.statusHandler = read
+        await parts.model.refresh()
+        XCTAssertTrue(parts.model.showsConnected)
+        XCTAssertFalse(parts.model.isVerifyingConnection)
+        XCTAssertEqual(parts.helper.armIntents.count, 1)
+        XCTAssertTrue(parts.helper.disarmIntents.isEmpty)
+    }
+
+    func testQuitDuringHelperPollSkipsKernelFallback() async {
+        let fake = FakeControlClient()
+        let helper = FakeHelper()
+        let model = makeModel(client: fake, helper: helper)
+        let up = Self.helperStatus(armed: true, utun: true)
+        helper.statusHandler = { [weak model] in
+            await MainActor.run { [weak model] in model?.applicationWillQuit() }
+            return up
+        }
+        await model.pollRefresh()
+        XCTAssertFalse(model.helperArmed)
+        XCTAssertEqual(fake.statusCalls, 0)
+        XCTAssertTrue(helper.disarmIntents.isEmpty)
+    }
+
+    func testQuitDropsQueuedMenuPolls() async {
+        let fake = FakeControlClient()
+        let model = makeModel(client: fake, clock: SystemPollClock(), startsPolling: true)
+        model.setMenuOpen(true)
+        model.setMenuOpen(false)
+        model.applicationWillQuit()
+        await Task.yield()
+        XCTAssertEqual(fake.statusCalls, 0)
+    }
+
     func testPollingBacksOffWhenMenuCloses() async throws {
         XCTAssertEqual(ConnectionModel.openPollInterval, 2)
         let clock = ManualPollClock()
