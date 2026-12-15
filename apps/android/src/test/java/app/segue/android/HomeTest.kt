@@ -626,7 +626,7 @@ class HomeTest {
             service.onStartCommand(Intent().putExtra(TunnelService.RUN, id), 0, id)
             ui.waitUntil(3000) { app.state.value.phase == Phase.Failed }
             val reason = app.state.value.message.orEmpty()
-            assertTrue(reason, reason.contains(if (id == 3) "已有 VPN" else "锁定模式"))
+            assertTrue(reason, reason.contains(if (id == 3) "工作资料" else "锁定模式"))
             assertTrue(shadowOf(service).isForegroundStopped)
             assertEquals(0, service.checkTunnel(true))
             if (id == 2) capture("managed")
@@ -658,7 +658,8 @@ class HomeTest {
         ui.onNodeWithText("知道了").performClick()
         connectOther()
         ui.onNodeWithText("连接").performClick()
-        ui.onNodeWithText("已有 VPN 在运行").assertIsDisplayed()
+        ui.onNodeWithText("检测到 VPN").assertIsDisplayed()
+        ui.onNodeWithText("工作资料或私密空间", substring = true).assertIsDisplayed()
         ui.onNodeWithText("继续授权").assertDoesNotExist()
         capture("other-vpn-${android.os.Build.VERSION.SDK_INT}")
         ui.onNodeWithText("知道了").performClick()
@@ -669,7 +670,7 @@ class HomeTest {
         ui.onNodeWithText("连接").performClick()
         connectOther()
         ui.onNodeWithText("继续授权").performClick()
-        ui.onNodeWithText("已有 VPN", substring = true).assertIsDisplayed()
+        ui.onNodeWithText("工作资料或私密空间", substring = true).assertIsDisplayed()
         assertNull(activity.lastRequestedPermission)
         assertNull(activity.nextStartedActivityForResult)
         shadowOf(cm).removeNetwork(network)
@@ -682,8 +683,53 @@ class HomeTest {
         connectOther()
         ShadowVpnService.setPrepareResult(null)
         activity.receiveResult(request, android.app.Activity.RESULT_OK, null)
-        ui.onNodeWithText("已有 VPN", substring = true).assertIsDisplayed()
+        ui.onNodeWithText("工作资料或私密空间", substring = true).assertIsDisplayed()
+        capture("late-vpn")
         assertNull(shadowOf(app).nextStartedService)
+    }
+
+    @Test
+    @Config(sdk = [30, 35])
+    @Suppress("DEPRECATION")
+    fun ownerUidChangesOnlyTheExplanationUntilVpnDisappears() {
+        ui.waitUntil { !app.state.value.busy }
+        app.state.value = ready.copy(runId = 1)
+        val cm = app.getSystemService(ConnectivityManager::class.java)
+        val vpn = ShadowNetwork.newInstance(78)
+        shadowOf(cm).addNetwork(vpn, cm.activeNetworkInfo)
+        val caps = ShadowNetworkCapabilities.newInstance()
+        shadowOf(caps).addTransportType(NetworkCapabilities.TRANSPORT_VPN)
+        // Only the OS sets this field. A matching UID is not a teardown signal.
+        val uid = android.os.Process.myUid()
+        ReflectionHelpers.callInstanceMethod<NetworkCapabilities>(
+            caps,
+            "setOwnerUid",
+            ReflectionHelpers.ClassParameter.from(Int::class.javaPrimitiveType, uid),
+        )
+        assertEquals(uid, caps.ownerUid)
+        shadowOf(cm).setNetworkCapabilities(vpn, caps)
+        ui.onNodeWithText("连接").performClick()
+        ui.onNodeWithText("仍检测到 Segue VPN").assertIsDisplayed()
+        ui.onNodeWithText("继续授权").assertDoesNotExist()
+        capture("own-vpn-${android.os.Build.VERSION.SDK_INT}")
+        ui.onNodeWithText("知道了").performClick()
+        val other = ShadowNetwork.newInstance(79)
+        val redacted = ShadowNetworkCapabilities.newInstance()
+        shadowOf(redacted).addTransportType(NetworkCapabilities.TRANSPORT_VPN)
+        shadowOf(cm).addNetwork(other, cm.activeNetworkInfo)
+        shadowOf(cm).setNetworkCapabilities(other, redacted)
+        ui.onNodeWithText("连接").performClick()
+        ui.onNodeWithText("工作资料或私密空间", substring = true).assertIsDisplayed()
+        ui.onNodeWithText("继续授权").assertDoesNotExist()
+        ui.onNodeWithText("知道了").performClick()
+        assertNull(shadowOf(ui.activity).lastRequestedPermission)
+        assertNull(shadowOf(ui.activity).nextStartedActivityForResult)
+        assertNull(shadowOf(app).nextStartedService)
+        shadowOf(cm).removeNetwork(other)
+        shadowOf(cm).removeNetwork(vpn)
+        ui.onNodeWithText("继续授权").assertDoesNotExist()
+        ui.onNodeWithText("连接").performClick()
+        ui.onNodeWithText("继续授权").assertIsDisplayed()
     }
 
     @Test
@@ -739,6 +785,8 @@ class HomeTest {
         ui.onNodeWithText("取消连接").assertDoesNotExist()
         capture("authorizing")
         activity.receiveResult(request, android.app.Activity.RESULT_CANCELED, null)
+        ui.onNodeWithText("未获 VPN 授权，连接未启动。").assertIsDisplayed()
+        assertNull(shadowOf(app).nextStartedService)
         capture("denied")
         ui.onNodeWithText("重新授权").assertIsEnabled().performClick()
         ui.onNodeWithText("继续授权").performClick()

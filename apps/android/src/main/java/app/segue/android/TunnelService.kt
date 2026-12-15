@@ -4,6 +4,8 @@ import android.app.*
 import android.content.Context
 import android.content.Intent
 import android.net.*
+import android.os.Build
+import android.os.Process
 import android.os.SystemClock
 import java.net.InetAddress
 import java.util.concurrent.Semaphore
@@ -13,21 +15,26 @@ import org.xrayrust.mobile.applyXrayTunInterface
 
 internal enum class VpnCheck(val problem: String?) {
     Clear(null),
-    Active("已有 VPN 在运行，请先在系统设置中检查。"),
+    Active("检测到 VPN，可能来自工作资料或私密空间。"),
+    Own("仍检测到 Segue VPN。若刚断开，请稍后重试。"),
     Unknown("无法检查 VPN 状态，请稍后重试。"),
 }
 
-// A VPN can exclude this UID and not be the default network. Take a fresh snapshot at
-// each consent boundary; Android offers no atomic check or view of other profiles.
+// Android can expose non-default VPNs, including those in other profiles. Ownership
+// changes the explanation only: even our own UID cannot prove teardown has finished.
 @Suppress("DEPRECATION")
 internal fun Context.checkVpn(): VpnCheck {
     return try {
         val cm = getSystemService(ConnectivityManager::class.java)
+        var result = VpnCheck.Clear
         for (network in cm.allNetworks) {
             val caps = cm.getNetworkCapabilities(network) ?: return VpnCheck.Unknown
-            if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) return VpnCheck.Active
+            if (!caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) continue
+            if (Build.VERSION.SDK_INT < 30 || caps.ownerUid != Process.myUid())
+                return VpnCheck.Active
+            result = VpnCheck.Own
         }
-        VpnCheck.Clear
+        result
     } catch (_: RuntimeException) {
         VpnCheck.Unknown
     }

@@ -72,7 +72,7 @@ class MainActivity : ComponentActivity() {
     private val consent =
         registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {
             if (it.resultCode == RESULT_OK) prepare(authorized = true)
-            else denied("未获授权，请检查始终开启或锁定模式。")
+            else denied("未获 VPN 授权，连接未启动。")
         }
     private val notifications =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { prepare() }
@@ -500,7 +500,8 @@ private fun VpnConsent(check: VpnCheck, cancel: () -> Unit, proceed: () -> Unit)
             Column(Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState())) {
                 Text(
                     when (check) {
-                        VpnCheck.Active -> "已有 VPN 在运行"
+                        VpnCheck.Active -> "检测到 VPN"
+                        VpnCheck.Own -> "仍检测到 Segue VPN"
                         VpnCheck.Unknown -> "无法检查 VPN"
                         VpnCheck.Clear -> if (lab) "启用测试 VPN？" else "启用 Segue VPN？"
                     },
@@ -511,7 +512,8 @@ private fun VpnConsent(check: VpnCheck, cancel: () -> Unit, proceed: () -> Unit)
                 Spacer(Modifier.height(12.dp))
                 Text(
                     when (check) {
-                        VpnCheck.Active -> "Segue 未请求授权。请先在系统设置中检查当前 VPN。若已启用始终开启或锁定模式，请保留原有保护。"
+                        VpnCheck.Active -> "工作资料或私密空间的 VPN 也可能阻止连接。请保留现有保护。若刚断开，请稍后重试。"
+                        VpnCheck.Own -> "本次未发起新连接。若刚断开，请稍后重试。"
                         VpnCheck.Unknown -> "网络状态发生变化或暂时不可用。未请求授权，请稍后重试。"
                         VpnCheck.Clear ->
                             "授权可能替换其他 VPN，导致直连。若已启用 VPN、始终开启或锁定模式，请取消。\n" +
