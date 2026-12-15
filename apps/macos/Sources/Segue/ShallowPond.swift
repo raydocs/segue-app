@@ -41,6 +41,8 @@ final class Pond: NSView {
     private var touched = 0
     private var shy = -Double.infinity
     private var leap = -Double.infinity
+    private var skim = -Double.infinity
+    private var contact = CGPoint.zero
     private var ready = true
 
     override var isFlipped: Bool { true }
@@ -63,8 +65,18 @@ final class Pond: NSView {
         visibilityChanged()
     }
 
+    override func viewDidHide() {
+        super.viewDidHide()
+        visibilityChanged()
+    }
+
+    override func viewDidUnhide() {
+        super.viewDidUnhide()
+        visibilityChanged()
+    }
+
     @objc private func visibilityChanged() {
-        let showing = window?.occlusionState.contains(.visible) == true && window?.isVisible == true
+        let showing = !isHiddenOrHasHiddenAncestor && window?.occlusionState.contains(.visible) == true && window?.isVisible == true
         guard showing != visible else { return }
         visible = showing
         stop()
@@ -82,6 +94,7 @@ final class Pond: NSView {
         redSurfaced = -.infinity
         shy = -.infinity
         leap = -.infinity
+        skim = -.infinity
         offsets = [0, 0]
         ready = true
         diving = 0
@@ -129,14 +142,14 @@ final class Pond: NSView {
 
     private func active(_ t: Double) -> Bool {
         let duration = state == .off ? (diving > 0 ? 1.25 : 3.1) : 4.4
-        return t - started < duration || t - reopened < 1.08 || t - shy < 1.45 || t - leap < 2.1
+        return t - started < duration || t - reopened < 1.08 || t - shy < 1.45 || t - leap < 2.1 || t - skim < 1.08
     }
 
     private func wake() {
         guard visible else { return }
         needsDisplay = true
         guard !reduced, active(now), timer == nil else { return }
-        let clock = Timer(timeInterval: 1.0 / 30, target: self, selector: #selector(frameTick), userInfo: nil, repeats: true)
+        let clock = Timer(timeInterval: 1.0 / 24, target: self, selector: #selector(frameTick), userInfo: nil, repeats: true)
         timer = clock
         RunLoop.main.add(clock, forMode: .common)
     }
@@ -183,6 +196,10 @@ final class Pond: NSView {
 
     override func mouseMoved(with event: NSEvent) {
         let t = now
+        if state == .off {
+            skimWater(event, at: t)
+            return
+        }
         guard let hit = nearest(event, at: t) else { return }
         if hit.distance > 40 { ready = true }
         guard ready, hit.distance < 17, t - shy > 1.45 else { return }
@@ -191,8 +208,21 @@ final class Pond: NSView {
 
     override func mouseDown(with event: NSEvent) {
         let t = now
-        guard let hit = nearest(event, at: t), hit.distance < 23 else { return }
-        react(to: hit.index, at: t, jumping: true)
+        if let hit = nearest(event, at: t), hit.distance < 23 {
+            react(to: hit.index, at: t, jumping: true)
+        } else if state == .off || state == .connected {
+            skimWater(event, at: t)
+        }
+    }
+
+    private func skimWater(_ event: NSEvent, at t: Double) {
+        guard visible, !reduced, t - skim > 1.08 else { return }
+        let p = convert(event.locationInWindow, from: nil)
+        let x = p.x - bounds.midX, y = p.y - bounds.midY
+        guard hypot(x / 146, y / 53) < 1, hypot(x, y) > 36 else { return }
+        contact = point(p.x, p.y + 30)
+        skim = t
+        wake()
     }
 
     private func react(to index: Int, at t: Double, jumping: Bool) {
@@ -231,6 +261,7 @@ final class Pond: NSView {
         c.translateBy(x: 0, y: -30)
         let t = now
         let age = t - started
+        if t - skim < 1.08 { ripple(c, contact, t - skim, 22) }
         if state == .off && diving == 0 && age < 3.1 { opening(c, age) }
         if state == .error || (state == .off && (diving == 0 || age > 1.25)) { return }
         let count = diving > 0 ? diving : state == .connected ? 2 : 1

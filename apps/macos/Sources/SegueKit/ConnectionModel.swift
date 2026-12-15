@@ -35,7 +35,8 @@ public enum RestoreNetworkTiming {
 }
 
 /// Menu state. Connected is copied from read-backs only: the kernel reports
-/// `connected`, the helper sees a utun, and the AI lock is armed. A failed
+/// `connected`, the helper sees a utun and confirms protection, and
+/// neither the local path nor a guard read-back contradicts it. A failed
 /// call leaves the previous read-back alone. Quitting does not disarm.
 @MainActor
 public final class ConnectionModel: ObservableObject {
@@ -61,6 +62,7 @@ public final class ConnectionModel: ObservableObject {
     @Published public private(set) var statusLine: String
     @Published public private(set) var reasonText: String
     @Published public private(set) var showsConnected: Bool
+    @Published public private(set) var networkUnavailable = false
     @Published public private(set) var statusReadFailed = false
     @Published public private(set) var isBusy: Bool
     @Published public internal(set) var lastError: String?
@@ -100,7 +102,8 @@ public final class ConnectionModel: ObservableObject {
         if helperLastError == "kernel_reconnect_timeout" { return "重连超时，AI 访问暂停" }
         if lastError != nil { return "无法确认最新状态" }
         if !helperArmed { return "未开启" }
-        if aiLayerMode == AILayerState.guardMode { return "隧道未就绪，AI 访问暂停" }
+        if networkUnavailable { return "网络不可用，等待恢复" }
+        if aiLayerMode == AILayerState.guardMode || dnsMode == AILayerState.guardMode { return "隧道未就绪，AI 访问暂停" }
         if let helperLastError, !helperLastError.isEmpty { return "保护服务报错，请查看提示" }
         guard showsConnected, aiLayerMode == AILayerState.tunnel, dnsMode == AILayerState.kernel else {
             return "等待规则确认"
@@ -155,6 +158,7 @@ public final class ConnectionModel: ObservableObject {
     private var menuOpen = false
     private var closedSteps = 0
     private var readSerial = 0
+    private var recoveryAfterRead: Int?
     /// A confirmed Restore failed. Polls keep its error on screen.
     private var restoreFailed = false
     private var pollGeneration = 0
@@ -472,7 +476,7 @@ public final class ConnectionModel: ObservableObject {
             return
         }
         defer { isBusy = false }
-        await pollRefresh()
+        await readSnapshot()
     }
 
     public func setMenuOpen(_ open: Bool) {
@@ -489,7 +493,12 @@ public final class ConnectionModel: ObservableObject {
         restartPolling(refreshNow: true)
     }
 
-    public func noteNetworkChange() {
+    public func noteNetworkChange(unavailable: Bool = false) {
+        if unavailable || networkUnavailable { recoveryAfterRead = readSerial }
+        networkUnavailable = unavailable
+        // Losing the path invalidates the old tunnel immediately. A new
+        // path alone never confirms it; wait for the next read-back.
+        if unavailable { recompute() }
         closedSteps = 0
         restartPolling(refreshNow: true)
     }
@@ -729,9 +738,7 @@ public final class ConnectionModel: ObservableObject {
             apply(kernel: kernel)
             lastError = nil
         } catch {
-            // The user confirmed Restore. A poll that bumped the serial
-            // while it ran, or a later successful poll, must not hide that
-            // it failed; the next user action clears it.
+            // A later successful poll must not hide a failed Restore.
             note(error)
             restoreFailed = true
         }
@@ -755,9 +762,6 @@ public final class ConnectionModel: ObservableObject {
             mismatchedVersion = nil
             apply(helper: status)
         } catch {
-            // The user confirmed Restore. A status poll that ran while the
-            // helper stalled only means a newer read; it must not cancel the
-            // fallback. The serial still guards what is shown afterwards.
             guard release != nil, Self.releaseShouldTakeOver(error) else {
                 throw error
             }
@@ -848,9 +852,13 @@ public final class ConnectionModel: ObservableObject {
 
     /// Internal so a test can run one poll mid-transition.
     func pollRefresh() async {
-        // A periodic read of the old, disarmed generation must not supersede
-        // the pending arm reply (or its explicitly queued disconnect).
-        guard !connectInFlight, !isCancelling else { return }
+        // Network changes caused by an action can arrive before its reply.
+        // Don't let a poll of the old generation supersede that reply.
+        guard !isBusy else { return }
+        await readSnapshot()
+    }
+
+    private func readSnapshot() async {
         let serial = beginRead()
         let helperOK = await readHelper(serial: serial)
         guard serial == readSerial else {
@@ -879,8 +887,13 @@ public final class ConnectionModel: ObservableObject {
             return
         }
         statusReadFailed = !helperOK || !kernelOK
-        if helperOK && kernelOK && !restoreFailed {
-            lastError = nil
+        guard helperOK && kernelOK else { return }
+        if !restoreFailed { lastError = nil }
+        // Neither half of the snapshot may predate the returning path.
+        if let recoveryAfterRead, serial != recoveryAfterRead, !networkUnavailable {
+            self.recoveryAfterRead = nil
+            recompute()
+            noteConnectProgress()
         }
     }
 
@@ -1088,7 +1101,10 @@ public final class ConnectionModel: ObservableObject {
         let utunUp = !(latestHelper?.tunInterface ?? "").isEmpty
         let armed = latestHelper?.armed == true
         let kernelConnected = latestKernel?.state == .connected && latestKernel?.revoked != true
-        showsConnected = helperAvailability == .ready && kernelConnected && utunUp && armed
+        let guarding = aiLayerMode == AILayerState.guardMode || dnsMode == AILayerState.guardMode
+        showsConnected = helperAvailability == .ready && kernelConnected && utunUp && armed && helperHeld
+            && recoveryAfterRead == nil && !guarding && aiLayerMode != AILayerState.degraded && aiListError == nil
+            && helperKernelState != "kernel_failed" && helperLastError != "kernel_reconnect_timeout"
 
         switch helperAvailability {
         case .notInstalled:
@@ -1127,9 +1143,9 @@ public final class ConnectionModel: ObservableObject {
             connectedSince = nil
         }
 
-        let connectingNow = !showsConnected && (connectInFlight || latestKernel?.posture == .connecting)
+        let connectingNow = !showsConnected && (connectInFlight || (!networkUnavailable && latestKernel?.posture == .connecting))
         isConnecting = connectingNow
-        isGuarding = !showsConnected && !connectingNow && !isRevoked && (
+        isGuarding = !showsConnected && !connectingNow && !isRevoked && !holdUnproved && (
             armed
                 || aiLayerMode == AILayerState.guardMode
                 || latestKernel?.state == .reconnecting
@@ -1159,7 +1175,7 @@ public final class ConnectionModel: ObservableObject {
         } else {
             statusLine = kernel.statusLine
         }
-        reasonText = gapReason(utunUp: utunUp, armed: armed)
+        reasonText = kernel.state == .connected && utunUp && armed ? ruleSummary : gapReason(utunUp: utunUp, armed: armed)
     }
 
     private func gapReason(utunUp: Bool, armed: Bool) -> String {
