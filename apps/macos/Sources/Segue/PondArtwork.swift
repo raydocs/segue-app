@@ -36,24 +36,24 @@ private struct Seed {
         return Int(letters[Int(draw() * Double(letters.count))])
     }
 }
-// A lookup table lets the head travel at the same speed on the short and long sides.
+// Each koi turns back inside its own half of the pool. Distance along the
+// curve also drives the fins, pointer hit testing and wake.
 struct Orbit {
     var spine: [CGPoint] = []
     init() {
-        var prev = point(-112, 0)
+        var prev = point(-140, 0)
         var length = 0.0
         for i in 0...4096 {
             let a = Double(i) * 2 * pi / 4096
-            let p = point(-112 * cos(a), -56 * sin(a))
+            let p = point(-94 - 46 * cos(a) + 9 * sin(a), -42 * sin(a) + 7 * sin(2 * a))
             length += hypot(p.x - prev.x, p.y - prev.y)
             while Double(spine.count) <= length * 4 { spine.append(p) }
             prev = p
         }
     }
-    var lap: Double { Double(spine.count) / 4 }
     func sample(_ s: Double) -> CGPoint {
-        let i = Int((s + lap * 8) * 4) % spine.count
-        return spine[i]
+        let i = Int(s * 4) % spine.count
+        return spine[i < 0 ? i + spine.count : i]
     }
 }
 let orbit = Orbit()
@@ -73,7 +73,7 @@ private struct Koi {
     let palette: [CGColor]
     let fish: [[Pixel]]
     init(dark: Bool, night: Bool) {
-        font = CTFontCreateWithName("Menlo-Bold" as CFString, dark ? 3.3 : 3.65, nil)
+        font = CTFontCreateWithName("Menlo-Bold" as CFString, dark ? 3.8 : 4.1, nil)
         var ids = [CGGlyph](repeating: 0, count: 128)
         let ascii = (0..<128).map { UniChar($0) }
         CTFontGetGlyphsForCharacters(font, ascii, &ids, 128)
@@ -108,30 +108,30 @@ private struct Koi {
                         || (u > 23 + 2.6 * sin(v * 0.5) && u < 38 + 5 * cos(v * 0.5) && v < 4 + 2 * sin(u * 0.6))
                         || (u > 45 && u < 55 + 3 * sin(v) && v > -2) || i > 32
                     if mark {
-                        code = rng.glyph("@#%8#W#*+X")
+                        code = rng.glyph("@##88")
                         shade = r > 0.2 ? 0 : 1
                     } else if u > 31 && u < 46 && v > 3 || u > 17 && u < 23 && v < -4 {
-                        code = rng.glyph("#%*+@x")
+                        code = rng.glyph("#@8")
                         shade = 3
                     } else if edge {
-                        code = rng.glyph(";/-+x:=")
-                        shade = r > 0.6 ? 6 : 7
-                    } else {
-                        code = rng.glyph(".:'`,+><")
-                        shade = r > 0.48 ? 4 : 5
+                        code = rng.glyph("=-")
+                        shade = i < 3 ? 6 : 7
+                    } else if i.isMultiple(of: 2) {
+                        code = rng.glyph("<>")
+                        shade = a < 4 ? 4 : 5
                     }
                 } else if (21...42).contains(u) && a > 8 && a < 11 + 9 * pow(sin((u - 21) / 21 * pi), 0.7)
                     && a > Double(i) * 1.08 - 6
                 {
-                    code = rng.glyph("/-:+x;=")
+                    code = rng.glyph(v > 0 ? "/=" : "\\=")
                     shade = r > 0.25 ? 1 : 2
                 } else if i >= 35 {
                     let t = (u - 64) / 37
                     let outer = 3.1 + 16 * pow(max(0, t), 0.89)
                     let inner = max(0, 23 * (t - 0.47))
                     if a >= inner && a < outer && !(v < 0 && t > 0.9) {
-                        code = rng.glyph(v > 0 ? "*/+-:x/;=" : "*\\+~:x;=")
-                        shade = r > 0.9 ? 3 : (a > outer - 3 ? 0 : 1)
+                        code = rng.glyph(v > 0 ? "/=-" : "\\=-")
+                        shade = a > outer - 3 ? 0 : 1
                     }
                 }
                 if code > 0 {
@@ -241,13 +241,16 @@ extension Pond {
         _ c: CGContext, night: Bool, index: Int, head: Double, age: Double, fade: Double, shy: Double, leap: Double
     ) {
         let fish = (night ? nightFish : dayFish)[index]
-        let size = index == 0 ? 1.0 : 0.83
+        let size = index == 0 ? 0.92 : 0.78
         let charge = smooth(leap / 0.26) * (1 - smooth((leap - 0.26) / 0.2))
         let lift = sin(pi * clamp((leap - 0.26) / 0.72))
-        let swim = 1 - smooth((age - 2.3) / 1.35)
-        let energy = max(swim, 1 - smooth((shy - 0.65) / 0.8), 1 - smooth((leap - 0.9) / 1.1))
-        let phase = min(7.6 * age, 10 * shy, 9 * leap, 30) + Double(index) * 2
-        wakeTrail(c, head, phase, size, energy * fade)
+        let pause = index == 0 ? 1.1 : 1.9
+        let coast = smooth((age - pause) / 0.5) - smooth((age - pause - 0.75) / 0.6)
+        let depth = (index == 0 ? 0.24 : 0.38) * coast
+        let swim = (1 - 0.88 * coast) * (1 - smooth((age - pause - 1.5) / 1.3))
+        let energy = max(swim, 1 - smooth((shy - 1.15) / 0.85), 1 - smooth((leap - 0.9) / 1.1))
+        let phase = min((index == 0 ? 7.8 : 5.7) * age, 10 * shy, 9 * leap, 32) + Double(index) * 2
+        wakeTrail(c, head, phase, size, energy * fade * 0.55)
         if age < 1.1 { ripple(c, world(head - 26), age, 45) }
         if shy < 1.2 { ripple(c, world(head - 42), shy, 36) }
         if leap < 2.1 {
@@ -272,10 +275,11 @@ extension Pond {
                 }
             }
         }
-        let lean = 11 * sin(pi * clamp(shy / 1.35)) - 13 * charge + lift * 7
+        let flinch = sin(pi * clamp(shy / 0.6))
+        let lean = 12 * flinch - 6 * sin(pi * clamp((shy - 0.55) / 1.25)) - 10 * charge + lift * 7
         fish.draw(
-            c, head: head, phase: phase, power: energy, scale: size * (0.7 + 0.3 * fade), alpha: fade,
-            turn: 6 * charge, lift: lift * 32 - 4 * charge - 10 * (1 - fade), lean: lean)
+            c, head: head, phase: phase, power: energy, scale: size * (0.7 + 0.3 * fade - depth * 0.35), alpha: fade * (1 - depth),
+            turn: 6 * charge - 8 * flinch, lift: lift * 22 - 4 * charge - 10 * (1 - fade), lean: lean)
     }
 
     func ripple(_ c: CGContext, _ p: CGPoint, _ time: Double, _ size: Double) {
