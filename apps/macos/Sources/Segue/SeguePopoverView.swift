@@ -57,7 +57,7 @@ struct SeguePopoverView: View {
             if model.helperLastError == "kernel_reconnect_timeout" {
                 return ("隧道重连超时", "请检查网络，停止重试将关闭保护")
             }
-            return ("正在重新连接", "AI 访问已暂停，停止重试将关闭保护")
+            return ("AI 访问已暂停", "正在自动重试，停止重试将关闭保护")
         case .error:
             let title: String
             let detail: String
@@ -103,7 +103,7 @@ struct SeguePopoverView: View {
             header
             Divider()
             ScrollView {
-                VStack(alignment: .leading, spacing: 12) {
+                VStack(alignment: .leading, spacing: 9) {
                     recovery
                     if !model.restoreNeedsConfirmation {
                         if !needsLogin || switchIsOn { exits }
@@ -113,7 +113,7 @@ struct SeguePopoverView: View {
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.vertical, 12)
+                .padding(.vertical, 8)
                 .padding(.horizontal, 18)
             }
             .frame(maxHeight: showsPond ? 365 : 470)
@@ -170,17 +170,16 @@ struct SeguePopoverView: View {
         return VStack(spacing: 0) {
             HStack(spacing: 6) {
                 Image(systemName: "water.waves").foregroundStyle(warning).accessibilityHidden(true)
-                Text("Segue").font(.system(size: 15, weight: .bold, design: .rounded))
+                Text("Segue").font(.system(size: 14, weight: .semibold, design: .rounded))
                 Spacer()
             }
             .overlay(alignment: .trailing) {
                 if retryInHeader {
                     Button(action: startConnection) {
                         Label("立即重试", systemImage: "arrow.clockwise")
-                            .font(.callout.weight(.semibold)).foregroundStyle(.white)
-                            .padding(.horizontal, 11).frame(height: 26)
-                            .background(vermilion, in: Capsule())
-                            .contentShape(Capsule())
+                            .font(.callout.weight(.medium)).foregroundStyle(.primary.opacity(0.78))
+                            .padding(.leading, 10).frame(height: 28)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(PondButtonStyle()).disabled(busy)
                     .help("保留保护并立即发起连接")
@@ -192,19 +191,19 @@ struct SeguePopoverView: View {
                 Image(nsImage: Pond.surfaceImage)
                     .overlay { ShallowPond(state: model.networkUnavailable ? .off : visualState) }
                     .accessibilityHidden(true)
-                    .overlay { pondSwitch }
             }
             HStack(spacing: 8) {
-                VStack(alignment: showsPond ? .center : .leading, spacing: 5) {
-                    Text(state.title).font(.system(size: 21, weight: .semibold)).accessibilityAddTraits(.isHeader)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(state.title).font(.system(size: 17, weight: .semibold)).accessibilityAddTraits(.isHeader)
                     if !state.detail.isEmpty {
                         Text(state.detail).font(.callout).foregroundStyle(.primary.opacity(0.74))
-                            .multilineTextAlignment(showsPond ? .center : .leading)
                     }
                 }
                 .fixedSize(horizontal: false, vertical: true)
-                if !showsPond {
-                    Spacer(minLength: 0)
+                Spacer(minLength: 0)
+                if showsPond {
+                    pondSwitch
+                } else {
                     Toggle(switchIsOn ? "断开保护" : "开启保护", isOn: Binding(
                         get: { switchIsOn }, set: { _ in handlePowerToggle() }
                     ))
@@ -212,9 +211,9 @@ struct SeguePopoverView: View {
                     .disabled(busy || model.helperAvailability != .ready || model.restoreNeedsConfirmation || (needsLogin && !switchIsOn))
                 }
             }
-            .padding(.top, showsPond ? 0 : 12)
+            .padding(.top, showsPond ? 7 : 12)
             .padding(.horizontal, 18)
-            .padding(.bottom, 16)
+            .padding(.bottom, 14)
         }
     }
 
@@ -223,20 +222,19 @@ struct SeguePopoverView: View {
         let active = switchIsOn && !cancel
         let stopRetry = active && visualState == .guarding
         let primary = !active && !cancel && visualState != .error
-        let accent = stopRetry ? Color.secondary : warning
-        let paper = scheme == .dark ? Color(red: 0.08, green: 0.13, blue: 0.14) : Color(red: 1, green: 0.99, blue: 0.96)
+        let action = model.isCancelling ? "等待" : cancel ? "取消" : stopRetry ? "停止重试" : active ? "断开" : "连接"
         return Button(action: handlePowerToggle) {
-            Text(model.isCancelling ? "等待" : cancel ? "取消" : stopRetry ? "停止\n重试" : active ? "断开" : "连接")
-                .multilineTextAlignment(.center)
-                .font(.system(size: stopRetry ? 12 : 14, weight: .semibold))
-                .foregroundStyle(primary ? Color.white : accent)
-                .frame(width: 50, height: 50)
-                .background(Circle().fill(primary ? vermilion : paper))
-                .overlay(Circle().strokeBorder(primary ? vermilion : accent, lineWidth: stopRetry ? 1 : 1.5))
-                .shadow(color: vermilion.opacity(primary ? 0.17 : 0), radius: 5, y: 2)
-                .contentShape(Circle())
+            Text(action)
+                .font(.system(size: 13, weight: .medium))
+                .foregroundStyle(primary ? warning : Color.primary)
+                .frame(width: 76, height: 29)
+                .background(primary ? warning.opacity(0.12) : Color.primary.opacity(0.075), in: Capsule())
+                .frame(height: 38)
+                .contentShape(Rectangle())
         }
         .buttonStyle(PondButtonStyle(quiet: stopRetry))
+        // A press on Cancel or Stop must not finish on a newly arrived Disconnect.
+        .id(action)
         .accessibilityLabel(cancel ? "取消连接" : stopRetry ? "停止重试并关闭保护" : active ? "断开保护" : "开启保护")
         .accessibilityValue(status.title)
         .disabled(model.isCancelling || (busy && !model.canCancelConnect && !preparing)
@@ -261,10 +259,13 @@ struct SeguePopoverView: View {
     @ViewBuilder private var exits: some View {
         Button { exitsExpanded.toggle() } label: {
             HStack {
-                Label("节点", systemImage: exitsExpanded ? "chevron.down" : "chevron.right")
+                Label("节点", systemImage: "globe.asia.australia")
                 Spacer()
-                Text(exitLabel).fontWeight(.medium).lineLimit(1).truncationMode(.middle)
+                Text(exitLabel).lineLimit(1).truncationMode(.middle)
+                Image(systemName: exitsExpanded ? "chevron.up" : "chevron.down")
+                    .font(.caption.weight(.medium)).foregroundStyle(.secondary)
             }
+            .frame(minHeight: 24)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain).accessibilityValue(exitsExpanded ? "已展开" : "已收起")
@@ -529,35 +530,39 @@ struct SeguePopoverView: View {
     }
 
     @ViewBuilder private var footer: some View {
+        let muted = scheme == .light ? Color.primary.opacity(0.75) : Color.secondary
         HStack {
             Button {
                 detailsExpanded.toggle()
                 diagnosticsExpanded = false
             } label: {
-                Label("连接详情", systemImage: detailsExpanded ? "chevron.down" : "chevron.right")
+                Label("连接详情", systemImage: "info.circle").frame(height: 24).contentShape(Rectangle())
             }
+            .foregroundStyle(detailsExpanded ? Color.primary : muted)
             .accessibilityValue(detailsExpanded ? "已展开" : "已收起")
             Spacer()
             Button {
                 diagnosticsExpanded.toggle()
                 detailsExpanded = false
             } label: {
-                Label("设置与诊断", systemImage: diagnosticsExpanded ? "chevron.down" : "chevron.right")
+                Label("设置与诊断", systemImage: "gearshape").frame(height: 24).contentShape(Rectangle())
             }
+            .foregroundStyle(diagnosticsExpanded ? Color.primary : muted)
             .accessibilityLabel("保护自检与故障工具")
             .accessibilityValue(diagnosticsExpanded ? "已展开" : "已收起")
             Spacer()
-            Button(showingQuitNotice ? "确认退出" : "退出图标") {
+            Button(showingQuitNotice ? "确认退出" : "退出菜单栏") {
                 if showingQuitNotice { NSApp.terminate(nil) } else { showingQuitNotice = true }
             }
             .keyboardShortcut("q", modifiers: .command)
-            .foregroundStyle(.secondary)
+            .help("退出菜单栏应用，不会断开连接")
+            .foregroundStyle(muted)
         }
         .buttonStyle(.plain).font(.callout)
         if detailsExpanded { connectionDetails(diagnostic: false) }
         if showingQuitNotice {
             HStack {
-                Text(switchIsOn ? "退出图标不会断开连接或解除 AI 保护。" : "退出后可从「应用程序」重新打开 Segue。")
+                Text(switchIsOn ? "退出菜单栏不会断开连接或解除 AI 保护。" : "退出后可从「应用程序」重新打开 Segue。")
                 Button("取消") { showingQuitNotice = false }
             }
         }
