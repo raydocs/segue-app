@@ -2,6 +2,7 @@ package app.segue.android
 
 import android.content.Intent
 import android.graphics.Bitmap
+import android.graphics.Color
 import android.net.ConnectivityManager
 import android.net.LinkProperties
 import android.net.NetworkCapabilities
@@ -100,7 +101,8 @@ class HomeTest {
         app.state.value = ready.copy(phase = Phase.Up)
         ui.onNodeWithText("双鱼预览").assertIsDisplayed()
         ui.onAllNodesWithText("VPN 未连接", substring = true).assertCountEquals(1)
-        ui.onNodeWithText("仅模拟 · VPN 未连接 · 无 AI 保护").assertIsDisplayed()
+        ui.onNodeWithText("仅模拟 · VPN 未连接").assertIsDisplayed()
+        ui.onNodeWithText("无真实中继 · 无 AI 保护").assertIsDisplayed()
         ui.onNodeWithText("中继已确认", substring = true).assertDoesNotExist()
         ui.onNodeWithText("隧道已连接").assertDoesNotExist()
         capture("connected-preview")
@@ -266,10 +268,45 @@ class HomeTest {
     }
 
     @Test
-    fun onlyTouchingTheKoiMovesItAndItReturnsToRest() {
+    fun onlyConfirmationRevealsTheRedCoatAndSecondFish() {
         ui.waitUntil { !app.state.value.busy }
+        app.state.value = ready.copy(phase = Phase.Held)
+        awaitWater()
+        val decor = ui.activity.window.decorView
+        fun frame() = ui.runOnIdle { decor.drawToBitmap() }
+        fun Bitmap.leftBank() =
+            Bitmap.createBitmap(this, width / 6, height * 2 / 5, width / 5, height / 9)
+        fun Bitmap.hasRedCoat(): Boolean {
+            for (y in height / 5..height / 2 step 6) for (x in width / 2..width * 9 / 10 step 6) {
+                val c = getPixel(x, y)
+                if (Color.red(c) - Color.green(c) > 70) return true
+            }
+            return false
+        }
+        val empty = frame().leftBank()
         app.state.value = ready.copy(phase = Phase.Starting)
         ui.onNodeWithText("取消连接").assertIsDisplayed()
+        assertFalse(frame().hasRedCoat())
+        app.state.value = ready.copy(phase = Phase.Up)
+        ui.onNodeWithText("双鱼预览").assertIsDisplayed()
+        val pair = frame()
+        assertTrue(pair.hasRedCoat())
+        assertFalse(empty.sameAs(pair.leftBank()))
+        ui.mainClock.autoAdvance = false
+        app.state.value = ready.copy(phase = Phase.Recovering)
+        ui.mainClock.advanceTimeBy(64)
+        ui.onNodeWithText("双鱼预览").assertDoesNotExist()
+        val shadow = frame()
+        assertFalse(shadow.hasRedCoat())
+        assertTrue(empty.sameAs(shadow.leftBank()))
+    }
+
+    @Test
+    fun onlyTouchingTheKoiMovesItAndItReturnsToRest() {
+        ui.waitUntil { !app.state.value.busy }
+        ui.onNodeWithText("Lab · 接入").performClick()
+        ui.onNodeWithText("双鱼模拟预览").performClick()
+        ui.onNodeWithText("双鱼预览").assertIsDisplayed()
         awaitWater()
         ui.mainClock.autoAdvance = false
         fun frame() = ui.runOnIdle { ui.activity.window.decorView.drawToBitmap() }

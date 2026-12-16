@@ -40,6 +40,7 @@ internal class Koi(val black: Boolean) {
     private var side = 1f
     private var scale = 1f
     private var beat = 0f
+    private var flutter = 0f
     private var height = 0f
     private var lift = 0f
     private val head
@@ -70,7 +71,7 @@ internal class Koi(val black: Boolean) {
         pivot = i.coerceIn(10, 46)
     }
 
-    fun pose(emerge: Float, depth: Float, ms: Float) {
+    fun pose(emerge: Float, depth: Float, ms: Float, current: Float, strength: Float, wake: Float) {
         val p = span(TAKEOFF, LAND, ms)
         val back = span(2090f, REST, ms)
         height = 4 * p * (1 - p)
@@ -84,6 +85,12 @@ internal class Koi(val black: Boolean) {
         val kick = .5f * smooth(1950f, 2300f, ms) * (1 - smooth(2450f, REST, ms))
         val phase = 2 * PI_F * 2.3f * (ms - 2090) / 1000
         val remaining = 1 - smooth(0f, 1f, emerge)
+        // A thin membrane trails the stroke, then opens before touching the water.
+        flutter =
+            remaining * sin(16 * emerge - 1.4f) +
+                kick * sin(phase - 1.2f) +
+                bend(ms - 245) +
+                height * sin(p * 2 * PI_F - 1.2f)
         beat =
             remaining * sin(16 * emerge) +
                 kick * sin(phase) +
@@ -100,8 +107,10 @@ internal class Koi(val black: Boolean) {
             (if (black) .47f else .07f) * turning +
                 height * (if (black) .13f else .26f) +
                 .18f * turn * noseDown
-        val drift = 36 + 40 * sin(PI_F * remaining) - 22 * remaining
-        val turnIn = -104 + 60 * depth + 147 * remaining
+        val flow = strength * sin(current)
+        val drift = 36 + 40 * sin(PI_F * remaining) - 22 * remaining + 12 * flow
+        val turnIn = -104 + 60 * depth + 147 * remaining + 7 * strength * sin(2 * current)
+        val flick = if (wake < 1f) sin(PI_F * wake) * sin(2 * PI_F * wake) else 0f
         val nose =
             Offset(
                 195 + cos(spin) * drift - sin(spin) * turnIn,
@@ -118,7 +127,10 @@ internal class Koi(val black: Boolean) {
             val curl =
                 2.05f * smooth(-5f, 70f, i.toFloat()) - 1.23f * smooth(68f, 105f, i.toFloat())
             val wave =
-                (1 - emerge) * sin(19 * emerge - 8 * t) + depth * .46f * sin(7 * depth - 6 * t)
+                (1 - emerge) * sin(19 * emerge - 8 * t) +
+                    depth * .46f * sin(7 * depth - 6 * t) +
+                    .42f * flow * cos(current - 6 * t) +
+                    flick * smooth(.42f, 1f, t) * .51f
             val rest =
                 spin +
                     .39f +
@@ -199,7 +211,8 @@ internal class Koi(val black: Boolean) {
         return 1.6f +
             32 * t * t +
             5 * sin(4 * t) +
-            3 * beat * t +
+            4 * beat * t +
+            6 * flutter * t * t +
             (13 * max(0f, sin(PI_F * t)).pow(.78f) + 2.7f * (1 - t)) * v
     }
 
@@ -315,7 +328,7 @@ internal class Koi(val black: Boolean) {
         if (mark.i < 62) at(mark.i, mark.v)
         else at(mark.i, sign(mark.v) * lobe(mark.i, abs(mark.v) - 4))
 
-    fun draw(scope: DrawScope, night: Boolean, ms: Float) =
+    fun draw(scope: DrawScope, night: Boolean, ms: Float, submerged: Boolean) =
         with(scope) {
             val pearl = if (night) Color(0xfffff7da) else Color(0xfffff8e2)
             val red = if (night) Color(0xffff542a) else Color(0xffea3c19)
@@ -325,6 +338,21 @@ internal class Koi(val black: Boolean) {
             band(0, 63, body) { i, v -> widths[i] * v }
             signs.forEachIndexed { j, sign ->
                 band(56, 100, tails[j]) { i, v -> sign * lobe(i, v) }
+            }
+            // The moving silhouette has no cast shadow, raised scales or surface highlights.
+            if (submerged) {
+                val water = if (night) Color(0xffa7e5d2) else Color(0xff0b5962)
+                drawPath(body, water, .32f)
+                drawPath(body, water, .07f, style = Stroke(6f))
+                for (tail in tails) drawPath(tail, water, .22f)
+                for (q in signs) {
+                    band(15, 34) { i, v ->
+                        val t = (i - 15) / 19f
+                        q * (22 + 17 * t + (10 + 9 * v) * sin(PI_F * t))
+                    }
+                    drawPath(brush, water, .19f)
+                }
+                return@with
             }
             val shade = if (night) Color(0xff00181e) else Color(0xff073b44)
             val cast = spine[27] + Offset(6f, 13f + lift)
@@ -342,12 +370,15 @@ internal class Koi(val black: Boolean) {
                 }
             translate(8f, 15f + lift) {
                 scale(1 - .15f * height, 1 - .42f * height, spine[27]) {
-                    drawPath(body, shade.copy((if (night) .32f else .20f) + .20f * height))
-                    drawPath(body, shade.copy(.09f), style = Stroke(7 + 7 * height))
-                    if (height > 0) {
-                        drawPath(body, shade.copy(.075f * height), style = Stroke(26f * height))
-                        for (tail in tails) drawPath(tail, shade.copy(.23f * height))
+                    drawPath(body, shade.copy((if (night) .25f else .14f) + .17f * height))
+                    for (spread in 1..3) {
+                        drawPath(
+                            body,
+                            shade.copy(.046f + .024f * height),
+                            style = Stroke(spread * (5 + 5 * height)),
+                        )
                     }
+                    for (tail in tails) drawPath(tail, shade.copy(.035f + .13f * height))
                 }
             }
             if (height > 0)
@@ -381,13 +412,13 @@ internal class Koi(val black: Boolean) {
                     listOf(
                         if (black) ink else red,
                         if (black) Color(0xff85aea2) else Color(0xffff8550),
-                        Color(0xfffff4ce),
+                        Color(0x60fff4ce),
                     ),
                     at(56),
                     at(99),
                 )
             signs.forEachIndexed { j, sign ->
-                drawPath(tails[j], silk, .57f)
+                drawPath(tails[j], silk, .67f)
                 for (k in -11..11) {
                     rays.rewind()
                     for (i in 56..(100 - (noise[k + 78].pow(2) * 9).toInt()) step 2) {
@@ -397,37 +428,47 @@ internal class Koi(val black: Boolean) {
                     drawPath(
                         rays,
                         if (k % 3 == 0) pearl else fin,
-                        .22f + noise[k + 25] * .61f,
-                        style = Stroke(.36f + noise[k + 100] * .73f),
+                        .19f + noise[k + 25] * .53f,
+                        style =
+                            Stroke((.34f + noise[k + 100] * .64f) * scale, cap = StrokeCap.Round),
                     )
                 }
                 for (small in listOf(false, true)) {
                     val start = if (small) 36 else 14
-                    val end = if (small) 51 else 32
+                    val end = if (small) 52 else 35
                     val root = if (small) 13f else 20f
-                    val tip = if (small) 29f else 49 - 9 * height
+                    val tip = (if (small) 24f else 40f) - 8 * height + 5 * flutter * sign
                     fun ray(i: Int, v: Float): Float {
                         val t = (i - start).toFloat() / (end - start)
-                        return sign *
-                            (root +
-                                (tip - root) * t +
-                                max(0f, sin(PI_F * t)).pow(.75f) *
-                                    (6 + (if (small) 6 else 12) * v + beat * 5))
+                        val bow = max(0f, sin(PI_F * t)).pow(.78f)
+                        val breadth = (if (small) 6f else 11f) * (1 - .34f * height)
+                        val arc = (if (small) 7 else 11) + 3 * beat - 2 * flutter * t
+                        return sign * (blend(root, tip, t) + bow * (arc + breadth * v))
                     }
                     val fan = band(start, end, edge = ::ray)
-                    drawPath(fan, pearl, .47f)
-                    drawPath(fan, fin, .18f)
-                    drawPath(fan, pearl, .73f, style = Stroke(.7f))
-                    rays.rewind()
-                    repeat(14) { k ->
-                        val i = end - (k * (end - start) / 27f).roundToInt()
-                        val a = at(start, sign * root * .75f)
-                        val b = at(start + 4, sign * (root + k * 1.37f))
-                        val c = at(i, ray(i, 1f))
-                        rays.moveTo(a.x, a.y)
-                        rays.quadraticTo(b.x, b.y, c.x, c.y)
+                    val membrane =
+                        Brush.linearGradient(
+                            listOf(fin.copy(.78f), pearl.copy(.5f), fin.copy(.13f)),
+                            at(start, sign * root),
+                            at(end, sign * tip),
+                        )
+                    drawPath(fan, membrane)
+                    drawPath(fan, pearl, .55f, style = Stroke(.7f))
+                    for (k in -5..5) {
+                        rays.rewind()
+                        val length = end - (abs(k) * .55f + noise[k + 211] * 2).toInt()
+                        for (i in start..length) {
+                            val point = at(i, ray(i, k / 5f))
+                            if (i == start) rays.moveTo(point.x, point.y)
+                            else rays.lineTo(point.x, point.y)
+                        }
+                        drawPath(
+                            rays,
+                            if (k % 2 == 0) fin else pearl,
+                            .31f + .35f * noise[k + 65],
+                            style = Stroke(.82f * scale),
+                        )
                     }
-                    drawPath(rays, fin, .65f, style = Stroke(.86f))
                 }
             }
             drawPath(
@@ -455,6 +496,23 @@ internal class Koi(val black: Boolean) {
                         val v = widths[i] * patch.edge(i, if (k % 2 == 0) -1f else 1f)
                         drawCircle(color.copy(.6f), .6f + q, at(i, v + (q - .5f) * 7))
                     }
+                }
+                // Reflected light follows the shoulder instead of sliding across the coat.
+                drawPath(
+                    body,
+                    Brush.radialGradient(
+                        listOf(
+                            Color(0xfffff5cd).copy(.24f + height * .12f),
+                            Color.Transparent,
+                            shade.copy(.09f),
+                        ),
+                        at(17, -9f),
+                        66 * scale,
+                    ),
+                )
+                for (q in signs) {
+                    band(6, 57) { i, v -> widths[i] * q * (.86f + .19f * v) }
+                    drawPath(brush, shade, if (q > 0) .12f else .06f)
                 }
                 if (height > 0) {
                     rays.rewind()
@@ -515,12 +573,10 @@ internal class Koi(val black: Boolean) {
     fun lettering(scope: DrawScope, night: Boolean, age: Float, leaving: Boolean, key: Crest) =
         with(scope) {
             if (!black && !leaving && age < 315) return@with
-            val tone =
-                if (black) {
-                    if (night) Color(0xffacdfd7) else Color(0xff103f49)
-                } else if (night) Color(0xffff8357) else Color(0xffdc411d)
-            glyph.textSize = 10f
+            val tone = if (night) Color(0xffacdfd7) else Color(0xff12555b)
+            glyph.textSize = 9f
             marks.forEachIndexed { i, mark ->
+                if (i % 3 == 1) return@forEachIndexed
                 val f = noise[i + 227]
                 val g = noise[i + 307]
                 val lane = i % 3 - 1
@@ -565,7 +621,7 @@ internal class Koi(val black: Boolean) {
                     opacity =
                         smooth(315 + 82 * g, 580 + 130 * f, age) *
                             (1 - smooth(.78f, 1f, k)) *
-                            (.39f + .61f * g)
+                            (.27f + .57f * g)
                 }
                 if (opacity > 0) {
                     glyph.color =
