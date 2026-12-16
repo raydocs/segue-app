@@ -47,7 +47,6 @@ import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.text.AnnotatedString
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
@@ -401,7 +400,6 @@ private fun Home(
                                             announce.semantics { heading() },
                                             fontSize = titleSize.sp,
                                             lineHeight = (titleSize * 1.32).sp,
-                                            fontFamily = FontFamily.Serif,
                                             fontWeight = FontWeight.Bold,
                                         )
                                         val hint =
@@ -424,8 +422,10 @@ private fun Home(
                                                 lab && state.phase == Phase.Starting ->
                                                     "测试连接约 30 秒后关闭"
                                                 state.phase == Phase.Starting -> "正在验证节点连通性"
-                                                state.phase == Phase.Waiting -> "网络不可用，恢复后自动重连"
-                                                state.phase == Phase.Recovering -> "正在验证节点，尚未恢复连接"
+                                                state.phase == Phase.Waiting ->
+                                                    "网络恢复后自动重连\n停止重连将关闭 VPN"
+                                                state.phase == Phase.Recovering ->
+                                                    "正在验证，尚未连接\n停止重连将关闭 VPN"
                                                 state.phase == Phase.Held ->
                                                     "验证失败，请断开后同步配置。断开将恢复直连。"
                                                 state.phase == Phase.Up -> "中继已确认 · 已加载签名规则"
@@ -953,7 +953,6 @@ private fun SheetHeading(title: String, action: String, close: () -> Unit) {
             title,
             Modifier.weight(1f).semantics { heading() },
             fontSize = 22.sp,
-            fontFamily = FontFamily.Serif,
             fontWeight = FontWeight.Bold,
         )
         TextButton(close) { Text(action) }
@@ -1146,6 +1145,7 @@ private fun ConnectionKey(
             state.phase == Phase.Denied -> "重新授权"
             starting -> "取消连接"
             state.phase == Phase.Stopping -> "正在断开"
+            state.phase == Phase.Waiting || state.phase == Phase.Recovering -> "停止重连"
             !idle -> "断开连接"
             state.phase == Phase.Failed || state.message != null -> "重新连接"
             else -> "连接"

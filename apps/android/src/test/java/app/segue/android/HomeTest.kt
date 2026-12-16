@@ -72,6 +72,17 @@ class HomeTest {
         out.outputStream().use { bitmap.compress(Bitmap.CompressFormat.PNG, 100, it) }
     }
 
+    private fun stopRetry() {
+        ui.onNodeWithText("断开连接").assertDoesNotExist()
+        ui.onNodeWithText("停止重连将关闭 VPN", substring = true).assertIsDisplayed()
+        ui.onNodeWithText("停止重连").assertIsEnabled().performClick()
+        val stop = shadowOf(app).nextStartedService
+        assertEquals(TunnelService.STOP, stop.action)
+        assertEquals(app.state.value.runId, stop.getIntExtra(TunnelService.RUN, -1))
+        assertEquals(Phase.Stopping, app.state.value.phase)
+        assertNull(shadowOf(app).nextStartedService)
+    }
+
     @Test
     fun nodesAndWaterCannotDisconnect() {
         ui.waitUntil { !app.state.value.busy }
@@ -110,9 +121,10 @@ class HomeTest {
         ui.waitForIdle()
         assertEquals(Phase.Up, app.state.value.phase)
         assertNull(shadowOf(app).nextStartedService)
-        app.state.value = ready.copy(phase = Phase.Recovering)
+        app.state.value = ready.copy(phase = Phase.Recovering, runId = 7)
         ui.onNodeWithText("双鱼预览").assertDoesNotExist()
         capture("recovering")
+        stopRetry()
         app.state.value = ready.copy(phase = Phase.Held)
         capture("held")
         app.state.value = ready.copy(phase = Phase.Failed, message = "测试节点没有真实中继，已关闭 VPN。")
@@ -190,7 +202,7 @@ class HomeTest {
         app.state.value =
             ready.copy(nodes = listOf(longName), selected = longName, phase = Phase.Recovering)
         capture("narrow-recovery")
-        ui.onNodeWithText("断开连接").assertIsDisplayed().assertIsEnabled()
+        ui.onNodeWithText("停止重连").assertIsDisplayed().assertIsEnabled()
         ui.onNodeWithContentDescription("更多操作").assertWidthIsAtLeast(48.dp)
         val footer = ui.onNodeWithText("无真实中继", substring = true).getUnclippedBoundsInRoot()
         assertTrue(footer.bottom <= ui.onRoot().getUnclippedBoundsInRoot().bottom)
@@ -235,8 +247,10 @@ class HomeTest {
         ui.waitForIdle()
         ui.mainClock.advanceTimeBy(256)
         ui.onNodeWithText("等待网络").assertIsDisplayed()
+        ui.onNodeWithText("结束预览").assertIsDisplayed()
         ui.mainClock.advanceTimeBy(1800)
         ui.onNodeWithText("正在重连").assertIsDisplayed()
+        ui.onNodeWithText("结束预览").assertIsDisplayed()
         ui.mainClock.advanceTimeBy(2000)
         ui.onNodeWithText("双鱼预览").assertIsDisplayed()
         ui.onNodeWithText("结束预览").performClick()
@@ -475,10 +489,10 @@ class HomeTest {
         ui.onNodeWithText("取消").performClick()
         app.state.value = ready.copy(phase = Phase.Up)
         capture("dark-preview")
-        app.state.value = ready.copy(phase = Phase.Waiting)
+        app.state.value = ready.copy(phase = Phase.Waiting, runId = 9)
         ui.onNodeWithText("等待网络").assertIsDisplayed()
-        ui.onNodeWithText("断开连接").assertIsEnabled()
         capture("waiting")
+        stopRetry()
     }
 
     @Test
