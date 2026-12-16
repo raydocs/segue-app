@@ -35,7 +35,7 @@ public enum RestoreNetworkTiming {
 }
 
 /// Menu state. Connected is copied from read-backs only: the kernel reports
-/// `connected`, the helper sees a utun and confirms protection, and
+/// installed routes on the same utun the helper protects, and
 /// neither the local path nor a guard read-back contradicts it. A failed
 /// call leaves the previous read-back alone. Quitting does not disarm.
 @MainActor
@@ -409,8 +409,8 @@ public final class ConnectionModel: ObservableObject {
             guard serial == readSerial else {
                 return false
             }
-            apply(kernel: kernel)
-            lastError = nil
+            apply(kernel: kernel, confirming: false)
+            if !statusReadFailed { lastError = nil }
             return true
         } catch {
             guard serial == readSerial else {
@@ -500,7 +500,10 @@ public final class ConnectionModel: ObservableObject {
     }
 
     public var isVerifyingConnection: Bool {
-        recoveryAfterRead != nil && !networkUnavailable && helperArmed
+        guard !networkUnavailable, helperArmed else { return false }
+        if recoveryAfterRead != nil { return true }
+        return kernelState == .connected && !showsConnected && aiLayerMode == AILayerState.tunnel
+            && dnsMode == AILayerState.kernel && helperLastError == nil
     }
 
     public func noteNetworkChange(unavailable: Bool = false) {
@@ -891,7 +894,7 @@ public final class ConnectionModel: ObservableObject {
         } else {
             // No helper, an older helper that omits `kernelStatusJSON`, or a
             // client that is not helper-backed (loopback HTTP, test fakes).
-            kernelOK = await readKernel(serial: serial)
+            kernelOK = await readKernel(serial: serial, helperOK: helperOK)
         }
         guard serial == readSerial else {
             return
@@ -902,7 +905,7 @@ public final class ConnectionModel: ObservableObject {
         // Neither half of the snapshot may predate the returning path.
         if let recoveryAfterRead, serial != recoveryAfterRead, !networkUnavailable {
             self.recoveryAfterRead = nil
-            recompute()
+            recompute(confirming: true)
             noteConnectProgress()
         }
     }
@@ -956,13 +959,13 @@ public final class ConnectionModel: ObservableObject {
         }
     }
 
-    private func readKernel(serial: Int) async -> Bool {
+    private func readKernel(serial: Int, helperOK: Bool) async -> Bool {
         do {
             let status = try await client.status()
             guard serial == readSerial else {
                 return false
             }
-            apply(kernel: status)
+            apply(kernel: status, confirming: helperOK)
             return true
         } catch {
             guard serial == readSerial else {
@@ -976,10 +979,10 @@ public final class ConnectionModel: ObservableObject {
         }
     }
 
-    private func apply(kernel: KernelStatus) {
+    private func apply(kernel: KernelStatus, confirming: Bool = true) {
         let previous = latestKernel
         latestKernel = kernel
-        recompute()
+        recompute(confirming: confirming)
         remember()
         noteKernelTransition(from: previous?.state, to: kernel.state)
         noteCarrierChanges(from: previous, to: kernel)
@@ -1078,7 +1081,7 @@ public final class ConnectionModel: ObservableObject {
         }
     }
 
-    private func recompute() {
+    private func recompute(confirming: Bool = false) {
         exitChoice = latestKernel?.exitChoice ?? "auto"
         currentExit = latestKernel?.currentExit
         exitDetails = latestKernel?.exitDetails ?? []
@@ -1110,9 +1113,12 @@ public final class ConnectionModel: ObservableObject {
 
         let utunUp = !(latestHelper?.tunInterface ?? "").isEmpty
         let armed = latestHelper?.armed == true
-        let kernelConnected = latestKernel?.state == .connected && latestKernel?.revoked != true
+        let kernelConnected = latestKernel?.showsConnected == true
+            && latestKernel?.tun.interfaceName == latestHelper?.tunInterface
         let guarding = aiLayerMode == AILayerState.guardMode || dnsMode == AILayerState.guardMode
-        showsConnected = helperAvailability == .ready && kernelConnected && utunUp && armed && helperHeld
+        // A partial read can invalidate protection, but cannot confirm it with a cached peer reply.
+        showsConnected = (confirming || showsConnected) && helperAvailability == .ready
+            && kernelConnected && armed && helperHeld
             && recoveryAfterRead == nil && !guarding && aiLayerMode != AILayerState.degraded && aiListError == nil
             && helperKernelState != "kernel_failed" && helperLastError != "kernel_reconnect_timeout"
 
