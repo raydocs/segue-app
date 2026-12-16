@@ -344,22 +344,26 @@ private fun Home(
                                 }
                                 .padding(horizontal = gutter)
                         ) {
-                            val key: @Composable () -> Unit = {
-                                ConnectionKey(
-                                    state,
-                                    night,
-                                    large,
-                                    compact,
-                                    motion,
-                                    preview,
-                                    stage,
-                                    origin,
-                                ) {
-                                    if (preview) demo = null
-                                    else {
-                                        stage.presses++
-                                        if (state.phase.idle) consent = app.checkVpn()
-                                        else act(actual)
+                            val control: @Composable () -> Unit = {
+                                // Cancel a held press before clickable can retarget it to another
+                                // run.
+                                key(state.runId, preview, state.phase.idle) {
+                                    ConnectionKey(
+                                        state,
+                                        night,
+                                        large,
+                                        compact,
+                                        motion,
+                                        preview,
+                                        stage,
+                                        origin,
+                                    ) {
+                                        if (preview) demo = null
+                                        else {
+                                            stage.presses++
+                                            if (state.phase.idle) consent = app.checkVpn()
+                                            else act(actual)
+                                        }
                                     }
                                 }
                             }
@@ -448,13 +452,13 @@ private fun Home(
                                 }
                                 if (!stacked) {
                                     Spacer(Modifier.width(12.dp))
-                                    key()
+                                    control()
                                 }
                             }
                             if (stacked) {
                                 Spacer(Modifier.height(if (large) 9.dp else 16.dp))
                                 when {
-                                    controls -> key()
+                                    controls -> control()
                                     state.signedIn ->
                                         Button(app::sync, action) { Text("同步配置", fontSize = 17.sp) }
                                     else -> Login(state, app)

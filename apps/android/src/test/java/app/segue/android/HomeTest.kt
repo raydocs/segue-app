@@ -533,25 +533,21 @@ class HomeTest {
         // Looking up the Activity through the rule drains queued main-thread callbacks,
         // including the offline worker's finish. Dispatch the start/stop burst first.
         val state = app.state
+        var stale = Intent(TunnelService.STOP).putExtra(TunnelService.RUN, 0)
         for (id in 1..3) {
             state.value = ready.copy(phase = Phase.Starting, runId = id)
             service.onStartCommand(Intent().putExtra(TunnelService.RUN, id), 0, id)
             assertTrue(shadowOf(service).isLastForegroundNotificationAttached)
-            assertEquals(1, shadowOf(service).lastForegroundNotification.actions.size)
-            service.onStartCommand(
-                Intent(TunnelService.STOP).putExtra(TunnelService.RUN, id - 1),
-                0,
-                id,
-            )
+            val action = shadowOf(service).lastForegroundNotification.actions.single()
+            val stop = shadowOf(action.actionIntent).savedIntent
+            assertEquals(TunnelService.STOP, stop.action)
+            assertEquals(id, stop.getIntExtra(TunnelService.RUN, -1))
+            service.onStartCommand(stale, 0, id)
             assertEquals(Phase.Starting, state.value.phase)
             assertEquals(1, service.checkTunnel(true))
             if (id == 2) kotlin.concurrent.thread { service.onRevoke() }.join()
-            else
-                service.onStartCommand(
-                    Intent(TunnelService.STOP).putExtra(TunnelService.RUN, id),
-                    0,
-                    id,
-                )
+            else service.onStartCommand(stop, 0, id)
+            stale = stop
             assertEquals(0, service.checkTunnel(true))
             ui.waitUntil(3000) {
                 shadowOf(android.os.Looper.getMainLooper()).idle()
@@ -824,6 +820,24 @@ class HomeTest {
         assertNull(shadowOf(ui.activity).lastRequestedPermission)
         assertNull(shadowOf(ui.activity).nextStartedActivityForResult)
         assertNull(shadowOf(app).nextStartedService)
+    }
+
+    @Test
+    fun retryPressCannotStopTheNextSession() {
+        ui.waitUntil { !app.state.value.busy }
+        val state = app.state
+        state.value = ready.copy(phase = Phase.Recovering, runId = 7)
+        ui.onNodeWithText("停止重连").performTouchInput { down(center) }
+        val next = ready.copy(phase = Phase.Starting, runId = 8)
+        state.value = next
+        ui.onNodeWithText("取消连接").assertIsDisplayed().performTouchInput { up() }
+        ui.waitForIdle()
+        assertEquals(next, state.value)
+        assertNull(shadowOf(app).nextStartedService)
+        ui.onNodeWithText("取消连接").performTouchInput { click() }
+        val stop = shadowOf(app).nextStartedService
+        assertEquals(TunnelService.STOP, stop.action)
+        assertEquals(next.runId, stop.getIntExtra(TunnelService.RUN, -1))
     }
 
     @Test
