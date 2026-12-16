@@ -13,7 +13,7 @@ fn a_dns_block_shows_in_the_window() -> Result<(), String> {
     app.wait_for("需要处理")?;
     app.press("已处理，重新检测")?;
     app.wait_for("断开")?;
-    assert!(!app.shows("AI 保护已生效"));
+    assert!(!app.shows("AI 保护已开启"));
     let texts = app.screen().texts();
     assert!(
         texts.iter().any(|t| t.starts_with("Clash Verge 拦截了 DNS")

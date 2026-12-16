@@ -31,14 +31,21 @@ fn the_window_drives_the_core() -> Result<(), String> {
     app.press("label:AI 保护总开关")?;
     app.wait_for("正在建立隧道")?;
     app.wait_for("取消")?;
-    assert!(!app.shows("AI 保护已生效"));
+    assert!(!app.shows("AI 保护已开启"));
     app.press("label:AI 保护总开关")?;
     app.wait_for("保护已关闭")?;
     app.wait_for("连接")?;
 
-    // A fresh attempt shows Disconnect only after the service confirms.
+    // Releasing a held Cancel after confirmation must not press Disconnect.
     app.press("label:AI 保护总开关")?;
-    app.wait_for_within("AI 保护已生效", Duration::from_secs(5))?;
+    app.wait_for("正在建立隧道")?;
+    app.drag_and_hold(
+        "label:AI 保护总开关",
+        Default::default(),
+        Default::default(),
+    )?;
+    app.wait_for_within("AI 保护已开启", Duration::from_secs(5))?;
+    app.drop_held()?;
     app.wait_for("断开")?;
     assert!(!app.shows("字节重放"));
     app.press("label:连接详情")?;
@@ -72,6 +79,6 @@ fn the_window_drives_the_core() -> Result<(), String> {
     app.wait_for_gone("确认退出", Duration::from_secs(2))?;
     app.press("label:AI 保护总开关")?;
     app.wait_for("保护已关闭")?;
-    assert!(!app.shows("AI 保护已生效"));
+    assert!(!app.shows("AI 保护已开启"));
     Ok(())
 }

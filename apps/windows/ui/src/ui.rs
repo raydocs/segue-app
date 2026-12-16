@@ -15,6 +15,11 @@ impl Tint {
     pub fn for_view(v: &segue_app_core::model::View) -> Self {
         if v.dns_blocked || v.alert.as_ref().is_some_and(|a| a.danger) {
             Tint::Red
+        } else if v.phase == Phase::Connected
+            && (v.rules != "本机隧道规则已生效" || v.conflict.is_some())
+        {
+            // View exposes the rule verdict only as copy. Unknown verdicts fail closed.
+            Tint::Amber
         } else {
             Self::of(v.phase)
         }
@@ -86,7 +91,7 @@ pub fn cinnabar() -> AdaptiveColor {
     c(0xc53712ff, 0xff996fff)
 }
 pub fn porcelain() -> AdaptiveColor {
-    c(0xfff6eaff, 0x332822ff)
+    c(0xffebddff, 0x422d25ff)
 }
 pub fn solid_red() -> AdaptiveColor {
     same(0xc53712ff)

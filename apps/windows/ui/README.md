@@ -9,14 +9,18 @@ sends the helper (`apps/macos/Tests/SegueKitTests/Fixtures/helper-*.json`).
 Restore network falls back to `\\.\pipe\segue-release` when the service gives
 no answer within 3 seconds, as the Mac menu falls back to `segue-release`.
 
-The window mirrors the Mac menu. The central switch connects (`arm` with
-`user_connect`), cancels or disconnects (`disarm` with `user_disconnect`).
-The pond draws only in response to the window, protection state and pointer.
-It has no access to the service. Reduced motion uses still poses. Sign-in,
-failures and Restore confirmation keep a compact header so the next action
-stays in view. Below are the exit picker (`select_exit` with `auto` or a
-kernel exit, while connected), account, devices and settings. Closing the
-window or quitting the tray icon never disarms.
+The switch beside the status connects (`arm` with `user_connect`), cancels
+or disconnects (`disarm` with `user_disconnect`). The two retry actions in
+the header never overlap the switch or the pond. If a request finishes
+while the user holds Cancel, releasing it cannot press Disconnect.
+
+Only a confirmed lock shows both fish. Connecting and automatic retries
+use a slow underwater shadow. All other animations settle. Hiding the
+window cancels the clock. Reduced motion uses still poses. The pond has
+no access to the service. Sign-in and Restore confirmation keep a
+compact header. Below are the exit picker (`select_exit` with `auto`
+or a kernel exit, while connected), account, devices and settings.
+Closing the window or quitting the tray icon never disarms.
 
 ## Account
 
@@ -50,7 +54,7 @@ calls never block NSH's engine thread.
 | --- | --- |
 | `src/lib.rs` | The window (hidden on ✕, `QuitMode::Explicit`) and the tray: icon, state tooltip, 打开 Segue, 退出托盘图标 |
 | `src/window.rs` | The sections, top to bottom, as the Mac popover |
-| `src/pond.rs` | The native canvas, ASCII fish, pointer reactions and finite animation clock |
+| `src/pond.rs` | The native canvas, ASCII fish, pointer reactions and visibility-aware animation clock |
 | `src/ui.rs` | Light and dark colors, buttons and sections |
 | `src/ime.rs` | Pinyin's default mode on the first field focus |
 | `src/backend.rs` | The core's runtime, the status push, update and telemetry loops, `--survey` |

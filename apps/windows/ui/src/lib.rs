@@ -118,13 +118,20 @@ fn content() -> impl IntoElement {
                     }
                 })
                 .menu([
-                    MenuItem::new(action).disabled(disabled).on_select(move || {
+                    MenuItem::new("打开 Segue").on_select(open.clone()),
+                    MenuItem::separator(),
+                    MenuItem::new(if action == "停止重试" {
+                        "停止重试（解除保护）"
+                    } else {
+                        action
+                    })
+                    .disabled(disabled)
+                    .on_select(move || {
                         // Never turn a menu opened on Connect into a Disconnect.
                         if control.action() == action {
                             control.toggle();
                         }
                     }),
-                    MenuItem::new("打开 Segue").on_select(open.clone()),
                     MenuItem::new("网络急救…")
                         .disabled(restore_disabled || control.pending())
                         .on_select(move || {
