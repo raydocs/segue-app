@@ -93,6 +93,26 @@ final class HelperInstallerTests: XCTestCase {
         XCTAssertEqual(refreshes, 1)
     }
 
+    func testCancellationWhileWaitingForSocketLeavesEnabledServiceAlone() async {
+        struct CancellingClock: PollClock {
+            func wait(seconds: TimeInterval) async {
+                withUnsafeCurrentTask { $0?.cancel() }
+            }
+        }
+        let service = FakeAppService(disposition: .enabled)
+        let client = FakeInstallerClient(installed: false, results: [
+            .failure(InstallerClientError.notInstalled),
+        ])
+        let installer = SMAppServiceHelperInstaller(
+            client: client, service: service, clock: CancellingClock(), appearTimeout: 0.2
+        )
+        let outcome = await Task { await installer.install() }.value
+        XCTAssertEqual(outcome, .cancelled)
+        XCTAssertEqual(client.installCalls, 0)
+        XCTAssertEqual(service.unregisterCalls, 0)
+        XCTAssertEqual(service.registerCalls, 0)
+    }
+
     func testEnabledServiceReRegistersWhenUpdatedExecutableNeedsRefresh() async {
         let service = FakeAppService(disposition: .enabled)
         service.registerBehavior = { svc in

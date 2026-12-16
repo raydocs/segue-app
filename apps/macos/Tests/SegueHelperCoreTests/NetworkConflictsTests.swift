@@ -52,6 +52,26 @@ final class NetworkConflictsTests: XCTestCase {
     default            link#20            UCScI               utun7
     """
 
+    func testTailnetSplitDNSAndSubnetAreNotAnExitNode() {
+        let commands = ScriptedCommands()
+        commands.directories["/etc/resolver"] = ["tail.example"]
+        commands.files["/etc/resolver/tail.example"] = "nameserver 192.0.2.53\n"
+        commands.outputs["/usr/sbin/scutil --nc list"] = "* (Connected) VPN \"Tailscale\""
+        let routesKey = "/usr/sbin/netstat -rn -f inet"
+        commands.outputs[routesKey] = "192.0.2/24 link#12 UCS utun2\ndefault link#12 UGScI utun2\n"
+        let scanner = NetworkConflictScanner(commands: commands, resolverDirectory: "/etc/resolver", lockedSuffixes: { ["ai.example"] })
+        let vpn = NetworkConflict(kind: NetworkConflict.vpnService, owner: "Tailscale", detail: "Tailscale")
+        XCTAssertEqual(scanner.scan(loopback: nil, ownTun: nil), [vpn])
+
+        commands.outputs[routesKey]? += "0/1 link#12 UCS utun2\n128.0/1 link#12 UCS utun2\n"
+        commands.outputs["/usr/sbin/lsof -nP -Fpn"] = "p501\nn[ctl com.apple.net.utun_control id 7 unit 3]\n"
+        commands.outputs["/bin/ps -o comm= -p 501"] = "/Applications/Tailscale.app/Contents/MacOS/Tailscale"
+        XCTAssertEqual(scanner.scan(loopback: nil, ownTun: nil, forceRefresh: true), [
+            NetworkConflict(kind: NetworkConflict.tunRoute, owner: "Tailscale", detail: "utun2"), vpn,
+        ])
+        XCTAssertFalse(commands.ran.contains { $0.contains(" -set") })
+    }
+
     /// Clash Verge in TUN mode with its system proxy on: the utun with the
     /// default route and the live proxy are both named after the app. Segue's
     /// own utun, a scoped default, and a private /8 are not conflicts.
@@ -84,11 +104,18 @@ final class NetworkConflictsTests: XCTestCase {
         // utun7 is Segue's (ownTun); utun2's 10/8 is private space.
         let found = scanner.scan(loopback: loopback, ownTun: "utun7")
 
+        let tun = NetworkConflict(kind: NetworkConflict.tunRoute, owner: "Clash Verge", detail: "utun4")
+        let proxy = NetworkConflict(kind: NetworkConflict.systemProxy, owner: "Clash Verge", detail: "Wi-Fi 127.0.0.1:7897")
         XCTAssertEqual(found, [
-            NetworkConflict(kind: NetworkConflict.tunRoute, owner: "Clash Verge", detail: "utun4"),
-            NetworkConflict(kind: NetworkConflict.systemProxy, owner: "Clash Verge", detail: "Wi-Fi 127.0.0.1:7897"),
+            tun, proxy,
             NetworkConflict(kind: NetworkConflict.dnsOverride, owner: "Clash Verge", detail: "Wi-Fi 198.18.0.2"),
         ])
+
+        XCTAssertEqual(scanner.scan(loopback: nil, ownTun: "utun7", forceRefresh: true), [tun])
+        commands.outputs["/usr/sbin/netstat -rn -f inet"] = ""
+        let proxyOnly = LoopbackSettingsStatus(serviceDNS: [], systemProxies: loopback.systemProxies)
+        XCTAssertEqual(scanner.scan(loopback: proxyOnly, ownTun: "utun7", forceRefresh: true), [proxy])
+        XCTAssertFalse(commands.ran.contains { $0.contains(" -set") })
     }
 
     /// A second utun from Segue's own kernel (not yet reported as ownTun)

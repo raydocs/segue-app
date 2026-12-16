@@ -304,6 +304,17 @@ final class AppUpdaterTests: XCTestCase {
             "the archive is removed once unpacked"
         )
 
+        // Cancellation must also stop an install that needs no more network I/O.
+        await Task { @MainActor in
+            withUnsafeCurrentTask { $0?.cancel() }
+            await model.install()
+            XCTAssertEqual(model.phase, .idle)
+            XCTAssertNil(model.lastAttempt)
+        }.value
+        XCTAssertNil(relaunched)
+        XCTAssertEqual(bundleBuild(app), "1")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: work.appendingPathComponent("pending-helper-install").path))
+
         // A second check does not download again; the click fetches nothing.
         await model.check()
         await model.install()
@@ -319,6 +330,11 @@ final class AppUpdaterTests: XCTestCase {
         serve(zip)
         let updater = makeUpdater(app: app, requirement: #"identifier "com.raydocs.segue""#)
         let prepared = try await updater.prepare(release(build: 2, zip: zip))
+        try await Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            XCTAssertThrowsError(try updater.swap(prepared)) { XCTAssertTrue($0 is CancellationError) }
+        }.value
+        XCTAssertEqual(bundleBuild(app), "1")
         // The cache is the user's: a bundle changed after prepare is refused.
         try Data("tampered".utf8).write(to: prepared.app.appendingPathComponent("Contents/MacOS/Segue"))
         XCTAssertThrowsError(try updater.swap(prepared)) { error in
