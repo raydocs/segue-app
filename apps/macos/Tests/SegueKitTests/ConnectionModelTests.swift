@@ -428,6 +428,76 @@ final class ConnectionModelTests: XCTestCase {
         XCTAssertTrue(parts.helper.disarmIntents.isEmpty)
     }
 
+    func testWakeAndRestartRequireInstalledRoutesOnTheSameTunnel() async throws {
+        let parts = try await connectFully()
+        parts.model.noteWake()
+        parts.model.noteNetworkChange(unavailable: true)
+        parts.model.noteNetworkChange(unavailable: false)
+        var helper = Self.helperStatus(armed: true, utun: true)
+        helper.aiLayer = AILayerState.tunnel
+        helper.dnsMode = AILayerState.kernel
+        var kernel = try Fixtures.status("status-connected-live-exits")
+        for tun in [
+            TunState(interfaceName: "utun4", routes: .absent),
+            TunState(interfaceName: nil, routes: .installed),
+            TunState(interfaceName: "utun7", routes: .installed),
+        ] {
+            kernel.tun = tun
+            helper.kernelStatusJSON = String(decoding: try JSONEncoder().encode(kernel), as: UTF8.self)
+            let snapshot = helper
+            parts.helper.statusHandler = { snapshot }
+            await parts.model.refresh()
+            XCTAssertFalse(parts.model.showsConnected, "\(tun)")
+            XCTAssertTrue(parts.model.isVerifyingConnection)
+            XCTAssertNil(parts.model.connectedSince)
+            XCTAssertEqual(parts.model.ruleSummary, "等待规则确认")
+        }
+        helper.tunInterface = "utun7"
+        let recovered = helper
+        parts.helper.statusHandler = { recovered }
+        await parts.model.refresh()
+        XCTAssertTrue(parts.model.showsConnected)
+        XCTAssertEqual(parts.model.ruleSummary, "本机隧道规则已生效")
+        XCTAssertEqual(parts.helper.armIntents.count, 1)
+        XCTAssertTrue(parts.helper.disarmIntents.isEmpty)
+    }
+
+    func testRestartedHelperCannotConfirmThePreviousKernelBeforeItsOwnRead() async throws {
+        let client = FakeControlClient()
+        let helper = FakeHelper()
+        let model = makeModel(client: client, helper: helper)
+        let connected = try Fixtures.status("status-connected-live-exits")
+        client.statusHandler = { connected }
+        helper.statusHandler = { throw HelperClientError.notInstalled }
+        await model.refresh()
+        XCTAssertFalse(model.showsConnected)
+
+        let up = Self.helperStatus(armed: true, utun: true)
+        helper.statusHandler = { up }
+        client.statusHandler = {
+            await MainActor.run { XCTAssertFalse(model.showsConnected) }
+            throw KernelControlError.transport
+        }
+        await model.refresh()
+        XCTAssertFalse(model.showsConnected)
+        XCTAssertNil(model.connectedSince)
+
+        // A node change or a fallback read returns only the kernel half.
+        client.selectHandler = { _ in connected }
+        let switched = await model.selectExit("auto")
+        XCTAssertTrue(switched)
+        XCTAssertFalse(model.showsConnected)
+        XCTAssertNotNil(model.lastError)
+        helper.statusHandler = { throw HelperClientError.transport }
+        client.statusHandler = { connected }
+        await model.refresh()
+        XCTAssertFalse(model.showsConnected)
+        helper.statusHandler = { up }
+        await model.refresh()
+        XCTAssertTrue(model.showsConnected)
+        XCTAssertNil(model.lastError)
+    }
+
     func testWakeDuringReadRequiresANewSnapshot() async throws {
         let parts = try await connectFully()
         let read = parts.helper.statusHandler
