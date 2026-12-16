@@ -388,6 +388,32 @@ final class HelperSessionKernelTests: XCTestCase {
         XCTAssertEqual(kernel.signals, [SIGTERM], "the fresh window still ends")
     }
 
+    func testBriefPathLossKeepsTheNarrowGuardUntilCarrierRecovery() throws {
+        let rig = try KernelRig()
+        let up = KernelControlStatus(state: "connected", tunInterface: "utun4", routes: "installed")
+        rig.control.status = up
+        _ = try rig.session.handle(rig.armEnvelope())
+        let intent = try Data(contentsOf: rig.intentURL)
+        var filter = PathRecoveryFilter()
+        let address = "en0=192.0.2.7"
+        XCTAssertFalse(filter.update(address))
+        XCTAssertFalse(filter.update(nil))
+        rig.control.status = KernelControlStatus(state: "reconnecting", tunInterface: "utun4")
+        _ = try rig.session.handle(HelperEnvelope.statusRead())
+        XCTAssertEqual(rig.commands.guardPort, 5354)
+        if filter.update(address) { rig.session.networkMayHaveRecovered() }
+        XCTAssertTrue(rig.resolverText()?.contains("port 5354\n") == true)
+        let rules = try XCTUnwrap(rig.commands.anchorRules)
+        XCTAssertEqual(SystemText.blockedCIDRs(rules), [try CIDR(parsing: "192.0.2.0/24")])
+        XCTAssertFalse(rules.contains("block drop all"))
+        rig.control.status = up
+        _ = try rig.session.handle(HelperEnvelope.statusRead())
+        XCTAssertTrue(rig.resolverText()?.contains("port 53\n") == true)
+        XCTAssertEqual(rig.serviceServers(), [["192.0.2.1"], []])
+        XCTAssertEqual(try Data(contentsOf: rig.intentURL), intent)
+        XCTAssertEqual(rig.launcher.procs.count, 1)
+    }
+
     func testPathRecoveryFilterFiresOnReturnAndOnChangeOnly() {
         var filter = PathRecoveryFilter()
         XCTAssertFalse(filter.update("en0=192.0.2.7"), "the state at start")

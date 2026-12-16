@@ -157,13 +157,16 @@ public struct SMAppServiceHelperInstaller: HelperInstalling {
     }
 
     public func install() async -> HelperInstallOutcome {
+        guard !Task.isCancelled else { return .cancelled }
         if service.disposition == .enabled {
             await waitForSocketIfNeeded()
+            guard !Task.isCancelled else { return .cancelled }
             do {
                 return Self.mapResult(try await client.install())
             } catch InstallerClientError.notInstalled,
                     InstallerClientError.transport,
                     InstallerClientError.versionMismatch {
+                guard !Task.isCancelled else { return .cancelled }
                 // `SMAppService.h`: when the app's executable changes on disk,
                 // unregistering (awaiting completion) and re-registering updates
                 // the BTM checksum before launchd spawns the new binary.
@@ -182,7 +185,7 @@ public struct SMAppServiceHelperInstaller: HelperInstalling {
             do {
                 return Self.mapResult(try await client.install())
             } catch InstallerClientError.notInstalled, InstallerClientError.transport {
-                // Fall through to SMAppService registration.
+                guard !Task.isCancelled else { return .cancelled }
             } catch {
                 return Self.mapClientError(error)
             }
@@ -199,9 +202,12 @@ public struct SMAppServiceHelperInstaller: HelperInstalling {
             registrationError = error
         }
 
+        // Once unregister has started, restore registration before honoring cancellation.
+        guard !Task.isCancelled else { return .cancelled }
         switch service.disposition {
         case .enabled:
             await waitForSocketIfNeeded()
+            guard !Task.isCancelled else { return .cancelled }
             do {
                 return Self.mapResult(try await client.install())
             } catch {
@@ -224,7 +230,7 @@ public struct SMAppServiceHelperInstaller: HelperInstalling {
             return
         }
         var waited: TimeInterval = 0
-        while !client.isInstalled, waited < appearTimeout {
+        while !Task.isCancelled, !client.isInstalled, waited < appearTimeout {
             await clock.wait(seconds: Self.socketPollStep)
             waited += Self.socketPollStep
         }

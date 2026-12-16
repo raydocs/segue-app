@@ -188,6 +188,7 @@ public struct AppUpdater: Sendable {
     /// finds a newer build, so the click only swaps. A copy an earlier run
     /// left there is reused when it still verifies.
     public func prepare(_ release: ReleaseInfo) async throws -> PreparedUpdate {
+        try Task.checkCancellation()
         guard release.updateAvailable(installedBuild: installedBuild) else {
             throw AppUpdateError.notNewer
         }
@@ -204,6 +205,7 @@ public struct AppUpdater: Sendable {
                 release.url.pathExtension == "aar" ? "Segue.aar" : "Segue.zip"
             )
             try await download(release, to: file)
+            try Task.checkCancellation()
             try Self.unpack(archive: file, to: unpacked)
             try? fm.removeItem(at: file)
             let app = try singleApp(in: unpacked)
@@ -219,6 +221,7 @@ public struct AppUpdater: Sendable {
     /// so the bundle is checked again first, and once more as the staged
     /// copy beside the app. The download folder goes either way.
     public func swap(_ prepared: PreparedUpdate) throws {
+        try Task.checkCancellation()
         let release = prepared.release
         guard release.updateAvailable(installedBuild: installedBuild) else {
             throw AppUpdateError.notNewer
@@ -238,6 +241,8 @@ public struct AppUpdater: Sendable {
         }
         do {
             try checkBundle(staged, build: release.build)
+            // After the atomic swap, finish the backup and helper handoff even if cancelled.
+            try Task.checkCancellation()
         } catch {
             try? fm.removeItem(at: staged)
             throw error
@@ -303,6 +308,7 @@ public struct AppUpdater: Sendable {
                 }
                 temp = location
             } catch {
+                try Task.checkCancellation()
                 if case let .download(cause) = failure, cause != .server {
                     failure = .download(DownloadCause.of(error))
                 }
@@ -626,7 +632,7 @@ public final class AppUpdateModel: ObservableObject {
     }
 
     public func install() async {
-        guard let updater, let release = available, phase != .installing else { return }
+        guard !Task.isCancelled, let updater, let release = available, phase != .installing else { return }
         let builds: [String: TelemetryValue] = [
             "from_build": .token(String(updater.installedBuild)),
             "to_build": .token(String(release.build)),
@@ -637,6 +643,7 @@ public final class AppUpdateModel: ObservableObject {
         // second one into the same folder.
         if let prepareTask { await prepareTask.value }
         do {
+            try Task.checkCancellation()
             try await swapIn(release, with: updater)
             // Success is reported by the new build once it runs
             // (`recordUpdateFinished`); this marks the swap.
@@ -646,6 +653,8 @@ public final class AppUpdateModel: ObservableObject {
             ))
             recordAttempt(release, outcome: "applied")
             relaunch(updater.appURL)
+        } catch is CancellationError {
+            phase = .idle
         } catch {
             telemetry?.record(TelemetryEvent(
                 kind: "update",
