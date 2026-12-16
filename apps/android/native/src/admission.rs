@@ -178,7 +178,7 @@ pub fn verify(data: &[u8], now: u64) -> Result<Plan> {
 impl Plan {
     pub fn kernel(&self) -> Result<KernelConfig> {
         let mut input = self.input.clone();
-        // The kernel reads ticket_file twice. Unlink before writing the bearer, even on crash.
+        // Both routes share one ticket snapshot. Unlink before writing the bearer, even on crash.
         let path = self.directory.join("ticket");
         let mut file = fs::OpenOptions::new()
             .create(true)

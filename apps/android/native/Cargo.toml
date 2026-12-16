@@ -15,12 +15,12 @@ jni = { version = "0.21", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["rt", "time", "sync", "macros", "io-util"] }
-segue-routing = { git = "https://github.com/raydocs/segue-core", rev = "58cf96a31569362378004f76b88f98082f6b90bd" }
-segue-session = { git = "https://github.com/raydocs/segue-core", rev = "58cf96a31569362378004f76b88f98082f6b90bd" }
-segue-kernel = { git = "https://github.com/raydocs/segue-core", rev = "58cf96a31569362378004f76b88f98082f6b90bd" }
-segue-engine = { git = "https://github.com/raydocs/segue-core", rev = "58cf96a31569362378004f76b88f98082f6b90bd" }
-segue-transport = { git = "https://github.com/raydocs/segue-core", rev = "58cf96a31569362378004f76b88f98082f6b90bd" }
-segue-tun = { git = "https://github.com/raydocs/segue-core", rev = "58cf96a31569362378004f76b88f98082f6b90bd" }
+segue-routing = { git = "https://github.com/raydocs/segue-core", rev = "ac4947da68551c412568697f0142b7497d8d8b4a" }
+segue-session = { git = "https://github.com/raydocs/segue-core", rev = "ac4947da68551c412568697f0142b7497d8d8b4a" }
+segue-kernel = { git = "https://github.com/raydocs/segue-core", rev = "ac4947da68551c412568697f0142b7497d8d8b4a" }
+segue-engine = { git = "https://github.com/raydocs/segue-core", rev = "ac4947da68551c412568697f0142b7497d8d8b4a" }
+segue-transport = { git = "https://github.com/raydocs/segue-core", rev = "ac4947da68551c412568697f0142b7497d8d8b4a" }
+segue-tun = { git = "https://github.com/raydocs/segue-core", rev = "ac4947da68551c412568697f0142b7497d8d8b4a" }
 segue-client = { path = "../../../crates/segue-client" }
 
 [profile.release]
@@ -29,13 +29,13 @@ lto = "thin"
 
 # Keep the kernel's wire-compatible transport patches (workspace patches don't propagate).
 [patch.crates-io]
-quinn = { git = "https://github.com/raydocs/segue-core", rev = "58cf96a31569362378004f76b88f98082f6b90bd" }
-smoltcp = { git = "https://github.com/raydocs/segue-core", rev = "58cf96a31569362378004f76b88f98082f6b90bd" }
-blake3 = { git = "https://github.com/raydocs/segue-core", rev = "58cf96a31569362378004f76b88f98082f6b90bd" }
-h3 = { git = "https://github.com/raydocs/segue-core", rev = "58cf96a31569362378004f76b88f98082f6b90bd" }
-h3-quinn = { git = "https://github.com/raydocs/segue-core", rev = "58cf96a31569362378004f76b88f98082f6b90bd" }
-quinn-proto = { git = "https://github.com/raydocs/segue-core", rev = "58cf96a31569362378004f76b88f98082f6b90bd" }
-h2 = { git = "https://github.com/raydocs/segue-core", rev = "58cf96a31569362378004f76b88f98082f6b90bd" }
-gotatun-noise = { git = "https://github.com/raydocs/segue-core", rev = "58cf96a31569362378004f76b88f98082f6b90bd" }
-gotatun-packet = { git = "https://github.com/raydocs/segue-core", rev = "58cf96a31569362378004f76b88f98082f6b90bd" }
-rustls = { git = "https://github.com/raydocs/segue-core", rev = "58cf96a31569362378004f76b88f98082f6b90bd" }
+quinn = { git = "https://github.com/raydocs/segue-core", rev = "ac4947da68551c412568697f0142b7497d8d8b4a" }
+smoltcp = { git = "https://github.com/raydocs/segue-core", rev = "ac4947da68551c412568697f0142b7497d8d8b4a" }
+blake3 = { git = "https://github.com/raydocs/segue-core", rev = "ac4947da68551c412568697f0142b7497d8d8b4a" }
+h3 = { git = "https://github.com/raydocs/segue-core", rev = "ac4947da68551c412568697f0142b7497d8d8b4a" }
+h3-quinn = { git = "https://github.com/raydocs/segue-core", rev = "ac4947da68551c412568697f0142b7497d8d8b4a" }
+quinn-proto = { git = "https://github.com/raydocs/segue-core", rev = "ac4947da68551c412568697f0142b7497d8d8b4a" }
+h2 = { git = "https://github.com/raydocs/segue-core", rev = "ac4947da68551c412568697f0142b7497d8d8b4a" }
+gotatun-noise = { git = "https://github.com/raydocs/segue-core", rev = "ac4947da68551c412568697f0142b7497d8d8b4a" }
+gotatun-packet = { git = "https://github.com/raydocs/segue-core", rev = "ac4947da68551c412568697f0142b7497d8d8b4a" }
+rustls = { git = "https://github.com/raydocs/segue-core", rev = "ac4947da68551c412568697f0142b7497d8d8b4a" }
