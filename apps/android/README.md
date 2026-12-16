@@ -4,6 +4,8 @@ The ARM64 lab APK targets Android 10 or newer. **Engineering preview only.** Dev
 
 Both builds check the networks Android exposes before asking for permission, on return from system prompts and before configuring the tunnel. A visible VPN or an unreadable network stops the attempt. The service also refuses always-on and lockdown mode for Segue itself. Android does not give an ordinary app an atomic check for VPN replacement or access to other providers’ policy settings. If another VPN or a managed policy is in use, cancel rather than disabling that protection.
 
+Android can expose a VPN from a work profile or private space even when it does not route the personal profile. Segue conservatively blocks in that case. On Android 11 and newer, [getOwnerUid](https://developer.android.com/reference/android/net/NetworkCapabilities#getOwnerUid()) can identify Segue’s own VPN but cannot tell whether it is still active or being removed. A match changes only the message. Android 10 and networks with hidden ownership use the general warning. No warning offers a bypass.
+
 ## Try the lab build
 
 To inspect the artwork without a server, open **Lab · 接入 → 双鱼模拟预览**. Tap empty water for ripples or touch either fish to make it jump. **Lab · 模拟 → 模拟切网** shows the waiting and reconnecting animation. **结束预览** returns to the previous screen. These transitions are local to the preview: they never request VPN access, change the selected node or establish a tunnel. Use the moon or sun to switch themes. **减少动态效果** and the system animation setting both suppress pond motion.
@@ -27,9 +29,13 @@ For a downloaded APK, substitute its path. Open **Segue 测试**, request a code
 
 Different machines may generate different debug certificates. If Android rejects an update with `INSTALL_FAILED_UPDATE_INCOMPATIBLE`, uninstall only `app.segue.android.lab` first. This erases its local state.
 
-Sync, choose either lab node and tap Connect. With a visible VPN, expect **已有 VPN 在运行** and only **知道了**, without system prompts. On a clean device, check that **取消** dismisses the warning without requesting Android permissions. Tap Connect again and choose **继续授权**. The pond stays empty while Android asks for consent. Decline the VPN request and check that **重新授权** repeats the warning. If the configuration expires during consent, sync again. Notification permission is optional; use the app to stop if notifications are disabled.
+Sync, choose either lab node and tap Connect. With a visible third-party VPN, expect **检测到 VPN** and only **知道了**, without system prompts. On a clean device, check that **取消** dismisses the warning without requesting Android permissions. Tap Connect again and choose **继续授权**. The pond stays empty while Android asks for consent. Decline the VPN request and check that **重新授权** repeats the warning. A canceled result alone does not identify a policy restriction. If the configuration expires during consent, sync again. Notification permission is optional; use the app to stop if notifications are disabled.
+
+If a conflict appears during consent, expect **连接失败** and **重新连接**. While the conflict persists, retrying must only show the warning, without requesting permission or starting the service. Once clear, retry and confirm explicitly. Only missing or revoked consent calls for **重新授权**.
 
 Accept VPN consent on a separate attempt. Check that touching the water does not disconnect, that the notification can cancel startup, and that revoking VPN access clears the running state and offers **重新授权**. Allow another attempt to time out (about 30 seconds). Neither node should produce two fish.
+
+On an isolated device, retry immediately after disconnecting. If Android still lists the VPN, expect a warning and no automatic retry. On Android 11, record whether the warning identifies Segue and how long it persists. Once it disappears, a new tap should show the consent sheet. Separately, with a work-profile VPN active, try connecting from the personal profile. Record whether Android exposes the VPN. If visible, expect the general warning; otherwise cancel before granting permission. Verify the work VPN remains connected.
 
 Activity recreation retains the running service and node. After process death Segue rechecks the saved login and syncs again, starting at automatic node selection. It never restores a connected verdict, resumes consent or restarts the VPN automatically. Confirm the node before reconnecting.
 
