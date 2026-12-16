@@ -221,6 +221,7 @@ fn hero(screen: Signal<Screen>, tint: Memo<Tint>, control: Control) -> impl Into
     };
     let expanded = move || phase.get().is_some();
     let offline = move || phase.get() == Some(Phase::ProtectedOffline);
+    let recovery = move || !control.pending() && screen.with(header_actions);
     let show_chip = move || {
         !matches!(
             phase.get(),
@@ -248,10 +249,7 @@ fn hero(screen: Signal<Screen>, tint: Memo<Tint>, control: Control) -> impl Into
                 )
                 .child(
                     text(move || control.chip())
-                        .style_when(
-                            move || !show_chip() || screen.with(header_actions),
-                            |s| s.hidden(),
-                        )
+                        .style_when(move || !show_chip() || recovery(), |s| s.hidden())
                         .text_size(px(12.0))
                         .text_color(move || {
                             ui::accent(if control.pending() {
@@ -261,10 +259,11 @@ fn hero(screen: Signal<Screen>, tint: Memo<Tint>, control: Control) -> impl Into
                             })
                         }),
                 )
-                .child(when(
-                    move || screen.with(header_actions),
-                    move || alert_actions(screen, tint, control),
-                ))
+                // Hiding the actions must not dispose the pending reconnect task.
+                .child(
+                    alert_actions(screen, tint, control)
+                        .style_when(move || !recovery(), |s| s.hidden()),
+                )
                 // Neither retry target can turn into Disconnect on recovery.
                 .child(
                     view()
@@ -624,13 +623,10 @@ fn alert(screen: Signal<Screen>, tint: Memo<Tint>, control: Control) -> impl Int
             13.,
             ui::danger,
         ))
-        .child(when(
-            move || !screen.with(header_actions),
-            move || alert_actions(screen, tint, control),
-        ))
+        .child(alert_actions(screen, tint, control))
 }
 
-fn alert_actions(screen: Signal<Screen>, tint: Memo<Tint>, control: Control) -> impl IntoElement {
+fn alert_actions(screen: Signal<Screen>, tint: Memo<Tint>, control: Control) -> View {
     let offer = move |f: fn(&segue_app_core::model::Alert) -> bool| {
         move || !screen.with(|s| s.view.alert.as_ref().is_some_and(f))
     };
