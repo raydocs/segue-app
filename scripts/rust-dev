@@ -1,0 +1,61 @@
+#!/usr/bin/env bash
+# One host package at a time. Cargo owns workspace validation and artifacts.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+if [[ $# -lt 1 || $# -gt 2 || ! $1 =~ ^(build|test)$ || ! ${2-segue-client} =~ ^segue-[a-z-]+$ ]]; then
+  echo 'Usage: scripts/rust-dev build|test [package]' >&2
+  exit 2
+fi
+package=${2-segue-client}
+args=("$1" --locked -p "$package")
+
+use_cargo() { exec cargo "${args[@]}"; }
+case "$package" in
+  segue-client) ;;
+  *) use_cargo ;;
+esac
+if [[ $1 == build && ${SEGUE_RUST_TOOL:-} != sr ]] ||
+   [[ ${SEGUE_RUST_TOOL:-} == cargo || -n ${CARGO_BUILD_TARGET:-} || -n ${CI:-} ]] ||
+   [[ $(uname -sm) != 'Linux x86_64' ]] || ! getconf GNU_LIBC_VERSION >/dev/null 2>&1; then
+  use_cargo
+fi
+
+version=0.2.0
+dir=${XDG_CACHE_HOME:-$HOME/.cache}/segue-app/subrosa/$version
+sr=$dir/sr
+digest=78e471431cebca205e9859a060abb17d19b569cc66fd13cc0c373ac765d255de
+
+if [[ ! -f $sr ]]; then
+  for tool in curl ssh-keygen sha256sum tar; do
+    command -v "$tool" >/dev/null || use_cargo
+  done
+  mkdir -p "$dir"
+  tmp=$(mktemp -d "$dir/install.XXXXXXXX")
+  trap 'rm -rf "$tmp"' EXIT
+  (
+    cd "$tmp"
+    archive=subrosa-x86_64-unknown-linux-gnu.tar.gz
+    for file in "$archive" "$archive.sha256.sig"; do
+      curl --compressed -fsSL --proto '=https' --max-time 120 -O \
+        "https://github.com/rebasedinc/subrosa/releases/download/subrosa-v$version/$file"
+    done
+    echo 'loadingalias ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIBTKsMmaEC5lI60gBO1YhukiNOVX1DSBS3F6ryas5qhf' > signers
+    sha256sum "$archive" | ssh-keygen -Y verify -f signers -I loadingalias \
+      -n loadingalias/subrosa:cargo-xtask-dist-build -s "$archive.sha256.sig"
+    tar -xOzf "$archive" "${archive%.tar.gz}/sr" > sr
+    echo "$digest  sr" | sha256sum --check --status
+    chmod 755 sr
+  )
+  mv -f "$tmp/sr" "$sr"
+  rm -rf "$tmp"
+  trap - EXIT
+fi
+
+if [[ $(sha256sum < "$sr") != "$digest  -" ]]; then
+  echo "Unexpected Subrosa $version binary: $sr. Remove it or set SEGUE_RUST_TOOL=cargo." >&2
+  exit 1
+fi
+# Rebuild only what changed, but execute every selected test.
+if [[ $1 == test ]]; then args+=(--verify-reuse); fi
+exec "$sr" "${args[@]}"
