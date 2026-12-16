@@ -13,7 +13,7 @@ enum MantaVisualState: Equatable, Sendable {
 
     var summary: String {
         switch self {
-        case .connected: return "AI 保护已生效"
+        case .connected: return "AI 保护已开启"
         case .connecting: return "正在建立隧道"
         case .verifying: return "正在确认保护状态"
         case .guarding: return "AI 访问已暂停"
