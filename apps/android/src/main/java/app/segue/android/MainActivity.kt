@@ -47,7 +47,6 @@ import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.text.AnnotatedString
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
@@ -345,22 +344,26 @@ private fun Home(
                                 }
                                 .padding(horizontal = gutter)
                         ) {
-                            val key: @Composable () -> Unit = {
-                                ConnectionKey(
-                                    state,
-                                    night,
-                                    large,
-                                    compact,
-                                    motion,
-                                    preview,
-                                    stage,
-                                    origin,
-                                ) {
-                                    if (preview) demo = null
-                                    else {
-                                        stage.presses++
-                                        if (state.phase.idle) consent = app.checkVpn()
-                                        else act(actual)
+                            val control: @Composable () -> Unit = {
+                                // Cancel a held press before clickable can retarget it to another
+                                // run.
+                                key(state.runId, preview, state.phase.idle) {
+                                    ConnectionKey(
+                                        state,
+                                        night,
+                                        large,
+                                        compact,
+                                        motion,
+                                        preview,
+                                        stage,
+                                        origin,
+                                    ) {
+                                        if (preview) demo = null
+                                        else {
+                                            stage.presses++
+                                            if (state.phase.idle) consent = app.checkVpn()
+                                            else act(actual)
+                                        }
                                     }
                                 }
                             }
@@ -391,6 +394,7 @@ private fun Home(
                                                 large -> 24
                                                 compact && title.length > 4 -> 26
                                                 compact -> 30
+                                                !state.signedIn -> 34
                                                 title.length > 4 -> 31
                                                 state.phase == Phase.Off -> 40
                                                 else -> 36
@@ -400,7 +404,6 @@ private fun Home(
                                             announce.semantics { heading() },
                                             fontSize = titleSize.sp,
                                             lineHeight = (titleSize * 1.32).sp,
-                                            fontFamily = FontFamily.Serif,
                                             fontWeight = FontWeight.Bold,
                                         )
                                         val hint =
@@ -409,7 +412,7 @@ private fun Home(
                                                     when (state.phase) {
                                                         Phase.Waiting -> "模拟切换至移动网络"
                                                         Phase.Recovering -> "模拟重新验证节点"
-                                                        else -> null
+                                                        else -> "仅模拟 · VPN 未连接"
                                                     }
                                                 state.message != null -> state.message
                                                 !state.signedIn && state.sentTo == null ->
@@ -423,8 +426,10 @@ private fun Home(
                                                 lab && state.phase == Phase.Starting ->
                                                     "测试连接约 30 秒后关闭"
                                                 state.phase == Phase.Starting -> "正在验证节点连通性"
-                                                state.phase == Phase.Waiting -> "网络不可用，恢复后自动重连"
-                                                state.phase == Phase.Recovering -> "正在验证节点，尚未恢复连接"
+                                                state.phase == Phase.Waiting ->
+                                                    "网络恢复后自动重连\n停止重连将关闭 VPN"
+                                                state.phase == Phase.Recovering ->
+                                                    "正在验证，尚未连接\n停止重连将关闭 VPN"
                                                 state.phase == Phase.Held ->
                                                     "验证失败，请断开后同步配置。断开将恢复直连。"
                                                 state.phase == Phase.Up -> "中继已确认 · 已加载签名规则"
@@ -447,13 +452,13 @@ private fun Home(
                                 }
                                 if (!stacked) {
                                     Spacer(Modifier.width(12.dp))
-                                    key()
+                                    control()
                                 }
                             }
                             if (stacked) {
                                 Spacer(Modifier.height(if (large) 9.dp else 16.dp))
                                 when {
-                                    controls -> key()
+                                    controls -> control()
                                     state.signedIn ->
                                         Button(app::sync, action) { Text("同步配置", fontSize = 17.sp) }
                                     else -> Login(state, app)
@@ -461,6 +466,9 @@ private fun Home(
                             }
                             Text(
                                 when {
+                                    preview &&
+                                        (state.phase == Phase.Up ||
+                                            state.phase == Phase.Starting) -> "无真实中继 · 无 AI 保护"
                                     preview ->
                                         if (large) "仅模拟，VPN 未连接\n无真实中继及 AI 保护"
                                         else "仅模拟 · VPN 未连接 · 无 AI 保护"
@@ -660,41 +668,43 @@ private fun Header(
             { menu = false },
             sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
             containerColor = colors.surfaceContainer,
+            scrimColor = Color(0xff08282b).copy(.36f),
         ) {
-            Column(
-                full
-                    .padding(horizontal = 24.dp)
-                    .verticalScroll(rememberScrollState())
-                    .padding(bottom = 22.dp)
-            ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(
-                        if (lab) "Lab 选项" else "账户",
-                        Modifier.weight(1f),
-                        fontWeight = FontWeight.SemiBold,
-                        fontSize = 21.sp,
-                    )
-                    TextButton({ menu = false }) { Text("关闭") }
-                }
+            Column(full.verticalScroll(rememberScrollState()).padding(bottom = 22.dp)) {
+                SheetHeading(if (lab) "Lab 选项" else "账户", "关闭") { menu = false }
+                Spacer(Modifier.height(10.dp))
                 @Composable
-                fun option(label: String, enabled: Boolean = true, apply: () -> Unit) {
-                    Text(
-                        label,
+                fun option(label: String, icon: Int, enabled: Boolean = true, apply: () -> Unit) {
+                    Row(
                         full
+                            .padding(horizontal = 12.dp)
+                            .clip(RoundedCornerShape(16.dp))
                             .clickable(enabled, role = Role.Button) {
                                 menu = false
                                 apply()
                             }
                             .heightIn(min = 56.dp)
-                            .padding(vertical = 14.dp),
-                        color = colors.onSurface.copy(if (enabled) 1f else .44f),
-                        fontSize = 16.sp,
-                    )
+                            .padding(horizontal = 16.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(16.dp),
+                    ) {
+                        val alpha = if (enabled) 1f else .44f
+                        Icon(
+                            painterResource(icon),
+                            null,
+                            Modifier.size(22.dp),
+                            colors.primary.copy(alpha),
+                        )
+                        Text(label, color = colors.onSurface.copy(alpha), fontSize = 16.sp)
+                    }
                 }
                 if (lab) {
-                    if (preview) option("模拟切网", state.phase == Phase.Up) { simulate(Phase.Waiting) }
-                    else option("双鱼模拟预览", idle) { simulate(Phase.Starting) }
-                    option("接入测试服务") { instructions = true }
+                    if (preview)
+                        option("模拟切网", R.drawable.waves, state.phase == Phase.Up) {
+                            simulate(Phase.Waiting)
+                        }
+                    else option("双鱼模拟预览", R.drawable.waves, idle) { simulate(Phase.Starting) }
+                    option("接入测试服务", R.drawable.guide) { instructions = true }
                 }
                 val systemMotion = ValueAnimator.areAnimatorsEnabled()
                 option(
@@ -703,17 +713,23 @@ private fun Header(
                         still -> "减少动态效果 · 开"
                         else -> "减少动态效果 · 关"
                     },
+                    R.drawable.ripple,
                     systemMotion,
                 ) {
                     reduce()
                 }
                 if (state.signedIn && !preview) {
-                    option("同步配置", idle) { app.sync() }
-                    option("退出登录", idle) { confirm = true }
+                    HorizontalDivider(
+                        Modifier.padding(horizontal = 28.dp, vertical = 6.dp),
+                        color = colors.primary.copy(.12f),
+                    )
+                    option("同步配置", R.drawable.sync, idle) { app.sync() }
+                    option("退出登录", R.drawable.leave, idle) { confirm = true }
                 }
                 if (lab)
                     Text(
                         "双鱼预览和模拟切网不会启用 VPN。测试连接仅接管 Segue，无真实中继和 AI 保护。",
+                        Modifier.padding(horizontal = 28.dp, vertical = 10.dp),
                         color = colors.onSurfaceVariant,
                         fontSize = 14.sp,
                         lineHeight = 22.sp,
@@ -763,15 +779,23 @@ private fun Login(state: Screen, app: Segue) {
         focus.clearFocus()
         if (otp) app.verify(code) else app.send(email.trim())
     }
+    val colors = MaterialTheme.colorScheme
+    val fieldShape = RoundedCornerShape(16.dp)
+    val wash = colors.primary.copy(.065f)
     if (lab && !otp)
-        Text(
-            email,
-            Modifier.padding(vertical = 12.dp),
-            color = MaterialTheme.colorScheme.onSurface,
-            fontWeight = FontWeight.Medium,
-        )
+        Row(
+            full
+                .background(wash, fieldShape)
+                .heightIn(min = 56.dp)
+                .padding(horizontal = 16.dp, vertical = 12.dp),
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Icon(painterResource(R.drawable.mail), null, Modifier.size(21.dp), colors.primary)
+            Text(email, fontWeight = FontWeight.Medium)
+        }
     else
-        TextField(
+        OutlinedTextField(
             if (otp) code else email,
             { value ->
                 if (otp) code = value.filter { it in '0'..'9' }.take(6) else email = value.take(254)
@@ -779,11 +803,25 @@ private fun Login(state: Screen, app: Segue) {
             full,
             enabled = !state.busy,
             singleLine = true,
-            label = { Text(if (otp) "6 位验证码" else "邮箱地址") },
+            shape = fieldShape,
+            textStyle =
+                LocalTextStyle.current.copy(
+                    fontSize = if (otp) 20.sp else 16.sp,
+                    letterSpacing = if (otp) 6.sp else 0.sp,
+                    textAlign = if (otp) TextAlign.Center else TextAlign.Start,
+                ),
+            placeholder = {
+                Text(
+                    if (otp) "6 位验证码" else "邮箱地址",
+                    full,
+                    textAlign = if (otp) TextAlign.Center else TextAlign.Start,
+                )
+            },
             colors =
-                TextFieldDefaults.colors(
-                    focusedContainerColor = Color.Transparent,
-                    unfocusedContainerColor = Color.Transparent,
+                OutlinedTextFieldDefaults.colors(
+                    focusedContainerColor = wash,
+                    unfocusedContainerColor = wash,
+                    unfocusedBorderColor = colors.primary.copy(.24f),
                 ),
             keyboardOptions =
                 KeyboardOptions(
@@ -911,6 +949,21 @@ private fun NodeName(
     }
 }
 
+@Composable
+private fun SheetHeading(title: String, action: String, close: () -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    Row(full.padding(start = 28.dp, end = 16.dp), verticalAlignment = Alignment.CenterVertically) {
+        Text(
+            title,
+            Modifier.weight(1f).semantics { heading() },
+            fontSize = 22.sp,
+            fontWeight = FontWeight.Bold,
+        )
+        TextButton(close) { Text(action) }
+    }
+    HorizontalDivider(Modifier.padding(top = 6.dp), color = colors.primary.copy(.14f))
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun NodePicker(state: Screen, app: Segue, large: Boolean) {
@@ -932,20 +985,12 @@ private fun NodePicker(state: Screen, app: Segue, large: Boolean) {
             val listScroll = rememberScrollState()
             var inspecting by remember { mutableStateOf<String?>(null) }
             val detail = inspecting
-            Row(
-                full.padding(start = 28.dp, end = 16.dp),
-                verticalAlignment = Alignment.CenterVertically,
+            SheetHeading(
+                if (detail != null) "节点全名" else if (idle) "选择节点" else "当前节点",
+                if (detail != null) "返回" else if (idle) "取消" else "知道了",
             ) {
-                Text(
-                    if (detail != null) "节点全名" else if (idle) "选择节点" else "当前节点",
-                    Modifier.weight(1f).semantics { heading() },
-                    fontSize = 21.sp,
-                    fontWeight = FontWeight.SemiBold,
-                )
-                if (detail != null) TextButton({ inspecting = null }) { Text("返回") }
-                else TextButton({ choosing = false }) { Text(if (idle) "取消" else "知道了") }
+                if (detail != null) inspecting = null else choosing = false
             }
-            HorizontalDivider(color = colors.primary.copy(.14f))
             if (detail != null) {
                 NodeName(
                     detail,
@@ -994,6 +1039,16 @@ private fun NodePicker(state: Screen, app: Segue, large: Boolean) {
                                     .padding(horizontal = 16.dp, vertical = 12.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
+                                if (!large)
+                                    Icon(
+                                        painterResource(
+                                            if (node == "auto") R.drawable.waves
+                                            else R.drawable.ripple
+                                        ),
+                                        null,
+                                        Modifier.padding(end = 16.dp).size(22.dp),
+                                        if (selected) colors.primary else colors.onSurfaceVariant,
+                                    )
                                 NodeName(name(node), state.nodes, selected, Modifier.weight(1f)) {
                                     inspecting = node
                                 }
@@ -1094,6 +1149,7 @@ private fun ConnectionKey(
             state.phase == Phase.Denied -> "重新授权"
             starting -> "取消连接"
             state.phase == Phase.Stopping -> "正在断开"
+            state.phase == Phase.Waiting || state.phase == Phase.Recovering -> "停止重连"
             !idle -> "断开连接"
             state.phase == Phase.Failed || state.message != null -> "重新连接"
             else -> "连接"

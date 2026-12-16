@@ -144,8 +144,8 @@ internal class Waterbed(private val pool: Pool, private val night: Boolean) {
     private fun pigment(): Bitmap =
         with(pool) {
             val palette =
-                if (night) intArrayOf(0x0d2025, 0x0e2e34, 0x0f484f, 0x116669, 0x288a86, 0x76b79f)
-                else intArrayOf(0xf9f8ee, 0xe5f2e4, 0xb5e0d3, 0x75c2b9, 0x3d9d9d, 0x126572)
+                if (night) intArrayOf(0x0d2025, 0x0d2832, 0x0c414e, 0x116669, 0x339489, 0x99ccac)
+                else intArrayOf(0xf9f8ee, 0xe9f3e2, 0xb6e2d2, 0x71c2ba, 0x309599, 0x0b5969)
             val ramp =
                 IntArray(1281) { i ->
                     val m = min(i / 256, 4)
@@ -198,6 +198,7 @@ internal class Waterbed(private val pool: Pool, private val night: Boolean) {
             smooth(.14f, .84f, grain(x / 98 + 11, y / 62)) *
                 smooth(18f, 161f, y) *
                 smooth(494f, 325f, y)
+        val light = smooth(.54f, .08f, caustic) * .52f + smooth(.13f, .015f, caustic) * .57f
         return .65f +
             1.78f * pool +
             (.36f + pool * .72f) *
@@ -209,9 +210,7 @@ internal class Waterbed(private val pool: Pool, private val night: Boolean) {
             .18f * smooth(.48f, .55f, swirl) +
             .11f * smooth(.38f, .45f, blot) +
             pool * (.21f + .29f * diag) +
-            (if (night) .88f else -.91f) *
-                sun *
-                (.44f * smooth(.46f, .05f, caustic) + .31f * smooth(.09f, .01f, caustic))
+            (if (night) 1.13f else -1.1f) * sun * light
     }
 
     private fun Canvas.wash(

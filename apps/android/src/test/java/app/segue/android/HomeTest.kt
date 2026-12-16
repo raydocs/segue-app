@@ -2,6 +2,7 @@ package app.segue.android
 
 import android.content.Intent
 import android.graphics.Bitmap
+import android.graphics.Color
 import android.net.ConnectivityManager
 import android.net.LinkProperties
 import android.net.NetworkCapabilities
@@ -71,6 +72,17 @@ class HomeTest {
         out.outputStream().use { bitmap.compress(Bitmap.CompressFormat.PNG, 100, it) }
     }
 
+    private fun stopRetry() {
+        ui.onNodeWithText("断开连接").assertDoesNotExist()
+        ui.onNodeWithText("停止重连将关闭 VPN", substring = true).assertIsDisplayed()
+        ui.onNodeWithText("停止重连").assertIsEnabled().performClick()
+        val stop = shadowOf(app).nextStartedService
+        assertEquals(TunnelService.STOP, stop.action)
+        assertEquals(app.state.value.runId, stop.getIntExtra(TunnelService.RUN, -1))
+        assertEquals(Phase.Stopping, app.state.value.phase)
+        assertNull(shadowOf(app).nextStartedService)
+    }
+
     @Test
     fun nodesAndWaterCannotDisconnect() {
         ui.waitUntil { !app.state.value.busy }
@@ -100,7 +112,8 @@ class HomeTest {
         app.state.value = ready.copy(phase = Phase.Up)
         ui.onNodeWithText("双鱼预览").assertIsDisplayed()
         ui.onAllNodesWithText("VPN 未连接", substring = true).assertCountEquals(1)
-        ui.onNodeWithText("仅模拟 · VPN 未连接 · 无 AI 保护").assertIsDisplayed()
+        ui.onNodeWithText("仅模拟 · VPN 未连接").assertIsDisplayed()
+        ui.onNodeWithText("无真实中继 · 无 AI 保护").assertIsDisplayed()
         ui.onNodeWithText("中继已确认", substring = true).assertDoesNotExist()
         ui.onNodeWithText("隧道已连接").assertDoesNotExist()
         capture("connected-preview")
@@ -108,9 +121,10 @@ class HomeTest {
         ui.waitForIdle()
         assertEquals(Phase.Up, app.state.value.phase)
         assertNull(shadowOf(app).nextStartedService)
-        app.state.value = ready.copy(phase = Phase.Recovering)
+        app.state.value = ready.copy(phase = Phase.Recovering, runId = 7)
         ui.onNodeWithText("双鱼预览").assertDoesNotExist()
         capture("recovering")
+        stopRetry()
         app.state.value = ready.copy(phase = Phase.Held)
         capture("held")
         app.state.value = ready.copy(phase = Phase.Failed, message = "测试节点没有真实中继，已关闭 VPN。")
@@ -188,7 +202,7 @@ class HomeTest {
         app.state.value =
             ready.copy(nodes = listOf(longName), selected = longName, phase = Phase.Recovering)
         capture("narrow-recovery")
-        ui.onNodeWithText("断开连接").assertIsDisplayed().assertIsEnabled()
+        ui.onNodeWithText("停止重连").assertIsDisplayed().assertIsEnabled()
         ui.onNodeWithContentDescription("更多操作").assertWidthIsAtLeast(48.dp)
         val footer = ui.onNodeWithText("无真实中继", substring = true).getUnclippedBoundsInRoot()
         assertTrue(footer.bottom <= ui.onRoot().getUnclippedBoundsInRoot().bottom)
@@ -233,8 +247,10 @@ class HomeTest {
         ui.waitForIdle()
         ui.mainClock.advanceTimeBy(256)
         ui.onNodeWithText("等待网络").assertIsDisplayed()
+        ui.onNodeWithText("结束预览").assertIsDisplayed()
         ui.mainClock.advanceTimeBy(1800)
         ui.onNodeWithText("正在重连").assertIsDisplayed()
+        ui.onNodeWithText("结束预览").assertIsDisplayed()
         ui.mainClock.advanceTimeBy(2000)
         ui.onNodeWithText("双鱼预览").assertIsDisplayed()
         ui.onNodeWithText("结束预览").performClick()
@@ -266,10 +282,45 @@ class HomeTest {
     }
 
     @Test
-    fun onlyTouchingTheKoiMovesItAndItReturnsToRest() {
+    fun onlyConfirmationRevealsTheRedCoatAndSecondFish() {
         ui.waitUntil { !app.state.value.busy }
+        app.state.value = ready.copy(phase = Phase.Held)
+        awaitWater()
+        val decor = ui.activity.window.decorView
+        fun frame() = ui.runOnIdle { decor.drawToBitmap() }
+        fun Bitmap.leftBank() =
+            Bitmap.createBitmap(this, width / 6, height * 2 / 5, width / 5, height / 9)
+        fun Bitmap.hasRedCoat(): Boolean {
+            for (y in height / 5..height / 2 step 6) for (x in width / 2..width * 9 / 10 step 6) {
+                val c = getPixel(x, y)
+                if (Color.red(c) - Color.green(c) > 70) return true
+            }
+            return false
+        }
+        val empty = frame().leftBank()
         app.state.value = ready.copy(phase = Phase.Starting)
         ui.onNodeWithText("取消连接").assertIsDisplayed()
+        assertFalse(frame().hasRedCoat())
+        app.state.value = ready.copy(phase = Phase.Up)
+        ui.onNodeWithText("双鱼预览").assertIsDisplayed()
+        val pair = frame()
+        assertTrue(pair.hasRedCoat())
+        assertFalse(empty.sameAs(pair.leftBank()))
+        ui.mainClock.autoAdvance = false
+        app.state.value = ready.copy(phase = Phase.Recovering)
+        ui.mainClock.advanceTimeBy(64)
+        ui.onNodeWithText("双鱼预览").assertDoesNotExist()
+        val shadow = frame()
+        assertFalse(shadow.hasRedCoat())
+        assertTrue(empty.sameAs(shadow.leftBank()))
+    }
+
+    @Test
+    fun onlyTouchingTheKoiMovesItAndItReturnsToRest() {
+        ui.waitUntil { !app.state.value.busy }
+        ui.onNodeWithText("Lab · 接入").performClick()
+        ui.onNodeWithText("双鱼模拟预览").performClick()
+        ui.onNodeWithText("双鱼预览").assertIsDisplayed()
         awaitWater()
         ui.mainClock.autoAdvance = false
         fun frame() = ui.runOnIdle { ui.activity.window.decorView.drawToBitmap() }
@@ -438,10 +489,10 @@ class HomeTest {
         ui.onNodeWithText("取消").performClick()
         app.state.value = ready.copy(phase = Phase.Up)
         capture("dark-preview")
-        app.state.value = ready.copy(phase = Phase.Waiting)
+        app.state.value = ready.copy(phase = Phase.Waiting, runId = 9)
         ui.onNodeWithText("等待网络").assertIsDisplayed()
-        ui.onNodeWithText("断开连接").assertIsEnabled()
         capture("waiting")
+        stopRetry()
     }
 
     @Test
@@ -482,25 +533,21 @@ class HomeTest {
         // Looking up the Activity through the rule drains queued main-thread callbacks,
         // including the offline worker's finish. Dispatch the start/stop burst first.
         val state = app.state
+        var stale = Intent(TunnelService.STOP).putExtra(TunnelService.RUN, 0)
         for (id in 1..3) {
             state.value = ready.copy(phase = Phase.Starting, runId = id)
             service.onStartCommand(Intent().putExtra(TunnelService.RUN, id), 0, id)
             assertTrue(shadowOf(service).isLastForegroundNotificationAttached)
-            assertEquals(1, shadowOf(service).lastForegroundNotification.actions.size)
-            service.onStartCommand(
-                Intent(TunnelService.STOP).putExtra(TunnelService.RUN, id - 1),
-                0,
-                id,
-            )
+            val action = shadowOf(service).lastForegroundNotification.actions.single()
+            val stop = shadowOf(action.actionIntent).savedIntent
+            assertEquals(TunnelService.STOP, stop.action)
+            assertEquals(id, stop.getIntExtra(TunnelService.RUN, -1))
+            service.onStartCommand(stale, 0, id)
             assertEquals(Phase.Starting, state.value.phase)
             assertEquals(1, service.checkTunnel(true))
             if (id == 2) kotlin.concurrent.thread { service.onRevoke() }.join()
-            else
-                service.onStartCommand(
-                    Intent(TunnelService.STOP).putExtra(TunnelService.RUN, id),
-                    0,
-                    id,
-                )
+            else service.onStartCommand(stop, 0, id)
+            stale = stop
             assertEquals(0, service.checkTunnel(true))
             ui.waitUntil(3000) {
                 shadowOf(android.os.Looper.getMainLooper()).idle()
@@ -773,6 +820,24 @@ class HomeTest {
         assertNull(shadowOf(ui.activity).lastRequestedPermission)
         assertNull(shadowOf(ui.activity).nextStartedActivityForResult)
         assertNull(shadowOf(app).nextStartedService)
+    }
+
+    @Test
+    fun retryPressCannotStopTheNextSession() {
+        ui.waitUntil { !app.state.value.busy }
+        val state = app.state
+        state.value = ready.copy(phase = Phase.Recovering, runId = 7)
+        ui.onNodeWithText("停止重连").performTouchInput { down(center) }
+        val next = ready.copy(phase = Phase.Starting, runId = 8)
+        state.value = next
+        ui.onNodeWithText("取消连接").assertIsDisplayed().performTouchInput { up() }
+        ui.waitForIdle()
+        assertEquals(next, state.value)
+        assertNull(shadowOf(app).nextStartedService)
+        ui.onNodeWithText("取消连接").performTouchInput { click() }
+        val stop = shadowOf(app).nextStartedService
+        assertEquals(TunnelService.STOP, stop.action)
+        assertEquals(next.runId, stop.getIntExtra(TunnelService.RUN, -1))
     }
 
     @Test

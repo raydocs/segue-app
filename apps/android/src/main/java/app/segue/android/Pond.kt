@@ -3,6 +3,7 @@ package app.segue.android
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.core.withInfiniteAnimationFrameMillis
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.*
 import androidx.compose.runtime.*
@@ -39,7 +40,7 @@ internal class Crest(private val pool: Pool, private val start: Offset, private 
             val color =
                 lerp(
                     if (night) Color(0xffa2e4d5) else Color(0xff164f50),
-                    if (night) Color(0xffff9471) else Color(0xffe0431d),
+                    if (night) Color(0xffdefaea) else Color(0xff328786),
                     smooth(220f, 470f, ms),
                 )
             val path = Path()
@@ -77,8 +78,8 @@ private class Swimmer(black: Boolean) {
 
     fun alpha() =
         if (!visible) from * (1 - smooth(0f, 495f, departure.value))
-        else if (fish.black) smooth(230f, 1070f, arrival.value)
-        else smooth(931f, 1570f, arrival.value)
+        else if (fish.black) smooth(185f, 1120f, arrival.value)
+        else smooth(685f, 1570f, arrival.value)
 
     fun shove(p: Offset) {
         if (lean.value < 1100 || reaction.value < REST || lastAlpha < .36f) return
@@ -92,13 +93,19 @@ private class Ripple(val p: Offset, val hit: Boolean) {
     val age = Animatable(0f)
 }
 
-// No perpetual frame clock. Only changes in the business phase or a gesture start a finite tween.
+// Only a visible pending connection needs a continuous clock. Idle and confirmed poses settle.
 internal class PondStage(initialNight: Boolean) {
     var night by mutableStateOf(initialNight)
         private set
 
     private val pulse = Animatable(790f)
     private val fish = listOf(Swimmer(false), Swimmer(true))
+
+    private companion object {
+        // Activity recreation must not replay the long first connection of this process.
+        var introduced = false
+    }
+
     val cancelAlpha
         get() = smooth(180f, 340f, fish.first().arrival.value)
 
@@ -112,17 +119,17 @@ internal class PondStage(initialNight: Boolean) {
         val bottom = if (button == Offset.Zero) pool.h * .58f else button.y - radius - 8
         if (dp.y < 78 || dp.y > bottom) return false
         val p = pool.local(dp)
-        val active = phase == Phase.Starting || phase == Phase.Up
+        val active = phase == Phase.Starting || phase == Phase.Recovering || phase == Phase.Up
         fun within(s: Swimmer, pad: Float) =
             active && s.visible && s.lastAlpha > .36f && s.fish.hit(p - s.shift, pad)
         val hit = fish[top].takeIf { within(it, 0f) } ?: fish[1 - top].takeIf { within(it, 0f) }
-        val leap = hit != null && hit.reaction.value >= 3050
+        val leap = phase == Phase.Up && hit != null && hit.reaction.value >= 3050
         if (hit != null) {
             if (leap) {
                 hit.fish.touch(p - hit.shift)
                 top = fish.indexOf(hit)
                 hit.touched++
-            }
+            } else if (phase != Phase.Up) hit.shove(p - hit.shift)
         } else fish.filter { within(it, 22f) }.forEach { it.shove(p) }
         if (waves.size >= 4) waves.removeAt(0)
         waves.add(Ripple(dp, hit != null))
@@ -160,6 +167,29 @@ internal class PondStage(initialNight: Boolean) {
                 phase == Phase.Waiting
         val cold = remember { Animatable(4080f) }
         val depth = remember { Animatable(0f) }
+        val pending = phase == Phase.Starting || phase == Phase.Recovering
+        var swim by remember { mutableFloatStateOf(0f) }
+        LaunchedEffect(pending, motion) {
+            if (!motion) swim = 0f
+            if (!pending || !motion) return@LaunchedEffect
+            var last = 0L
+            while (true) withInfiniteAnimationFrameMillis { now ->
+                if (now - last >= 48) {
+                    if (last != 0L) swim += (now - last).coerceAtMost(100) * .0014f
+                    last = now
+                }
+            }
+        }
+        val wake = remember { Animatable(1f) }
+        var resting by remember { mutableStateOf(false) }
+        LaunchedEffect(phase, motion) {
+            val returning = resting && motion && phase == Phase.Up
+            resting = !motion && phase == Phase.Up
+            if (returning) {
+                wake.snapTo(0f)
+                wake.animateTo(1f, tween(1040, easing = LinearEasing))
+            } else wake.snapTo(1f)
+        }
         val hue = if (night) Color(0xffa2e4d5) else Color(0xff155c62)
         val text = remember {
             android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
@@ -185,9 +215,9 @@ internal class PondStage(initialNight: Boolean) {
             } else pulse.snapTo(790f)
         }
         LaunchedEffect(phase, motion) {
-            val target = if (phase == Phase.Waiting) .48f else 0f
+            val target = if (phase == Phase.Waiting) 1f else 0f
             if (!motion || !show || depth.value == target) depth.snapTo(target)
-            else depth.animateTo(target, tween(880))
+            else depth.animateTo(target, tween(650))
         }
         for (w in waves) key(w) {
             LaunchedEffect(w) {
@@ -212,6 +242,12 @@ internal class PondStage(initialNight: Boolean) {
                     }
                     for (s in fish) {
                         val ms = s.reaction.value
+                        val arrival = s.arrival.value
+                        if (s.visible && arrival < 1750) {
+                            val p = if (s.fish.black) Offset(139f, 251f) else Offset(278f, 306f)
+                            val begin = if (s.fish.black) 0f else 380f
+                            wave(p, hue, (arrival - begin) / (1750 - begin), 103f, .65f, .44f)
+                        }
                         if (ms in TAKEOFF..REST)
                             wave(s.fish.spring, hue, (ms - TAKEOFF) / 1430, 91f, .9f, .43f)
                     }
@@ -220,22 +256,25 @@ internal class PondStage(initialNight: Boolean) {
             fish.forEachIndexed { i, s ->
                 val other = fish[1 - i]
                 val dest = if (s.fish.black) phase == Phase.Up else show
-                val reactive = motion && dest && (phase == Phase.Starting || phase == Phase.Up)
-                LaunchedEffect(dest, motion) {
+                val reactive = motion && dest && (pending || phase == Phase.Up)
+                LaunchedEffect(dest, phase == Phase.Up, motion) {
                     val entering = dest && !s.visible
                     s.from = s.lastAlpha
                     s.visible = dest
-                    if (!motion || dest && !entering || s.fish.black && show && !dest) {
+                    if (!motion || s.fish.black && !dest) {
                         s.arrival.snapTo(2400f)
                         s.departure.snapTo(1290f)
+                    } else if (dest && !entering) {
+                        if (s.arrival.value < 2350) s.arrival.animateTo(2350f, tween(450))
                     } else if (dest) {
                         s.departure.snapTo(1290f)
                         if (!s.fish.black && phase != Phase.Starting) s.arrival.snapTo(2400f)
                         else {
                             s.arrival.snapTo(0f)
-                            val duration = if (s.fish.black) 1750 else 2350
+                            val duration = if (s.fish.black || introduced) 740 else 2350
+                            if (!s.fish.black) introduced = true
                             s.arrival.animateTo(
-                                duration.toFloat(),
+                                if (s.fish.black) 1750f else 2350f,
                                 tween(duration, easing = LinearEasing),
                             )
                         }
@@ -247,8 +286,8 @@ internal class PondStage(initialNight: Boolean) {
                         }
                     }
                 }
-                LaunchedEffect(reactive, s.touched) {
-                    if (!reactive) {
+                LaunchedEffect(reactive, phase == Phase.Up, s.touched) {
+                    if (!reactive || phase != Phase.Up) {
                         s.touched = 0
                         s.reaction.snapTo(REST)
                     } else if (s.touched > 0) {
@@ -296,23 +335,49 @@ internal class PondStage(initialNight: Boolean) {
                     val ms = s.reaction.value
                     val arrival = s.arrival.value
                     val entry =
-                        if (i == 0) span(650f, 2350f, arrival) else span(110f, 1750f, arrival)
-                    val opacity = s.alpha() * (1 - .67f * depth.value) * (1 - deep(ms))
+                        if (i == 0) span(520f, 2350f, arrival) else span(110f, 1750f, arrival)
+                    val under = phase != Phase.Up
+                    val rise = if (under) 0f else smooth(0f, 980f, fish.last().arrival.value)
+                    val submerged = deep(ms)
+                    val opacity = s.alpha() * (1 - .86f * depth.value) * (1 - submerged)
                     s.lastAlpha = opacity
                     world(pool) {
-                        if (!leaving) s.fish.pose(entry, depth.value, ms)
+                        if (!leaving)
+                            s.fish.pose(entry, depth.value, ms, swim, 1 - rise, wake.value)
+                        // Carry the colour under the surface between the splash and the return.
+                        if (submerged > 0 && !under) {
+                            val t = smooth(LAND + 100, 2600f, ms)
+                            val p = s.fish.landing * (1 - t) + s.fish.spring * t
+                            val tint = if (s.fish.black) Color(0xff092632) else Color(0xffe54e23)
+                            rotate(if (s.fish.black) 27f else -32f, p) {
+                                scale(.45f, 1f, p) {
+                                    drawCircle(
+                                        Brush.radialGradient(
+                                            listOf(tint.copy(.41f * submerged), tint.copy(0f)),
+                                            p,
+                                            103f,
+                                        ),
+                                        103f,
+                                        p,
+                                    )
+                                }
+                            }
+                        }
                         if (opacity > .002f) {
+                            if (!under && rise < 1f && i == 0 && opacity == 1f)
+                                s.fish.draw(this, night, ms, true)
+                            val alpha = if (under || i == 1) opacity else opacity * rise
                             val canvas = drawContext.canvas.nativeCanvas
-                            val isolate = opacity < 1 || ms in LAND..1990f
+                            val isolate = alpha < 1 || ms in LAND..1990f
                             if (isolate)
                                 canvas.saveLayerAlpha(
                                     -20f,
                                     -20f,
                                     410f,
                                     554f,
-                                    (opacity * 255).roundToInt(),
+                                    (alpha * 255).roundToInt(),
                                 )
-                            s.fish.draw(this, night, ms)
+                            s.fish.draw(this, night, ms, under)
                             if (isolate) canvas.restore()
                         }
                         if (leaving || arrival < (if (i == 0) 1830 else 1150))
@@ -419,22 +484,27 @@ private fun DrawScope.wave(
             val v = Offset(r, r * ratio)
             val size = Size(r * 2, v.y * 2)
             val a = (1 - u) * opacity
-            drawOval(hue.copy(.86f * a), p - v, size, style = Stroke(1.7f - u))
+            drawOval(hue.copy(.64f * a), p - v, size, style = Stroke(1.7f - u))
             drawOval(
-                Color.White.copy(.81f * a),
+                Color.White.copy(.48f * a),
                 p - v - Offset(0f, 2f),
                 size,
                 style = Stroke(1.25f),
             )
-            drawArc(
-                Color.White.copy(.63f * a),
-                28f,
-                113f,
-                false,
-                p - v - Offset(0f, 3f),
-                size,
-                style = Stroke(2.2f),
-            )
+            // Broken crests catch light on the near and far banks at different angles.
+            for (j in 0..5) {
+                val angle = 22f + 58 * j + 17 * noise[i * 6 + j] + u * 12
+                drawArc(
+                    Color.White.copy(.8f * a),
+                    angle,
+                    15 + 31 * noise[70 + j],
+                    false,
+                    p - v - Offset(0f, if (j < 3) 3f else 1f),
+                    size,
+                    style =
+                        Stroke((if (j < 3) 2.3f else 1.2f) * (1 - .7f * u), cap = StrokeCap.Round),
+                )
+            }
         }
     }
 }
