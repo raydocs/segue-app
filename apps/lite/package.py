@@ -35,7 +35,7 @@ def verified(cache, name):
     return payload
 
 
-def profiles(source, stage, domestic_dns):
+def profiles(source, stage, domestic_dns, backup_trace):
     data = json.loads(source.read_text())
     tun, = data['inbounds']
     node, = data['outbounds']
@@ -69,28 +69,36 @@ def profiles(source, stage, domestic_dns):
     # Check the real outbound before any interface or resolver changes.
     (stage / 'probe.json').write_text(json.dumps({'log': data['log'], 'outbounds': data['outbounds'][:1]}))
     (stage / 'probe.url').write_text(f'https://{remote}/cdn-cgi/trace')
+    (stage / 'backup.url').write_text(f'https://{backup_trace}/cdn-cgi/trace')
     (stage / 'probe.ip').write_text(server)
-    rules = [{'port': 53, 'action': 'hijack-dns'}, {'ip_is_private': True, 'outbound': 'local'}]
-    data['route'] = {'auto_detect_interface': True, 'rules': rules, 'final': 'node'}
+    local_suffixes = [
+        'lan', 'local', 'home.arpa', 'localhost',
+        '10.in-addr.arpa', '127.in-addr.arpa', '168.192.in-addr.arpa', '254.169.in-addr.arpa',
+        *(f'{i}.172.in-addr.arpa' for i in range(16, 32)),
+        'c.f.ip6.arpa', 'd.f.ip6.arpa', *(f'{i}.e.f.ip6.arpa' for i in '89ab'),
+        ipaddress.IPv6Address('::1').reverse_pointer,
+    ]
+    data['dns']['servers'].append({'type': 'local', 'tag': 'system'})
+    # A LAN-looking Host header must not authorize direct traffic to a public IP.
+    data['dns']['rules'] = [{'domain_suffix': local_suffixes, 'domain_regex': [r'^[^.]+$'], 'server': 'system'}]
+    rules = [
+        {'port': 53, 'action': 'hijack-dns'}, {'ip_is_private': True, 'outbound': 'local'},
+    ]
+    data['route'] = {'auto_detect_interface': True, 'rules': rules, 'final': 'node',
+                     'default_domain_resolver': 'system'}
     (stage / 'global.json').write_text(json.dumps(data))
     data['route']['rule_set'] = [
         {'tag': tag, 'type': 'local', 'format': 'binary', 'path': name} for tag, name in RULES.items()
     ]
-    lan = {'domain_suffix': ['lan', 'local', 'home.arpa', 'localhost']}
-    data['dns']['servers'].extend([
-        {'type': 'https', 'tag': 'domestic', 'server': str(domestic_dns)},
-        {'type': 'local', 'tag': 'system'},
-    ])
-    data['dns'].update(reverse_mapping=True, rules=[
-        {**lan, 'server': 'system'},
+    data['dns']['servers'].append({'type': 'https', 'tag': 'domestic', 'server': str(domestic_dns)})
+    data['dns']['reverse_mapping'] = True
+    data['dns']['rules'].extend([
         {'rule_set': 'overseas', 'server': 'remote'},
         {'rule_set': 'domestic', 'server': 'domestic'},
     ])
     data['route']['default_domain_resolver'] = 'domestic'
     rules.extend([
         {'port': [80, 443], 'action': 'sniff', 'sniffer': ['http', 'tls', 'quic'], 'timeout': '150ms'},
-        {**lan, 'action': 'resolve', 'server': 'system'},
-        {**lan, 'outbound': 'local'},
         {'rule_set': 'overseas', 'outbound': 'node'},
         {'rule_set': 'domestic', 'outbound': 'local'},
         {'rule_set': 'cn', 'outbound': 'local'},
@@ -144,6 +152,7 @@ def main():
     parser.add_argument('profile', type=Path)
     parser.add_argument('output', type=Path)
     parser.add_argument('--domestic-dns', type=ipaddress.IPv4Address, required=True)
+    parser.add_argument('--backup-trace', type=ipaddress.IPv4Address, required=True)
     parser.add_argument('--cache', type=Path)
     args = parser.parse_args()
     os.umask(0o077)
@@ -152,14 +161,14 @@ def main():
         parser.error('Keep private profiles and output outside the checkout')
     output.mkdir(mode=0o700)
     if args.target == 'profiles':
-        profiles(args.profile, output, args.domestic_dns)
+        profiles(args.profile, output, args.domestic_dns, args.backup_trace)
         return
     if not args.cache:
         parser.error('Supply --cache with verified release archives')
     with tempfile.TemporaryDirectory() as tmp:
         stage = Path(tmp) / 'deb/usr/lib/segue-lite'
         stage.mkdir(parents=True)
-        profiles(args.profile, stage, args.domestic_dns)
+        profiles(args.profile, stage, args.domestic_dns, args.backup_trace)
         unpack_engine(stage, args.cache, args.target)
         for name in ['COPYING', *RULES.values()]:
             (stage / name).write_bytes(verified(args.cache, name))

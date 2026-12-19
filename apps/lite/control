@@ -1,9 +1,9 @@
 Package: segue-lite
-Version: 1.1.0
+Version: 1.2.0
 Section: net
 Priority: optional
 Architecture: amd64
 Maintainer: Segue <maintainer@segue.example>
-Depends: pkexec | policykit-1, zenity, x-terminal-emulator
+Depends: pkexec | policykit-1, zenity, x-terminal-emulator, util-linux
 Description: Segue Lite private desktop tunnel
  Foreground connection for one personal computer. Do not redistribute.

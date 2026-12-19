@@ -2,6 +2,8 @@ import base64
 import json
 import os
 from pathlib import Path
+import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -9,6 +11,45 @@ import unittest
 
 
 class PrivateBuild(unittest.TestCase):
+    @unittest.skipUnless(os.name == 'posix' and shutil.which('flock') and shutil.which('timeout'), 'Ubuntu launcher')
+    def test_connect(self):
+        import fcntl
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            script = Path(__file__).with_name('connect').read_text()
+            script = script.replace('/usr/lib/segue-lite', tmp).replace('/run/segue-lite.lock', 'lock')
+            script = script.replace('/usr/bin/', '')
+            (root / 'probe.ip').write_text('192.0.2.1')
+            (root / 'probe.url').write_text('primary')
+            (root / 'backup.url').write_text('backup')
+            engine = root / 'sing-box'
+            engine.write_text('''#!/bin/sh
+echo "$*" >> calls
+case "$*" in
+    *primary) exit 1 ;;
+    *backup) echo "ip=$EXIT_IP" ;;
+    check*) test -f smart.json ;;
+esac
+''')
+            engine.chmod(0o700)
+
+            def run(mode, ip='192.0.2.1'):
+                return subprocess.run(['sh', '-c', script, 'connect', mode], capture_output=True,
+                                      env=dict(os.environ, EXIT_IP=ip)).returncode
+
+            with (root / 'lock').open('w') as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                self.assertEqual(run('smart'), 75)
+                self.assertFalse((root / 'calls').exists())
+            self.assertEqual(run('smart', '192.0.2.10'), 69)
+            self.assertEqual(run('check'), 0)
+            self.assertEqual(run('smart'), 78)
+            self.assertNotIn('run -c', (root / 'calls').read_text())
+            self.assertEqual(run('global'), 0)
+            (root / 'smart.json').touch()
+            self.assertEqual(run('smart'), 0)
+            self.assertEqual((root / 'calls').read_text().splitlines()[-1], 'run -c smart.json')
+
     def test_profile_modes(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -24,8 +65,10 @@ class PrivateBuild(unittest.TestCase):
                 'dns': {'servers': [{'type': 'https', 'server': '192.0.2.2', 'detour': 'node'}]},
             }))
             script = Path(__file__).with_name('package.py')
-            subprocess.run([sys.executable, script, 'profiles', profile, root / 'out',
-                            '--domestic-dns', '192.0.2.3'], check=True)
+            command = [sys.executable, script, 'profiles', profile, root / 'out', '--domestic-dns', '192.0.2.3',
+                       '--backup-trace', '192.0.2.4']
+            subprocess.run(command, check=True)
+            self.assertEqual((root / 'out' / 'backup.url').read_text(), 'https://192.0.2.4/cdn-cgi/trace')
             probe = root / 'out' / 'probe.json'
             self.assertTrue(probe.is_file(), 'Need an outbound-only check before activating TUN')
             self.assertEqual(set(json.loads(probe.read_text())), {'log', 'outbounds'})
@@ -42,8 +85,18 @@ class PrivateBuild(unittest.TestCase):
                 rules = data['route']['rules']
                 self.assertEqual(rules[0]['action'], 'hijack-dns')
                 self.assertTrue(rules[1]['ip_is_private'])
+                self.assertFalse(any('domain_regex' in r or 'domain_suffix' in r for r in rules))
                 self.assertEqual(json.loads(probe.read_text())['outbounds'], data['outbounds'][:1])
                 self.assertEqual(data['dns']['final'], 'remote')
+                lan = data['dns']['rules'][0]
+                self.assertEqual(lan['server'], 'system')
+                self.assertIn('localhost', lan['domain_suffix'])
+                self.assertIn('168.192.in-addr.arpa', lan['domain_suffix'])
+                self.assertIn('31.172.in-addr.arpa', lan['domain_suffix'])
+                self.assertNotIn('32.172.in-addr.arpa', lan['domain_suffix'])
+                self.assertIn('d.f.ip6.arpa', lan['domain_suffix'])
+                self.assertTrue(any(re.fullmatch(pattern, 'printer') for pattern in lan['domain_regex']))
+                self.assertFalse(any(re.fullmatch(pattern, 'printer.example') for pattern in lan['domain_regex']))
                 if mode == 'smart':
                     self.assertTrue(data['dns']['reverse_mapping'])
                     self.assertEqual(rules[2]['action'], 'sniff')
@@ -51,11 +104,11 @@ class PrivateBuild(unittest.TestCase):
                                      [('overseas', 'node'), ('domestic', 'local'), ('cn', 'local')])
                     self.assertEqual([(r['rule_set'], r['server']) for r in data['dns']['rules'] if 'rule_set' in r],
                                      [('overseas', 'remote'), ('domestic', 'domestic')])
-                    self.assertNotIn('detour', data['dns']['servers'][1])
+                    self.assertNotIn('detour', data['dns']['servers'][-1])
                 else:
                     self.assertNotIn('rule_set', data['route'])
-                    self.assertEqual(len(rules), 2)
-                    self.assertEqual(len(data['dns']['servers']), 1)
+                    self.assertEqual([s['tag'] for s in data['dns']['servers']], ['remote', 'system'])
+                    self.assertNotIn('domestic', json.dumps(data))
                 self.assertEqual(data['inbounds'][0]['type'], 'tun')
                 self.assertTrue(data['inbounds'][0]['strict_route'])
                 self.assertEqual(data['inbounds'][0]['route_exclude_address'], ['192.0.2.1/32'])

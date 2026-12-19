@@ -12,6 +12,8 @@ case "$mode" in smart|global) ;; *) exit 1 ;; esac
 if pkexec /usr/lib/segue-lite/connect "$mode"; then exit 0; else status=$?; fi
 case "$status" in
     126|130) exit 0 ;;
+    75) message='请先关闭已运行的 Segue Lite。' ;;
+    78) message='智能分流配置检查失败。请重新安装，或选择全局模式。' ;;
     69) message='节点连接失败，未接管网络。请换手机热点重试，或在终端运行 segue-lite --check。' ;;
     *) message="启动失败或连接已退出（代码 $status）。请检查系统授权及其他 VPN。" ;;
 esac
