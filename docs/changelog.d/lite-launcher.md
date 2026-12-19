@@ -1,0 +1,1 @@
+- Segue Lite checks the exit before activating the tunnel on Ubuntu and Windows. Smart mode routes DNS and connections by domain, with destination IPs as a fallback. On Ubuntu, `segue-lite --check` tests connectivity without changing system routes.

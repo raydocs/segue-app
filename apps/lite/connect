@@ -1,0 +1,32 @@
+#!/bin/sh
+set -eu
+case "${1-}" in smart|global|check) ;; *) exit 64 ;; esac
+cd /usr/lib/segue-lite
+umask 077
+exec 9>/run/segue-lite.lock
+if ! /usr/bin/flock -n 9; then
+    printf '请先关闭已运行的 Segue Lite。\n' >&2
+    exit 75
+fi
+printf 'Segue Lite  ·  正在检查节点，尚未更改网络…\n'
+expected=$(/usr/bin/cat probe.ip)
+probe() {
+    url=$(/usr/bin/cat "$1") || return 1
+    trace=$(/usr/bin/timeout -k 2s 8s ./sing-box tools fetch -o node -c probe.json "$url") || return 1
+    printf '%s\n' "$trace" | /usr/bin/grep -Fxq "ip=$expected"
+}
+if ! probe probe.url; then
+    printf '首次验证失败，正在重试备用检测地址…\n'
+    if ! probe backup.url; then
+        printf '两次出口验证均失败，未更改网络。\n' >&2
+        exit 69
+    fi
+fi
+if [ "$1" = smart ] && ! ./sing-box check -c smart.json; then
+    printf '智能分流配置检查失败，未更改网络。\n' >&2
+    exit 78
+fi
+printf '节点握手和出口验证通过。\n'
+if [ "$1" = check ]; then exit 0; fi
+printf '正在启动，请保留此窗口。按 Ctrl+C 断开。\n'
+exec ./sing-box run -c "$1.json"
