@@ -1,0 +1,37 @@
+name: Lite profiles
+on:
+  pull_request:
+    paths: ['apps/lite/**', '.github/workflows/lite.yml']
+permissions:
+  contents: read
+jobs:
+  check:
+    strategy:
+      matrix:
+        os: [ubuntu-24.04, windows-2022]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check synthetic profiles with the native binary, without starting a tunnel
+        working-directory: apps/lite
+        shell: python
+        run: |
+          import os, subprocess, sys, tempfile, urllib.request
+          from pathlib import Path
+          sys.path.insert(0, os.getcwd())
+          from package import VERSION, unpack_engine, verified
+
+          def fetch(name, url):
+              with urllib.request.urlopen(url, timeout=45) as response:
+                  (root / name).write_bytes(response.read())
+
+          with tempfile.TemporaryDirectory() as tmp:
+              root = Path(tmp)
+              fetch('geoip-cn.srs', 'https://raw.githubusercontent.com/SagerNet/sing-geoip/c948ee42f8a031c96bda72b172dc97a9906083d5/geoip-cn.srs')
+              verified(root, 'geoip-cn.srs')
+              name = 'windows-amd64.zip' if os.name == 'nt' else 'linux-amd64.tar.gz'
+              fetch(name, f'https://github.com/SagerNet/sing-box/releases/download/v{VERSION}/sing-box-{VERSION}-{name}')
+              unpack_engine(root, root, 'windows' if os.name == 'nt' else 'ubuntu')
+              os.environ['LITE_CHECK_DIR'] = tmp
+              subprocess.run([sys.executable, '-m', 'unittest', 'test_package'], check=True)

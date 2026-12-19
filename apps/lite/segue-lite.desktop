@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Segue Lite
+Icon=segue-lite
+Exec=/usr/bin/segue-lite
+Terminal=true
+Categories=Network;

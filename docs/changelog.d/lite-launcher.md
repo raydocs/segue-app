@@ -1,0 +1,1 @@
+- Segue Lite can package a personal profile for Ubuntu and Windows without a cloud login. Choose direct routing for mainland China IPs or tunnel all non-LAN destinations.

@@ -1,0 +1,13 @@
+#!/bin/sh
+set -eu
+mode=$(zenity --list --radiolist --title='Segue Lite' --width=420 --height=280 \
+    --text='选择连接方式。按 Ctrl+C 断开。' --ok-label='连接' --cancel-label='退出' \
+    --column='' --column='模式' --column='直连范围' --column='ID' --hide-column=4 --print-column=4 \
+    TRUE '智能分流' '中国大陆 IP 和局域网' smart FALSE '全局' '仅局域网' global) || exit 0
+case "$mode" in smart|global) ;; *) exit 1 ;; esac
+printf 'Segue Lite  ·  保留此窗口，按 Ctrl+C 断开。\n'
+pkexec /usr/lib/segue-lite/sing-box run -D /usr/lib/segue-lite -c "/usr/lib/segue-lite/$mode.json" || {
+    case $? in 126|130) exit 0 ;; esac
+    zenity --error --title='Segue Lite' --text='未能启动。请确认已授权，并关闭其他 VPN 后重试。'
+    exit 1
+}

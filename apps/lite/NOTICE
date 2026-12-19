@@ -1,0 +1,6 @@
+Private configuration. Do not share the package or profile files publicly.
+Unmodified sing-box 1.14.10: https://github.com/SagerNet/sing-box/releases/tag/v1.14.10
+Source: https://github.com/SagerNet/sing-box/tree/v1.14.10 (see LICENSE and COPYING).
+IP data: SagerNet/sing-geoip, rule-set c948ee42f8a031c96bda72b172dc97a9906083d5.
+This product includes GeoLite2 data created by MaxMind, available from https://www.maxmind.com.
+Windows: Wintun 0.14.1 from WireGuard (see Wintun-LICENSE.txt).
