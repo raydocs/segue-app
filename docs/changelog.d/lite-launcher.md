@@ -1,1 +1,1 @@
-- Segue Lite can package a personal profile for Ubuntu and Windows without a cloud login. Choose direct routing for mainland China IPs or tunnel all non-LAN destinations.
+- Segue Lite checks the exit before activating the tunnel on Ubuntu and Windows. Smart mode routes DNS and connections by domain, with destination IPs as a fallback. On Ubuntu, `segue-lite --check` tests connectivity without changing system routes.

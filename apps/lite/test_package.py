@@ -24,7 +24,12 @@ class PrivateBuild(unittest.TestCase):
                 'dns': {'servers': [{'type': 'https', 'server': '192.0.2.2', 'detour': 'node'}]},
             }))
             script = Path(__file__).with_name('package.py')
-            subprocess.run([sys.executable, script, 'profiles', profile, root / 'out'], check=True)
+            subprocess.run([sys.executable, script, 'profiles', profile, root / 'out',
+                            '--domestic-dns', '192.0.2.3'], check=True)
+            probe = root / 'out' / 'probe.json'
+            self.assertTrue(probe.is_file(), 'Need an outbound-only check before activating TUN')
+            self.assertEqual(set(json.loads(probe.read_text())), {'log', 'outbounds'})
+            self.assertEqual((root / 'out' / 'probe.url').read_text(), 'https://192.0.2.2/cdn-cgi/trace')
             for mode in ['smart', 'global']:
                 path = root / 'out' / f'{mode}.json'
                 if os.name == 'posix':
@@ -37,9 +42,23 @@ class PrivateBuild(unittest.TestCase):
                 rules = data['route']['rules']
                 self.assertEqual(rules[0]['action'], 'hijack-dns')
                 self.assertTrue(rules[1]['ip_is_private'])
-                self.assertEqual([r.get('rule_set') for r in rules[2:]], ['cn'] if mode == 'smart' else [])
+                self.assertEqual(json.loads(probe.read_text())['outbounds'], data['outbounds'][:1])
+                self.assertEqual(data['dns']['final'], 'remote')
+                if mode == 'smart':
+                    self.assertTrue(data['dns']['reverse_mapping'])
+                    self.assertEqual(rules[2]['action'], 'sniff')
+                    self.assertEqual([(r['rule_set'], r['outbound']) for r in rules if 'rule_set' in r],
+                                     [('overseas', 'node'), ('domestic', 'local'), ('cn', 'local')])
+                    self.assertEqual([(r['rule_set'], r['server']) for r in data['dns']['rules'] if 'rule_set' in r],
+                                     [('overseas', 'remote'), ('domestic', 'domestic')])
+                    self.assertNotIn('detour', data['dns']['servers'][1])
+                else:
+                    self.assertNotIn('rule_set', data['route'])
+                    self.assertEqual(len(rules), 2)
+                    self.assertEqual(len(data['dns']['servers']), 1)
                 self.assertEqual(data['inbounds'][0]['type'], 'tun')
                 self.assertTrue(data['inbounds'][0]['strict_route'])
+                self.assertEqual(data['inbounds'][0]['route_exclude_address'], ['192.0.2.1/32'])
                 if os.environ.get('LITE_CHECK_DIR'):
                     engine = Path(os.environ['LITE_CHECK_DIR']).resolve()
                     binary = engine / ('sing-box.exe' if os.name == 'nt' else 'sing-box')

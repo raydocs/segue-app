@@ -1,5 +1,8 @@
 Unicode True
 !include x64.nsh
+!include StrFunc.nsh
+${StrStr}
+${StrRep}
 Name "Segue Lite"
 OutFile "${OUTPUT}"
 RequestExecutionLevel admin
@@ -11,7 +14,7 @@ Section
     MessageBox MB_ICONSTOP|MB_OK "需要 64 位 Windows。"
     Quit
   ${EndIf}
-  MessageBox MB_YESNOCANCEL|MB_ICONQUESTION "使用智能分流连接？$\r$\n$\r$\n是：国内 IP 和局域网直连$\r$\n否：全局连接，仅局域网直连$\r$\n$\r$\n保持运行窗口打开，按 Ctrl+C 断开。" IDYES smart IDNO global
+  MessageBox MB_YESNOCANCEL|MB_ICONQUESTION "使用智能分流连接？$\r$\n$\r$\n是：国内域名、国内 IP 和局域网直连$\r$\n否：全局连接，仅局域网直连$\r$\n$\r$\n保持运行窗口打开，按 Ctrl+C 断开。" IDYES smart IDNO global
   Quit
   smart:
     StrCpy $1 smart.json
@@ -39,13 +42,34 @@ Section
     File "libcronet.dll"
     File "smart.json"
     File "global.json"
-    File "geoip-cn.srs"
+    File "probe.json"
+    File "probe.url"
+    File "probe.ip"
+    File "*.srs"
     File "LICENSE"
     File "Wintun-LICENSE.txt"
     File "COPYING"
     File "NOTICE"
     IfErrors failed
-    MessageBox MB_OKCANCEL "即将启动。运行窗口没有报错时可最小化；按 Ctrl+C 断开。" IDCANCEL cleanup
+    FileOpen $6 "$0\probe.url" r
+    FileRead $6 $7
+    FileClose $6
+    IfErrors failed
+    FileOpen $6 "$0\probe.ip" r
+    FileRead $6 $8
+    FileClose $6
+    IfErrors failed
+    nsExec::ExecToStack /TIMEOUT=10000 '"$0\sing-box.exe" tools fetch -o node -c "$0\probe.json" "$7"'
+    Pop $2
+    Pop $9
+    StrCmp $2 0 0 offline
+    ${StrRep} $9 "$9" "$\r" ""
+    ${StrStr} $6 "$\n$9$\n" "$\nip=$8$\n"
+    StrCmp $6 "" 0 connected
+  offline:
+    MessageBox MB_ICONSTOP|MB_OK "节点连接或出口验证失败，未接管网络。请换手机热点重试。"
+    Goto cleanup
+  connected:
     ExecWait '"$0\sing-box.exe" run -D "$0" -c "$0\$1"' $2
     IfErrors failed
     StrCmp $2 0 cleanup

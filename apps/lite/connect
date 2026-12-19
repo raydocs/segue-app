@@ -1,0 +1,17 @@
+#!/bin/sh
+set -eu
+case "${1-}" in smart|global|check) ;; *) exit 64 ;; esac
+cd /usr/lib/segue-lite
+printf 'Segue Lite  ·  正在检查节点，尚未更改网络…\n'
+if ! trace=$(/usr/bin/timeout -k 2s 10s ./sing-box tools fetch -o node -c probe.json "$(/usr/bin/cat probe.url)"); then
+    printf '节点连接失败，未更改网络。\n' >&2
+    exit 69
+fi
+if ! printf '%s\n' "$trace" | /usr/bin/grep -Fxq "ip=$(/usr/bin/cat probe.ip)"; then
+    printf '出口验证失败，未更改网络。\n' >&2
+    exit 69
+fi
+printf '节点握手和出口验证通过。\n'
+if [ "$1" = check ]; then exit 0; fi
+printf '正在启动，请保留此窗口。按 Ctrl+C 断开。\n'
+exec ./sing-box run -c "$1.json"

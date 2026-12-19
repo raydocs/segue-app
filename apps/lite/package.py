@@ -16,10 +16,13 @@ import zipfile
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 VERSION = '1.14.10'
+RULES = {'overseas': 'geosite-geolocation-!cn.srs', 'domestic': 'geosite-cn.srs', 'cn': 'geoip-cn.srs'}
 PINS = {
     'windows-amd64.zip': 'd7511909646e200c4e37ca518755d9c111d890eb41db7314e88c92c5f8005a77',
     'linux-amd64.tar.gz': '735c69efe07748af75f29ab5cb6c75b233980cc8591cb8439b037e2d1d1d00ef',
     'geoip-cn.srs': 'd6e50145ad38551756968453daa4477a4b8446870db93d4720fe1a2e5a390592',
+    'geosite-cn.srs': '713433e2d3f47fe537722f94754bc886636fe900db7b2fb3040615b56ff09cfe',
+    'geosite-geolocation-!cn.srs': 'cafc1556a8359c53a0ea9fb09085f7b6ce8e1ac962215235ea93a5ba99af5d5c',
     'wintun.zip': '07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51',
     'COPYING': '3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986',
 }
@@ -32,7 +35,7 @@ def verified(cache, name):
     return payload
 
 
-def profiles(source, stage):
+def profiles(source, stage, domestic_dns):
     data = json.loads(source.read_text())
     tun, = data['inbounds']
     node, = data['outbounds']
@@ -40,19 +43,22 @@ def profiles(source, stage):
         raise ValueError('Expected one auto-routing TUN and one VLESS outbound')
     # Only consume connection parameters. Never promote an imported config to admin.
     dns, = data['dns']['servers']
+    remote = str(ipaddress.IPv4Address(dns['server']))
+    server = str(ipaddress.IPv4Address(node['server']))
     tls = node['tls']
     reality = tls['reality']
     data = {
         'log': {'level': 'warn'},
-        'dns': {'strategy': 'ipv4_only', 'servers': [
-            {'type': 'https', 'server': str(ipaddress.IPv4Address(dns['server'])), 'detour': 'node'}
+        'dns': {'strategy': 'ipv4_only', 'final': 'remote', 'servers': [
+            {'type': 'https', 'tag': 'remote', 'server': remote, 'detour': 'node'}
         ]},
         'inbounds': [{'type': 'tun', 'interface_name': 'SegueLite', 'stack': 'mixed',
                       'address': ['172.19.0.1/30', 'fdfe:dcba:9876::1/126'], 'mtu': 1400,
+                      'route_exclude_address': [f'{server}/32'],
                       'auto_route': True, 'strict_route': True}],
         'outbounds': [{
             'type': 'vless', 'tag': 'node', 'flow': 'xtls-rprx-vision',
-            'server': str(ipaddress.IPv4Address(node['server'])), 'server_port': node['server_port'],
+            'server': server, 'server_port': node['server_port'],
             'uuid': node['uuid'],
             'tls': {'enabled': True, 'server_name': tls['server_name'],
                     'utls': {'enabled': True, 'fingerprint': 'chrome'},
@@ -60,13 +66,35 @@ def profiles(source, stage):
                                 'short_id': reality['short_id']}},
         }, {'type': 'direct', 'tag': 'local'}],
     }
+    # Check the real outbound before any interface or resolver changes.
+    (stage / 'probe.json').write_text(json.dumps({'log': data['log'], 'outbounds': data['outbounds'][:1]}))
+    (stage / 'probe.url').write_text(f'https://{remote}/cdn-cgi/trace')
+    (stage / 'probe.ip').write_text(server)
     rules = [{'port': 53, 'action': 'hijack-dns'}, {'ip_is_private': True, 'outbound': 'local'}]
     data['route'] = {'auto_detect_interface': True, 'rules': rules, 'final': 'node'}
     (stage / 'global.json').write_text(json.dumps(data))
     data['route']['rule_set'] = [
-        {'tag': 'cn', 'type': 'local', 'format': 'binary', 'path': 'geoip-cn.srs'}
+        {'tag': tag, 'type': 'local', 'format': 'binary', 'path': name} for tag, name in RULES.items()
     ]
-    rules.append({'rule_set': 'cn', 'outbound': 'local'})
+    lan = {'domain_suffix': ['lan', 'local', 'home.arpa', 'localhost']}
+    data['dns']['servers'].extend([
+        {'type': 'https', 'tag': 'domestic', 'server': str(domestic_dns)},
+        {'type': 'local', 'tag': 'system'},
+    ])
+    data['dns'].update(reverse_mapping=True, rules=[
+        {**lan, 'server': 'system'},
+        {'rule_set': 'overseas', 'server': 'remote'},
+        {'rule_set': 'domestic', 'server': 'domestic'},
+    ])
+    data['route']['default_domain_resolver'] = 'domestic'
+    rules.extend([
+        {'port': [80, 443], 'action': 'sniff', 'sniffer': ['http', 'tls', 'quic'], 'timeout': '150ms'},
+        {**lan, 'action': 'resolve', 'server': 'system'},
+        {**lan, 'outbound': 'local'},
+        {'rule_set': 'overseas', 'outbound': 'node'},
+        {'rule_set': 'domestic', 'outbound': 'local'},
+        {'rule_set': 'cn', 'outbound': 'local'},
+    ])
     (stage / 'smart.json').write_text(json.dumps(data))
 
 
@@ -85,6 +113,8 @@ def unpack_engine(stage, cache, target):
 
 def ubuntu(stage, cache, output):
     root = stage.parents[2]
+    shutil.copyfile(HERE / 'connect', stage / 'connect')
+    (stage / 'connect').chmod(0o755)
     for src, dst in [('control', 'DEBIAN/control'), ('launch', 'usr/bin/segue-lite'),
                      ('segue-lite.desktop', 'usr/share/applications/segue-lite.desktop'),
                      ('../../assets/icon/segue.svg', 'usr/share/icons/hicolor/scalable/apps/segue-lite.svg')]:
@@ -113,6 +143,7 @@ def main():
     parser.add_argument('target', choices=['ubuntu', 'windows', 'profiles'])
     parser.add_argument('profile', type=Path)
     parser.add_argument('output', type=Path)
+    parser.add_argument('--domestic-dns', type=ipaddress.IPv4Address, required=True)
     parser.add_argument('--cache', type=Path)
     args = parser.parse_args()
     os.umask(0o077)
@@ -121,16 +152,16 @@ def main():
         parser.error('Keep private profiles and output outside the checkout')
     output.mkdir(mode=0o700)
     if args.target == 'profiles':
-        profiles(args.profile, output)
+        profiles(args.profile, output, args.domestic_dns)
         return
     if not args.cache:
         parser.error('Supply --cache with verified release archives')
     with tempfile.TemporaryDirectory() as tmp:
         stage = Path(tmp) / 'deb/usr/lib/segue-lite'
         stage.mkdir(parents=True)
-        profiles(args.profile, stage)
+        profiles(args.profile, stage, args.domestic_dns)
         unpack_engine(stage, args.cache, args.target)
-        for name in ['COPYING', 'geoip-cn.srs']:
+        for name in ['COPYING', *RULES.values()]:
             (stage / name).write_bytes(verified(args.cache, name))
         shutil.copyfile(HERE / 'NOTICE', stage / 'NOTICE')
         build = ubuntu if args.target == 'ubuntu' else windows
