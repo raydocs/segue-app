@@ -123,6 +123,8 @@ def ubuntu(stage, cache, output):
     root = stage.parents[2]
     shutil.copyfile(HERE / 'connect', stage / 'connect')
     (stage / 'connect').chmod(0o755)
+    shutil.copyfile(HERE / 'pond.py', stage / 'pond.py')
+    (stage / 'pond.py').chmod(0o644)
     for src, dst in [('control', 'DEBIAN/control'), ('launch', 'usr/bin/segue-lite'),
                      ('segue-lite.desktop', 'usr/share/applications/segue-lite.desktop'),
                      ('../../assets/icon/segue.svg', 'usr/share/icons/hicolor/scalable/apps/segue-lite.svg')]:

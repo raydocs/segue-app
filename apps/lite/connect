@@ -1,32 +1,160 @@
-#!/bin/sh
-set -eu
-case "${1-}" in smart|global|check) ;; *) exit 64 ;; esac
-cd /usr/lib/segue-lite
-umask 077
-exec 9>/run/segue-lite.lock
-if ! /usr/bin/flock -n 9; then
-    printf '请先关闭已运行的 Segue Lite。\n' >&2
-    exit 75
-fi
-printf 'Segue Lite  ·  正在检查节点，尚未更改网络…\n'
-expected=$(/usr/bin/cat probe.ip)
-probe() {
-    url=$(/usr/bin/cat "$1") || return 1
-    trace=$(/usr/bin/timeout -k 2s 8s ./sing-box tools fetch -o node -c probe.json "$url") || return 1
-    printf '%s\n' "$trace" | /usr/bin/grep -Fxq "ip=$expected"
-}
-if ! probe probe.url; then
-    printf '首次验证失败，正在重试备用检测地址…\n'
-    if ! probe backup.url; then
-        printf '两次出口验证均失败，未更改网络。\n' >&2
-        exit 69
-    fi
-fi
-if [ "$1" = smart ] && ! ./sing-box check -c smart.json; then
-    printf '智能分流配置检查失败，未更改网络。\n' >&2
-    exit 78
-fi
-printf '节点握手和出口验证通过。\n'
-if [ "$1" = check ]; then exit 0; fi
-printf '正在启动，请保留此窗口。按 Ctrl+C 断开。\n'
-exec ./sing-box run -c "$1.json"
+#!/usr/bin/python3 -I
+"""One authorized session. The launcher holds the write end of stdin."""
+
+from contextlib import contextmanager
+import ctypes
+import fcntl
+import os
+from pathlib import Path
+import select
+import signal
+import subprocess
+import sys
+import time
+
+INTERFACE = Path('/sys/class/net/SegueLite')
+stopping = False
+
+
+def stop(*_):
+    global stopping
+    stopping = True
+
+
+def send(event):
+    print(event, flush=True)
+
+
+def pause(seconds):
+    # No commands, paths or PIDs are accepted from the desktop. EOF means stop.
+    readable, _, _ = select.select([0], [], [], 0 if stopping else seconds)
+    if stopping or readable:
+        raise SystemExit(0)
+
+
+def follow_parent():
+    # Single-threaded helper: arm PR_SET_PDEATHSIG before exec, including the
+    # race where the parent died between fork and prctl.
+    signal.signal(signal.SIGTERM, signal.SIG_DFL)
+    if libc.prctl(1, signal.SIGTERM, 0, 0, 0) != 0 or os.getppid() != supervisor:
+        os._exit(1)
+
+
+@contextmanager
+def child(command, output=subprocess.DEVNULL):
+    process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.DEVNULL,
+                               preexec_fn=follow_parent if sys.platform == 'linux' else None)
+    try:
+        yield process
+    finally:
+        if process.poll() is None:
+            process.terminate()
+            try:
+                process.wait(timeout=4)
+            except subprocess.TimeoutExpired:
+                process.kill()
+        process.wait()
+        if process.stdout:
+            process.stdout.close()
+
+
+def running(engine):
+    return engine.poll() is None and INTERFACE.exists()
+
+
+def verify(engine=None):
+    expected = b'ip=' + Path('probe.ip').read_bytes().strip()
+    for name in ('probe.url', 'backup.url'):
+        pause(0)
+        url = Path(name).read_text().strip()
+        command = (['/usr/bin/curl', '-q', '--noproxy', '*', '-fsS', '--proto', '=https', url]
+                   if engine else ['./sing-box', 'tools', 'fetch', '-o', 'node', '-c', 'probe.json', url])
+        start = time.monotonic()
+        with child(command, subprocess.PIPE) as probe:
+            while time.monotonic() - start < 8:
+                if engine and not running(engine):
+                    return None
+                try:
+                    trace, _ = probe.communicate(timeout=0.15)
+                except subprocess.TimeoutExpired:
+                    pause(0)
+                    continue
+                if probe.returncode == 0 and expected in trace.splitlines():
+                    return max(1, round((time.monotonic() - start) * 1000))
+                break
+    return None
+
+
+def session(mode):
+    if INTERFACE.exists():
+        return 75
+    send('checking')
+    elapsed = verify()
+    if not elapsed:
+        return 69
+    if mode == 'check':
+        send(f'checked {elapsed}')
+        return 0
+    profile = f'{mode}.json'
+    with child(['./sing-box', 'check', '-c', profile]) as check:
+        try:
+            if check.wait(timeout=5):
+                return 78
+        except subprocess.TimeoutExpired:
+            return 78
+    for attempt in range(3):
+        if attempt:
+            send('retrying')
+            for _ in range(6 * attempt):
+                pause(0.5)
+            if not verify():
+                continue
+        pause(0)
+        send('starting')
+        with child(['./sing-box', 'run', '-c', profile]) as engine:
+            for _ in range(80):
+                if engine.poll() is not None:
+                    break
+                if INTERFACE.exists():
+                    break
+                pause(0.1)
+            if not running(engine):
+                if not attempt:
+                    return 70
+                continue
+            pause(0.3)
+            elapsed = verify(engine)
+            if not elapsed or not running(engine):
+                if attempt:
+                    continue
+                return 71
+            send(f'online {elapsed}')
+            # Keep routes in place during a transient outage. sing-box opens a
+            # fresh transport on demand. Only restart if the process exits.
+            next_check = time.monotonic() + 45
+            while running(engine):
+                pause(0.5)
+                if time.monotonic() >= next_check:
+                    elapsed = verify(engine)
+                    if not running(engine):
+                        break
+                    send(f'online {elapsed}' if elapsed else 'offline')
+                    next_check = time.monotonic() + (45 if elapsed else 8)
+    return 72
+
+
+if __name__ == '__main__':
+    if len(sys.argv) != 2 or sys.argv[1] not in ('smart', 'global', 'check'):
+        sys.exit(64)
+    os.umask(0o077)
+    os.chdir('/usr/lib/segue-lite')
+    with open('/run/segue-lite.lock', 'a') as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            sys.exit(75)
+        supervisor = os.getpid()
+        libc = ctypes.CDLL(None)
+        for signum in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+            signal.signal(signum, stop)
+        sys.exit(session(sys.argv[1]))

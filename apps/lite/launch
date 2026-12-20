@@ -1,21 +1,290 @@
-#!/bin/sh
-set -eu
-trap 'exit 0' INT
-if [ "${1-}" = --check ]; then
-    exec pkexec /usr/lib/segue-lite/connect check
-fi
-mode=$(zenity --list --radiolist --title='Segue Lite' --width=420 --height=280 \
-    --text='选择连接方式。按 Ctrl+C 断开。' --ok-label='连接' --cancel-label='退出' \
-    --column='' --column='模式' --column='直连范围' --column='ID' --hide-column=4 --print-column=4 \
-    TRUE '智能分流' '国内域名、国内 IP 和局域网' smart FALSE '全局' '仅局域网' global) || exit 0
-case "$mode" in smart|global) ;; *) exit 1 ;; esac
-if pkexec /usr/lib/segue-lite/connect "$mode"; then exit 0; else status=$?; fi
-case "$status" in
-    126|130) exit 0 ;;
-    75) message='请先关闭已运行的 Segue Lite。' ;;
-    78) message='智能分流配置检查失败。请重新安装，或选择全局模式。' ;;
-    69) message='节点连接失败，未接管网络。请换手机热点重试，或在终端运行 segue-lite --check。' ;;
-    *) message="启动失败或连接已退出（代码 $status）。请检查系统授权及其他 VPN。" ;;
-esac
-zenity --error --title='Segue Lite' --text="$message"
-exit "$status"
+#!/usr/bin/python3 -I
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+
+HELPER = ['/usr/bin/pkexec', '--disable-internal-agent', '/usr/lib/segue-lite/connect']
+ERRORS = {
+    69: '节点没有通过出口检测。请检查网络或换用热点。',
+    70: '无法启动隧道。请检查系统是否支持 TUN。',
+    71: '隧道出口验证失败，已停止连接。',
+    72: '重连未成功。请检查网络后重试。',
+    75: '已有连接或检测正在运行，请先关闭它。',
+    78: '配置检查失败。请换模式或重新安装。',
+    126: '已取消系统授权。',
+    127: '没有获得系统授权。请检查桌面授权服务。',
+}
+
+
+def start(mode):
+    return subprocess.Popen([*HELPER, mode], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                            stderr=subprocess.DEVNULL, bufsize=0)
+
+
+if sys.argv[1:] == ['--check']:
+    with start('check') as check:
+        for line in check.stdout:
+            if line.startswith(b'checked '):
+                print(f'节点出口验证通过，耗时 {int(line.split()[1])} ms。')
+        code = check.wait()
+        if code:
+            print(ERRORS.get(code, f'检测异常退出（{code}）'), file=sys.stderr)
+        sys.exit(code)
+
+os.environ['LC_ALL'] = 'C.UTF-8'
+import gi
+gi.require_version('Gtk', '3.0')
+gi.require_version('Gdk', '3.0')
+from gi.repository import Gdk, GLib, Gtk
+sys.path.insert(0, '/usr/lib/segue-lite')
+from pond import draw
+
+CSS = b'''
+window, headerbar { background: #fffdf7; color: #172e35; }
+headerbar { min-height: 44px; border: none; box-shadow: none; padding: 2px 10px; }
+label { color: #172e35; font-size: 14px; }
+#brand { font-size: 20px; font-weight: 800; }
+#status { font-size: 29px; font-weight: 700; }
+#secondary, #note, #test label { color: #45676b; font-size: 13px; }
+#error { color: #a53821; font-size: 13px; }
+#value { font: bold 15px monospace; }
+#test, #main, #modes button { background: none; box-shadow: none; text-shadow: none; border: none; }
+#test { padding: 3px 10px; border-radius: 9px; }
+#test:hover { background: #e7efeb; }
+#test:disabled label { color: #879794; }
+#main { background: #173e42; border-radius: 24px; min-height: 44px; padding: 2px; }
+#main:hover { background: #27595b; }
+#main:active { background: #102f32; }
+#main label { color: white; font-size: 16px; font-weight: bold; }
+#main:disabled { background: #647b7c; }
+#modes { background: #ebece6; padding: 4px; border-radius: 13px; }
+#modes button { padding: 4px 10px; min-height: 28px; border-radius: 10px; }
+#modes button:hover { background: #f6f6ee; }
+#modes button:checked { background: #ffffff; box-shadow: 0 1px 3px alpha(black,0.12); }
+#modes button:checked label { font-weight: bold; color: #176060; }
+#modes button:disabled:not(:checked) label { color: #84928d; }
+separator { background: #dce3dc; min-width: 1px; min-height: 1px; }
+'''
+
+
+def rate(value):
+    for unit in ('B/s', 'KB/s', 'MB/s', 'GB/s'):
+        if value < 1024 or unit == 'GB/s':
+            return f'{value:.1f} {unit}' if unit != 'B/s' else f'{value:.0f} {unit}'
+        value /= 1024
+
+
+class Window(Gtk.ApplicationWindow):
+    def __init__(self, app):
+        super().__init__(application=app, title='Segue', icon_name='segue-lite', resizable=False)
+        self.process = None
+        self.closing = False
+        self.since = self.sample = None
+        self.phase = 'idle'
+        self.connect('delete-event', self.close_requested)
+        header = Gtk.HeaderBar(show_close_button=True, decoration_layout=':minimize,close')
+        header.pack_start(Gtk.Image.new_from_icon_name('segue-lite', Gtk.IconSize.LARGE_TOOLBAR))
+        header.pack_start(Gtk.Label(label='Segue', name='brand'))
+        self.test = Gtk.Button(label='检测节点', name='test')
+        self.test.connect('clicked', lambda _: self.begin('check'))
+        header.pack_end(self.test)
+        self.set_titlebar(header)
+        body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10, margin=24, margin_top=4)
+        body.set_size_request(352, -1)
+        self.add(body)
+        self.pond = Gtk.DrawingArea(height_request=138)
+        self.pond.connect('draw', self.paint)
+        body.add(self.pond)
+        self.status = Gtk.Label(name='status')
+        self.note = Gtk.Label(name='note', wrap=True, max_width_chars=31, justify=Gtk.Justification.CENTER)
+        body.add(self.status)
+        body.add(self.note)
+        self.main = Gtk.Button(name='main', margin_top=8, margin_bottom=10)
+        self.main.connect('clicked', self.toggle)
+        body.add(self.main)
+        self.modes = Gtk.Box(name='modes', homogeneous=True)
+        self.smart = Gtk.RadioButton(label='智能分流', draw_indicator=False)
+        other = Gtk.RadioButton.new_with_label_from_widget(self.smart, '全局连接')
+        other.set_mode(False)
+        self.modes.add(self.smart)
+        self.modes.add(other)
+        body.add(self.modes)
+        self.detail = Gtk.Label(name='secondary', margin_bottom=8)
+        self.smart.connect('toggled', self.mode_changed)
+        self.mode_changed(self.smart)
+        body.add(self.detail)
+        body.add(Gtk.Separator())
+        stats = Gtk.Box(homogeneous=True, margin_top=6)
+        self.values = []
+        for name in ['下载速度', '上传速度', '出口检测']:
+            column = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+            column.add(Gtk.Label(label=name, name='secondary'))
+            value = Gtk.Label(label='—', name='value')
+            column.add(value)
+            self.values.append(value)
+            stats.add(column)
+        body.add(stats)
+        self.values[2].set_tooltip_text('最近一次 HTTPS 出口检测的总耗时，不是 ping 值')
+        self.set_phase('idle')
+        GLib.timeout_add(1000, self.metrics)
+        self.show_all()
+
+    def mode_changed(self, button):
+        self.detail.set_text('国内网站和局域网直连，海外流量走节点' if button.get_active()
+                             else '仅局域网直连，其余流量走节点')
+
+    def paint(self, widget, cr):
+        animate = self.get_settings().get_property('gtk-enable-animations')
+        draw(cr, widget.get_allocated_width(), self.phase, time.monotonic() if animate else 0)
+
+    def set_phase(self, phase, message=None):
+        self.phase = phase
+        self.pond.queue_draw()
+        title, note, action = {
+            'idle': ('未连接', '正在使用当前网络', '连接'),
+            'authorizing': ('等待授权', '请在系统授权窗口中确认或取消', '取消'),
+            'checking': ('检测中', '正在验证节点出口，尚未更改网络', '取消'),
+            'starting': ('正在连接', '正在确认隧道是否可用', '取消'),
+            'online': ('已连接', '最小化保持连接，关闭窗口会断开', '断开连接'),
+            'offline': ('网络中断', '隧道仍在运行，正在重新检测出口', '断开连接'),
+            'retrying': ('正在重连', '隧道已退出，重连期间可能直连', '取消'),
+            'stopping': ('正在停止', '等待进程退出并释放网络', '正在停止…'),
+            'checked': ('检测通过', '出口地址匹配，尚未更改网络', '连接'),
+            'unknown': ('连接状态未知', '检测到已有隧道，请检查是否仍在运行。', '重新检测'),
+            'error': ('未连接', '', '重新连接'),
+        }[phase]
+        self.status.set_text(title)
+        self.note.set_name('error' if phase in ('error', 'unknown') else 'note')
+        self.note.set_text(message or note)
+        self.main.set_label(action)
+        self.main.set_sensitive(phase != 'stopping')
+        self.test.set_sensitive(self.process is None)
+        self.modes.set_sensitive(self.process is None)
+        if phase not in ('online', 'offline'):
+            self.since = self.sample = None
+            for value in self.values:
+                value.set_text('—')
+
+    def metrics(self):
+        if self.phase not in ('online', 'offline'):
+            return True
+        now = time.monotonic()
+        if self.phase == 'online':
+            h, rest = divmod(int(now - self.since), 3600)
+            self.note.set_text(f'已连接 {h:02}:{rest // 60:02}:{rest % 60:02}   ·   关闭窗口会断开')
+        stats = Path('/sys/class/net/SegueLite/statistics')
+        try:
+            # TUN RX is traffic delivered from userspace to the system.
+            counts = [int((stats / f'{kind}_bytes').read_text()) for kind in ('rx', 'tx')]
+        except OSError:
+            self.sample = None
+            for value in self.values[:2]:
+                value.set_text('—')
+            return True
+        if self.sample:
+            before, previous = self.sample
+            for value, total, old in zip(self.values, counts, previous):
+                value.set_text(rate(max(0, total - old) / (now - before)))
+        self.sample = now, counts
+        return True
+
+    def begin(self, mode):
+        self.check_ms = None
+        self.cancel_deadline = None
+        try:
+            self.process = start(mode)
+        except OSError:
+            self.set_phase('error', '找不到系统授权工具，请重新安装。')
+            return
+        self.set_phase('authorizing')
+        try:
+            os.set_blocking(self.process.stdout.fileno(), False)
+        except OSError:
+            self.toggle(None)
+        GLib.timeout_add(100, self.poll)
+
+    def poll(self):
+        process = self.process
+        code = process.poll()
+        if self.phase != 'stopping':
+            try:
+                for line in (process.stdout.read() or b'').splitlines():
+                    self.event(line.decode())
+            except (OSError, ValueError):
+                self.toggle(None)
+        if code is None and self.cancel_deadline and time.monotonic() >= self.cancel_deadline:
+            # pkexec may still be waiting for the system dialog. Its pipe is
+            # already closed, so a late authorization cannot start a session.
+            GLib.timeout_add(500, lambda: process.poll() is None)
+            code = 126
+        if code is None:
+            if self.phase in ('starting', 'checking', 'retrying', 'online') and self.pond.get_mapped():
+                self.pond.queue_draw()
+            return True
+        process.stdin.close()
+        process.stdout.close()
+        self.process = None
+        if self.closing:
+            self.destroy()
+        elif Path('/sys/class/net/SegueLite').exists():
+            self.set_phase('unknown')
+        elif self.phase == 'stopping' or code == 126:
+            self.set_phase('idle')
+        elif code == 0 and self.check_ms:
+            self.set_phase('checked')
+            self.values[2].set_text(f'{self.check_ms} ms')
+        else:
+            self.set_phase('error', ERRORS.get(code, f'连接意外退出（{code}），请重试。'))
+        return False
+
+    def event(self, line):
+        event, _, elapsed = line.partition(' ')
+        if event == 'checked':
+            self.check_ms = int(elapsed)
+        elif event == 'online':
+            if self.since is None:
+                self.since = time.monotonic()
+            self.set_phase(event)
+            self.values[2].set_text(f'{int(elapsed)} ms')
+        elif event in ('checking', 'starting', 'offline', 'retrying'):
+            self.set_phase(event)
+            self.values[2].set_text('—')
+
+    def toggle(self, _):
+        if self.phase == 'unknown':
+            self.begin('check')
+        elif self.process is None:
+            self.begin('smart' if self.smart.get_active() else 'global')
+        else:
+            self.process.stdin.close()
+            if self.phase == 'authorizing':
+                self.cancel_deadline = time.monotonic() + 2
+                try:
+                    self.process.terminate()
+                except PermissionError:
+                    pass  # Already elevated; the closed pipe handles this case.
+            self.set_phase('stopping')
+
+    def close_requested(self, *_):
+        if self.process is None:
+            return False
+        self.closing = True
+        self.toggle(None)
+        return True
+
+
+def activate(app):
+    window = app.get_active_window() or Window(app)
+    window.present()
+
+
+GLib.set_prgname('segue')
+GLib.set_application_name('Segue')
+style = Gtk.CssProvider()
+style.load_from_data(CSS)
+Gtk.StyleContext.add_provider_for_screen(Gdk.Screen.get_default(), style, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+app = Gtk.Application(application_id='app.segue.Ubuntu')
+app.connect('activate', activate)
+sys.exit(app.run(sys.argv))

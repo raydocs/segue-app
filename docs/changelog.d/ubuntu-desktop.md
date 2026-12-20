@@ -1,0 +1,1 @@
+- Segue for Ubuntu now opens a desktop window instead of a terminal. Check the node, choose smart or global routing and monitor the verified connection. Minimize to stay connected or close to disconnect.
