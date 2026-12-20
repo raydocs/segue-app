@@ -3,7 +3,7 @@ import json
 import os
 from pathlib import Path
 import re
-import shutil
+import select
 import subprocess
 import sys
 import tempfile
@@ -11,14 +11,20 @@ import unittest
 
 
 class PrivateBuild(unittest.TestCase):
-    @unittest.skipUnless(os.name == 'posix' and shutil.which('flock') and shutil.which('timeout'), 'Ubuntu launcher')
+    def test_desktop_runs_without_terminal(self):
+        desktop = Path(__file__).with_name('segue-lite.desktop').read_text()
+        self.assertIn('Terminal=false', desktop)
+
+    @unittest.skipUnless(os.name == 'posix', 'Ubuntu launcher')
     def test_connect(self):
         import fcntl
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             script = Path(__file__).with_name('connect').read_text()
             script = script.replace('/usr/lib/segue-lite', tmp).replace('/run/segue-lite.lock', 'lock')
-            script = script.replace('/usr/bin/', '')
+            script = script.replace('/usr/bin/curl', './probe')
+            script = script.replace('/sys/class/net/SegueLite', 'interface')
+            (root / 'connect').write_text(script)
             (root / 'probe.ip').write_text('192.0.2.1')
             (root / 'probe.url').write_text('primary')
             (root / 'backup.url').write_text('backup')
@@ -28,15 +34,25 @@ echo "$*" >> calls
 case "$*" in
     *primary) exit 1 ;;
     *backup) echo "ip=$EXIT_IP" ;;
-    check*) test -f smart.json ;;
+    check*) test -f "$3" ;;
+    run*)
+        trap 'rm -f interface; exit 0' TERM
+        touch interface
+        while true; do sleep 0.1; done ;;
 esac
 ''')
             engine.chmod(0o700)
+            (root / 'probe').write_text('#!/bin/sh\necho "ip=$TUN_IP"\n')
+            (root / 'probe').chmod(0o700)
+            command = [sys.executable, '-I', root / 'connect']
 
             def run(mode, ip='192.0.2.1'):
-                return subprocess.run(['sh', '-c', script, 'connect', mode], capture_output=True,
-                                      env=dict(os.environ, EXIT_IP=ip)).returncode
+                with subprocess.Popen([*command, mode], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                      env=dict(os.environ, EXIT_IP=ip, TUN_IP='192.0.2.10')) as child:
+                    return child.wait(timeout=8)
 
+            self.assertTrue(script.startswith('#!/usr/bin/python3 -I'), 'Need isolated desktop supervisor')
+            self.assertEqual(run('../other'), 64)
             with (root / 'lock').open('w') as lock:
                 fcntl.flock(lock, fcntl.LOCK_EX)
                 self.assertEqual(run('smart'), 75)
@@ -45,9 +61,27 @@ esac
             self.assertEqual(run('check'), 0)
             self.assertEqual(run('smart'), 78)
             self.assertNotIn('run -c', (root / 'calls').read_text())
-            self.assertEqual(run('global'), 0)
+            (root / 'global.json').touch()
+            self.assertEqual(run('global'), 71, 'An interface alone is not a verified connection')
+            self.assertFalse((root / 'interface').exists())
             (root / 'smart.json').touch()
-            self.assertEqual(run('smart'), 0)
+            for mode in ['global', 'smart']:
+                with subprocess.Popen([*command, mode], stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0,
+                                      env=dict(os.environ, EXIT_IP='192.0.2.1', TUN_IP='192.0.2.1')) as child:
+                    while select.select([child.stdout], [], [], 6)[0]:
+                        line = child.stdout.readline()
+                        self.assertTrue(line)
+                        if line.startswith(b'online '):
+                            break
+                    else:
+                        self.fail('No verified online state')
+                    self.assertEqual(run('check'), 75)
+                    (root / 'interface').unlink()
+                    self.assertTrue(select.select([child.stdout], [], [], 3)[0], 'Lost interface left online')
+                    self.assertEqual(child.stdout.readline(), b'retrying\n')
+                    child.stdin.close()
+                    self.assertEqual(child.wait(timeout=4), 0)
+                    self.assertFalse((root / 'interface').exists())
             self.assertEqual((root / 'calls').read_text().splitlines()[-1], 'run -c smart.json')
 
     def test_profile_modes(self):

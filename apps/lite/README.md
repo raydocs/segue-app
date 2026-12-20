@@ -1,8 +1,14 @@
 # Segue Lite
 
-The personal launcher runs a separate, unmodified sing-box process in the foreground. It does not install the regular Segue service, talk to the account API, or provide a kill switch. Closing the tunnel restores ordinary connectivity. Stop with Ctrl+C before switching modes, updating or uninstalling. If the Windows launcher is forcibly terminated, stop the foreground process separately.
+The personal app runs a separate, unmodified sing-box process. It does not install the regular Segue service, talk to the account API, or provide a kill switch. Traffic can go direct while the engine is stopped, including during recovery. Disconnect before switching modes, updating or uninstalling. On Windows use Ctrl+C. If the Windows launcher is forcibly terminated, stop the foreground process separately.
 
 **Treat each package as a bearer credential.** Anyone with the file can extract the profile. Use a trusted single-user device and private transfer. Never upload a real build to CI, releases, logs or source control. To revoke access, remove its UUID on the server. Use a separate input per device for separate revocation.
+
+## Ubuntu desktop (amd64)
+
+Open the DEB in the Ubuntu package installer so it can resolve dependencies, then open Segue from Applications. This upgrades `segue-lite` in place. Use an Ubuntu 22.04 or newer desktop with a graphical PolicyKit agent. No Segue account is needed. **检测节点** tests the outbound without changing routes. Select **智能分流** or **全局连接**, click **连接** and approve the system prompt. Minimize to stay connected. **断开连接** or closing the window stops the session.
+
+The GTK window runs as the desktop user. Only the fixed helper runs under `pkexec`. It accepts a mode, not a configuration path; closing the input pipe ends its session. The two fish appear only after the helper verifies both the interface and its HTTPS exit. The displayed time in milliseconds includes the entire HTTPS check. Rates include all traffic through the TUN interface, including direct destinations. A failed periodic check keeps the tunnel open while retesting. If the engine or interface disappears after connection, the helper retries twice per session. No background service runs after exit.
 
 ## Build offline on macOS or Linux
 

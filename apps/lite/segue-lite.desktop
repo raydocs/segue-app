@@ -1,7 +1,10 @@
 [Desktop Entry]
 Type=Application
-Name=Segue Lite
+Name=Segue
+GenericName=Network connection manager
+GenericName[zh_CN]=网络连接管理器
 Icon=segue-lite
 Exec=/usr/bin/segue-lite
-Terminal=true
+Terminal=false
+StartupWMClass=Segue
 Categories=Network;
