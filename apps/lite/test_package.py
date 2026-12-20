@@ -12,7 +12,7 @@ import unittest
 
 class PrivateBuild(unittest.TestCase):
     def test_desktop_runs_without_terminal(self):
-        desktop = Path(__file__).with_name('segue-lite.desktop').read_text()
+        desktop = Path(__file__).with_name('segue-lite.desktop').read_text(encoding='utf-8')
         self.assertIn('Terminal=false', desktop)
 
     @unittest.skipUnless(os.name == 'posix', 'Ubuntu launcher')
