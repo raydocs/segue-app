@@ -28,8 +28,8 @@ when it breaks (stage 1, §6).
 
 1. **Only a user action clears intent:** Disconnect, Restore network, or
    Sign out. No watchdog, timer, startup step, crash, update or failed
-   request writes `armed=false`. A watchdog may stop the kernel and nothing
-   else. (Tono's Core-down watchdog released the kill switch in the middle
+   request writes `armed=false`. A watchdog may stop the kernel, and start
+   the one it stopped again, and nothing else. (Tono's Core-down watchdog released the kill switch in the middle
    of an update.)
 2. **No process owns protection.** The AI layer is kernel state: the PF
    anchor and the `/etc/resolver` files, tied to the intent file. A helper
@@ -312,6 +312,13 @@ direct and AI stays locked. Tono's non-strict watchdog releases everything
 (`docs/decisions/036`); Segue's watchdog releases the utun only. The deadline
 should be segue-core's own `WAIT_DEADLINE` (`killswitch.rs`), not a second policy.
 
+A stopped kernel is started again after 30, 60, 120 and then every 300 s
+while intent is armed, so a node that comes back needs no user action. Each
+attempt puts the utun back for up to the deadline, so ordinary traffic can
+stall for that long; that is why the wait grows. It starts over after 60 s of
+connection, a connect, a wake or a network change. Without a usable network
+the retry waits.
+
 **Limits, said in the product copy:**
 
 - OpenAI, ChatGPT web and anything else on Cloudflare is not a CIDR we can
@@ -590,7 +597,8 @@ refused request, and every value keeps the AI lock held: the AI layer's
 `dns_readback_mismatch` and `io_failed errno N: …`, plus `kernel_failed`
 (restart budget spent; action: reconnect) and `kernel_reconnect_timeout`
 (the watchdog stopped a kernel that stayed reconnecting past 12 s; intent
-is still armed and the AI layer is on the guard; action: reconnect).
+is still armed and the AI layer is on the guard; it is retried with a
+backoff; action: reconnect to retry now).
 
 **Later cleanup.** `ReleaseRestorer` still restores a leftover per-service
 DNS snapshot, because its `ReleaseReport` fields (`snapshotCleared`,

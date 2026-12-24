@@ -39,6 +39,17 @@ use crate::wfp::{self, FilterSpec, TunnelIdentity};
 /// both together.
 pub const WAIT_DEADLINE_MS: u64 = 12_000;
 
+/// How long the kernel stays down after each watchdog stop in a row before it
+/// is started again; the last wait repeats. While a kernel reconnects its
+/// tunnel holds the default route, so each attempt can stall ordinary traffic
+/// for [`WAIT_DEADLINE_MS`]; the growing wait bounds that cost. The macOS
+/// helper carries the same values (`HelperSession.retryDelays`).
+pub const RETRY_DELAYS_MS: [u64; 4] = [30_000, 60_000, 120_000, 300_000];
+
+/// How long a kernel must stay connected before the retry waits start over.
+/// A path that connects and drops again keeps backing off.
+pub const RETRY_RESET_MS: u64 = 60_000;
+
 /// The kernel's carrier state as its control API reports it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KernelState {
@@ -68,6 +79,34 @@ impl ReconnectWatchdog {
             self.reconnecting_since_ms = None;
         }
         expired
+    }
+}
+
+/// When a kernel the watchdog stopped is started again. It has no access to
+/// intent.
+#[derive(Debug, Clone, Default)]
+struct RetryBackoff {
+    stops: usize,
+    due_ms: Option<u64>,
+    connected_since_ms: Option<u64>,
+}
+
+impl RetryBackoff {
+    fn stopped(&mut self, now_ms: u64) {
+        let delay = RETRY_DELAYS_MS[self.stops.min(RETRY_DELAYS_MS.len() - 1)];
+        self.stops = self.stops.saturating_add(1);
+        self.due_ms = Some(now_ms.saturating_add(delay));
+    }
+
+    fn observe(&mut self, state: KernelState, now_ms: u64) {
+        if state != KernelState::Connected {
+            self.connected_since_ms = None;
+            return;
+        }
+        let since = *self.connected_since_ms.get_or_insert(now_ms);
+        if now_ms.saturating_sub(since) >= RETRY_RESET_MS {
+            self.stops = 0;
+        }
     }
 }
 
@@ -152,6 +191,7 @@ pub struct HelperCore {
     failures: LastFailureStore,
     intent: StoredIntent,
     watchdog: ReconnectWatchdog,
+    retry: RetryBackoff,
     kernel_error: Option<StatusError>,
 }
 
@@ -173,6 +213,7 @@ impl HelperCore {
             failures,
             intent,
             watchdog: ReconnectWatchdog::default(),
+            retry: RetryBackoff::default(),
             kernel_error: None,
         }
     }
@@ -221,6 +262,7 @@ impl HelperCore {
         }
         self.kernel_error = None;
         self.watchdog = ReconnectWatchdog::default();
+        self.retry = RetryBackoff::default();
         Ok(verdict)
     }
 
@@ -231,9 +273,31 @@ impl HelperCore {
     /// (armed intent); the service converges, which starts it. Intent is
     /// untouched.
     pub fn network_may_have_recovered(&mut self) -> bool {
+        self.retry = RetryBackoff::default();
+        self.restart_after_timeout()
+    }
+
+    /// true when a kernel the watchdog stopped has waited out its backoff
+    /// ([`RETRY_DELAYS_MS`]). Never true while intent is clear.
+    pub fn retry_due(&self, now_ms: u64) -> bool {
+        self.stopped_by_watchdog() && self.retry.due_ms.is_some_and(|due| now_ms >= due)
+    }
+
+    /// Lets the stopped kernel run again for one more reconnect window. The
+    /// backoff keeps growing if that window ends too. true when the service
+    /// should start the kernel. Intent is untouched.
+    pub fn retry_kernel(&mut self) -> bool {
+        self.retry.due_ms = None;
+        self.restart_after_timeout()
+    }
+
+    fn stopped_by_watchdog(&self) -> bool {
+        self.intent.armed && self.kernel_error == Some(StatusError::KernelReconnectTimeout)
+    }
+
+    fn restart_after_timeout(&mut self) -> bool {
         self.watchdog = ReconnectWatchdog::default();
-        let restart =
-            self.intent.armed && self.kernel_error == Some(StatusError::KernelReconnectTimeout);
+        let restart = self.stopped_by_watchdog();
         if restart {
             self.kernel_error = None;
         }
@@ -241,12 +305,15 @@ impl HelperCore {
     }
 
     /// Feed the kernel's carrier state. true when the service must stop the
-    /// kernel now; it stays stopped until the next arm, service start, or
+    /// kernel now; it stays stopped until its backoff ends
+    /// ([`HelperCore::retry_due`]), the next arm, service start, or
     /// [`HelperCore::network_may_have_recovered`], and the layer converges
     /// to the guard. Intent is untouched.
     pub fn kernel_tick(&mut self, state: KernelState, now_ms: u64) -> bool {
+        self.retry.observe(state, now_ms);
         let stop = self.intent.armed && self.watchdog.tick(state, now_ms);
         if stop {
+            self.retry.stopped(now_ms);
             self.kernel_error = Some(StatusError::KernelReconnectTimeout);
             self.failures.record(
                 FailureStage::Watchdog,

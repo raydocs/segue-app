@@ -47,8 +47,9 @@ public struct HelperBundlePaths: Equatable, Sendable {
 ///    watchdog, and a corrupt intent file all leave the stored bit alone.
 ///    The release daemon's `restore` is the only other writer.
 ///    The watchdog (`watchdogTick`) may only stop a kernel that has been
-///    in `reconnecting` for `reconnectDeadline`. It never touches intent
-///    or the layer's release.
+///    in `reconnecting` for `reconnectDeadline`, and start that kernel
+///    again after a backoff (`retryDelays`) while intent is armed. It
+///    never touches intent or the layer's release.
 /// 2. Protection is the anchor and the resolver files, tied to the intent
 ///    file. A new helper reads the file at start and converges
 ///    (`reconcileArmedIntent`); no other process hands it anything.
@@ -95,6 +96,14 @@ public final class HelperSession {
     /// When the watchdog first saw the kernel in `reconnecting` in this
     /// stretch. Nil whenever the kernel is anything else.
     private var reconnectingSince: Date?
+    /// Watchdog stops in a row; picks the next wait from `retryDelays`.
+    private var watchdogStops = 0
+    /// When the kernel the watchdog stopped is started again.
+    private var retryAt: Date?
+    /// Start of the current connected stretch, for `retryResetAfter`.
+    private var connectedSince: Date?
+    /// Test seam; nil asks `pathWatch`.
+    private let networkUsable: (() -> Bool)?
     private var watchdog: DispatchSourceTimer?
     private var lastDriftRepair: Date?
     /// A Restore cleared the intent file but releasing the layer failed.
@@ -127,6 +136,7 @@ public final class HelperSession {
         loopback: LoopbackSettings? = nil,
         conflicts: NetworkConflictScanner? = nil,
         reconnectDeadline: TimeInterval = HelperSession.defaultReconnectDeadline,
+        networkUsable: (() -> Bool)? = nil,
         now: @escaping () -> Date = Date.init
     ) {
         self.store = store
@@ -141,6 +151,7 @@ public final class HelperSession {
         self.loopback = loopback
         self.conflicts = conflicts
         self.reconnectDeadline = reconnectDeadline
+        self.networkUsable = networkUsable
         self.now = now
         // An unreadable file is a clear bit in memory only. Nothing here
         // writes it back (rule 1); the next explicit arm replaces it.
@@ -196,6 +207,18 @@ public final class HelperSession {
     /// traffic is direct while the AI layer stays on the guard.
     public static let defaultReconnectDeadline: TimeInterval = 12
 
+    /// How long the kernel stays down after each watchdog stop in a row
+    /// before it is started again; the last wait repeats. While a kernel
+    /// reconnects its utun holds the default route, so each attempt can
+    /// stall ordinary traffic for `reconnectDeadline`; the growing wait
+    /// bounds that cost. Windows carries the same values
+    /// (`RETRY_DELAYS_MS` in `crates/segue-helper`).
+    static let retryDelays: [TimeInterval] = [30, 60, 120, 300]
+
+    /// How long a kernel must stay connected before the waits start over. A
+    /// path that connects and drops again keeps backing off.
+    static let retryResetAfter: TimeInterval = 60
+
     /// A tick that arrives this much later than `interval` means the timer
     /// did not run: the Mac slept. The wall clock ran through the sleep, so
     /// the reconnect window would otherwise expire on the first tick after
@@ -231,16 +254,25 @@ public final class HelperSession {
         timer.resume()
     }
 
-    /// One watchdog pass. The only thing it can do is `kernel.stop()` on a
-    /// kernel that stayed `reconnecting` for `reconnectDeadline`. It does
-    /// not write the intent file and does not release the layer; with the
+    /// One watchdog pass. It can do two things: `kernel.stop()` on a kernel
+    /// that stayed `reconnecting` for `reconnectDeadline`, and start that
+    /// kernel again once its backoff ends. It does not write the intent file and does not release the layer; with the
     /// utun gone the layer converges to the guard like any other kernel
     /// stop. The supervisor's stop flag keeps it from restarting the
-    /// kernel; the next explicit connect, wake, or network change
-    /// (`networkMayHaveRecovered`) starts a fresh one.
+    /// kernel; the end of the backoff, or before that an explicit connect,
+    /// wake, or network change (`networkMayHaveRecovered`), starts a fresh
+    /// one.
     func watchdogTick() {
+        if retryStoppedKernel() { return }
         let carrier = kernel.snapshot().carrierState
         lock.lock()
+        if carrier == "connected" {
+            let since = connectedSince ?? now()
+            connectedSince = since
+            if now().timeIntervalSince(since) >= Self.retryResetAfter { watchdogStops = 0 }
+        } else {
+            connectedSince = nil
+        }
         guard carrier == "reconnecting" else {
             reconnectingSince = nil
             lock.unlock()
@@ -256,10 +288,46 @@ public final class HelperSession {
         defer { transitionLock.unlock() }
         kernel.stop()
         lock.lock()
-        watchdogError = HelperStatusError.kernelReconnectTimeout
+        noteWatchdogStopLocked()
         lock.unlock()
         failures?.record(.watchdog, .kernelReconnectTimeout)
         convergeTowardTunnel()
+    }
+
+    /// Caller holds `lock`.
+    private func noteWatchdogStopLocked() {
+        watchdogError = HelperStatusError.kernelReconnectTimeout
+        retryAt = now().addingTimeInterval(
+            Self.retryDelays[min(watchdogStops, Self.retryDelays.count - 1)]
+        )
+        watchdogStops += 1
+    }
+
+    /// Start a kernel the watchdog stopped once its backoff ends. Without a
+    /// usable network it stays due: a kernel started then only crashes, and
+    /// the spent restart budget would outlast the outage. True when this
+    /// pass tried a start.
+    private func retryStoppedKernel() -> Bool {
+        func due() -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            guard intent.armed, watchdogError != nil, let retryAt else { return false }
+            return now() >= retryAt
+        }
+        lock.lock()
+        let path = pathWatch
+        lock.unlock()
+        guard due(), networkUsable?() ?? path?.isUsable ?? true else { return false }
+        transitionLock.lock()
+        defer { transitionLock.unlock() }
+        // A disconnect or connect may have finished while this waited.
+        guard due() else { return false }
+        if !startKernel(keepingBackoff: true) {
+            lock.lock()
+            noteWatchdogStopLocked()
+            lock.unlock()
+        }
+        return true
     }
 
     /// The network may be usable again: the Mac woke, or the network path
@@ -282,6 +350,7 @@ public final class HelperSession {
         defer { transitionLock.unlock() }
         lock.lock()
         reconnectingSince = nil
+        watchdogStops = 0
         let restart = intent.armed && watchdogError != nil
         lock.unlock()
         guard restart else { return }
@@ -635,19 +704,27 @@ public final class HelperSession {
     /// a dead helper is taken over first), one converge now — a kernel
     /// that already answers the control API is switched to immediately —
     /// then the background poll that follows a just-started kernel to
-    /// "connected with a utun".
-    private func startKernel() {
+    /// "connected with a utun". False when the start itself failed. Only a
+    /// watchdog retry keeps its backoff; any other start begins it afresh.
+    @discardableResult
+    private func startKernel(keepingBackoff: Bool = false) -> Bool {
         lock.lock()
         watchdogError = nil
         reconnectingSince = nil
+        retryAt = nil
+        connectedSince = nil
+        if !keepingBackoff { watchdogStops = 0 }
         lock.unlock()
+        var started = true
         do {
             try kernel.start()
         } catch {
+            started = false
             failures?.record(.kernelStart, .kernelStartFailed)
         }
         convergeTowardTunnel()
         scheduleTunnelConvergence()
+        return started
     }
 
     /// Converge the layer to what the kernel reports right now: resolver

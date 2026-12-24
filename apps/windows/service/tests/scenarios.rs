@@ -524,7 +524,7 @@ fn the_watchdog_stops_a_kernel_reconnecting_for_12_s_and_keeps_intent() {
     );
     assert!(after.armed && after.held);
     assert_eq!(after.ai_layer, segue_helper::AiLayer::Guard);
-    // Stays stopped across ticks until the next arm or network recovery.
+    // Stays stopped through the backoff until the next arm or network recovery.
     svc.tick(20_000);
     assert_eq!(rig.kernel.lock().unwrap().launches, 1);
     let intent = rig.paths.intent_store().load().unwrap().unwrap();
@@ -566,6 +566,97 @@ fn the_watchdog_stops_a_kernel_reconnecting_for_12_s_and_keeps_intent() {
     svc.network_may_have_recovered();
     svc.tick(60_000);
     assert_eq!(rig.kernel.lock().unwrap().launches, 2);
+}
+
+/// The node failed and came back while this machine's network never changed:
+/// no wake, no route change, and nobody presses Connect.
+#[test]
+fn a_kernel_the_watchdog_stopped_is_retried_with_backoff() {
+    let rig = Rig::new("retry");
+    let mut svc = rig.start();
+    arm(&mut svc, 1);
+    rig.connect();
+    svc.tick(0);
+    let armed = rig.paths.intent_store().load().unwrap();
+    let launches = || rig.kernel.lock().unwrap().launches;
+    let set = |state| rig.kernel.lock().unwrap().state = Some(state);
+
+    // Each failed attempt gets the full 12 s window, then a longer wait.
+    set(KernelState::Reconnecting);
+    svc.tick(1_000);
+    let mut stopped = 13_000;
+    for (i, wait) in [30_000, 60_000, 120_000, 300_000, 300_000]
+        .into_iter()
+        .enumerate()
+    {
+        let n = i as u32 + 1;
+        let s = svc.tick(stopped);
+        assert!(s.kernel.pid.is_none(), "stop {n}");
+        assert_eq!(s.last_error.as_deref(), Some("kernel_reconnect_timeout"));
+        // The AI layer never lets go while the kernel is down.
+        assert!(s.armed && s.held, "stop {n}: {s:?}");
+        assert_eq!(s.ai_layer, segue_helper::AiLayer::Guard);
+        assert_eq!(rig.servers(), BTreeSet::from([GUARD_DNS.to_string()]));
+
+        svc.tick(stopped + wait - 1);
+        assert_eq!(launches(), n, "still waiting after stop {n}");
+        let s = svc.tick(stopped + wait);
+        assert_eq!(launches(), n + 1, "retry {n}");
+        assert!(s.armed && s.held, "retry {n}: {s:?}");
+        assert_eq!(s.ai_layer, segue_helper::AiLayer::Guard);
+        // The next tick is the first to see the new kernel reconnecting.
+        set(KernelState::Reconnecting);
+        svc.tick(stopped + wait + 1_000);
+        stopped += wait + 13_000;
+    }
+    assert_eq!(rig.paths.intent_store().load().unwrap(), armed);
+
+    // A short connection does not reset the backoff; a minute of it does.
+    let mut now = stopped - 1_000;
+    set(KernelState::Connected);
+    svc.tick(now);
+    set(KernelState::Reconnecting);
+    svc.tick(now + 1_000);
+    now += 13_000;
+    assert!(svc.tick(now).kernel.pid.is_none());
+    let n = launches();
+    svc.tick(now + 299_999);
+    assert_eq!(launches(), n, "a flapping path keeps the long wait");
+    now += 300_000;
+    svc.tick(now);
+    assert_eq!(launches(), n + 1);
+    set(KernelState::Connected);
+    svc.tick(now + 1_000);
+    svc.tick(now + 61_000);
+    set(KernelState::Reconnecting);
+    svc.tick(now + 62_000);
+    now += 74_000;
+    assert!(svc.tick(now).kernel.pid.is_none());
+
+    // No usable route: stay due, start once there is one.
+    rig.world.borrow_mut().route_unusable = true;
+    svc.tick(now + 30_000);
+    assert_eq!(launches(), n + 1, "no route, no start");
+    rig.world.borrow_mut().route_unusable = false;
+    svc.tick(now + 31_000);
+    assert_eq!(launches(), n + 2, "the wait started over at 30 s");
+}
+
+#[test]
+fn a_disconnect_during_the_backoff_stays_disconnected() {
+    let rig = Rig::new("retrydisarm");
+    let mut svc = rig.start();
+    arm(&mut svc, 1);
+    rig.kernel.lock().unwrap().state = Some(KernelState::Reconnecting);
+    svc.tick(1_000);
+    assert!(svc.tick(13_000).kernel.pid.is_none());
+
+    disarm(&mut svc, 2, "user_disconnect");
+    for at in [43_000, 100_000, 1_000_000] {
+        let s = svc.tick(at);
+        assert!(!s.armed && s.kernel.pid.is_none(), "{at}: {s:?}");
+    }
+    assert_eq!(rig.kernel.lock().unwrap().launches, 1);
 }
 
 #[test]

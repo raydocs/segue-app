@@ -221,7 +221,7 @@ impl<M: Machine> Service<M> {
     /// supervisor or watchdog acted, or [`DRIFT_REPAIR_MS`] passed. Otherwise
     /// it answers with the last converge's read-back.
     pub fn tick(&mut self, now_ms: u64) -> StatusBody {
-        let recovered = self.recover_when_routable(now_ms);
+        let recovered = self.recover_when_routable(now_ms) || self.retry_stopped_kernel(now_ms);
         let mut moved = match self.supervisor.tick(now_ms) {
             TickEvent::Nothing => false,
             TickEvent::BudgetSpent => {
@@ -327,6 +327,21 @@ impl<M: Machine> Service<M> {
         } else {
             "network may have recovered (no usable route after 5 s): restarting the stopped kernel"
         });
+        self.supervisor.forgive_next_crash();
+        true
+    }
+
+    /// A kernel the watchdog stopped has waited out its backoff: true when it
+    /// should start now. Without a usable physical route it stays due, since
+    /// a kernel started then only crashes on its own route lookup.
+    fn retry_stopped_kernel(&mut self, now_ms: u64) -> bool {
+        if !self.core.retry_due(now_ms) || !self.machine.physical_route_ready() {
+            return false;
+        }
+        if !self.core.retry_kernel() {
+            return false;
+        }
+        diagnostics::event("reconnect backoff ended: restarting the stopped kernel");
         self.supervisor.forgive_next_crash();
         true
     }
