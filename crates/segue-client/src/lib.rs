@@ -54,7 +54,8 @@ pub use fsm::{Effect, Event, EventKind, Fsm, Step};
 pub use keys::TrustedKey;
 pub use persist::SequenceFloor;
 pub use plan::{
-    prepare, CatalogNode, KernelPlan, PlanFile, PlanFileRole, PolicyKeyRef, PrepareInput,
+    prepare, CatalogNode, Core, KernelPlan, PlanFile, PlanFileRole, PolicyKeyRef, PrepareInput,
+    SegueKernel,
 };
 pub use policy::{
     admit_policy, inspect_policy, PolicyError, PolicyForward, POLICY_REFRESH_MARGIN_SECS,

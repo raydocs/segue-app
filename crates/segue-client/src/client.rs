@@ -12,7 +12,7 @@ use crate::catalog::{self, CatalogError, CatalogInstall};
 use crate::fsm::{Effect, Event, EventKind, Fsm, Step};
 use crate::keys::TrustedKey;
 use crate::persist::{self, PersistError, SequenceFloor};
-use crate::plan::{self, KernelPlan, PrepareInput};
+use crate::plan::{Core, KernelPlan, PrepareInput, SegueKernel};
 use crate::policy::{self, PolicyForward};
 use crate::ports::{
     ArmEvidence, ArmIntent, ArmRequest, Clock, CredentialError, CredentialKey, CredentialStore,
@@ -342,8 +342,19 @@ where
         &self.ports.credentials
     }
 
+    /// [`Self::prepare_with`] on Segue's own core.
     pub fn prepare(&mut self, input: &PrepareInput) -> Result<KernelPlan, ClientError> {
-        let plan = match plan::prepare(input) {
+        self.prepare_with(&SegueKernel, input)
+    }
+
+    /// Plan with `core` and move a waiting connect on. A refused input fails
+    /// the attempt the same way for every core.
+    pub fn prepare_with<K: Core>(
+        &mut self,
+        core: &K,
+        input: &K::Input,
+    ) -> Result<KernelPlan, ClientError> {
+        let plan = match core.plan(input) {
             Ok(plan) => plan,
             Err(error) => {
                 if self.fsm.phase() == Phase::Preparing {
@@ -993,6 +1004,44 @@ mod tests {
         let rendered = serde_json::to_string(&client.status()).unwrap();
         assert!(!rendered.contains("SGT1."));
         assert!(!rendered.contains("device.ticket"));
+    }
+
+    struct OtherCore;
+
+    impl Core for OtherCore {
+        type Input = Option<String>;
+
+        fn plan(&self, input: &Option<String>) -> Result<KernelPlan, PrepareError> {
+            match input {
+                Some(config) => Ok(KernelPlan::new(config.clone(), Vec::new())),
+                None => Err(PrepareError::Core("other_core_refused")),
+            }
+        }
+    }
+
+    #[test]
+    fn another_core_drives_the_same_connect() {
+        let fake = Fake::new();
+        let mut client = client(&fake);
+        client.connect().unwrap();
+        assert_eq!(client.status().phase, Phase::Preparing);
+        let plan = client
+            .prepare_with(&OtherCore, &Some("{}".to_owned()))
+            .unwrap();
+        assert_eq!(client.status().phase, Phase::Connecting);
+        assert_eq!(client.arm_request(1, false).manifest_digest, plan.digest);
+
+        let fake = Fake::new();
+        let mut client = self::client(&fake);
+        client.connect().unwrap();
+        assert_eq!(
+            client.prepare_with(&OtherCore, &None),
+            Err(ClientError::Prepare(PrepareError::Core(
+                "other_core_refused"
+            )))
+        );
+        assert_eq!(client.status().phase, Phase::Failed);
+        assert_eq!(fake.0.arms.get(), 0);
     }
 
     #[test]

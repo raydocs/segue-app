@@ -97,7 +97,7 @@ pub struct PlanFile {
     pub role: PlanFileRole,
 }
 
-/// Kernel config JSON plus the paths the shell must have written first.
+/// Core config JSON plus the paths the shell must have written first.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KernelPlan {
     /// Compact JSON, object keys sorted, no trailing newline.
@@ -105,6 +105,43 @@ pub struct KernelPlan {
     /// Lower-case hex SHA-256 of [`Self::config_json`] as UTF-8.
     pub digest: String,
     pub files: Vec<PlanFile>,
+}
+
+impl KernelPlan {
+    /// A plan for these exact config bytes. The digest is always computed
+    /// here, so a core cannot report one that does not match its config.
+    pub fn new(config_json: String, files: Vec<PlanFile>) -> Self {
+        let digest = hex_sha256(config_json.as_bytes());
+        Self {
+            config_json,
+            digest,
+            files,
+        }
+    }
+}
+
+/// The data-plane core a shell runs. A core turns its own input into the
+/// config that core accepts. The connect state machine, the AI lock and the
+/// account do not depend on which core it is.
+///
+/// `plan` must be pure: the same input yields the same bytes, and no secret
+/// reaches the error.
+pub trait Core {
+    type Input;
+
+    fn plan(&self, input: &Self::Input) -> Result<KernelPlan, PrepareError>;
+}
+
+/// Segue's own core: [`prepare`] behind [`Core`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SegueKernel;
+
+impl Core for SegueKernel {
+    type Input = PrepareInput;
+
+    fn plan(&self, input: &PrepareInput) -> Result<KernelPlan, PrepareError> {
+        prepare(input)
+    }
 }
 
 /// Build the kernel plan. Does not read the filesystem or the clock.
@@ -260,7 +297,6 @@ pub fn prepare(input: &PrepareInput) -> Result<KernelPlan, PrepareError> {
     root.insert("udp".to_owned(), Value::Object(udp));
 
     let config_json = serde_json::to_string(&Value::Object(root)).expect("plan json is finite");
-    let digest = hex_sha256(config_json.as_bytes());
 
     let mut files = vec![
         PlanFile {
@@ -287,11 +323,7 @@ pub fn prepare(input: &PrepareInput) -> Result<KernelPlan, PrepareError> {
         });
     }
 
-    Ok(KernelPlan {
-        config_json,
-        digest,
-        files,
-    })
+    Ok(KernelPlan::new(config_json, files))
 }
 
 fn control_section(input: &PrepareInput) -> Result<Option<Value>, PrepareError> {
