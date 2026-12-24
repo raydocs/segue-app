@@ -796,6 +796,7 @@ mod tests {
         StoreError, TransportError,
     };
     use crate::seal;
+    use crate::status::FailureCode;
     use std::cell::{Cell, RefCell};
     use std::collections::BTreeMap;
     use std::rc::Rc;
@@ -1040,7 +1041,9 @@ mod tests {
                 "other_core_refused"
             )))
         );
-        assert_eq!(client.status().phase, Phase::Failed);
+        let status = client.status();
+        assert_eq!(status.phase, Phase::Off);
+        assert_eq!(status.failure.unwrap().code, FailureCode::PrepareInvalid);
         assert_eq!(fake.0.arms.get(), 0);
     }
 
