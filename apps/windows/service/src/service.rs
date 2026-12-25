@@ -290,8 +290,8 @@ impl<M: Machine> Service<M> {
         status
     }
 
-    /// After a wake or a physical default-route change: a kernel the
-    /// watchdog stopped starts again, so nobody has to press Connect. The
+    /// After a wake or a physical default-route change: a kernel that is
+    /// down starts again, so nobody has to press Connect. The
     /// next ticks wait up to [`ROUTE_WAIT_MS`] for a usable physical route
     /// first; a kernel started before that fails its own route lookup.
     pub fn network_may_have_recovered(&mut self) {
@@ -306,8 +306,8 @@ impl<M: Machine> Service<M> {
     }
 
     /// A pending recovery whose route is usable, or whose wait ran out:
-    /// a reconnecting kernel gets a fresh window, and a kernel the watchdog
-    /// stopped is wanted again. true when the kernel should start now.
+    /// a reconnecting kernel gets a fresh window, and a kernel that is down
+    /// is wanted again. true when the kernel should start now.
     fn recover_when_routable(&mut self, now_ms: u64) -> bool {
         let Some(pending) = self.recovery else {
             return false;
@@ -331,8 +331,8 @@ impl<M: Machine> Service<M> {
         true
     }
 
-    /// A kernel the watchdog stopped has waited out its backoff: true when it
-    /// should start now. Without a usable physical route it stays due, since
+    /// A kernel that is down has waited out its backoff: true when it should
+    /// start now. Without a usable physical route it stays due, since
     /// a kernel started then only crashes on its own route lookup.
     fn retry_stopped_kernel(&mut self, now_ms: u64) -> bool {
         if !self.core.retry_due(now_ms) || !self.machine.physical_route_ready() {
@@ -341,7 +341,7 @@ impl<M: Machine> Service<M> {
         if !self.core.retry_kernel() {
             return false;
         }
-        diagnostics::event("reconnect backoff ended: restarting the stopped kernel");
+        diagnostics::event("backoff ended: restarting the stopped kernel");
         self.supervisor.forgive_next_crash();
         true
     }

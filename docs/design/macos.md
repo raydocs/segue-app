@@ -319,6 +319,11 @@ stall for that long; that is why the wait grows. It starts over after 60 s of
 connection, a connect, a wake or a network change. Without a usable network
 the retry waits.
 
+A kernel that spent its restart budget (`kernel_failed`) is retried the same
+way, and a wake or a network change starts it at once. A Mac or PC that boots
+or wakes before its network is up gets there by itself: the kernel finds no
+physical route and exits, and every relaunch does the same.
+
 **Limits, said in the product copy:**
 
 - OpenAI, ChatGPT web and anything else on Cloudflare is not a CIDR we can
@@ -595,7 +600,8 @@ Status `last_error` is a separate set that describes the machine, not a
 refused request, and every value keeps the AI lock held: the AI layer's
 `command_failed`, `pf_hook_rejected`, `invalid_interface`,
 `dns_readback_mismatch` and `io_failed errno N: …`, plus `kernel_failed`
-(restart budget spent; action: reconnect) and `kernel_reconnect_timeout`
+(restart budget spent; retried with the same backoff; action: reconnect to
+retry now) and `kernel_reconnect_timeout`
 (the watchdog stopped a kernel that stayed reconnecting past 12 s; intent
 is still armed and the AI layer is on the guard; it is retried with a
 backoff; action: reconnect to retry now).

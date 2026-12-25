@@ -642,6 +642,60 @@ fn a_kernel_the_watchdog_stopped_is_retried_with_backoff() {
     assert_eq!(launches(), n + 2, "the wait started over at 30 s");
 }
 
+/// The machine starts, or wakes, before Wi-Fi is up: the kernel finds no
+/// physical route and exits until its restart budget is spent.
+#[test]
+fn a_kernel_that_spent_its_restart_budget_starts_again() {
+    let rig = Rig::new("budgetretry");
+    let mut svc = rig.start();
+    arm(&mut svc, 1);
+    let launches = || rig.kernel.lock().unwrap().launches;
+    let spend_budget = |svc: &mut Service<_>, at: u64| {
+        // The first crash after a recovery or a retry is free.
+        let mut s = svc.tick(at);
+        for _ in 0..12 {
+            if s.kernel.state != "kernel_failed" {
+                rig.kernel.lock().unwrap().crash = Some(4);
+                s = svc.tick(at);
+            }
+        }
+        assert_eq!(s.kernel.state, "kernel_failed");
+        // The wait starts at the next tick.
+        svc.tick(at);
+        assert!(s.armed && s.held, "{s:?}");
+        assert_eq!(s.ai_layer, segue_helper::AiLayer::Guard);
+    };
+
+    rig.world.borrow_mut().route_unusable = true;
+    spend_budget(&mut svc, 0);
+    let n = launches();
+    svc.tick(100_000);
+    assert_eq!(launches(), n, "no route, no start");
+
+    // Wi-Fi comes up.
+    rig.world.borrow_mut().route_unusable = false;
+    svc.network_may_have_recovered();
+    let s = svc.tick(101_000);
+    assert_eq!(launches(), n + 1, "the network is back: started");
+    assert_eq!(s.last_error, None);
+
+    // Crashes with a working network: retried after the backoff.
+    spend_budget(&mut svc, 102_000);
+    let n = launches();
+    svc.tick(131_999);
+    assert_eq!(launches(), n, "still waiting");
+    svc.tick(132_000);
+    assert_eq!(launches(), n + 1, "retried after 30 s");
+
+    // A disconnect cancels the retry.
+    spend_budget(&mut svc, 133_000);
+    let n = launches();
+    disarm(&mut svc, 2, "user_disconnect");
+    svc.network_may_have_recovered();
+    svc.tick(1_000_000);
+    assert_eq!(launches(), n);
+}
+
 #[test]
 fn a_disconnect_during_the_backoff_stays_disconnected() {
     let rig = Rig::new("retrydisarm");

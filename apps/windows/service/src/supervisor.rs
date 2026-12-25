@@ -2,8 +2,8 @@
 //!
 //! A crash (listener or tun setup failure, any unknown exit) is restarted up
 //! to `limit` times inside `window`; the next crash stays down as
-//! `kernel_failed` until [`Supervisor::start`] is called again by a user's
-//! arm. A clean exit, bad arguments or a rejected config is not restarted:
+//! `kernel_failed` until [`Supervisor::start`] is called again, by a user's
+//! arm or by the service's own retry. A clean exit, bad arguments or a rejected config is not restarted:
 //! repeating them cannot help. None of this touches intent; the service
 //! reports the failure and keeps the AI layer held on the guard.
 

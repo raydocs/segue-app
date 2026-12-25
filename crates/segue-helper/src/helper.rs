@@ -39,7 +39,7 @@ use crate::wfp::{self, FilterSpec, TunnelIdentity};
 /// both together.
 pub const WAIT_DEADLINE_MS: u64 = 12_000;
 
-/// How long the kernel stays down after each watchdog stop in a row before it
+/// How long the kernel stays down after each stop in a row before it
 /// is started again; the last wait repeats. While a kernel reconnects its
 /// tunnel holds the default route, so each attempt can stall ordinary traffic
 /// for [`WAIT_DEADLINE_MS`]; the growing wait bounds that cost. The macOS
@@ -82,8 +82,8 @@ impl ReconnectWatchdog {
     }
 }
 
-/// When a kernel the watchdog stopped is started again. It has no access to
-/// intent.
+/// When a kernel that is down, stopped by the watchdog or out of restarts, is
+/// started again. It has no access to intent.
 #[derive(Debug, Clone, Default)]
 struct RetryBackoff {
     stops: usize,
@@ -269,35 +269,43 @@ impl HelperCore {
     /// The network may be usable again: the machine woke, or a physical
     /// default route appeared or changed. A kernel still reconnecting gets a
     /// fresh window, since the old one ran through the sleep or the dead
-    /// network. true when a kernel the watchdog stopped may run again
-    /// (armed intent); the service converges, which starts it. Intent is
-    /// untouched.
+    /// network. true when a kernel that is down may run again (armed
+    /// intent); the service converges, which starts it. Intent is untouched.
     pub fn network_may_have_recovered(&mut self) -> bool {
         self.retry = RetryBackoff::default();
-        self.restart_after_timeout()
+        self.restart_down_kernel()
     }
 
-    /// true when a kernel the watchdog stopped has waited out its backoff
-    /// ([`RETRY_DELAYS_MS`]). Never true while intent is clear.
-    pub fn retry_due(&self, now_ms: u64) -> bool {
-        self.stopped_by_watchdog() && self.retry.due_ms.is_some_and(|due| now_ms >= due)
+    /// true when a kernel that is down has waited out its backoff
+    /// ([`RETRY_DELAYS_MS`]). For one that spent its restart budget the wait
+    /// starts at the first call. Never true while intent is clear.
+    pub fn retry_due(&mut self, now_ms: u64) -> bool {
+        if !self.kernel_down() {
+            return false;
+        }
+        if self.retry.due_ms.is_none() {
+            self.retry.stopped(now_ms);
+        }
+        self.retry.due_ms.is_some_and(|due| now_ms >= due)
     }
 
-    /// Lets the stopped kernel run again for one more reconnect window. The
-    /// backoff keeps growing if that window ends too. true when the service
-    /// should start the kernel. Intent is untouched.
+    /// Lets the kernel run again. The backoff keeps growing if it goes down
+    /// again. true when the service should start the kernel. Intent is
+    /// untouched.
     pub fn retry_kernel(&mut self) -> bool {
         self.retry.due_ms = None;
-        self.restart_after_timeout()
+        self.restart_down_kernel()
     }
 
-    fn stopped_by_watchdog(&self) -> bool {
-        self.intent.armed && self.kernel_error == Some(StatusError::KernelReconnectTimeout)
+    /// Intent wants a kernel that the watchdog stopped or that spent its
+    /// restart budget.
+    fn kernel_down(&self) -> bool {
+        self.intent.armed && self.kernel_error.is_some()
     }
 
-    fn restart_after_timeout(&mut self) -> bool {
+    fn restart_down_kernel(&mut self) -> bool {
         self.watchdog = ReconnectWatchdog::default();
-        let restart = self.stopped_by_watchdog();
+        let restart = self.kernel_down();
         if restart {
             self.kernel_error = None;
         }
@@ -323,7 +331,9 @@ impl HelperCore {
         stop
     }
 
-    /// The supervisor spent its restart budget. Intent is untouched.
+    /// The supervisor spent its restart budget. The kernel stays down until
+    /// its backoff ends or the network may have recovered: a kernel started
+    /// before the network is up exits at once. Intent is untouched.
     pub fn kernel_failed(&mut self) {
         self.kernel_error = Some(StatusError::KernelFailed);
         self.failures

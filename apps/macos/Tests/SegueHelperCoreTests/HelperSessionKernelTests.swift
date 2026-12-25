@@ -401,6 +401,52 @@ final class HelperSessionKernelTests: XCTestCase {
         XCTAssertEqual(rig.launcher.procs.count, 7)
     }
 
+    /// The Mac started, or woke, before Wi-Fi was up: the kernel found no
+    /// physical route and exited until its restart budget was spent.
+    func testAKernelThatSpentItsRestartBudgetStartsAgain() throws {
+        let clock = ManualClock(Date(timeIntervalSince1970: 1_000))
+        var usable = false
+        let rig = try KernelRig(restartLimit: 1, networkUsable: { usable }, now: clock.now)
+        _ = try rig.session.handle(rig.armEnvelope())
+        let armedBytes = try Data(contentsOf: rig.intentURL)
+        func spendBudget() {
+            rig.launcher.latest.finish(.code(4))
+            rig.launcher.latest.finish(.code(4))
+            XCTAssertEqual(rig.supervisor.snapshot().state, "kernel_failed")
+            XCTAssertTrue(rig.resolverFilePresent())
+        }
+
+        spendBudget()
+        XCTAssertEqual(rig.launcher.procs.count, 2)
+        clock.advance(100)
+        rig.session.watchdogTick()
+        XCTAssertEqual(rig.launcher.procs.count, 2, "no network, no start")
+
+        usable = true
+        rig.session.networkMayHaveRecovered()
+        XCTAssertEqual(rig.launcher.procs.count, 3, "the network is back: started")
+        XCTAssertNil(try XCTUnwrap(rig.session.handle(HelperEnvelope.statusRead()).status).lastError)
+        XCTAssertEqual(try Data(contentsOf: rig.intentURL), armedBytes)
+
+        // Crashes with a working network: retried after the backoff.
+        spendBudget()
+        XCTAssertEqual(rig.launcher.procs.count, 4)
+        clock.advance(29)
+        rig.session.watchdogTick()
+        XCTAssertEqual(rig.launcher.procs.count, 4, "still waiting")
+        clock.advance(1)
+        rig.session.watchdogTick()
+        XCTAssertEqual(rig.launcher.procs.count, 5, "retried after 30 s")
+
+        // A disconnect cancels the retry.
+        spendBudget()
+        _ = try rig.session.handle(rig.disarmEnvelope(generation: 6))
+        clock.advance(3_600)
+        rig.session.watchdogTick()
+        rig.session.networkMayHaveRecovered()
+        XCTAssertEqual(rig.launcher.procs.count, 6)
+    }
+
     /// Disconnect during the wait: the retry must not bring the kernel back.
     func testADisconnectDuringTheBackoffStaysDisconnected() throws {
         let clock = ManualClock(Date(timeIntervalSince1970: 1_000))
