@@ -300,6 +300,9 @@ impl KernelChild for Running {
     }
 }
 
+/// Turns one request line into its reply line.
+pub type Handler = Arc<dyn Fn(&[u8]) -> Vec<u8> + Send + Sync>;
+
 /// Accepts connections on `path` forever, one thread each, one reply line
 /// per request line. The socket belongs to `owner` with mode 0600, so only
 /// that user and root can connect. It does not check the caller's code
@@ -307,7 +310,7 @@ impl KernelChild for Running {
 pub fn listen(
     path: &Path,
     owner: u32,
-    handle: Arc<dyn Fn(&[u8]) -> Vec<u8> + Send + Sync>,
+    handle: Handler,
 ) -> io::Result<()> {
     let _ = fs::remove_file(path);
     let listener = UnixListener::bind(path)?;
