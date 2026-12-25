@@ -63,8 +63,9 @@ pub use policy::{
 pub use ports::{
     Ack, ApiRequest, ApiResponse, ArmAck, ArmEvidence, ArmIntent, ArmRequest, Clock,
     CredentialError, CredentialKey, CredentialStore, DataPlane, DataPlaneError, DisarmIntent,
-    DisarmRequest, Egress, HttpTransport, Method, ProbeResult, Protector, ProtectorError,
-    ProtectorEvidence, ProtectorStatus, Secret, StateKey, StateStore, StoreError, TransportError,
+    DisarmRequest, Egress, EgressTransport, HttpTransport, Method, ProbeResult, Protector,
+    ProtectorError, ProtectorEvidence, ProtectorStatus, Secret, StateKey, StateStore, StoreError,
+    TransportError,
 };
 pub use release::{admit_release, Release, ReleaseError};
 pub use status::{

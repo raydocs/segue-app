@@ -13,10 +13,22 @@ pub const PROTOCOL_VERSION: i64 = 1;
 /// carries up to 2 MiB of kernel config and 8 MiB of policy.
 pub const MAX_LINE_BYTES: usize = 12 * 1024 * 1024;
 
+/// How an egress endpoint is dialled. A Hysteria 2 node needs UDP.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum EgressTransport {
+    #[default]
+    Tcp,
+    Udp,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct Egress {
     pub ip: String,
     pub port: u16,
+    /// Absent means TCP.
+    #[serde(default)]
+    pub transport: EgressTransport,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]

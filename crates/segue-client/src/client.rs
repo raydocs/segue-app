@@ -31,6 +31,7 @@ pub struct ClientConfig {
     pub protection: ProtectionMode,
     pub anchor_revision: u64,
     pub exit_ifaces: Vec<String>,
+    /// Endpoints to permit whatever the plan is. The plan adds its own.
     pub egress: Vec<Egress>,
     pub policy_version: u64,
     pub catalog_keys: Vec<TrustedKey>,
@@ -704,6 +705,12 @@ where
     }
 
     fn arm_request(&self, generation: u64, strict: bool) -> ArmRequest {
+        let mut egress = self.config.egress.clone();
+        for endpoint in self.plan.iter().flat_map(|plan| &plan.egress) {
+            if !egress.contains(endpoint) {
+                egress.push(endpoint.clone());
+            }
+        }
         ArmRequest {
             schema_version: 1,
             generation,
@@ -714,7 +721,7 @@ where
                 .as_ref()
                 .map(|plan| plan.digest.clone())
                 .unwrap_or_default(),
-            egress: self.config.egress.clone(),
+            egress,
             exit_ifaces: self.config.exit_ifaces.clone(),
             strict,
             evidence: ArmEvidence {
@@ -792,8 +799,8 @@ mod tests {
     use crate::plan::{CatalogNode, PolicyKeyRef};
     use crate::ports::{
         Ack, ApiRequest, ApiResponse, ArmAck, CredentialError, CredentialKey, DataPlaneError,
-        ProtectorError, ProtectorEvidence, ProtectorStatus, Secret, StateKey, StateStore,
-        StoreError, TransportError,
+        EgressTransport, ProtectorError, ProtectorEvidence, ProtectorStatus, Secret, StateKey,
+        StateStore, StoreError, TransportError,
     };
     use crate::seal;
     use crate::status::FailureCode;
@@ -1018,6 +1025,37 @@ mod tests {
                 None => Err(PrepareError::Core("other_core_refused")),
             }
         }
+    }
+
+    #[test]
+    fn arming_permits_the_endpoints_of_the_current_plan() {
+        struct Dials(Vec<Egress>);
+        impl Core for Dials {
+            type Input = ();
+            fn plan(&self, _: &()) -> Result<KernelPlan, PrepareError> {
+                Ok(KernelPlan::new("{}".to_owned(), Vec::new()).with_egress(self.0.clone()))
+            }
+        }
+        let endpoint = |transport| Egress {
+            ip: "203.0.113.10".to_owned(),
+            port: 443,
+            transport,
+        };
+        let tcp = endpoint(EgressTransport::Tcp);
+        let udp = endpoint(EgressTransport::Udp);
+
+        let fake = Fake::new();
+        let mut client = client(&fake);
+        client.config.egress = vec![tcp.clone()];
+        client
+            .prepare_with(&Dials(vec![tcp.clone(), udp.clone()]), &())
+            .unwrap();
+        // Same address and port, two transports: two permits, no duplicate.
+        assert_eq!(client.arm_request(1, false).egress, [tcp.clone(), udp]);
+
+        // A new plan drops what only the old one dialled.
+        client.prepare_with(&Dials(Vec::new()), &()).unwrap();
+        assert_eq!(client.arm_request(2, false).egress, [tcp]);
     }
 
     #[test]

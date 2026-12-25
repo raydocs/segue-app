@@ -19,6 +19,7 @@ use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
 use crate::error::PrepareError;
+use crate::ports::Egress;
 
 /// Hard cap from the catalog admission rule. Enforced here so a plan cannot
 /// outgrow it while admission lives in a later stage.
@@ -105,6 +106,9 @@ pub struct KernelPlan {
     /// Lower-case hex SHA-256 of [`Self::config_json`] as UTF-8.
     pub digest: String,
     pub files: Vec<PlanFile>,
+    /// Node endpoints this config dials. The arm request carries them, so the
+    /// protector is asked to permit what this plan needs and nothing older.
+    pub egress: Vec<Egress>,
 }
 
 impl KernelPlan {
@@ -116,7 +120,14 @@ impl KernelPlan {
             config_json,
             digest,
             files,
+            egress: Vec::new(),
         }
+    }
+
+    /// The same plan, naming the node endpoints its config dials.
+    pub fn with_egress(mut self, egress: Vec<Egress>) -> Self {
+        self.egress = egress;
+        self
     }
 }
 
