@@ -189,12 +189,17 @@ fn paths() -> std::io::Result<Paths> {
     Ok(Paths::new(Path::new(&data).join("Segue"), bin))
 }
 
+fn segue_app_image(paths: &Paths) -> Option<PathBuf> {
+    paths.app_image(&program_files())
+}
+
 fn program_files() -> PathBuf {
     let pf = std::env::var_os("ProgramFiles").unwrap_or_else(|| r"C:\Program Files".into());
     Path::new(&pf).join("Segue")
 }
 
-fn own_publisher() -> Option<String> {
+/// The Authenticode publisher of the running executable.
+pub fn own_publisher() -> Option<String> {
     std::env::current_exe()
         .ok()
         .and_then(|exe| trust::publisher(&exe))
@@ -202,13 +207,15 @@ fn own_publisher() -> Option<String> {
 
 /// Answers one request line with one reply line for the caller's role and
 /// the client process the caller check read.
-type LineHandler = dyn Fn(CallerRole, Option<&super::Handle>, &[u8]) -> Vec<u8> + Send + Sync;
+pub type LineHandler = dyn Fn(CallerRole, Option<&super::Handle>, &[u8]) -> Vec<u8> + Send + Sync;
 
 /// Accepts connections on `pipe` forever, one thread each. Every caller is
-/// checked before a byte is read; each line is answered by `handle`.
-fn listen(
+/// checked before a byte is read, against the image `app_image` names at that
+/// moment; each line is answered by `handle`.
+pub fn listen(
     pipe: &'static str,
     paths: Paths,
+    app_image: fn(&Paths) -> Option<PathBuf>,
     failures: Arc<LastFailureStore>,
     allow_status_reader: bool,
     handle: Arc<LineHandler>,
@@ -230,7 +237,7 @@ fn listen(
                 allowed_sids: std::fs::read_to_string(paths.allowed_sid())
                     .map(|t| parse_allowed_sids(&t))
                     .unwrap_or_default(),
-                app_image: paths.app_image(&program_files()).map(|p| image_text(&p)),
+                app_image: app_image(&paths).map(|p| image_text(&p)),
                 publisher: publisher.clone(),
             };
             let handle = handle.clone();
@@ -353,7 +360,14 @@ fn service_body() -> std::io::Result<()> {
             },
         )
     };
-    listen(PIPE_SERVICE, paths, failures, true, handler);
+    listen(
+        PIPE_SERVICE,
+        paths,
+        segue_app_image,
+        failures,
+        true,
+        handler,
+    );
     report(SERVICE_RUNNING, NO_ERROR);
     crate::diagnostics::event(&format!(
         "SegueService {} started{}",
@@ -425,7 +439,14 @@ fn release_body() -> std::io::Result<()> {
             Err(code) => error_reply(code, "request refused"),
         },
     );
-    listen(PIPE_RELEASE, paths, failures, false, handler);
+    listen(
+        PIPE_RELEASE,
+        paths,
+        segue_app_image,
+        failures,
+        false,
+        handler,
+    );
     report(SERVICE_RUNNING, NO_ERROR);
     crate::diagnostics::event(&format!(
         "SegueRelease {} started",

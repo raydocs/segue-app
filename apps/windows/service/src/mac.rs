@@ -307,11 +307,7 @@ pub type Handler = Arc<dyn Fn(&[u8]) -> Vec<u8> + Send + Sync>;
 /// per request line. The socket belongs to `owner` with mode 0600, so only
 /// that user and root can connect. It does not check the caller's code
 /// signature.
-pub fn listen(
-    path: &Path,
-    owner: u32,
-    handle: Handler,
-) -> io::Result<()> {
+pub fn listen(path: &Path, owner: u32, handle: Handler) -> io::Result<()> {
     let _ = fs::remove_file(path);
     let listener = UnixListener::bind(path)?;
     fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
