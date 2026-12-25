@@ -153,6 +153,11 @@ impl HttpControl {
         }
     }
 
+    /// One authorized `GET`; the JSON object it answers with 200, or `None`.
+    pub fn get(&self, path: &str, timeout: Duration) -> Option<String> {
+        self.call("GET", path, None, timeout)
+    }
+
     fn call(
         &self,
         method: &str,
