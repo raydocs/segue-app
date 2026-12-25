@@ -12,3 +12,7 @@
   unsigned with the `unsigned-test-package` feature, which no Segue build uses.
 - `segue-service`: the macOS machine gives its PF reference back even when a
   later process removes the lock.
+- `segue-app-core`: the view says when the service has stopped the kernel for
+  good (`kernel_stopped`), and another product can name its diagnostics zip.
+- `segue-service`: another product's service can run its own signed installer
+  through the same checks as `update_run` (`win::setup::serve_product`).

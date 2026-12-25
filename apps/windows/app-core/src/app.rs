@@ -47,6 +47,24 @@ pub struct App {
     telemetry: Arc<Telemetry>,
     /// From the service's last `diagnostics_read`.
     service_build: Mutex<Option<String>>,
+    product: AppProduct,
+}
+
+/// How a product built on this app signs its diagnostics.
+#[derive(Debug, Clone, Copy)]
+pub struct AppProduct {
+    /// The zip is `<slug>-diagnostics-<time>.zip`.
+    pub slug: &'static str,
+    pub version: &'static str,
+}
+
+impl Default for AppProduct {
+    fn default() -> Self {
+        Self {
+            slug: "segue",
+            version: env!("CARGO_PKG_VERSION"),
+        }
+    }
 }
 
 /// What the window renders: the protection view, the account beside it,
@@ -80,7 +98,13 @@ impl App {
             updater: OnceLock::new(),
             telemetry: Arc::new(Telemetry::new(None)),
             service_build: Mutex::new(None),
+            product: AppProduct::default(),
         }
+    }
+
+    pub fn with_product(mut self, product: AppProduct) -> Self {
+        self.product = product;
+        self
     }
 
     pub fn with_telemetry(mut self, telemetry: Telemetry) -> Self {
@@ -500,6 +524,7 @@ impl App {
             };
 
         let written = write_diagnostics_zip(
+            self.product,
             directory,
             snapshot,
             payload,
