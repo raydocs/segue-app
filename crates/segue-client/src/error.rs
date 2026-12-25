@@ -42,6 +42,9 @@ pub enum PrepareError {
     Role,
     /// A node lists more fallback carriers than the kernel takes.
     Fallbacks,
+    /// Another [`crate::Core`] refused its input. The text is that core's
+    /// fixed code, never input data.
+    Core(&'static str),
 }
 
 impl fmt::Display for PrepareError {
@@ -67,6 +70,7 @@ impl fmt::Display for PrepareError {
             PrepareError::Path => "a plan path is empty or contains a NUL",
             PrepareError::Role => "a node role must be overseas; the AI route is not a carrier",
             PrepareError::Fallbacks => "a node lists more than 3 fallback carriers",
+            PrepareError::Core(code) => code,
         };
         f.write_str(text)
     }

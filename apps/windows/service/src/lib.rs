@@ -14,6 +14,9 @@
 //! - Windows only ([`win`]): the `Fwpm*` engine, the NRPT registry writer,
 //!   the named pipe and its caller facts, Authenticode, the job object the
 //!   kernel runs in, and the SCM glue.
+//! - macOS only (`mac`): the same service core on a PF anchor and
+//!   `/etc/resolver` files. Segue's own Mac helper is still the Swift one
+//!   (`apps/macos`); products that share this crate use this instead.
 //!
 //! The policy decisions themselves (intent, generations, the WFP and NRPT
 //! sets, status) live in `segue-helper`; this crate only applies them.
@@ -27,6 +30,7 @@ pub mod guard_dns;
 pub mod kernel;
 pub mod machine;
 pub mod paths;
+pub mod pf;
 pub mod protocol;
 pub mod release;
 pub mod service;
@@ -36,6 +40,9 @@ pub mod status_feed;
 pub mod supervisor;
 pub mod updater;
 
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+pub mod mac;
 #[cfg(windows)]
 #[allow(unsafe_code)]
 pub mod win;

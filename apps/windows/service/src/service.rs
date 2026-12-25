@@ -38,8 +38,8 @@ use crate::kernel::{KernelControl, KernelLauncher, KernelStatus, LaunchRequest};
 use crate::machine::Machine;
 use crate::paths::Paths;
 use crate::protocol::{
-    diagnostics_reply, error_reply, status_reply, ProcessReport, Request, StatusBody,
-    StatusEvidence,
+    diagnostics_reply, error_reply, status_reply, InstallBundle, ProcessReport, Request,
+    StatusBody, StatusEvidence,
 };
 use crate::supervisor::{Supervisor, TickEvent};
 
@@ -58,11 +58,38 @@ pub const DRIFT_REPAIR_MS: u64 = 5_000;
 /// always scans again.
 pub const CONFLICT_SCAN_MS: u64 = 10_000;
 
+/// What differs between products that run this service: the core it
+/// launches, how a bundle for that core is checked and written, and the
+/// names it locks. Everything else (intent, generations, the lock, the
+/// supervisor, the watchdog) is the same for each.
+pub struct Product {
+    pub launch: LaunchRequest,
+    /// Checks everything before it writes anything, like [`bundle::install`].
+    pub install: InstallFn,
+    /// The built-in AI list; `None` reads `ai-lock.txt` beside the service.
+    pub ai_list: Option<AiLockList>,
+}
+
+pub type InstallFn = fn(&Paths, &InstallBundle, u64) -> Result<(), bundle::Refusal>;
+
+impl Product {
+    /// Segue itself: `segue-kernel` and the signed `/bootstrap` bundle.
+    pub fn segue(paths: &Paths) -> Self {
+        Self {
+            launch: kernel_launch(paths),
+            install: bundle::install,
+            ai_list: None,
+        }
+    }
+}
+
 pub struct Service<M: Machine> {
     paths: Paths,
     core: HelperCore,
     machine: M,
     supervisor: Supervisor,
+    install: InstallFn,
+    ai_list: Option<AiLockList>,
     control: Box<dyn KernelControl>,
     allow_dev_verbs: bool,
     /// What the last converging tick saw, when, and its read-back.
@@ -103,16 +130,31 @@ impl<M: Machine> Service<M> {
         control: Box<dyn KernelControl>,
         allow_dev_verbs: bool,
     ) -> Self {
+        let product = Product::segue(&paths);
+        Self::start_product(paths, product, machine, launcher, control, allow_dev_verbs)
+    }
+
+    /// [`Service::start`] for another product.
+    pub fn start_product(
+        paths: Paths,
+        product: Product,
+        machine: M,
+        launcher: Box<dyn KernelLauncher>,
+        control: Box<dyn KernelControl>,
+        allow_dev_verbs: bool,
+    ) -> Self {
         let core = HelperCore::start(
             paths.intent_store(),
             paths.failures(LastFailureStore::SERVICE_DAEMON),
         );
-        let supervisor = Supervisor::new(launcher, kernel_launch(&paths));
+        let supervisor = Supervisor::new(launcher, product.launch);
         Self {
             paths,
             core,
             machine,
             supervisor,
+            install: product.install,
+            ai_list: product.ai_list,
             control,
             allow_dev_verbs,
             last_tick: None,
@@ -172,7 +214,7 @@ impl<M: Machine> Service<M> {
                 self.supervisor.pause();
             }
             Request::InstallBundle(body) => {
-                if let Err(refusal) = bundle::install(&self.paths, &body, unix_now()) {
+                if let Err(refusal) = (self.install)(&self.paths, &body, unix_now()) {
                     if refusal.code == RefusalCode::BundleWriteFailed {
                         self.core
                             .failures()
@@ -399,8 +441,13 @@ impl<M: Machine> Service<M> {
 
     /// The built-in list next to the binary plus the bundle's extra list.
     fn ai_list(&self) -> Result<AiLockList, ()> {
-        let builtin = fs::read_to_string(self.paths.builtin_ai_list()).map_err(|_| ())?;
-        let builtin = AiLockList::parse(&builtin).map_err(|_| ())?;
+        let builtin = match &self.ai_list {
+            Some(list) => list.clone(),
+            None => {
+                let text = fs::read_to_string(self.paths.builtin_ai_list()).map_err(|_| ())?;
+                AiLockList::parse(&text).map_err(|_| ())?
+            }
+        };
         let extra = match fs::read_to_string(self.paths.ai_lock_extra()) {
             Ok(text) => AiLockList::parse(&text).map_err(|_| ())?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => AiLockList::default(),
