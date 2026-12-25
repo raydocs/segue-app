@@ -30,8 +30,10 @@ pub struct MacMachine {
     /// The interface name the core is configured to create.
     tunnel: String,
     installed: BTreeMap<Guid, FilterSpec>,
-    /// The `pfctl -E` reference held while filters are installed.
-    pf_token: Option<String>,
+    /// Holds the `pfctl -E` reference taken while filters are installed, so
+    /// a later process can release it. PF references and `/var/run` both end
+    /// with a reboot.
+    pf_token: PathBuf,
     guard: GuardRunner,
 }
 
@@ -41,7 +43,7 @@ impl MacMachine {
             anchor: format!("com.apple/{anchor_child}"),
             tunnel: tunnel.to_owned(),
             installed: BTreeMap::new(),
-            pf_token: None,
+            pf_token: Path::new("/var/run").join(format!("{anchor_child}.pf-token")),
             guard: GuardRunner::default(),
         }
     }
@@ -77,18 +79,32 @@ impl MacMachine {
         pf::anchor(filters.values(), tunnel).map(|text| text.matches("block drop").count())
     }
 
-    fn enable(&mut self) -> io::Result<()> {
-        if self.pf_token.is_some() {
+    fn enable(&self) -> io::Result<()> {
+        if self.pf_token.exists() && pf_enabled()? {
             return Ok(());
         }
         let output = Command::new(PFCTL).arg("-E").output()?;
         succeeded(output.status.success(), "pfctl could not enable PF")?;
-        self.pf_token = String::from_utf8_lossy(&output.stderr)
-            .lines()
-            .find_map(|line| line.strip_prefix("Token : "))
-            .map(|token| token.trim().to_owned());
+        let text = String::from_utf8_lossy(&output.stderr);
+        match text.lines().find_map(|line| line.strip_prefix("Token : ")) {
+            Some(token) => fs::write(&self.pf_token, token.trim()),
+            None => Ok(()),
+        }
+    }
+
+    /// Gives the reference back, so PF is as it was before the first filter.
+    fn release(&self) -> io::Result<()> {
+        if let Ok(token) = fs::read_to_string(&self.pf_token) {
+            quiet(PFCTL, &["-X", token.trim()])?;
+            fs::remove_file(&self.pf_token)?;
+        }
         Ok(())
     }
+}
+
+fn pf_enabled() -> io::Result<bool> {
+    let info = Command::new(PFCTL).args(["-s", "info"]).output()?;
+    Ok(String::from_utf8_lossy(&info.stdout).contains("Status: Enabled"))
 }
 
 fn succeeded(ok: bool, what: &str) -> io::Result<()> {
@@ -116,9 +132,7 @@ impl Machine for MacMachine {
     /// is installed again.
     fn wfp_read(&mut self) -> io::Result<WfpState> {
         let live = self.live_blocks()?;
-        let info = Command::new(PFCTL).args(["-s", "info"]).output()?;
-        let enabled = String::from_utf8_lossy(&info.stdout).contains("Status: Enabled");
-        let intact = enabled
+        let intact = pf_enabled()?
             && !self.installed.is_empty()
             && Self::blocks(&self.installed, &self.tunnel) == Some(live);
         if !intact {
@@ -142,9 +156,7 @@ impl Machine for MacMachine {
             .ok_or_else(|| io::Error::other("not a tunnel interface name"))?;
         self.load(&rules)?;
         if next.is_empty() {
-            if let Some(token) = self.pf_token.take() {
-                quiet(PFCTL, &["-X", &token])?;
-            }
+            self.release()?;
         } else {
             self.enable()?;
         }
@@ -246,7 +258,7 @@ impl ProcessLauncher {
 
     /// Ends the core a killed service left behind, if the recorded process
     /// is still the same program.
-    fn end_leftover(&self, program: &Path) {
+    pub fn end_leftover(&self, program: &Path) {
         let Ok(pid) = fs::read_to_string(&self.pid_file) else {
             return;
         };

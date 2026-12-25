@@ -40,6 +40,7 @@ use crate::caller::{
     authorize, authorize_role, image_text, parse_allowed_sids, CallerPolicy, CallerRole,
 };
 use crate::kernel::HttpControl;
+use crate::machine::Machine;
 use crate::paths::{Paths, PIPE_RELEASE, PIPE_SERVICE};
 use crate::protocol::{
     decode_release_request, decode_request, diagnostics_reply, error_reply, report_reply,
@@ -146,13 +147,10 @@ fn dispatch(name: &str, main: unsafe extern "system" fn(u32, *mut PWSTR)) -> i32
 }
 
 /// Redirects standard output and standard error to
-/// `%ProgramData%\Segue\logs\<daemon>.{stdout,stderr}.log` (rule 5). Both file
+/// `<state>\logs\<daemon>.{stdout,stderr}.log` (rule 5). Both file
 /// handles remain open for the lifetime of the service process; a failed open
 /// is ignored so logging never prevents protection or Restore from starting.
-fn redirect_daemon_stdio(daemon: &str) {
-    let Ok(paths) = paths() else {
-        return;
-    };
+pub fn redirect_daemon_stdio(paths: &Paths, daemon: &str) {
     if let Ok(stdout) = crate::diagnostics::open_log_append(&paths.daemon_stdout_log(daemon)) {
         unsafe { SetStdHandle(STD_OUTPUT_HANDLE, stdout.into_raw_handle()) };
     }
@@ -368,12 +366,22 @@ fn service_body() -> std::io::Result<()> {
         true,
         handler,
     );
-    report(SERVICE_RUNNING, NO_ERROR);
     crate::diagnostics::event(&format!(
         "SegueService {} started{}",
         env!("CARGO_PKG_VERSION"),
         if dev { " (dev)" } else { "" }
     ));
+    supervise(&service, &feed);
+    crate::diagnostics::event("SegueService stopping");
+    Ok(())
+}
+
+/// Reports the service as running, then converges from intent and ticks
+/// until the SCM asks it to stop; the kernel ends with it and the lock
+/// stays. Call it once the pipe listens. Started outside the SCM it runs
+/// until the process ends.
+pub fn supervise<M: Machine>(service: &Mutex<Service<M>>, feed: &StatusFeed) {
+    report(SERVICE_RUNNING, NO_ERROR);
     // Converge from intent once the pipe listens (rule 2), then every tick.
     let started = Instant::now();
     feed.publish(status_reply(
@@ -407,8 +415,6 @@ fn service_body() -> std::io::Result<()> {
         feed.publish(status_reply(&status));
     }
     service.lock().unwrap_or_else(|p| p.into_inner()).shutdown();
-    crate::diagnostics::event("SegueService stopping");
-    Ok(())
 }
 
 fn release_body() -> std::io::Result<()> {
@@ -461,12 +467,16 @@ fn release_body() -> std::io::Result<()> {
 }
 
 unsafe extern "system" fn service_main(_: u32, _: *mut PWSTR) {
-    redirect_daemon_stdio(LastFailureStore::SERVICE_DAEMON);
+    if let Ok(paths) = paths() {
+        redirect_daemon_stdio(&paths, LastFailureStore::SERVICE_DAEMON);
+    }
     run_service(SEGUE_SERVICE.name, service_body);
 }
 
 unsafe extern "system" fn release_main(_: u32, _: *mut PWSTR) {
-    redirect_daemon_stdio(LastFailureStore::RELEASE_DAEMON);
+    if let Ok(paths) = paths() {
+        redirect_daemon_stdio(&paths, LastFailureStore::RELEASE_DAEMON);
+    }
     run_service(SEGUE_RELEASE.name, release_body);
 }
 
@@ -504,6 +514,25 @@ pub fn service_main_entry() -> i32 {
             1
         }
     }
+}
+
+/// The service of another product that shares this crate: its SCM name, and
+/// what runs under it.
+static PRODUCT: std::sync::OnceLock<(&'static str, Body)> = std::sync::OnceLock::new();
+type Body = fn() -> std::io::Result<()>;
+
+unsafe extern "system" fn product_main(_: u32, _: *mut PWSTR) {
+    if let Some((name, body)) = PRODUCT.get() {
+        run_service(name, *body);
+    }
+}
+
+/// Runs `body` under the SCM as the service `name`; the exit code. `body`
+/// ends in [`supervise`], or returns an error, after which the SCM restarts
+/// the service.
+pub fn run_product_service(name: &'static str, body: Body) -> i32 {
+    let _ = PRODUCT.set((name, body));
+    dispatch(name, product_main)
 }
 
 pub fn release_main_entry() -> i32 {

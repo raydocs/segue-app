@@ -7,3 +7,8 @@
   name, or by a Unix socket off Windows.
 - `segue-service`: `HttpControl` also reads a chunked reply, which Go cores send
   for anything over 2 KB.
+- `segue-service`: another product can run as its own Windows service
+  (`run_product_service`, `supervise`), and its test installer can be built
+  unsigned with the `unsigned-test-package` feature, which no Segue build uses.
+- `segue-service`: the macOS machine gives its PF reference back even when a
+  later process removes the lock.
