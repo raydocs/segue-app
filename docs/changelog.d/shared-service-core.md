@@ -5,3 +5,5 @@
   a PF anchor and `/etc/resolver`. Segue's Mac helper is still the Swift one.
 - `segue-app-core`: `Transport::Endpoints` reaches a service by another pipe
   name, or by a Unix socket off Windows.
+- `segue-service`: `HttpControl` also reads a chunked reply, which Go cores send
+  for anything over 2 KB.
