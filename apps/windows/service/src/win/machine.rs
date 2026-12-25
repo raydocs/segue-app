@@ -56,6 +56,25 @@ impl WinMachine {
     }
 }
 
+/// The LUID of the live adapter with this connection name.
+pub fn interface_luid(alias: &str) -> Option<u64> {
+    alias_luid(&super::wide(alias))
+}
+
+/// `alias` ends in NUL, as [`super::wide`] writes it.
+fn alias_luid(alias: &[u16]) -> Option<u64> {
+    let mut luid = NET_LUID_LH::default();
+    // SAFETY: `alias` is NUL-terminated and outlives the call.
+    let code = unsafe { ConvertInterfaceAliasToLuid(alias.as_ptr(), &mut luid) };
+    live(code, luid)
+}
+
+fn live(code: u32, luid: NET_LUID_LH) -> Option<u64> {
+    // SAFETY: every bit pattern is a valid `Value`.
+    let value = unsafe { luid.Value };
+    (code == 0 && value != 0).then_some(value)
+}
+
 impl Machine for WinMachine {
     fn wfp_read(&mut self) -> io::Result<WfpState> {
         self.wfp.read()
@@ -96,16 +115,14 @@ impl Machine for WinMachine {
     }
 
     fn tunnel_luid(&mut self) -> Option<u64> {
-        let mut luid = NET_LUID_LH { Value: 0 };
-        let code = match &self.adapter {
-            Adapter::Guid(key) => unsafe { ConvertInterfaceGuidToLuid(&guid(*key), &mut luid) },
-            // SAFETY: `alias` is NUL-terminated and outlives the call.
-            Adapter::Alias(alias) => unsafe {
-                ConvertInterfaceAliasToLuid(alias.as_ptr(), &mut luid)
-            },
+        let guid = match &self.adapter {
+            Adapter::Guid(id) => guid(*id),
+            Adapter::Alias(alias) => return alias_luid(alias),
         };
-        let value = unsafe { luid.Value };
-        (code == 0 && value != 0).then_some(value)
+        let mut luid = NET_LUID_LH::default();
+        // SAFETY: both pointers are valid for the call.
+        let code = unsafe { ConvertInterfaceGuidToLuid(&guid, &mut luid) };
+        live(code, luid)
     }
 
     fn conflicts(&mut self, own_luid: Option<u64>) -> Vec<Conflict> {
