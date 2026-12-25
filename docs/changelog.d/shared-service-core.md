@@ -16,3 +16,4 @@
   good (`kernel_stopped`), and another product can name its diagnostics zip.
 - `segue-service`: another product's service can run its own signed installer
   through the same checks as `update_run` (`win::setup::serve_product`).
+- `segue-app-core`: a diagnostics export can be given values to cut out.

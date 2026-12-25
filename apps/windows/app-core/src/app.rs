@@ -479,17 +479,25 @@ impl App {
         let dir = default_export_dir(home.as_deref());
         let state_dir = default_state_dir();
         let _ = self
-            .export_diagnostics_with(&dir, Some(&state_dir), home.as_deref(), unix_now_secs())
+            .export_diagnostics_with(
+                &dir,
+                Some(&state_dir),
+                home.as_deref(),
+                unix_now_secs(),
+                &[],
+            )
             .await;
         self.view()
     }
 
+    /// `secrets` are cut out of every text, beside what is always redacted.
     pub async fn export_diagnostics_with(
         &self,
         directory: &Path,
         fallback_state_dir: Option<&Path>,
         home: Option<&str>,
         now_secs: u64,
+        secrets: &[&str],
     ) -> Option<PathBuf> {
         let snapshot = {
             let mut m = self.model();
@@ -531,7 +539,7 @@ impl App {
             collection_note,
             now_secs,
             home,
-            &[],
+            secrets,
         );
 
         let mut m = self.model();
@@ -1095,7 +1103,13 @@ mod tests {
             .to_string_lossy()
             .into_owned();
         let zip_path = failing
-            .export_diagnostics_with(&export_dir, None, Some(&home_str), 1_700_000_500)
+            .export_diagnostics_with(
+                &export_dir,
+                None,
+                Some(&home_str),
+                1_700_000_500,
+                &["203.0.113.77"],
+            )
             .await
             .unwrap();
         let after = failing.view();
@@ -1134,6 +1148,7 @@ mod tests {
                 Some(&fallback_state),
                 Some(&home_str),
                 1_700_000_600,
+                &[],
             )
             .await
             .unwrap();
