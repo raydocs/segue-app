@@ -3,6 +3,10 @@
 //! pipe compares a caller's publisher with the service's own, and the
 //! supervisor compares `segue-kernel.exe`'s before every spawn.
 //!
+//! With the `unsigned-test-package` feature, which no Segue build enables, a
+//! file without a signature counts as published by its own folder under
+//! Program Files, which only administrators can write.
+//!
 //! Revocation is not checked online: the service runs before the network is
 //! up and must not stall on a CRL fetch.
 
@@ -11,6 +15,7 @@ use std::ptr::null_mut;
 use std::sync::Mutex;
 use std::time::SystemTime;
 
+use windows_sys::Win32::Foundation::TRUST_E_NOSIGNATURE;
 use windows_sys::Win32::Security::Cryptography::{
     CertNameToStrW, CERT_X500_NAME_STR, X509_ASN_ENCODING,
 };
@@ -55,6 +60,25 @@ impl AppPublisher {
 
 /// `None` when the file is unsigned or its signature does not verify.
 pub fn publisher(path: &Path) -> Option<String> {
+    let (code, subject) = verify(path);
+    if cfg!(feature = "unsigned-test-package") && code == TRUST_E_NOSIGNATURE {
+        return installed_folder(path);
+    }
+    subject
+}
+
+/// The folder of a file installed under Program Files.
+fn installed_folder(path: &Path) -> Option<String> {
+    let folder = path.canonicalize().ok()?.parent()?.to_owned();
+    let root = Path::new(&std::env::var_os("ProgramFiles")?)
+        .canonicalize()
+        .ok()?;
+    (folder != root && folder.starts_with(root))
+        .then(|| format!("unsigned in {}", folder.display()))
+}
+
+/// What `WinVerifyTrust` answers, and the signer when it accepts.
+fn verify(path: &Path) -> (i32, Option<String>) {
     let file_path = wide(path);
     let mut file = WINTRUST_FILE_INFO {
         cbStruct: size_of::<WINTRUST_FILE_INFO>() as u32,
@@ -72,14 +96,14 @@ pub fn publisher(path: &Path) -> Option<String> {
         ..Default::default()
     };
     let mut action = WINTRUST_ACTION_GENERIC_VERIFY_V2;
-    let verified = unsafe {
+    let code = unsafe {
         WinVerifyTrust(
             null_mut(),
             &mut action,
             (&mut data as *mut WINTRUST_DATA).cast(),
         )
-    } == 0;
-    let subject = if verified {
+    };
+    let subject = if code == 0 {
         unsafe { leaf_subject(&data) }
     } else {
         None
@@ -92,7 +116,7 @@ pub fn publisher(path: &Path) -> Option<String> {
             (&mut data as *mut WINTRUST_DATA).cast(),
         )
     };
-    subject
+    (code, subject)
 }
 
 unsafe fn leaf_subject(data: &WINTRUST_DATA) -> Option<String> {

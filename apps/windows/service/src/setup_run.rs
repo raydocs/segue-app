@@ -77,6 +77,8 @@ pub struct SetupRunner {
     /// The running service's own publisher.
     pub publisher: Option<String>,
     pub max_bytes: u64,
+    /// What the copy is called, around the build: `("SegueSetup-", ".exe")`.
+    pub file_name: (&'static str, &'static str),
 }
 
 impl SetupRunner {
@@ -109,7 +111,10 @@ impl SetupRunner {
             });
         }
         let temp = self.dir.join("tmp");
-        let setup = self.dir.join(format!("SegueSetup-{}.exe", release.build));
+        let setup = self.dir.join(format!(
+            "{}{}{}",
+            self.file_name.0, release.build, self.file_name.1
+        ));
         let internal = |message| Rejected {
             code: RefusalCode::Internal,
             message,
@@ -146,7 +151,9 @@ impl SetupRunner {
             return Err(reject("the setup does not match the release sha256"));
         }
         if host.publisher(setup).as_deref() != Some(publisher) {
-            return Err(reject("the setup is not signed by Segue's publisher"));
+            return Err(reject(
+                "the setup is not signed by this service's publisher",
+            ));
         }
         let started = host.start(setup, temp).map_err(|_| Rejected {
             code: RefusalCode::Internal,
@@ -305,6 +312,7 @@ mod tests {
             own_build: Some(41),
             publisher: Some(PUBLISHER.into()),
             max_bytes: 64,
+            file_name: ("SegueSetup-", ".exe"),
         }
     }
 

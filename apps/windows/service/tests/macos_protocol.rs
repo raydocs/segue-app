@@ -4,7 +4,9 @@
 use std::path::PathBuf;
 
 use segue_helper::RefusalCode;
-use segue_service::protocol::{decode_release_request, decode_request, error_reply, Request};
+use segue_service::protocol::{
+    decode_release_request, decode_request, error_reply, EgressTransport, Request,
+};
 use serde_json::Value;
 
 fn fixture(name: &str) -> Vec<u8> {
@@ -21,6 +23,8 @@ fn macos_requests_decode() {
     };
     assert_eq!(arm.generation, 4);
     assert_eq!(arm.egress[0].port, 443);
+    assert_eq!(arm.egress[0].transport, EgressTransport::Tcp);
+    assert_eq!(arm.egress[1].transport, EgressTransport::Udp);
     let Ok(Request::Disarm(disarm)) = decode_request(&fixture("helper-disarm.json")) else {
         panic!("disarm");
     };

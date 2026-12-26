@@ -33,6 +33,7 @@ pub struct Setups {
 struct WinHost<'a> {
     child: &'a mut Option<Child>,
     caller: &'a Handle,
+    args: &'a str,
 }
 
 impl SetupHost for WinHost<'_> {
@@ -42,7 +43,7 @@ impl SetupHost for WinHost<'_> {
 
     fn start(&mut self, setup: &Path, temp: &Path) -> io::Result<u64> {
         let child = Command::new(setup)
-            .raw_arg(SETUP_ARGS)
+            .raw_arg(self.args)
             .env("TMP", temp)
             .env("TEMP", temp)
             .current_dir(temp)
@@ -111,9 +112,6 @@ fn caller_file(caller: &Handle, value: u64) -> io::Result<File> {
 
 /// Serves one `update_run` from the installed app.
 pub fn serve(paths: &Paths, setups: &Setups, caller: Option<&Handle>, run: &UpdateRun) -> Vec<u8> {
-    let Some(caller) = caller else {
-        return error_reply(RefusalCode::Internal, "caller process unavailable");
-    };
     let runner = SetupRunner {
         dir: paths.state_dir().join("setup"),
         keys: bundle::policy_keys(paths).unwrap_or_default(),
@@ -122,11 +120,28 @@ pub fn serve(paths: &Paths, setups: &Setups, caller: Option<&Handle>, run: &Upda
             .ok()
             .and_then(|exe| trust::publisher(&exe)),
         max_bytes: MAX_SETUP_BYTES,
+        file_name: ("SegueSetup-", ".exe"),
+    };
+    serve_product(&runner, SETUP_ARGS, setups, caller, run)
+}
+
+/// The same for another product: its keys, build and publisher are in
+/// `runner`, and `args` is the setup's whole command line.
+pub fn serve_product(
+    runner: &SetupRunner,
+    args: &str,
+    setups: &Setups,
+    caller: Option<&Handle>,
+    run: &UpdateRun,
+) -> Vec<u8> {
+    let Some(caller) = caller else {
+        return error_reply(RefusalCode::Internal, "caller process unavailable");
     };
     let mut child = setups.child.lock().unwrap_or_else(|p| p.into_inner());
     let mut host = WinHost {
         child: &mut child,
         caller,
+        args,
     };
     // Only duplicated here; `run` reads it once the release verified.
     let mut source = match caller_file(caller, run.setup_handle) {
