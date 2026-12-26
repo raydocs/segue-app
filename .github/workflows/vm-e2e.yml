@@ -22,7 +22,7 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: never
-  CORE_REV: 77545e316b830534b6ee5b4aa9a8f75cdbed2a7c
+  CORE_REV: 9d048fd91efa63261b671030fc3b6e9dae7f243a
 
 jobs:
   macos-matrix:
