@@ -75,8 +75,11 @@ func app() -> (AXUIElement, pid_t)? {
     return (AXUIElementCreateApplication(running.processIdentifier), running.processIdentifier)
 }
 
+/// The pointer rests on the status item after a click, so the item's tooltip
+/// shows up as a window too.
 func windows(_ app: AXUIElement) -> [AXUIElement] {
-    (attribute(app, kAXWindowsAttribute) as? [AXUIElement]) ?? []
+    ((attribute(app, kAXWindowsAttribute) as? [AXUIElement]) ?? [])
+        .filter { text(attribute($0, kAXRoleAttribute)) != "AXHelpTag" }
 }
 
 func elements() -> [Element] {
