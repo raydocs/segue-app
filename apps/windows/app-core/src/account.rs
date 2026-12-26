@@ -1198,7 +1198,7 @@ mod tests {
         assert!(bundle.ai_lock_extra_text.contains("suffix claude.ai\n"));
         assert!(bundle
             .ai_lock_extra_text
-            .ends_with("cidr 160.79.104.0/23\n"));
+            .ends_with("cidr 160.79.104.0/23\ncidr 153.61.224.0/22\ncidr 2607:6bc0::/48\n"));
 
         // Nothing is recorded until the service accepted the bundle.
         assert!(account.must_sync_before_connect());
