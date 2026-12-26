@@ -118,7 +118,7 @@ INSTALLER_SOCK=/var/run/segue-installer.sock
 # Popover text, from SeguePopoverView. A copy change there changes these.
 T_REFUSED="保护服务拒绝连接"
 T_OFF="保护已关闭"
-T_CONNECTED="已保护连接"
+T_CONNECTED="AI 保护已开启"
 T_ON_SWITCH="开启保护"
 T_OFF_SWITCH="断开保护"
 T_REPAIR_BANNER="修复保护服务"
@@ -128,7 +128,7 @@ T_RESTORE_BANNER="急救恢复网络"
 T_TOOLS="保护自检与故障工具"
 T_RESTORE_TOOL="网络急救"
 T_RESTORE_CONFIRM="确认恢复网络"
-T_QUIT="退出图标"
+T_QUIT="退出菜单栏"
 T_QUIT_CONFIRM="确认退出"
 T_RELEASE_RESTORED="已通过恢复网络守护进程恢复此 Mac 的网络"
 
