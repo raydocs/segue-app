@@ -213,7 +213,8 @@ Two different layers, both owned by the helper, neither of them
      rule off all of these names.
    - **The 25 in the signed bundle.** `services/cloud/src/ai-lock.ts` lists
      them (`TONO_AI_SUFFIXES`, identical to Tono's `SelectiveFailOpen.suffixes`).
-     Every policy preview puts them first in `ai_domains`; ops adds more
+     Every policy preview puts them first in `ai_domains`, then the kernel's
+     built-in names and CIDRs, which the relay needs to accept them; ops adds more
      with `pnpm ops put-ai-list` (or `ai_extra_domains` on a preview), and
      those follow the 25. Publishing a signed policy that omits any of the
      25 fails with `POLICY_AI_FLOOR_MISSING`, so ops can add and can never
