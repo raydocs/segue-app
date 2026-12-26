@@ -1,0 +1,127 @@
+name: VM end to end
+
+# The privileged matrices with a real segue-kernel and segue-relay, on hosted
+# machines that are thrown away afterwards. CI's windows-installer job runs the
+# Windows matrix with a stand-in kernel; nothing else runs the macOS ones.
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/vm-e2e.yml'
+      - 'scripts/e2e/**'
+      - 'apps/macos/scripts/vm*'
+      - 'apps/macos/scripts/vm/**'
+      - 'apps/windows/scripts/vm/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: vm-e2e-${{ github.head_ref || github.ref_name }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: never
+  CORE_REV: e36a54c35a0675247b610db1a9313fce9cb12eb0
+
+jobs:
+  macos-matrix:
+    runs-on: macos-26
+    timeout-minutes: 75
+    env:
+      SEGUE_VM_MATRIX: throwaway
+    steps:
+      - uses: actions/checkout@v4
+      - name: Lock, tunnel and outage rows
+        env:
+          APP_REV: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          sudo -E env "PATH=$PATH" "HOME=$HOME" bash apps/macos/scripts/vm-ailock-matrix.sh \
+            --host-kind satellite --core-rev "$CORE_REV" --app-rev "$APP_REV" \
+            --work-dir /var/tmp/segue-vm-matrix
+      - name: Build logs
+        if: failure()
+        run: sudo tail -n 40 /var/tmp/segue-vm-matrix/logs/cargo.log /var/tmp/segue-vm-matrix/logs/swift.log || true
+
+  macos-app:
+    runs-on: macos-26
+    timeout-minutes: 60
+    env:
+      SEGUE_VM_MATRIX: throwaway
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: raydocs/segue-core
+          ref: ${{ env.CORE_REV }}
+          path: core
+      - name: Build the kernel and the fixture exit
+        run: cd core && cargo build --release --locked -p segue-kernel -p segue-cli -p segue-relay
+      - name: Package the app
+        run: |
+          bash apps/macos/scripts/package-macos.sh --kernel-bin "$PWD/core/target/release/segue-kernel" \
+            --ai-lock "$PWD/core/crates/segue-kernel/data/ai-lock.txt" --build 1 --dmg /var/tmp/Segue.dmg
+      - name: Click through the installed app
+        run: |
+          sudo -E env "PATH=$PATH" bash apps/macos/scripts/vm-app-e2e.sh \
+            --dmg /var/tmp/Segue.dmg --fixture-bin "$PWD/core/target/release"
+
+  windows-matrix:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: raydocs/segue-core
+          ref: ${{ env.CORE_REV }}
+          path: core
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+          workspaces: |
+            .
+            apps/windows/ui
+            core
+      - name: Build
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          cargo build --release --locked -p segue-service
+          Push-Location apps/windows/ui; cargo build --release --locked; Pop-Location
+          Push-Location core; cargo build --release --locked -p segue-kernel -p segue-relay; Pop-Location
+          if (-not (Test-Path 'C:\Program Files (x86)\NSIS\makensis.exe')) { choco install nsis -y --no-progress }
+      - name: Package two builds with the real kernel
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $work = Join-Path $env:RUNNER_TEMP 'e2e'
+          "WORK=$work" | Out-File $env:GITHUB_ENV -Append
+          python apps/windows/scripts/vm/make-bundle.py core/target/release "$work/bundle"
+          python apps/windows/installer/package.py stage --stage-dir "$work/stage" --build 1 --version 0.1.0 `
+            --service-bin-dir target/release --app-exe apps/windows/ui/target/release/Segue.exe `
+            --kernel-exe core/target/release/segue-kernel.exe --cloud-json "$work/bundle/cloud.json"
+          ./apps/windows/installer/sign-dev.ps1 -Files (Get-Content "$work/stage/sign-inner.txt") -PfxPath "$work/dev.pfx" -TrustMachine
+          foreach ($build in 1, 2) {
+            $setup = "$work/setup$build/SegueSetup-0.1.0-$build.exe"
+            New-Item -ItemType Directory -Force (Split-Path $setup) | Out-Null
+            python apps/windows/installer/package.py pack --stage-dir "$work/stage" --build $build --version 0.1.0 --allow-dev --out $setup
+            ./apps/windows/installer/sign-dev.ps1 -Files @($setup) -PfxPath "$work/dev.pfx"
+          }
+      - name: Install, lock, tunnel, outage, update and uninstall rows
+        shell: powershell
+        env:
+          SEGUE_WIN_MATRIX: throwaway
+        run: |
+          ./apps/windows/scripts/vm/segue-matrix.ps1 -SetupExe "$env:WORK/setup1/SegueSetup-0.1.0-1.exe" `
+            -NextSetupExe "$env:WORK/setup2/SegueSetup-0.1.0-2.exe" -StageDir "$env:WORK/stage" `
+            -PfxPath "$env:WORK/dev.pfx" -Build 1 -BundleDir "$env:WORK/bundle" -WorkDir "$env:WORK/matrix"
+          exit $LASTEXITCODE
+      - name: Logs
+        if: failure()
+        run: |
+          Get-ChildItem "$env:ProgramData/Segue/logs", "$env:WORK/matrix/relay-*.log" -File -ErrorAction SilentlyContinue |
+            ForEach-Object { "--- $_"; Get-Content $_ -Tail 60 }
