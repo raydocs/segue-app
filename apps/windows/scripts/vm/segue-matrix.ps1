@@ -219,7 +219,9 @@ function Assert-AiHeld([string]$Context) {
     Assert ($tunnel -contains $t.Substring(5)) "$Context`: TCP to AI CIDR $AiIp left from $($t.Substring(5)), not the Segue tunnel ($($tunnel -join ','))"
     return
   }
-  Assert ($t -eq "refused:10013") "$Context`: TCP to AI CIDR $AiIp was $t, expected refused:10013 (WFP block) or the tunnel"
+  # With no default route left the stack answers before WFP is asked.
+  $noRoute = $t -eq "refused:10051" -and $null -eq (Get-NetRoute -DestinationPrefix "0.0.0.0/0" -PolicyStore ActiveStore -ErrorAction SilentlyContinue)
+  Assert ($noRoute -or $t -eq "refused:10013") "$Context`: TCP to AI CIDR $AiIp was $t, expected refused:10013 (WFP block) or the tunnel"
 }
 
 function Assert-Ordinary([string]$Context) {
