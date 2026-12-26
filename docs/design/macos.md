@@ -28,8 +28,8 @@ when it breaks (stage 1, §6).
 
 1. **Only a user action clears intent:** Disconnect, Restore network, or
    Sign out. No watchdog, timer, startup step, crash, update or failed
-   request writes `armed=false`. A watchdog may stop the kernel and nothing
-   else. (Tono's Core-down watchdog released the kill switch in the middle
+   request writes `armed=false`. A watchdog may stop the kernel, and start
+   the one it stopped again, and nothing else. (Tono's Core-down watchdog released the kill switch in the middle
    of an update.)
 2. **No process owns protection.** The AI layer is kernel state: the PF
    anchor and the `/etc/resolver` files, tied to the intent file. A helper
@@ -213,7 +213,8 @@ Two different layers, both owned by the helper, neither of them
      rule off all of these names.
    - **The 25 in the signed bundle.** `services/cloud/src/ai-lock.ts` lists
      them (`TONO_AI_SUFFIXES`, identical to Tono's `SelectiveFailOpen.suffixes`).
-     Every policy preview puts them first in `ai_domains`; ops adds more
+     Every policy preview puts them first in `ai_domains`, then the kernel's
+     built-in names and CIDRs, which the relay needs to accept them; ops adds more
      with `pnpm ops put-ai-list` (or `ai_extra_domains` on a preview), and
      those follow the 25. Publishing a signed policy that omits any of the
      25 fails with `POLICY_AI_FLOOR_MISSING`, so ops can add and can never
@@ -311,6 +312,18 @@ on a deadline and fall through to "kernel dead", where ordinary traffic is
 direct and AI stays locked. Tono's non-strict watchdog releases everything
 (`docs/decisions/036`); Segue's watchdog releases the utun only. The deadline
 should be segue-core's own `WAIT_DEADLINE` (`killswitch.rs`), not a second policy.
+
+A stopped kernel is started again after 30, 60, 120 and then every 300 s
+while intent is armed, so a node that comes back needs no user action. Each
+attempt puts the utun back for up to the deadline, so ordinary traffic can
+stall for that long; that is why the wait grows. It starts over after 60 s of
+connection, a connect, a wake or a network change. Without a usable network
+the retry waits.
+
+A kernel that spent its restart budget (`kernel_failed`) is retried the same
+way, and a wake or a network change starts it at once. A Mac or PC that boots
+or wakes before its network is up gets there by itself: the kernel finds no
+physical route and exits, and every relaunch does the same.
 
 **Limits, said in the product copy:**
 
@@ -588,9 +601,11 @@ Status `last_error` is a separate set that describes the machine, not a
 refused request, and every value keeps the AI lock held: the AI layer's
 `command_failed`, `pf_hook_rejected`, `invalid_interface`,
 `dns_readback_mismatch` and `io_failed errno N: …`, plus `kernel_failed`
-(restart budget spent; action: reconnect) and `kernel_reconnect_timeout`
+(restart budget spent; retried with the same backoff; action: reconnect to
+retry now) and `kernel_reconnect_timeout`
 (the watchdog stopped a kernel that stayed reconnecting past 12 s; intent
-is still armed and the AI layer is on the guard; action: reconnect).
+is still armed and the AI layer is on the guard; it is retried with a
+backoff; action: reconnect to retry now).
 
 **Later cleanup.** `ReleaseRestorer` still restores a leftover per-service
 DNS snapshot, because its `ReleaseReport` fields (`snapshotCleared`,

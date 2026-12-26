@@ -31,6 +31,7 @@ final class KernelRig {
         intentPath: String = "ai-lock.intent",
         failures: LastFailureStore? = nil,
         reconnectDeadline: TimeInterval = HelperSession.defaultReconnectDeadline,
+        networkUsable: (() -> Bool)? = nil,
         now: @escaping () -> Date = Date.init
     ) throws {
         let directory = try temporaryDirectory("segue-kernel-rig")
@@ -85,6 +86,7 @@ final class KernelRig {
             tunnelTimeout: 0,
             failures: failures,
             reconnectDeadline: reconnectDeadline,
+            networkUsable: networkUsable,
             now: now
         )
         self.directory = directory
@@ -347,6 +349,121 @@ final class HelperSessionKernelTests: XCTestCase {
         _ = try rig.session.handle(rig.disarmEnvelope(generation: 6))
         rig.session.networkMayHaveRecovered()
         XCTAssertEqual(rig.launcher.procs.count, 2)
+    }
+
+    /// The node failed and came back while the Mac's own network never
+    /// changed: the kernel is retried with a growing wait, and the AI layer
+    /// and intent stay as they were.
+    func testAKernelTheWatchdogStoppedIsRetriedWithBackoff() throws {
+        let clock = ManualClock(Date(timeIntervalSince1970: 1_000))
+        var usable = true
+        let rig = try KernelRig(reconnectDeadline: 12, networkUsable: { usable }, now: clock.now)
+        _ = try rig.session.handle(rig.armEnvelope())
+        let armedBytes = try Data(contentsOf: rig.intentURL)
+        func timeOut() {
+            rig.control.status = KernelControlStatus(state: "reconnecting", tunInterface: "utun4")
+            rig.session.watchdogTick()
+            clock.advance(12)
+            rig.session.watchdogTick()
+            XCTAssertEqual(rig.supervisor.snapshot().state, "stopped")
+        }
+
+        for (index, wait) in [30.0, 60, 120, 300, 300].enumerated() {
+            timeOut()
+            let status = try XCTUnwrap(rig.session.handle(HelperEnvelope.statusRead()).status)
+            XCTAssertEqual(status.lastError, HelperStatusError.kernelReconnectTimeout)
+            XCTAssertEqual(status.aiLayer, AILayerState.guardMode)
+            XCTAssertNotNil(rig.commands.anchorRules)
+            clock.advance(wait - 1)
+            rig.session.watchdogTick()
+            XCTAssertEqual(rig.launcher.procs.count, index + 1, "still waiting")
+            clock.advance(1)
+            rig.session.watchdogTick()
+            XCTAssertEqual(rig.launcher.procs.count, index + 2, "retried after \(wait) s")
+            XCTAssertTrue(rig.resolverFilePresent())
+            XCTAssertEqual(try Data(contentsOf: rig.intentURL), armedBytes)
+        }
+
+        // A minute of connection starts the waits over. Offline, the retry
+        // stays due instead of burning the restart budget.
+        let up = KernelControlStatus(state: "connected", tunInterface: "utun4", routes: "installed")
+        rig.control.status = up
+        rig.session.watchdogTick()
+        clock.advance(60)
+        rig.session.watchdogTick()
+        timeOut()
+        usable = false
+        clock.advance(30)
+        rig.session.watchdogTick()
+        XCTAssertEqual(rig.launcher.procs.count, 6)
+        usable = true
+        rig.session.watchdogTick()
+        XCTAssertEqual(rig.launcher.procs.count, 7)
+    }
+
+    /// The Mac started, or woke, before Wi-Fi was up: the kernel found no
+    /// physical route and exited until its restart budget was spent.
+    func testAKernelThatSpentItsRestartBudgetStartsAgain() throws {
+        let clock = ManualClock(Date(timeIntervalSince1970: 1_000))
+        var usable = false
+        let rig = try KernelRig(restartLimit: 1, networkUsable: { usable }, now: clock.now)
+        _ = try rig.session.handle(rig.armEnvelope())
+        let armedBytes = try Data(contentsOf: rig.intentURL)
+        func spendBudget() {
+            rig.launcher.latest.finish(.code(4))
+            rig.launcher.latest.finish(.code(4))
+            XCTAssertEqual(rig.supervisor.snapshot().state, "kernel_failed")
+            XCTAssertTrue(rig.resolverFilePresent())
+        }
+
+        spendBudget()
+        XCTAssertEqual(rig.launcher.procs.count, 2)
+        clock.advance(100)
+        rig.session.watchdogTick()
+        XCTAssertEqual(rig.launcher.procs.count, 2, "no network, no start")
+
+        usable = true
+        rig.session.networkMayHaveRecovered()
+        XCTAssertEqual(rig.launcher.procs.count, 3, "the network is back: started")
+        XCTAssertNil(try XCTUnwrap(rig.session.handle(HelperEnvelope.statusRead()).status).lastError)
+        XCTAssertEqual(try Data(contentsOf: rig.intentURL), armedBytes)
+
+        // Crashes with a working network: retried after the backoff.
+        spendBudget()
+        XCTAssertEqual(rig.launcher.procs.count, 4)
+        clock.advance(29)
+        rig.session.watchdogTick()
+        XCTAssertEqual(rig.launcher.procs.count, 4, "still waiting")
+        clock.advance(1)
+        rig.session.watchdogTick()
+        XCTAssertEqual(rig.launcher.procs.count, 5, "retried after 30 s")
+
+        // A disconnect cancels the retry.
+        spendBudget()
+        _ = try rig.session.handle(rig.disarmEnvelope(generation: 6))
+        clock.advance(3_600)
+        rig.session.watchdogTick()
+        rig.session.networkMayHaveRecovered()
+        XCTAssertEqual(rig.launcher.procs.count, 6)
+    }
+
+    /// Disconnect during the wait: the retry must not bring the kernel back.
+    func testADisconnectDuringTheBackoffStaysDisconnected() throws {
+        let clock = ManualClock(Date(timeIntervalSince1970: 1_000))
+        let rig = try KernelRig(reconnectDeadline: 12, now: clock.now)
+        rig.control.status = KernelControlStatus(state: "reconnecting", tunInterface: "utun4")
+        _ = try rig.session.handle(rig.armEnvelope())
+        rig.session.watchdogTick()
+        clock.advance(12)
+        rig.session.watchdogTick()
+        XCTAssertEqual(rig.supervisor.snapshot().state, "stopped")
+
+        _ = try rig.session.handle(rig.disarmEnvelope(generation: 6))
+        clock.advance(3_600)
+        rig.session.watchdogTick()
+        XCTAssertEqual(rig.launcher.procs.count, 1)
+        XCTAssertEqual(try IntentStore(fileURL: rig.intentURL).load()?.armed, false)
+        XCTAssertFalse(rig.resolverFilePresent())
     }
 
     /// A wake reaches the kernel directly, and still restarts a kernel the

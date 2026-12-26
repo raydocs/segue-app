@@ -209,7 +209,9 @@ Mac. A block-all is never persisted.
   read back → delete Segue WFP objects by provider key → flush the resolver
   cache. Names are released before CIDRs.
 - **Watchdog:** stops the kernel 12 s after it loses its exit
-  (`WAIT_DEADLINE`) and never touches intent.
+  (`WAIT_DEADLINE`) and never touches intent. It starts that kernel again
+  after 30, 60, 120 and then every 300 s while intent is armed and a physical
+  route is usable.
 
 ### 2.5 Stated leaks
 

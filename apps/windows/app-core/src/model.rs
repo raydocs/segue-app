@@ -606,6 +606,7 @@ impl Model {
         let service_error = h
             .and_then(|h| h.last_error.as_deref())
             .filter(|e| !e.is_empty());
+        let kernel_stopped = kernel_failed || service_error == Some("kernel_reconnect_timeout");
         let control_refused = k.is_some_and(|k| !k.control_refused.is_empty());
         let current_exit = k.and_then(|k| k.current_exit.as_deref());
         let kernel_tun_name = k
@@ -909,6 +910,7 @@ impl Model {
             current_node: current_node.map(str::to_owned),
             path: path.cloned(),
             dns_blocked,
+            kernel_stopped,
             chip,
             title: title.into(),
             subtitle,
@@ -978,6 +980,9 @@ pub struct View {
     pub current_node: Option<String>,
     pub path: Option<ExitDetail>,
     pub dns_blocked: bool,
+    /// The service has stopped the kernel and will not start it again by
+    /// itself; only a new connect does.
+    pub kernel_stopped: bool,
     pub chip: &'static str,
     pub title: String,
     pub subtitle: String,
@@ -1113,6 +1118,7 @@ mod tests {
             model.apply(status.clone());
             let paused = model.view();
             assert_eq!(paused.phase, Phase::ProtectedOffline, "{layer}/{dns}");
+            assert!(!paused.kernel_stopped, "it may still come back by itself");
             assert_eq!(paused.chip, "AI 访问已暂停");
             assert_eq!(paused.rules, "隧道未就绪，AI 访问暂停");
             assert!(paused.switch_on && !paused.exit_switchable && paused.current_node.is_none());

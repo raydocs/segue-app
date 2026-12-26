@@ -53,7 +53,7 @@ pub struct Refusal {
     pub message: String,
 }
 
-fn refuse(code: RefusalCode, message: impl Into<String>) -> Refusal {
+pub fn refuse(code: RefusalCode, message: impl Into<String>) -> Refusal {
     Refusal {
         code,
         message: message.into(),
@@ -280,7 +280,8 @@ pub fn install(paths: &Paths, request: &InstallBundle, now: u64) -> Result<(), R
     })
 }
 
-fn write_atomic(path: &Path, text: &str) -> io::Result<()> {
+/// Writes a temp name, syncs it, and renames it over `path`.
+pub fn write_atomic(path: &Path, text: &str) -> io::Result<()> {
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(".tmp");
     let tmp = std::path::PathBuf::from(tmp);

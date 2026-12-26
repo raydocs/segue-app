@@ -77,6 +77,7 @@ FIXTURE_LIST="${SUPPORT}/ai-lock.extra.txt"
 PRODUCT_LIST="${SUPPORT}/bin/current/ai-lock.txt"
 RESOLVER_FILE="/etc/resolver/${FIXTURE_SUFFIX}"
 PROBES="${VM_DIR}/probes.py"
+FLOW="${VM_DIR}/../../../../scripts/e2e/flow.py"
 # The kernel.json the app writes (BootstrapAdmission.renderKernelConfig) has
 # "tun": {} and, without a cloud override, CloudConfiguration.defaultDomesticDNS.
 # The fixture kernel.json uses both, so a connected row exercises the IPv6
@@ -2381,6 +2382,155 @@ $(cat "${WORK}/state/conflicts-after.txt" 2>/dev/null)"
   fi
 }
 
+# ---- outages ---------------------------------------------------------------
+# Each row takes something away for a while and gives it back. Nothing here
+# talks to the helper after that: the session has to come back by itself, and
+# the armed name must not resolve to a real address in between.
+
+FLOW_PORT=8081
+
+outage_fake_ip() {
+  local dns
+  dns=$(/usr/bin/python3 "$PROBES" dns 127.0.0.1 "$KERNEL_DNS_PORT" "www.${FIXTURE_SUFFIX}" 2>&1 || true)
+  dns="${dns#*answers=}"
+  dns="${dns%%,*}"
+  printf '%s\n' "$dns" | grep -E '^198\.1[89]\.'
+}
+
+# A new connection through the tunnel reaches the AI host.
+outage_flow_works() {
+  local ip
+  ip=$(outage_fake_ip) || return 1
+  /usr/bin/python3 "$FLOW" watch "$ip" "$FLOW_PORT" 2 >/dev/null 2>&1
+}
+
+outage_setup() {
+  # Rows before this one remove the lo0 alias.
+  if ! /sbin/ifconfig lo0 | grep -qF "inet ${FIXTURE_HOST} "; then
+    /sbin/ifconfig lo0 alias "$FIXTURE_HOST" netmask 255.255.255.0 || return 1
+  fi
+  if ! /usr/bin/pgrep -f "flow.py serve ${FIXTURE_HOST}" >/dev/null 2>&1; then
+    start_bg "${WORK}/state/flow.pid" /usr/bin/python3 "$FLOW" serve "$FIXTURE_HOST" "$FLOW_PORT"
+    sleep 1
+  fi
+  row_wait_kernel_up && wait_until 20 outage_flow_works
+}
+
+outage_leak_watch() {
+  while [[ ! -f "${WORK}/state/outage.done" ]]; do
+    if resolve_has_real "$(system_resolve "www.${FIXTURE_SUFFIX}")"; then
+      printf 'real address at %s\n' "$(date +%T)" >> "${WORK}/state/outage.leaks"
+    fi
+    sleep 1
+  done
+}
+
+outage_begin() {
+  case "$1" in
+    relay) kill_pidfile "${WORK}/state/relay.pid" segue-relay ;;
+    network|start)
+      kill_pidfile "${WORK}/state/relay.pid" segue-relay
+      /sbin/ifconfig "$2" down
+      if [[ "$1" == start ]]; then
+        # What a boot or a crash before Wi-Fi is up looks like.
+        /usr/bin/pkill -KILL -x segue-kernel || true
+      fi
+      ;;
+  esac
+}
+
+outage_end() {
+  if [[ "$1" != relay ]]; then
+    /sbin/ifconfig "$2" up
+    wait_until 30 /sbin/route -n get default >/dev/null 2>&1 || true
+  fi
+  start_relay
+}
+
+# outage_row <row> <relay|network|start> <seconds away> <seconds to recover>
+outage_row() {
+  local name="$1" kind="$2" away="$3" limit="$4" nic ip watch before began took=never
+  if dry; then
+    record "$name" DRY-RUN "take away: ${kind}, ${away} s. PASS when, with no command to the helper, a new AI connection works within ${limit} s of its return and the armed name never had a real address."
+    return 0
+  fi
+  if ! outage_setup; then
+    blocked_fail "$name" "no working AI connection before the outage
+$(helper_kernel_status)"
+    return 0
+  fi
+  nic=$(/sbin/route -n get default 2>/dev/null | awk '/interface:/{print $2; exit}')
+  ip=$(outage_fake_ip)
+  before=$(helper_kernel_status | sed -n 's/^kernel_pid=//p')
+  rm -f "${WORK}/state/outage.done" "${WORK}/state/outage.leaks"
+  outage_leak_watch &
+  watch="${WORK}/state/outage.watch"
+  /usr/bin/python3 "$FLOW" watch "$ip" "$FLOW_PORT" "$((away + 30))" >"$watch" 2>&1 &
+  local watch_pid=$!
+  sleep 3
+  outage_begin "$kind" "$nic"
+  sleep "$away"
+  local down
+  down=$(helper_kernel_status | grep -E '^(kernel_state|kernel_last_exit|dns_mode|ai_layer)=' | tr '\n' ' ')
+  outage_end "$kind" "$nic"
+  began=$(date +%s)
+  while [[ $(($(date +%s) - began)) -lt "$limit" ]]; do
+    if kernel_posture_connected && outage_flow_works; then
+      took=$(($(date +%s) - began))
+      break
+    fi
+    sleep 1
+  done
+  wait "$watch_pid" 2>/dev/null
+  touch "${WORK}/state/outage.done"
+  flush_resolver_cache
+  local ordinary leaks evidence
+  ordinary=$(system_resolve example.com)
+  leaks=$(cat "${WORK}/state/outage.leaks" 2>/dev/null || true)
+  evidence="away=${away}s recovered_after=${took}s kernel_pid ${before} -> $(helper_kernel_status | sed -n 's/^kernel_pid=//p')
+at the end of the outage: ${down}
+open connection: $(tr '\n' ' ' <"$watch")
+leaks: ${leaks:-none}
+example.com: $(printf '%s' "$ordinary" | tr '\n' ' ')"
+  if [[ "$took" != never && -z "$leaks" ]] && resolve_has_any "$ordinary"; then
+    record "$name" PASS "$evidence"
+  else
+    record "$name" FAIL "$evidence
+$(helper_kernel_status)
+$(log_tail "${WORK}/logs/kernel.log")"
+  fi
+}
+
+row_outage_short() { outage_row outage-relay-5s relay 5 15; }
+# Past the watchdog's 12 s: the helper stops the kernel and retries after 30 s.
+row_outage_long() { outage_row outage-relay-30s relay 30 60; }
+row_outage_network() { outage_row outage-network-25s network 25 60; }
+row_outage_start() { outage_row outage-start-without-network start 40 60; }
+
+row_idle() {
+  local name=idle-200s ip before after out
+  if dry; then
+    record "$name" DRY-RUN "one silent AI connection for 200 s still answers, and the kernel is the same process."
+    return 0
+  fi
+  if ! outage_setup; then
+    blocked_fail "$name" "no working AI connection"
+    return 0
+  fi
+  ip=$(outage_fake_ip)
+  before=$(helper_kernel_status | sed -n 's/^kernel_pid=//p')
+  if out=$(/usr/bin/python3 "$FLOW" idle "$ip" "$FLOW_PORT" 200 2>&1); then out="$out
+result=ok"; fi
+  after=$(helper_kernel_status | sed -n 's/^kernel_pid=//p')
+  if printf '%s\n' "$out" | grep -qx 'result=ok' && [[ "$before" == "$after" ]]; then
+    record "$name" PASS "$out"
+  else
+    record "$name" FAIL "$out
+kernel_pid ${before} -> ${after}
+$(log_tail "${WORK}/logs/kernel.log")"
+  fi
+}
+
 request_reboot() {
   cat <<EOF
 REBOOT_REQUEST expect=${1}
@@ -2569,6 +2719,15 @@ $(log_tail "$HELPER_ERR_LOG")"
     ARM_BLOCK=""
   fi
   run_row connected row_connected
+  # Longer than other rows: they wait out the retry delay or an idle spell.
+  local budget="$ROW_BUDGET"
+  ROW_BUDGET=300
+  run_row outage-relay-5s row_outage_short
+  run_row outage-relay-30s row_outage_long
+  run_row outage-network-25s row_outage_network
+  run_row outage-start-without-network row_outage_start
+  run_row idle-200s row_idle
+  ROW_BUDGET="$budget"
   run_row kill-kernel row_kill_kernel
   run_row armed-kernel-not-running row_armed
   run_row kill-helper row_kill_helper
@@ -2629,6 +2788,7 @@ cleanup() {
   kill_pidfile "${WORK}/state/loopback.pid" probes.py
   kill_pidfile "${WORK}/state/leak-tcp.pid" probes.py
   kill_pidfile "${WORK}/state/leak-udp.pid" probes.py
+  kill_pidfile "${WORK}/state/flow.pid" flow.py
   if [[ -f "${WORK}/state/conflict-service" ]]; then
     conflict_undo "$(cat "${WORK}/state/conflict-service")"
   fi

@@ -153,6 +153,11 @@ impl HttpControl {
         }
     }
 
+    /// One authorized `GET`; the JSON object it answers with 200, or `None`.
+    pub fn get(&self, path: &str, timeout: Duration) -> Option<String> {
+        self.call("GET", path, None, timeout)
+    }
+
     fn call(
         &self,
         method: &str,
@@ -182,8 +187,13 @@ impl HttpControl {
         stream.write_all(body).ok()?;
         let mut reply = Vec::new();
         stream.take(MAX_REPLY).read_to_end(&mut reply).ok()?;
-        let reply = String::from_utf8(reply).ok()?;
-        let (head, body) = reply.split_once("\r\n\r\n")?;
+        let split = reply.windows(4).position(|w| w == b"\r\n\r\n")?;
+        let head = std::str::from_utf8(&reply[..split]).ok()?;
+        let mut body = reply[split + 4..].to_vec();
+        if chunked(head) {
+            body = join_chunks(&body)?;
+        }
+        let body = String::from_utf8(body).ok()?;
         let status = head.lines().next()?;
         let mut parts = status.split_whitespace();
         if !parts.next()?.starts_with("HTTP/1.") || parts.next()? != "200" {
@@ -191,9 +201,35 @@ impl HttpControl {
         }
         let body = match content_length(head) {
             Some(len) => body.get(..len)?,
-            None => body,
+            None => &body,
         };
         matches!(serde_json::from_str::<Value>(body), Ok(Value::Object(_))).then(|| body.to_owned())
+    }
+}
+
+fn chunked(head: &str) -> bool {
+    head.lines().skip(1).any(|line| {
+        line.split_once(':').is_some_and(|(name, value)| {
+            name.trim().eq_ignore_ascii_case("transfer-encoding")
+                && value.trim().eq_ignore_ascii_case("chunked")
+        })
+    })
+}
+
+/// A chunked body without its framing; `None` when it is cut short. Go
+/// servers, sing-box among them, chunk any reply over 2 KB.
+fn join_chunks(mut rest: &[u8]) -> Option<Vec<u8>> {
+    let mut body = Vec::new();
+    loop {
+        let line = rest.windows(2).position(|w| w == b"\r\n")?;
+        let size = std::str::from_utf8(&rest[..line]).ok()?;
+        let size = usize::from_str_radix(size.split(';').next()?.trim(), 16).ok()?;
+        if size == 0 {
+            return Some(body);
+        }
+        rest = &rest[line + 2..];
+        body.extend_from_slice(rest.get(..size)?);
+        rest = rest.get(size..)?.strip_prefix(b"\r\n")?;
     }
 }
 
@@ -253,6 +289,18 @@ mod tests {
             KernelState::Other
         );
         assert_eq!(parse_status("[]"), None);
+    }
+
+    #[test]
+    fn a_chunked_body_is_joined_and_a_cut_one_is_refused() {
+        // The first chunk ends inside a character.
+        let whole = b"6\r\n{\"a\":\"\r\n1\r\n\xe7\r\n4;x=1\r\n\xba\xbd\"}\r\n0\r\n\r\n";
+        assert_eq!(join_chunks(whole).unwrap(), "{\"a\":\"纽\"}".as_bytes());
+        for end in 0..whole.len() - 5 {
+            assert_eq!(join_chunks(&whole[..end]), None, "{end}");
+        }
+        assert!(chunked("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked"));
+        assert!(!chunked("HTTP/1.1 200 OK\r\nContent-Length: 2"));
     }
 
     /// One request against a local server that checks the token.

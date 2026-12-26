@@ -21,6 +21,11 @@ path = "src/bin/segue_release.rs"
 name = "segue-update"
 path = "src/bin/segue_update.rs"
 
+[features]
+# For another product's test installer built without a signing certificate:
+# see `win/trust.rs`. Nothing of Segue's enables it.
+unsigned-test-package = []
+
 [dependencies]
 base64 = "0.22"
 segue-client = { path = "../../../crates/segue-client" }
@@ -28,6 +33,9 @@ segue-helper = { path = "../../../crates/segue-helper" }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 sha2.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"
 
 [target.'cfg(windows)'.dependencies.windows-sys]
 version = "0.101"

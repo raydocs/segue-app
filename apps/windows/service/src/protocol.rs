@@ -13,10 +13,22 @@ pub const PROTOCOL_VERSION: i64 = 1;
 /// carries up to 2 MiB of kernel config and 8 MiB of policy.
 pub const MAX_LINE_BYTES: usize = 12 * 1024 * 1024;
 
+/// How an egress endpoint is dialled. A Hysteria 2 node needs UDP.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum EgressTransport {
+    #[default]
+    Tcp,
+    Udp,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct Egress {
     pub ip: String,
     pub port: u16,
+    /// Absent means TCP.
+    #[serde(default)]
+    pub transport: EgressTransport,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -112,7 +124,12 @@ pub struct UpdateRun {
     /// opened for reading. The service duplicates it out of the caller, so
     /// SYSTEM reads only a file the user could already read and never opens
     /// a path the caller chose.
+    #[serde(default)]
     pub setup_handle: u64,
+    /// The downloaded installer where handles do not cross processes: macOS,
+    /// for another product's service. `SegueService` ignores it.
+    #[serde(default)]
+    pub setup_path: Option<String>,
 }
 
 /// The `update_started` reply.
