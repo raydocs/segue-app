@@ -16,7 +16,10 @@ import sys
 from pathlib import Path
 
 RELAY, METRICS, HOME = 7443, 7444, 18081
-AI_NAME, AI_CIDR = "ailock-fixture.example.com", "198.51.100.0/24"
+AI_NAME = "ailock-fixture.example.com"
+# The matrix's $AiIp too: the relay knows only the signed policy's AI list, not
+# the one built into the kernel, and sends nothing else to the Home line.
+AI_CIDRS = ["160.79.104.0/23", "198.51.100.0/24"]
 
 
 def main():
@@ -34,7 +37,7 @@ def main():
     # The client admits only canonical JSON: sorted keys, no spaces.
     body.write_text(json.dumps({
         "version": 1, "expires_at": 4000000000, "ai_domains": [AI_NAME],
-        "ai_cidrs": [AI_CIDR], "default": {"type": "direct"},
+        "ai_cidrs": AI_CIDRS, "default": {"type": "direct"},
     }, sort_keys=True, separators=(",", ":")), encoding="ascii", newline="\n")
     signed = run("segue-kernel.exe", "sign-bundle", "--key", policy_key, "--key-id", 1, body)
     (out / "policy.bundle").write_text(signed, encoding="ascii")
@@ -62,7 +65,7 @@ def main():
         },
         "install-bundle.json": {"version": 1, "kind": "install_bundle", "install_bundle": {
             "schemaVersion": 1, "kernel_config_json": json.dumps(kernel), "policy_bundle_json": signed,
-            "device_ticket": ticket, "ai_lock_extra_text": f"suffix {AI_NAME}\ncidr {AI_CIDR}\n",
+            "device_ticket": ticket, "ai_lock_extra_text": f"suffix {AI_NAME}\n" + "".join(f"cidr {c}\n" for c in AI_CIDRS),
         }},
         "relay.json": {
             "listen": f"127.0.0.1:{RELAY}", "node_id": 1, "metrics_listen": f"127.0.0.1:{METRICS}",
