@@ -4,13 +4,12 @@
  *
  * `TONO_AI_SUFFIXES` is the floor of every signed policy's `ai_domains`: the
  * 25 first-party names Tono's lock covers. A bundle can add names; it can never
- * drop one of these (`POLICY_AI_FLOOR_MISSING`). Tono's hard-coded
- * `160.79.104.0/23` is not here: a prefix reaches the lock only when the
- * bundle's `ai_cidrs` carries it.
+ * drop one of these (`POLICY_AI_FLOOR_MISSING`).
  *
  * `KERNEL_AI_*` mirror the kernel's built-in list (`segue-kernel/data/ai-lock.txt`
- * in segue-core, copied to the Swift test fixture). They are not published, since
- * the kernel already holds them; they are the second reference set for the
+ * in segue-core, copied to the Swift test fixture). Every preview carries them:
+ * the relay has no list of its own and refuses a target the kernel calls AI and
+ * the bundle does not. They are also the second reference set for the
  * direct-rule refusal. A test compares them with that fixture.
  */
 export const TONO_AI_SUFFIXES: readonly string[] = [

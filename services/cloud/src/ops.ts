@@ -1,4 +1,4 @@
-import { TONO_AI_SUFFIXES } from './ai-lock.js';
+import { KERNEL_AI_CIDRS, KERNEL_AI_SUFFIXES, TONO_AI_SUFFIXES } from './ai-lock.js';
 import { requireStaticBearer, revokeDeviceById } from './auth.js';
 import {
   canonicalDomain,
@@ -459,8 +459,10 @@ export async function handleOpsPolicyPreview(
     {
       version: nextVersion,
       expires_at: expiresAt,
-      ai_domains: [...TONO_AI_SUFFIXES, ...baseDomains, ...extraDomains],
-      ai_cidrs: [...baseCidrs, ...extraCidrs],
+      // The kernel's own list too: the relay knows only this bundle, and
+      // refuses a target the client calls AI and the bundle does not.
+      ai_domains: [...TONO_AI_SUFFIXES, ...KERNEL_AI_SUFFIXES, ...baseDomains, ...extraDomains],
+      ai_cidrs: [...new Set([...KERNEL_AI_CIDRS, ...baseCidrs, ...extraCidrs])],
       ai_processes: [...baseProcesses, ...extraProcesses],
       rules,
       default: def,
