@@ -145,6 +145,20 @@ ui_texts() {
   ui texts 2>&1 | /usr/bin/head -n 40
 }
 
+# What to know when the popover shows nothing. The picture is small enough to
+# read back out of a job log.
+ui_unreadable() {
+  printf -- '--- probe ---\n'
+  ui probe 2>&1
+  ui open 2>&1
+  ui probe 2>&1
+  /bin/ps -axo pid,etime,stat,comm | /usr/bin/grep 'MacOS/Segue$' || true
+  /bin/ls -t "/Users/${CONSOLE_USER}/Library/Logs/DiagnosticReports" 2>/dev/null | /usr/bin/head -n 5
+  as_user /usr/sbin/screencapture -x "/tmp/segue-ui.png" 2>&1
+  /usr/bin/sips -Z 900 -s format jpeg -s formatOptions 40 /tmp/segue-ui.png --out /tmp/segue-ui.jpg >/dev/null 2>&1
+  printf 'SCREEN %s\n' "$(/usr/bin/base64 -i /tmp/segue-ui.jpg | /usr/bin/tr -d '\n')" >&2
+}
+
 ui_has() {
   ui has "$1" >/dev/null 2>&1
 }
@@ -446,6 +460,8 @@ row_quit_keeps_lock() {
 ${after_quit}
 after relaunch:
 $(ui_texts)"
+  [[ "$ok" == 1 ]] || evidence="$(ui_unreadable)
+${evidence}"
   if [[ "$ok" == 1 ]]; then
     record quit-keeps-lock PASS "$evidence"
   else
