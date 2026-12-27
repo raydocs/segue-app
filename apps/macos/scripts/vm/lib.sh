@@ -2755,8 +2755,9 @@ row_disconnect_reconnecting() {
   intent_is_armed && why="${why} armed again."
   /usr/bin/pgrep -x segue-kernel >/dev/null 2>&1 && why="${why} a kernel runs."
   ARM_GENERATION=$((gen + 2))
-  socket_arm >/dev/null || why="${why} could not arm again."
-  wait_until 30 helper_kernel_up || why="${why} no kernel after arming again."
+  # The arm starts a kernel first and can answer after the probe's 2 s.
+  socket_arm >/dev/null || true
+  wait_until 30 helper_kernel_up && intent_is_armed || why="${why} no kernel after arming again."
   local evidence="why:${why}
 during: ${during}
 disarm reply: ${reply}
