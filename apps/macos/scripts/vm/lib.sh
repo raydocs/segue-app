@@ -2548,10 +2548,11 @@ bounce_relay() {
   start_relay
 }
 
-# Takes the relay away under one open AI stream. A kernel with no session does
-# not notice that its relay is gone, and has nothing to reconnect.
+# cut_open_stream <seconds>: takes the relay away under an AI stream that then
+# stays open that long. A kernel with no session does not notice that its relay
+# is gone, and has nothing to reconnect; it needs a few seconds to be sure.
 cut_open_stream() {
-  /usr/bin/python3 "$FLOW" watch "$(outage_fake_ip)" "$FLOW_PORT" 5 >/dev/null 2>&1 &
+  /usr/bin/python3 "$FLOW" watch "$(outage_fake_ip)" "$FLOW_PORT" "$(($1 + 3))" >/dev/null 2>&1 &
   sleep 3
   kill_pidfile "${WORK}/state/relay.pid" segue-relay
 }
@@ -2569,7 +2570,7 @@ row_outage_quiet() {
     return 0
   fi
   before=$(kernel_pid_now)
-  cut_open_stream
+  cut_open_stream 6
   sleep 8
   kernel_posture_connected && noticed=no
   start_relay
@@ -2734,7 +2735,7 @@ $(log_tail "${WORK}/logs/kernel.log")"
 row_disconnect_reconnecting() {
   local name=disconnect-while-reconnecting gen during reply after why=""
   if dry; then
-    record "$name" DRY-RUN "relay away, disarm 4 s later, relay back. PASS when 20 s later nothing is armed and no kernel runs. The row arms again for the next one."
+    record "$name" DRY-RUN "relay away, disarm 6 s later, relay back. PASS when 20 s later nothing is armed and no kernel runs. The row arms again for the next one."
     return 0
   fi
   if ! outage_setup; then
@@ -2742,8 +2743,8 @@ row_disconnect_reconnecting() {
     return 0
   fi
   gen=$(helper_kernel_status | sed -n 's/^generation=//p')
-  cut_open_stream
-  sleep 4
+  cut_open_stream 15
+  sleep 6
   kernel_posture_connected && why="${why} the kernel did not notice the outage."
   during=$(helper_kernel_status | tr '\n' ' ')
   reply=$(/usr/bin/python3 "$PROBES" helper /var/run/segue/service.sock \

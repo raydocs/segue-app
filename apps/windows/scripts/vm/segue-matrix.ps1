@@ -533,7 +533,7 @@ Row "outage-quiet-8s" {
   if ($RelayExe -eq "" -or -not (Test-Path -LiteralPath $RelayExe)) { Skip "needs -BundleDir with segue-relay.exe and relay.json" }
   Assert (Wait-Until { Test-Flow } 60) ("no AI flow: " + (Kernel-Line (Get-Status)))
   $before = (Get-Status).kernel.pid
-  $null = Start-Process python -ArgumentList "`"$Flow`" watch $AiIp 80 5" -PassThru -WindowStyle Hidden
+  $null = Start-Process python -ArgumentList "`"$Flow`" watch $AiIp 80 9" -PassThru -WindowStyle Hidden
   Start-Sleep 3
   Stop-Fixture-Relay
   Start-Sleep 8
