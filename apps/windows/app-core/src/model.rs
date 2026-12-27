@@ -134,6 +134,11 @@ impl Default for Model {
 }
 
 impl Model {
+    /// The service last said protection is on.
+    pub fn armed(&self) -> bool {
+        self.helper.as_ref().is_some_and(|h| h.armed)
+    }
+
     /// Starts a user action. Returns false while another one is in flight.
     pub fn begin(&mut self) -> bool {
         if self.busy {

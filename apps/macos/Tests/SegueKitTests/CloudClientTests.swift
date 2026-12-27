@@ -492,6 +492,24 @@ final class CloudClientTests: XCTestCase {
         XCTAssertTrue(tracker.wasProxyUsed())
         XCTAssertEqual(try credStore.loadRefreshToken(accountKey: config.accountKey), "refresh-2")
         XCTAssertEqual(fakeHelper.installBundleRequests.count, 2)
+
+        // The ticket is in its last hour: an armed Mac renews it by itself,
+        // and a failure shows nothing and is tried again.
+        _ = await model.renewTicketIfDue(armed: false)
+        XCTAssertEqual(fakeHelper.installBundleRequests.count, 2)
+        var wait = await model.renewTicketIfDue(armed: true)
+        XCTAssertEqual(wait, AccountSessionModel.renewCheckSecs)
+        XCTAssertEqual(fakeHelper.installBundleRequests.count, 3)
+        ProxiedStubURLProtocol.setHandler { _ in (503, Data()) }
+        let shown = model.statusMessage
+        wait = await model.renewTicketIfDue(armed: true)
+        XCTAssertEqual(wait, AccountSessionModel.renewRetrySecs)
+        XCTAssertNil(model.errorMessage)
+        XCTAssertEqual(model.statusMessage, shown)
+        clock.set(expires)
+        wait = await model.renewTicketIfDue(armed: true)
+        XCTAssertEqual(wait, AccountSessionModel.renewCheckSecs, "expired: tried again sooner")
+        XCTAssertEqual(fakeHelper.installBundleRequests.count, 3)
     }
 
     func testBundledCloudConfigurationWinsOverTheUserFolder() throws {

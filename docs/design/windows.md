@@ -209,7 +209,9 @@ Mac. A block-all is never persisted.
   read back → delete Segue WFP objects by provider key → flush the resolver
   cache. Names are released before CIDRs.
 - **Watchdog:** stops the kernel 12 s after it loses its exit
-  (`WAIT_DEADLINE`) and never touches intent.
+  (`WAIT_DEADLINE`) and never touches intent. It starts that kernel again
+  after 30, 60, 120 and then every 300 s while intent is armed and a physical
+  route is usable.
 
 ### 2.5 Stated leaks
 
@@ -253,6 +255,12 @@ name everything the signed policy adds, and sets the kernel config's DNS
 address, policy keys and policy and ticket files itself. Before every spawn
 the service checks that `segue-kernel.exe` carries its own Authenticode
 publisher.
+
+While protection is on, the app renews the ticket in its last hour and sends
+the bundle again. When only the ticket changed, the service puts it into the
+running kernel (`POST /v1/ticket`) and nothing is cut. A changed kernel
+config, policy or AI list, or a kernel that does not take the ticket, still
+restarts it.
 
 The pipe envelopes and verbs are the Mac's, read in place from
 `apps/macos/Tests/SegueKitTests/Fixtures/helper-*.json`, so a protocol

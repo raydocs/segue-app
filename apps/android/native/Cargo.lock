@@ -241,7 +241,7 @@ dependencies = [
 [[package]]
 name = "blake3"
 version = "1.8.5"
-source = "git+https://github.com/raydocs/segue-core?rev=ac4947da68551c412568697f0142b7497d8d8b4a#ac4947da68551c412568697f0142b7497d8d8b4a"
+source = "git+https://github.com/raydocs/segue-core?rev=215045f560dead50650cd34798d83b78ab76f8b6#215045f560dead50650cd34798d83b78ab76f8b6"
 dependencies = [
  "arrayref",
  "arrayvec",
@@ -927,7 +927,7 @@ dependencies = [
 [[package]]
 name = "gotatun"
 version = "0.11.0"
-source = "git+https://github.com/raydocs/segue-core?rev=ac4947da68551c412568697f0142b7497d8d8b4a#ac4947da68551c412568697f0142b7497d8d8b4a"
+source = "git+https://github.com/raydocs/segue-core?rev=215045f560dead50650cd34798d83b78ab76f8b6#215045f560dead50650cd34798d83b78ab76f8b6"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -971,7 +971,7 @@ dependencies = [
 [[package]]
 name = "gotatun-noise"
 version = "0.1.0"
-source = "git+https://github.com/raydocs/segue-core?rev=ac4947da68551c412568697f0142b7497d8d8b4a#ac4947da68551c412568697f0142b7497d8d8b4a"
+source = "git+https://github.com/raydocs/segue-core?rev=215045f560dead50650cd34798d83b78ab76f8b6#215045f560dead50650cd34798d83b78ab76f8b6"
 dependencies = [
  "aead",
  "blake2",
@@ -994,7 +994,7 @@ dependencies = [
 [[package]]
 name = "gotatun-packet"
 version = "0.1.0"
-source = "git+https://github.com/raydocs/segue-core?rev=ac4947da68551c412568697f0142b7497d8d8b4a#ac4947da68551c412568697f0142b7497d8d8b4a"
+source = "git+https://github.com/raydocs/segue-core?rev=215045f560dead50650cd34798d83b78ab76f8b6#215045f560dead50650cd34798d83b78ab76f8b6"
 dependencies = [
  "bitfield-struct",
  "bytes",
@@ -1008,7 +1008,7 @@ dependencies = [
 [[package]]
 name = "h2"
 version = "0.4.20"
-source = "git+https://github.com/raydocs/segue-core?rev=ac4947da68551c412568697f0142b7497d8d8b4a#ac4947da68551c412568697f0142b7497d8d8b4a"
+source = "git+https://github.com/raydocs/segue-core?rev=215045f560dead50650cd34798d83b78ab76f8b6#215045f560dead50650cd34798d83b78ab76f8b6"
 dependencies = [
  "atomic-waker",
  "bytes",
@@ -1026,7 +1026,7 @@ dependencies = [
 [[package]]
 name = "h3"
 version = "0.0.8"
-source = "git+https://github.com/raydocs/segue-core?rev=ac4947da68551c412568697f0142b7497d8d8b4a#ac4947da68551c412568697f0142b7497d8d8b4a"
+source = "git+https://github.com/raydocs/segue-core?rev=215045f560dead50650cd34798d83b78ab76f8b6#215045f560dead50650cd34798d83b78ab76f8b6"
 dependencies = [
  "bytes",
  "fastrand",
@@ -1039,7 +1039,7 @@ dependencies = [
 [[package]]
 name = "h3-quinn"
 version = "0.0.10"
-source = "git+https://github.com/raydocs/segue-core?rev=ac4947da68551c412568697f0142b7497d8d8b4a#ac4947da68551c412568697f0142b7497d8d8b4a"
+source = "git+https://github.com/raydocs/segue-core?rev=215045f560dead50650cd34798d83b78ab76f8b6#215045f560dead50650cd34798d83b78ab76f8b6"
 dependencies = [
  "bytes",
  "futures",
@@ -1707,7 +1707,7 @@ dependencies = [
 [[package]]
 name = "quinn"
 version = "0.11.12"
-source = "git+https://github.com/raydocs/segue-core?rev=ac4947da68551c412568697f0142b7497d8d8b4a#ac4947da68551c412568697f0142b7497d8d8b4a"
+source = "git+https://github.com/raydocs/segue-core?rev=215045f560dead50650cd34798d83b78ab76f8b6#215045f560dead50650cd34798d83b78ab76f8b6"
 dependencies = [
  "bytes",
  "cfg_aliases",
@@ -1727,7 +1727,7 @@ dependencies = [
 [[package]]
 name = "quinn-proto"
 version = "0.11.19"
-source = "git+https://github.com/raydocs/segue-core?rev=ac4947da68551c412568697f0142b7497d8d8b4a#ac4947da68551c412568697f0142b7497d8d8b4a"
+source = "git+https://github.com/raydocs/segue-core?rev=215045f560dead50650cd34798d83b78ab76f8b6#215045f560dead50650cd34798d83b78ab76f8b6"
 dependencies = [
  "aws-lc-rs",
  "bytes",
@@ -1945,7 +1945,7 @@ dependencies = [
 [[package]]
 name = "rustls"
 version = "0.23.40"
-source = "git+https://github.com/raydocs/segue-core?rev=ac4947da68551c412568697f0142b7497d8d8b4a#ac4947da68551c412568697f0142b7497d8d8b4a"
+source = "git+https://github.com/raydocs/segue-core?rev=215045f560dead50650cd34798d83b78ab76f8b6#215045f560dead50650cd34798d83b78ab76f8b6"
 dependencies = [
  "aws-lc-rs",
  "brotli",
@@ -2050,7 +2050,7 @@ dependencies = [
 [[package]]
 name = "segue-config"
 version = "0.9.0"
-source = "git+https://github.com/raydocs/segue-core?rev=ac4947da68551c412568697f0142b7497d8d8b4a#ac4947da68551c412568697f0142b7497d8d8b4a"
+source = "git+https://github.com/raydocs/segue-core?rev=215045f560dead50650cd34798d83b78ab76f8b6#215045f560dead50650cd34798d83b78ab76f8b6"
 dependencies = [
  "base64 0.23.1",
  "libc",
@@ -2072,7 +2072,7 @@ dependencies = [
 [[package]]
 name = "segue-engine"
 version = "0.9.0"
-source = "git+https://github.com/raydocs/segue-core?rev=ac4947da68551c412568697f0142b7497d8d8b4a#ac4947da68551c412568697f0142b7497d8d8b4a"
+source = "git+https://github.com/raydocs/segue-core?rev=215045f560dead50650cd34798d83b78ab76f8b6#215045f560dead50650cd34798d83b78ab76f8b6"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -2103,7 +2103,7 @@ dependencies = [
 [[package]]
 name = "segue-kernel"
 version = "0.1.0"
-source = "git+https://github.com/raydocs/segue-core?rev=ac4947da68551c412568697f0142b7497d8d8b4a#ac4947da68551c412568697f0142b7497d8d8b4a"
+source = "git+https://github.com/raydocs/segue-core?rev=215045f560dead50650cd34798d83b78ab76f8b6#215045f560dead50650cd34798d83b78ab76f8b6"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -2129,7 +2129,7 @@ dependencies = [
 [[package]]
 name = "segue-policy"
 version = "0.1.0"
-source = "git+https://github.com/raydocs/segue-core?rev=ac4947da68551c412568697f0142b7497d8d8b4a#ac4947da68551c412568697f0142b7497d8d8b4a"
+source = "git+https://github.com/raydocs/segue-core?rev=215045f560dead50650cd34798d83b78ab76f8b6#215045f560dead50650cd34798d83b78ab76f8b6"
 dependencies = [
  "base64 0.23.1",
  "ring",
@@ -2140,7 +2140,7 @@ dependencies = [
 [[package]]
 name = "segue-proxy"
 version = "0.9.0"
-source = "git+https://github.com/raydocs/segue-core?rev=ac4947da68551c412568697f0142b7497d8d8b4a#ac4947da68551c412568697f0142b7497d8d8b4a"
+source = "git+https://github.com/raydocs/segue-core?rev=215045f560dead50650cd34798d83b78ab76f8b6#215045f560dead50650cd34798d83b78ab76f8b6"
 dependencies = [
  "aes",
  "aws-lc-rs",
@@ -2166,7 +2166,7 @@ dependencies = [
 [[package]]
 name = "segue-routing"
 version = "0.9.0"
-source = "git+https://github.com/raydocs/segue-core?rev=ac4947da68551c412568697f0142b7497d8d8b4a#ac4947da68551c412568697f0142b7497d8d8b4a"
+source = "git+https://github.com/raydocs/segue-core?rev=215045f560dead50650cd34798d83b78ab76f8b6#215045f560dead50650cd34798d83b78ab76f8b6"
 dependencies = [
  "aho-corasick",
  "bytes",
@@ -2179,7 +2179,7 @@ dependencies = [
 [[package]]
 name = "segue-runtime"
 version = "0.9.0"
-source = "git+https://github.com/raydocs/segue-core?rev=ac4947da68551c412568697f0142b7497d8d8b4a#ac4947da68551c412568697f0142b7497d8d8b4a"
+source = "git+https://github.com/raydocs/segue-core?rev=215045f560dead50650cd34798d83b78ab76f8b6#215045f560dead50650cd34798d83b78ab76f8b6"
 dependencies = [
  "thiserror 2.0.21",
  "tokio",
@@ -2188,7 +2188,7 @@ dependencies = [
 [[package]]
 name = "segue-session"
 version = "0.1.0"
-source = "git+https://github.com/raydocs/segue-core?rev=ac4947da68551c412568697f0142b7497d8d8b4a#ac4947da68551c412568697f0142b7497d8d8b4a"
+source = "git+https://github.com/raydocs/segue-core?rev=215045f560dead50650cd34798d83b78ab76f8b6#215045f560dead50650cd34798d83b78ab76f8b6"
 dependencies = [
  "rand 0.8.8",
  "thiserror 2.0.21",
@@ -2198,7 +2198,7 @@ dependencies = [
 [[package]]
 name = "segue-transport"
 version = "0.9.0"
-source = "git+https://github.com/raydocs/segue-core?rev=ac4947da68551c412568697f0142b7497d8d8b4a#ac4947da68551c412568697f0142b7497d8d8b4a"
+source = "git+https://github.com/raydocs/segue-core?rev=215045f560dead50650cd34798d83b78ab76f8b6#215045f560dead50650cd34798d83b78ab76f8b6"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -2247,7 +2247,7 @@ dependencies = [
 [[package]]
 name = "segue-tun"
 version = "0.9.0"
-source = "git+https://github.com/raydocs/segue-core?rev=ac4947da68551c412568697f0142b7497d8d8b4a#ac4947da68551c412568697f0142b7497d8d8b4a"
+source = "git+https://github.com/raydocs/segue-core?rev=215045f560dead50650cd34798d83b78ab76f8b6#215045f560dead50650cd34798d83b78ab76f8b6"
 dependencies = [
  "bytes",
  "thiserror 2.0.21",
@@ -2257,12 +2257,12 @@ dependencies = [
 [[package]]
 name = "segue-utls"
 version = "0.9.0"
-source = "git+https://github.com/raydocs/segue-core?rev=ac4947da68551c412568697f0142b7497d8d8b4a#ac4947da68551c412568697f0142b7497d8d8b4a"
+source = "git+https://github.com/raydocs/segue-core?rev=215045f560dead50650cd34798d83b78ab76f8b6#215045f560dead50650cd34798d83b78ab76f8b6"
 
 [[package]]
 name = "segue-vless-encryption"
 version = "0.9.0"
-source = "git+https://github.com/raydocs/segue-core?rev=ac4947da68551c412568697f0142b7497d8d8b4a#ac4947da68551c412568697f0142b7497d8d8b4a"
+source = "git+https://github.com/raydocs/segue-core?rev=215045f560dead50650cd34798d83b78ab76f8b6#215045f560dead50650cd34798d83b78ab76f8b6"
 dependencies = [
  "aes",
  "aws-lc-rs",
@@ -2279,7 +2279,7 @@ dependencies = [
 [[package]]
 name = "segue-wintun"
 version = "0.1.0"
-source = "git+https://github.com/raydocs/segue-core?rev=ac4947da68551c412568697f0142b7497d8d8b4a#ac4947da68551c412568697f0142b7497d8d8b4a"
+source = "git+https://github.com/raydocs/segue-core?rev=215045f560dead50650cd34798d83b78ab76f8b6#215045f560dead50650cd34798d83b78ab76f8b6"
 dependencies = [
  "bytes",
  "segue-tun",
@@ -2290,7 +2290,7 @@ dependencies = [
 [[package]]
 name = "segue-wireguard"
 version = "0.9.0"
-source = "git+https://github.com/raydocs/segue-core?rev=ac4947da68551c412568697f0142b7497d8d8b4a#ac4947da68551c412568697f0142b7497d8d8b4a"
+source = "git+https://github.com/raydocs/segue-core?rev=215045f560dead50650cd34798d83b78ab76f8b6#215045f560dead50650cd34798d83b78ab76f8b6"
 dependencies = [
  "bytes",
  "gotatun",
@@ -2464,7 +2464,7 @@ checksum = "149309498a5f7334b12ddae0cad8aba81ce785fe91755068867e017cf98fee46"
 [[package]]
 name = "smoltcp"
 version = "0.14.0"
-source = "git+https://github.com/raydocs/segue-core?rev=ac4947da68551c412568697f0142b7497d8d8b4a#ac4947da68551c412568697f0142b7497d8d8b4a"
+source = "git+https://github.com/raydocs/segue-core?rev=215045f560dead50650cd34798d83b78ab76f8b6#215045f560dead50650cd34798d83b78ab76f8b6"
 dependencies = [
  "bitflags 1.3.2",
  "byteorder",

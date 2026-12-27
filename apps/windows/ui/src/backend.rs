@@ -98,6 +98,13 @@ pub fn start_loops(changes: tokio::sync::mpsc::UnboundedSender<()>) {
             tokio::time::sleep(update::CHECK_INTERVAL).await;
         }
     });
+    let tickets = core();
+    rt.spawn(async move {
+        loop {
+            let wait = tickets.renew_ticket_if_due().await;
+            tokio::time::sleep(wait).await;
+        }
+    });
     let shared = core();
     rt.spawn(async move {
         if let Some(event) = shared.telemetry().take_unclean_exit() {

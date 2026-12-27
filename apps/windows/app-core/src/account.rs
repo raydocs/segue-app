@@ -177,6 +177,12 @@ enum Failure {
     Store,
 }
 
+/// The account section's message lines.
+pub struct Notice {
+    status: Option<String>,
+    error: Option<String>,
+}
+
 pub struct Account {
     config: Option<CloudConfig>,
     cloud: Option<Box<dyn Cloud>>,
@@ -288,6 +294,44 @@ impl Account {
             && s.saved
                 .ticket_not_after
                 .is_none_or(|not_after| (self.clock)() >= not_after)
+    }
+
+    /// The device ticket runs out within [`DEFAULT_TICKET_REFRESH_MARGIN_SECS`]
+    /// or already has: the relay takes no new connection after that.
+    pub fn ticket_renewal_due(&self) -> bool {
+        self.ticket_left()
+            .is_some_and(|left| left <= DEFAULT_TICKET_REFRESH_MARGIN_SECS)
+    }
+
+    pub fn ticket_expired(&self) -> bool {
+        self.ticket_left() == Some(0)
+    }
+
+    /// Seconds left on the ticket; `None` while signed out or never synced.
+    pub(crate) fn ticket_left(&self) -> Option<u64> {
+        let s = self.state();
+        (self.configured() && s.signed_in)
+            .then_some(s.saved.ticket_not_after)?
+            .map(|not_after| not_after.saturating_sub((self.clock)()))
+    }
+
+    /// What the account section says now, for [`Account::restore_notice`].
+    pub fn notice(&self) -> Notice {
+        let s = self.state();
+        Notice {
+            status: s.status.clone(),
+            error: s.error.clone(),
+        }
+    }
+
+    /// Put `before` back after work the user did not ask for. A session that
+    /// ended or a plan on hold keeps its own message.
+    pub fn restore_notice(&self, before: Notice) {
+        let mut s = self.state();
+        if s.signed_in && s.entitlement == Entitlement::Active {
+            s.status = before.status;
+            s.error = before.error;
+        }
     }
 
     pub fn note(&self, error: impl Into<String>) {
@@ -1198,7 +1242,7 @@ mod tests {
         assert!(bundle.ai_lock_extra_text.contains("suffix claude.ai\n"));
         assert!(bundle
             .ai_lock_extra_text
-            .ends_with("cidr 160.79.104.0/23\n"));
+            .ends_with("cidr 160.79.104.0/23\ncidr 153.61.224.0/22\ncidr 2607:6bc0::/48\n"));
 
         // Nothing is recorded until the service accepted the bundle.
         assert!(account.must_sync_before_connect());

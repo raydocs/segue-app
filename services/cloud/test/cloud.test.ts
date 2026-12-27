@@ -985,9 +985,13 @@ describe('segue-cloud Worker e2e', () => {
     expect(ok.status).toBe(200);
     const published = JSON.parse(((await ok.json()) as { body_json: string }).body_json) as {
       ai_domains: string[];
+      ai_cidrs: string[];
     };
     expect(TONO_AI_SUFFIXES).toHaveLength(25);
     expect(published.ai_domains).toEqual(expect.arrayContaining([...TONO_AI_SUFFIXES]));
+    // The relay refuses what the kernel calls AI and the bundle does not.
+    expect(published.ai_domains).toEqual(expect.arrayContaining([...KERNEL_AI_SUFFIXES]));
+    expect(published.ai_cidrs).toEqual([...KERNEL_AI_CIDRS]);
 
     const covering = [
       { domain_suffix: 'claude.ai' },
