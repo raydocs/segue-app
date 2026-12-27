@@ -526,6 +526,108 @@ Row "idle-200s" {
   ($r.Out -split "`r?`n" | Where-Object { $_ }) -join "; "
 }
 
+# The relay is away 8 s and nothing on this machine asks for an AI flow: the
+# service itself has to bring the session back, before the 12 s watchdog.
+Row "outage-quiet-8s" {
+  if ($RelayExe -eq "" -or -not (Test-Path -LiteralPath $RelayExe)) { Skip "needs -BundleDir with segue-relay.exe and relay.json" }
+  Assert (Wait-Until { Test-Flow } 60) ("no AI flow: " + (Kernel-Line (Get-Status)))
+  $before = (Get-Status).kernel.pid
+  Stop-Fixture-Relay
+  Start-Sleep 8
+  $during = Kernel-Line (Get-Status)
+  Start-Fixture-Relay
+  $sw = [Diagnostics.Stopwatch]::StartNew()
+  $ok = Wait-Until { (Get-Status).ai_layer -eq "tunnel" } 15
+  $took = [math]::Round($sw.Elapsed.TotalSeconds, 1)
+  $line = "pid before $before; during $during; after $(Kernel-Line (Get-Status))"
+  Assert $ok "not connected 15 s after the relay came back; $line"
+  Assert ((Get-Status).kernel.pid -eq $before) "the kernel was replaced; $line"
+  "connected again in $took s; $line"
+}
+
+# ---- device ticket ---------------------------------------------------------
+
+$DeviceTicket = Join-Path $StateDir "config\device.ticket"
+function New-Ticket([int]$Ttl) {
+  $r = Invoke-Native $RelayExe @("issue-ticket", "--key", (Join-Path $BundleDir "relay.key"), "--key-id", "1", "--device", "7", "--classes", "ai,overseas", "--ttl", "$Ttl")
+  Assert ($r.Code -eq 0) "issue-ticket: $($r.Err)"
+  return $r.Out.Trim()
+}
+
+# Installs a bundle with a new 24 h ticket and nothing else new.
+function Install-Bundle([string]$File) {
+  $bundle = [IO.File]::ReadAllText((Join-Path $BundleDir $File)) | ConvertFrom-Json
+  $bundle.install_bundle.device_ticket = New-Ticket 86400
+  $r = Invoke-Pipe "segue-service" ($bundle | ConvertTo-Json -Compress -Depth 8)
+  Assert ($r.kind -ne "error") "install_bundle: $($r.error.code) $($r.error.message)"
+}
+
+# A kernel that knows only a ticket of $Ttl seconds. The service refuses to
+# install one that short, so it goes into the file and the kernel starts anew.
+function Start-ShortTicket([int]$Ttl) {
+  $old = (Get-Process segue-kernel -ErrorAction Stop).Id
+  [IO.File]::WriteAllText($DeviceTicket, (New-Ticket $Ttl), $Utf8)
+  Stop-Process -Id $old -Force
+  $ok = Wait-Until { (Get-Process segue-kernel -ErrorAction SilentlyContinue).Id -notin @($null, $old) -and (Test-Flow) } 30
+  Assert $ok ("no AI flow with the short ticket: " + (Kernel-Line (Get-Status)))
+}
+
+Row "ticket-renewed-live" {
+  if ($RelayExe -eq "" -or -not (Test-Path -LiteralPath $RelayExe)) { Skip "needs -BundleDir with segue-relay.exe and relay.json" }
+  Assert (Wait-Until { Test-Flow } 60) ("no AI flow: " + (Kernel-Line (Get-Status)))
+  $ttl = 75
+  $expires = (Get-Date).AddSeconds($ttl)
+  Start-ShortTicket $ttl
+  $before = (Get-Status).kernel.pid
+  $aiOut = Join-Path $WorkDir "ticket-ai.txt"; $webOut = Join-Path $WorkDir "ticket-web.txt"
+  $ai = Start-Process python -ArgumentList "`"$Flow`" watch $AiIp 80 90" -RedirectStandardOutput $aiOut -PassThru -WindowStyle Hidden
+  $web = Start-Process python -ArgumentList "`"$Flow`" web example.com 80 30" -RedirectStandardOutput $webOut -PassThru -WindowStyle Hidden
+  $null = $ai.Handle, $web.Handle  # keeps ExitCode readable after they end
+  Start-Sleep 6
+  Install-Bundle "install-bundle.json"
+  Assert ((Get-Date) -lt $expires) "the old ticket ran out before the renewal"
+  Assert (Test-Flow) "no new AI flow right after the renewal"
+  $null = $ai.WaitForExit(120000); $null = $web.WaitForExit(60000)
+  $line = "AI stream: $((Get-Content $aiOut) -join ' '); ordinary: $((Get-Content $webOut) -join ' '); pid $before, $(Kernel-Line (Get-Status))"
+  Assert ((Get-Date) -gt $expires) "the old ticket is still valid"
+  Assert ((Get-Status).kernel.pid -eq $before) "the kernel was replaced; $line"
+  Assert ($ai.ExitCode -eq 0 -and $web.ExitCode -eq 0) "a connection was cut; $line"
+  Assert (Test-Flow) "no new AI flow after the old ticket ran out; $line"
+  # A new relay has no session of ours, so this one is opened with the ticket.
+  Stop-Fixture-Relay; Start-Sleep 2; Start-Fixture-Relay
+  Assert (Wait-Until { Test-Flow } 15) "the renewed ticket opened no new session; $(Kernel-Line (Get-Status))"
+  Assert ((Get-Status).kernel.pid -eq $before) "the kernel was replaced after the relay restart; $(Kernel-Line (Get-Status))"
+  $line
+}
+
+# The control for the row above: the relay does refuse an expired ticket, and
+# a renewal ends that too.
+Row "ticket-expired-then-renewed" {
+  if ($RelayExe -eq "" -or -not (Test-Path -LiteralPath $RelayExe)) { Skip "needs -BundleDir with segue-relay.exe and relay.json" }
+  Assert (Wait-Until { Test-Flow } 60) ("no AI flow: " + (Kernel-Line (Get-Status)))
+  $expires = (Get-Date).AddSeconds(40)
+  Start-ShortTicket 40
+  while ((Get-Date) -lt $expires.AddSeconds(2)) { Start-Sleep -Milliseconds 200 }
+  Stop-Fixture-Relay; Start-Sleep 1; Start-Fixture-Relay
+  Assert (-not (Wait-Until { Test-Flow } 8)) "an expired ticket opened a new session"
+  $during = Kernel-Line (Get-Status)
+  Assert-AiHeld "expired ticket"
+  Install-Bundle "install-bundle.json"
+  $sw = [Diagnostics.Stopwatch]::StartNew()
+  Assert (Wait-Until { Test-Flow } 30) "no AI flow after the renewal; expired: $during; now $(Kernel-Line (Get-Status))"
+  "refused while expired ($during); back $([math]::Round($sw.Elapsed.TotalSeconds, 1)) s after the renewal, $(Kernel-Line (Get-Status))"
+}
+
+Row "policy-change-restarts-kernel" {
+  if ($RelayExe -eq "" -or -not (Test-Path -LiteralPath $RelayExe)) { Skip "needs -BundleDir with segue-relay.exe and relay.json" }
+  Assert (Wait-Until { Test-Flow } 60) ("no AI flow: " + (Kernel-Line (Get-Status)))
+  $before = (Get-Status).kernel.pid
+  Install-Bundle "install-bundle-2.json"
+  $ok = Wait-Until { $k = (Get-Status).kernel.pid; $k -and $k -ne $before -and (Test-Flow) } 45
+  Assert $ok "still the old kernel, or no AI flow: pid before $before; $(Kernel-Line (Get-Status))"
+  "pid $before -> $(Kernel-Line (Get-Status))"
+}
+
 Row "kill-service" {
   $svcPid = (Get-CimInstance Win32_Service -Filter "Name='SegueService'").ProcessId
   Stop-Process -Id $svcPid -Force

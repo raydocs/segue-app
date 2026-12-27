@@ -690,7 +690,7 @@ backup_pf() {
 
 try_socket_arm() {
   local payload
-  payload="{\"version\":1,\"kind\":\"arm\",\"arm\":{\"schemaVersion\":1,\"generation\":1,\"intent\":\"user_connect\",\"anchor_revision\":1,\"manifest_digest\":\"vm-matrix\",\"egress\":[{\"ip\":\"${RELAY_DIAL_HOST}\",\"port\":${RELAY_PORT}}],\"exit_ifaces\":[\"${CARRIER_IFACE:-lo0}\"],\"strict\":false,\"evidence\":{\"policy_version\":1,\"posture\":\"vm-matrix\"}}}"
+  payload="{\"version\":1,\"kind\":\"arm\",\"arm\":{\"schemaVersion\":1,\"generation\":${ARM_GENERATION:-1},\"intent\":\"user_connect\",\"anchor_revision\":1,\"manifest_digest\":\"vm-matrix\",\"egress\":[{\"ip\":\"${RELAY_DIAL_HOST}\",\"port\":${RELAY_PORT}}],\"exit_ifaces\":[\"${CARRIER_IFACE:-lo0}\"],\"strict\":false,\"evidence\":{\"policy_version\":1,\"posture\":\"vm-matrix\"}}}"
   if dry; then
     plan /usr/bin/python3 "$PROBES" helper /var/run/segue/service.sock '<arm-json>'
     printf 'socket=dry-run\n'
@@ -1021,6 +1021,7 @@ EOF
   ticket_text=$("${RELAY_DST}" issue-ticket --key "$relay_key" --key-id 1 --device 7 --classes ai,overseas --ttl 86400) || return 1
   printf '%s\n' "$ticket_text" > "$ticket"
   chmod 600 "$ticket" "$relay_key" "$key" || return 1
+  put_ticket || return 1
   cat > "${WORK}/state/relay.json" <<EOF
 {
   "listen": "127.0.0.1:${RELAY_PORT}",
@@ -1053,7 +1054,7 @@ EOF
     {"name": "lab", "carrier": "direct", "relay": "${RELAY_DIAL_HOST}:${RELAY_PORT}", "node_id": 1}
   ],
   "segue": {
-    "ai": {"ticket_file": "${ticket}", "exit_class": "ai", "role": "home"}
+    "ai": {"ticket_file": "${SUPPORT}/device.ticket", "exit_class": "ai", "role": "home"}
   },
   "control": {
     "listen": "127.0.0.1:0",
@@ -1218,6 +1219,13 @@ build_relay_hosts() {
 # nohup strips DYLD_INSERT_LIBRARIES (it is a restricted binary). bash sets
 # the variable and execs, and that exec keeps it. After exec the pid's
 # comm is segue-relay, which kill_pidfile matches.
+# The ticket under ${WORK}/state, where the kernel reads it: the file an
+# install_bundle writes too.
+put_ticket() {
+  priv /bin/cp "${WORK}/state/device.ticket" "${SUPPORT}/device.ticket" || return 1
+  priv /bin/chmod 600 "${SUPPORT}/device.ticket"
+}
+
 start_relay() {
   start_bg "${WORK}/state/relay.pid" /bin/bash -c \
     'export DYLD_INSERT_LIBRARIES="$1"; shift; exec "$@"' \
@@ -1307,6 +1315,7 @@ print("armed=%s" % body.get("armed"))
 print("dns_mode=%s" % (body.get("dns_mode") or ""))
 print("ai_layer=%s" % (body.get("ai_layer") or ""))
 print("resolver_files=%s" % body.get("resolver_files"))
+print("generation=%s" % body.get("generation"))
 if isinstance(err, dict) and err.get("code"):
     print("error=%s" % err.get("code"))
     print("error_message=%s" % err.get("message", ""))
@@ -2531,6 +2540,222 @@ $(log_tail "${WORK}/logs/kernel.log")"
   fi
 }
 
+kernel_pid_now() { helper_kernel_status | sed -n 's/^kernel_pid=//p'; }
+
+bounce_relay() {
+  kill_pidfile "${WORK}/state/relay.pid" segue-relay
+  sleep "$1"
+  start_relay
+}
+
+# The relay is away 8 s and nothing on this machine asks for an AI flow: the
+# helper itself has to bring the session back, before the 12 s watchdog.
+row_outage_quiet() {
+  local name=outage-quiet-8s before began took=never evidence
+  if dry; then
+    record "$name" DRY-RUN "relay away 8 s with no AI traffic at all. PASS when the kernel is connected within 15 s of its return and is the same process."
+    return 0
+  fi
+  if ! outage_setup; then
+    blocked_fail "$name" "no working AI connection"
+    return 0
+  fi
+  before=$(kernel_pid_now)
+  bounce_relay 8
+  began=$(date +%s)
+  wait_until 15 kernel_posture_connected && took=$(($(date +%s) - began))
+  evidence="connected_after=${took}s kernel_pid ${before} -> $(kernel_pid_now)"
+  if [[ "$took" != never && "$(kernel_pid_now)" == "$before" ]]; then
+    record "$name" PASS "$evidence"
+  else
+    record "$name" FAIL "$evidence
+$(helper_kernel_status)
+$(log_tail "${WORK}/logs/kernel.log")"
+  fi
+}
+
+# ---- device ticket ---------------------------------------------------------
+
+new_ticket() {
+  "${RELAY_DST}" issue-ticket --key "${WORK}/state/relay.key" --key-id 1 --device 7 --classes ai,overseas --ttl "$1" \
+    > "${WORK}/state/device.ticket"
+}
+
+# The files as installed, with a new 24 h ticket and the given policy.
+install_renewed() {
+  new_ticket 86400 || return 1
+  /usr/bin/python3 "$PROBES" install-bundle /var/run/segue/service.sock "$SUPPORT" \
+    "${WORK}/state/device.ticket" "$1" 2>&1
+}
+
+replaced_and_works() {
+  local pid
+  pid=$(kernel_pid_now)
+  [[ -n "$pid" && "$pid" != "$1" ]] && kernel_posture_connected && outage_flow_works
+}
+
+# A new kernel that knows only a ticket of $1 seconds.
+start_short_ticket() {
+  local old
+  old=$(kernel_pid_now)
+  new_ticket "$1" && put_ticket || return 1
+  /usr/bin/pkill -KILL -x segue-kernel || true
+  wait_until 30 replaced_and_works "$old"
+}
+
+row_ticket_live() {
+  local name=ticket-renewed-live ip before expires reply ok=1 why="" ai web ai_ok=no web_ok=no
+  if dry; then
+    record "$name" DRY-RUN "a 75 s ticket is renewed by an install_bundle in which only the ticket is new. PASS when an AI stream and an ordinary connection stay open, the kernel is the same process, and new AI connections and a new relay session work after the old ticket ran out."
+    return 0
+  fi
+  if ! outage_setup; then
+    blocked_fail "$name" "no working AI connection"
+    return 0
+  fi
+  expires=$(($(date +%s) + 75))
+  if ! start_short_ticket 75; then
+    record "$name" FAIL "no AI connection with the short ticket
+$(helper_kernel_status)
+$(log_tail "${WORK}/logs/kernel.log")"
+    return 0
+  fi
+  before=$(kernel_pid_now)
+  ip=$(outage_fake_ip)
+  /usr/bin/python3 "$FLOW" watch "$ip" "$FLOW_PORT" 90 >"${WORK}/state/ticket.ai" 2>&1 &
+  ai=$!
+  /usr/bin/python3 "$FLOW" web example.com 80 30 >"${WORK}/state/ticket.web" 2>&1 &
+  web=$!
+  sleep 6
+  reply=$(install_renewed "${SUPPORT}/policy.bundle")
+  [[ $(date +%s) -lt "$expires" ]] || why="${why} the old ticket ran out before the renewal."
+  printf '%s\n' "$reply" | grep -q '"kind"[[:space:]]*:[[:space:]]*"status"' || why="${why} install_bundle was refused."
+  outage_flow_works || why="${why} no new AI connection right after the renewal."
+  wait "$web" && web_ok=yes
+  wait "$ai" && ai_ok=yes
+  [[ "$ai_ok" == yes ]] || why="${why} the AI stream was cut."
+  [[ "$web_ok" == yes ]] || why="${why} the ordinary connection was cut."
+  [[ $(date +%s) -gt "$expires" ]] || why="${why} the old ticket is still valid."
+  outage_flow_works || why="${why} no new AI connection after the old ticket ran out."
+  # A new relay has no session of ours, so this one is opened with the ticket.
+  bounce_relay 2
+  wait_until 15 outage_flow_works || why="${why} the renewed ticket opened no new session."
+  [[ "$(kernel_pid_now)" == "$before" ]] || why="${why} the kernel was replaced."
+  [[ -z "$why" ]] || ok=0
+  local evidence="why:${why}
+kernel_pid ${before} -> $(kernel_pid_now)
+AI stream: $(tr '\n' ' ' <"${WORK}/state/ticket.ai")
+ordinary: $(tr '\n' ' ' <"${WORK}/state/ticket.web")"
+  if [[ "$ok" == 1 ]]; then
+    record "$name" PASS "$evidence"
+  else
+    record "$name" FAIL "$evidence
+reply: ${reply}
+$(helper_kernel_status)
+$(log_tail "${WORK}/logs/kernel.log")"
+  fi
+}
+
+# The control for the row above: the relay does refuse an expired ticket, and
+# a renewal ends that too.
+row_ticket_expired() {
+  local name=ticket-expired-then-renewed expires during reply began took=never
+  if dry; then
+    record "$name" DRY-RUN "a 40 s ticket runs out and the relay restarts. PASS when no AI connection works until an install_bundle with a new ticket, and then one works within 30 s."
+    return 0
+  fi
+  if ! outage_setup; then
+    blocked_fail "$name" "no working AI connection"
+    return 0
+  fi
+  expires=$(($(date +%s) + 40))
+  if ! start_short_ticket 40; then
+    record "$name" FAIL "no AI connection with the short ticket
+$(helper_kernel_status)"
+    return 0
+  fi
+  while [[ $(date +%s) -le $((expires + 1)) ]]; do sleep 1; done
+  bounce_relay 1
+  if wait_until 8 outage_flow_works; then
+    record "$name" FAIL "an expired ticket opened a new session"
+    return 0
+  fi
+  during=$(helper_kernel_status | grep -E '^(kernel_state|kernel_pid|ai_layer)=' | tr '\n' ' ')
+  reply=$(install_renewed "${SUPPORT}/policy.bundle")
+  began=$(date +%s)
+  wait_until 30 outage_flow_works && took=$(($(date +%s) - began))
+  if [[ "$took" != never ]]; then
+    record "$name" PASS "refused while expired: ${during}; back ${took} s after the renewal, kernel_pid $(kernel_pid_now)"
+  else
+    record "$name" FAIL "expired: ${during}
+reply: ${reply}
+$(helper_kernel_status)
+$(log_tail "${WORK}/logs/kernel.log")"
+  fi
+}
+
+row_policy_change() {
+  local name=policy-change-restarts-kernel before reply
+  if dry; then
+    record "$name" DRY-RUN "install_bundle with policy version 2. PASS when a new kernel process carries AI connections."
+    return 0
+  fi
+  if ! outage_setup; then
+    blocked_fail "$name" "no working AI connection"
+    return 0
+  fi
+  before=$(kernel_pid_now)
+  sed 's/"version":1/"version":2/' "${WORK}/state/policy-body.json" > "${WORK}/state/policy-body-2.json"
+  "${KERNEL_DST}" sign-bundle --key "${WORK}/state/policy.key" --key-id 1 "${WORK}/state/policy-body-2.json" > "${WORK}/state/policy-2.bundle"
+  reply=$(install_renewed "${WORK}/state/policy-2.bundle")
+  if wait_until 45 replaced_and_works "$before"; then
+    record "$name" PASS "kernel_pid ${before} -> $(kernel_pid_now)"
+  else
+    record "$name" FAIL "kernel_pid ${before} -> $(kernel_pid_now)
+reply: ${reply}
+$(helper_kernel_status)
+$(log_tail "${WORK}/logs/kernel.log")"
+  fi
+}
+
+# The helper asks a reconnecting kernel to connect every second. A disconnect
+# in that state must win, and stay so when the relay is back.
+row_disconnect_reconnecting() {
+  local name=disconnect-while-reconnecting gen during reply after why=""
+  if dry; then
+    record "$name" DRY-RUN "relay away, disarm 4 s later, relay back. PASS when 20 s later nothing is armed and no kernel runs. The row arms again for the next one."
+    return 0
+  fi
+  if ! outage_setup; then
+    blocked_fail "$name" "no working AI connection"
+    return 0
+  fi
+  gen=$(helper_kernel_status | sed -n 's/^generation=//p')
+  kill_pidfile "${WORK}/state/relay.pid" segue-relay
+  sleep 4
+  kernel_posture_connected && why="${why} the kernel did not notice the outage."
+  during=$(helper_kernel_status | tr '\n' ' ')
+  reply=$(/usr/bin/python3 "$PROBES" helper /var/run/segue/service.sock \
+    "{\"version\":1,\"kind\":\"disarm\",\"disarm\":{\"schemaVersion\":1,\"generation\":$((gen + 1)),\"intent\":\"user_disconnect\"}}" 2>&1)
+  start_relay
+  sleep 20
+  after=$(helper_kernel_status | tr '\n' ' ')
+  intent_is_armed && why="${why} armed again."
+  /usr/bin/pgrep -x segue-kernel >/dev/null 2>&1 && why="${why} a kernel runs."
+  ARM_GENERATION=$((gen + 2))
+  socket_arm >/dev/null || why="${why} could not arm again."
+  wait_until 30 helper_kernel_up || why="${why} no kernel after arming again."
+  local evidence="why:${why}
+during: ${during}
+disarm reply: ${reply}
+20 s later: ${after}"
+  if [[ -z "$why" ]]; then
+    record "$name" PASS "$evidence"
+  else
+    record "$name" FAIL "$evidence"
+  fi
+}
+
 request_reboot() {
   cat <<EOF
 REBOOT_REQUEST expect=${1}
@@ -2727,6 +2952,10 @@ $(log_tail "$HELPER_ERR_LOG")"
   run_row outage-network-25s row_outage_network
   run_row outage-start-without-network row_outage_start
   run_row idle-200s row_idle
+  run_row outage-quiet-8s row_outage_quiet
+  run_row ticket-renewed-live row_ticket_live
+  run_row ticket-expired-then-renewed row_ticket_expired
+  run_row policy-change-restarts-kernel row_policy_change
   ROW_BUDGET="$budget"
   run_row kill-kernel row_kill_kernel
   run_row armed-kernel-not-running row_armed
@@ -2734,6 +2963,7 @@ $(log_tail "$HELPER_ERR_LOG")"
   # Leak while the anchor is still armed. Restore flushes it.
   run_row expected-leak-doh-quic row_leak
   run_row other-vpn-conflicts row_conflicts
+  run_row disconnect-while-reconnecting row_disconnect_reconnecting
   run_row restore-via-release-daemon row_restore
   # Cleanup is unconditional: it is the EXIT trap in the entry script, and
   # nothing above returns past a failure.
@@ -2813,7 +3043,7 @@ cleanup() {
   remove_carrier_alias
   hosts_remove
   restore_dns
-  /bin/rm -f "${WORK}/state/policy.key" "${WORK}/state/relay.key" "${WORK}/state/device.ticket"
+  /bin/rm -f "${WORK}/state/policy.key" "${WORK}/state/relay.key" "${WORK}/state/device.ticket" "${SUPPORT}/device.ticket"
 }
 
 skip_reboot_rows() {

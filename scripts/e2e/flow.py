@@ -6,6 +6,8 @@
                                      every address it is asked to dial
     flow.py watch HOST PORT SECONDS  hold one ticking connection
     flow.py idle HOST PORT SECONDS   hold one silent connection, then use it
+    flow.py web HOST PORT SECONDS    ask a real web server on one connection
+                                     every 3 s: an ordinary, non-AI flow
 
 The clients print key=value lines and exit 0 when the connection survived.
 """
@@ -105,14 +107,36 @@ def idle(host, port, seconds):
     return 0
 
 
+def web(host, port, seconds):
+    conn = socket.create_connection((host, port), 10)
+    conn.settimeout(15)
+    request = ("HEAD / HTTP/1.1\r\nHost: %s\r\n\r\n" % host).encode()
+    end = time.monotonic() + seconds
+    replies = 0
+    while time.monotonic() < end:
+        conn.sendall(request)
+        head = b""
+        while b"\r\n\r\n" not in head:
+            part = conn.recv(4096)
+            if not part:
+                print("replies=%d\nclosed=eof" % replies)
+                return 1
+            head += part
+        replies += 1
+        time.sleep(3)
+    print("replies=%d\nclosed=no" % replies)
+    return 0
+
+
 def main(argv):
     command = argv[1] if len(argv) > 1 else ""
     if command == "serve" and len(argv) == 4:
         return listen(argv[2], int(argv[3]), answer)
     if command == "home" and len(argv) == 3:
         return listen("127.0.0.1", int(argv[2]), socks)
-    if command in ("watch", "idle") and len(argv) == 5:
-        client = watch if command == "watch" else idle
+    clients = {"watch": watch, "idle": idle, "web": web}
+    if command in clients and len(argv) == 5:
+        client = clients[command]
         try:
             return client(argv[2], int(argv[3]), float(argv[4]))
         except OSError as error:
