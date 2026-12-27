@@ -112,6 +112,10 @@ public final class HelperSession {
     /// A Restore cleared the intent file but releasing the layer failed.
     private var releasePending = false
     private var convergingTunnel = false
+    /// A bundle write failed halfway: the files may be newer than what the
+    /// kernel runs, so the next accepted bundle restarts it. Read and written
+    /// under `transitionLock`.
+    private var bundleHalfWritten = false
     /// Bumped every time a poll is requested, including when one is already
     /// running. The in-flight loop adopts the new generation and extends
     /// its deadline, so a restart that lands a new control port is not
@@ -257,7 +261,8 @@ public final class HelperSession {
         timer.resume()
     }
 
-    /// One watchdog pass. It can do two things: `kernel.stop()` on a kernel
+    /// One watchdog pass. While the kernel is `reconnecting` it asks it to
+    /// connect. Beyond that it can do two things: `kernel.stop()` on a kernel
     /// that stayed `reconnecting` for `reconnectDeadline`, and start that
     /// kernel again once its backoff ends. It does not write the intent file and does not release the layer; with the
     /// utun gone the layer converges to the guard like any other kernel
@@ -285,8 +290,15 @@ public final class HelperSession {
         reconnectingSince = since
         let expired = now().timeIntervalSince(since) >= reconnectDeadline
         if expired { reconnectingSince = nil }
+        // The poll after a start already asks on every pass.
+        let ask = intent.armed && !convergingTunnel
         lock.unlock()
-        guard expired else { return }
+        guard expired else {
+            // As the Windows service: ask on every tick until connected, or
+            // the kernel waits for traffic that the AI layer keeps away.
+            if ask { control?.connect() }
+            return
+        }
         transitionLock.lock()
         defer { transitionLock.unlock() }
         kernel.stop()
@@ -504,15 +516,24 @@ public final class HelperSession {
             guard let req = envelope.installBundle else { throw HelperProtocolError.malformed }
             transitionLock.lock()
             defer { transitionLock.unlock() }
+            let ticketOnly = !bundleHalfWritten && kernelFilesMatch(req)
             if let rejection = validateAndInstallBundle(req) {
+                if rejection.error?.code == HelperErrorCode.bundleWriteFailed {
+                    bundleHalfWritten = true
+                }
                 return rejection
             }
+            bundleHalfWritten = false
             if isArmed() {
-                // Keep the AI lock held across bundle rotation; reload the updated
-                // extra AI list and restart the kernel with the new artifacts.
+                // Keep the AI lock held across bundle rotation and reload the
+                // updated extra AI list. A renewed ticket alone goes into the
+                // running kernel; anything else, or a kernel that does not
+                // take it, restarts it, which cuts every connection.
                 converge { try layer.arm() }
-                kernel.stop()
-                startKernel()
+                if !(ticketOnly && control?.renewTicket() == true) {
+                    kernel.stop()
+                    startKernel()
+                }
             }
         case .selectExit:
             guard let req = envelope.selectExit else { throw HelperProtocolError.malformed }
@@ -562,6 +583,19 @@ public final class HelperSession {
     }
 
     // MARK: - bundle install
+
+    /// Whether the files the kernel reads only at a start already hold this
+    /// bundle, so that at most the device ticket is new.
+    private func kernelFilesMatch(_ req: InstallBundleRequest) -> Bool {
+        guard let bundlePaths else { return false }
+        let policyPath = URL(fileURLWithPath: bundlePaths.configPath)
+            .deletingLastPathComponent().appendingPathComponent("policy.bundle").path
+        return [
+            (bundlePaths.configPath, req.kernelConfigJSON),
+            (policyPath, req.policyBundleJSON),
+            (bundlePaths.aiLockExtraPath, req.aiLockExtraText),
+        ].allSatisfy { FileManager.default.contents(atPath: $0.0) == Data($0.1.utf8) }
+    }
 
     private func validateAndInstallBundle(_ req: InstallBundleRequest) -> HelperEnvelope? {
         guard let bundlePaths else {

@@ -148,6 +148,14 @@ final class FakeControlClient: KernelControlClient {
     func connect() { connectCalls += 1 }
 
     func wake() { wakeCalls += 1 }
+
+    private(set) var ticketRenewals = 0
+    var takesTickets = true
+
+    func renewTicket() -> Bool {
+        if takesTickets { ticketRenewals += 1 }
+        return takesTickets
+    }
 }
 
 final class StaticPeers: PeerCredentialSource {

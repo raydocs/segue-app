@@ -760,6 +760,48 @@ final class HelperSessionKernelTests: XCTestCase {
         let resolverDir = dir.appendingPathComponent("resolver").path
         XCTAssertNotNil(commands.files[resolverDir + "/builtin-ai.example"], "built-in AI suffix must remain locked")
         XCTAssertNotNil(commands.files[resolverDir + "/bundle-ai.example"], "bundle AI suffix must be locked too")
+
+        // A renewed ticket goes into the running kernel: a restart would cut
+        // every connection. New kernel files still restart it, and so does a
+        // kernel that does not take the ticket.
+        func install(ticket: String, policy: String) throws {
+            let reply = try session.handle(try HelperEnvelope.installBundle(InstallBundleRequest(
+                kernelConfigJSON: validReq.kernelConfigJSON,
+                policyBundleJSON: policy,
+                deviceTicket: ticket,
+                aiLockExtraText: validReq.aiLockExtraText
+            )))
+            XCTAssertEqual(reply.kind, .status)
+            XCTAssertEqual(try String(contentsOf: ticketURL, encoding: .utf8), ticket)
+        }
+        try install(ticket: "SGT1.eyJ2IjoxfQ.second", policy: validReq.policyBundleJSON)
+        XCTAssertEqual(launcher.procs.count, 2)
+        XCTAssertEqual(control.ticketRenewals, 1)
+        let newPolicy = #"{"key_id":1,"body":"e30=","sig":"BB=="}"#
+        try install(ticket: "SGT1.eyJ2IjoxfQ.second", policy: newPolicy)
+        XCTAssertEqual(launcher.procs.count, 3)
+        control.takesTickets = false
+        try install(ticket: "SGT1.eyJ2IjoxfQ.third", policy: newPolicy)
+        XCTAssertEqual(launcher.procs.count, 4)
+        XCTAssertEqual(control.ticketRenewals, 1)
+    }
+
+    /// The AI layer keeps new AI traffic away from a kernel that is not
+    /// connected, so without being asked it may never dial before the 12 s
+    /// stop.
+    func testTheWatchdogAsksAReconnectingKernelToConnect() throws {
+        let rig = try KernelRig()
+        rig.control.status = KernelControlStatus(state: "connected", tunInterface: "utun4", routes: "installed")
+        _ = try rig.session.handle(rig.armEnvelope())
+        rig.session.watchdogTick()
+        XCTAssertEqual(rig.control.connectCalls, 0)
+        rig.control.status = KernelControlStatus(state: "reconnecting", tunInterface: "utun4")
+        rig.session.watchdogTick()
+        rig.session.watchdogTick()
+        XCTAssertEqual(rig.control.connectCalls, 2)
+        _ = try rig.session.handle(rig.disarmEnvelope(generation: 6))
+        rig.session.watchdogTick()
+        XCTAssertEqual(rig.control.connectCalls, 2)
     }
 
     func testStatusReadIncludesKernelStatusJSONAndSelectExitRoutesToControl() throws {

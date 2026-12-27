@@ -83,6 +83,7 @@ struct SegueApp: App {
         installer.telemetry = telemetry
         updates.telemetry = telemetry
         updates.startPeriodicChecks()
+        account.startTicketRenewal { [weak model] in model?.helperArmed == true }
         _updates = StateObject(wrappedValue: updates)
         // First run after an update swapped this bundle in: move the daemons
         // to this build through segue-installer, as Repair would.

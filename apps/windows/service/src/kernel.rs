@@ -108,6 +108,10 @@ pub trait KernelControl: Send {
     /// re-reads routes and replaces carriers now instead of noticing the
     /// clock jump on its next 10 s check.
     fn wake(&self);
+    /// `POST /v1/ticket`: the kernel reads `device.ticket` again and presents
+    /// it from now on, closing nothing. `false` when it does not answer,
+    /// refuses the file, or is too old to know the request.
+    fn renew_ticket(&self) -> bool;
 }
 
 pub fn parse_status(body: &str) -> Option<KernelStatus> {
@@ -258,6 +262,11 @@ impl KernelControl for HttpControl {
 
     fn wake(&self) {
         let _ = self.call("POST", "/v1/wake", None, self.timeout);
+    }
+
+    fn renew_ticket(&self) -> bool {
+        self.call("POST", "/v1/ticket", None, self.timeout)
+            .is_some()
     }
 }
 
