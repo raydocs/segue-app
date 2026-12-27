@@ -32,7 +32,7 @@ use segue_helper::{
     KernelWant, LastFailureStore, Observation, RefusalCode, TunnelIdentity,
 };
 
-use crate::bundle;
+use crate::bundle::{self, Installed};
 use crate::diagnostics;
 use crate::kernel::{KernelControl, KernelLauncher, KernelStatus, LaunchRequest};
 use crate::machine::Machine;
@@ -73,6 +73,9 @@ pub struct Service<M: Machine> {
     /// The last scan for other programs' takeovers: when, for which Segue
     /// adapter, and what it found. `None` scans on the next read-back.
     conflict_scan: Option<(std::time::Instant, Option<u64>, Vec<Conflict>)>,
+    /// A bundle write failed halfway: the files may be newer than what the
+    /// kernel runs, so the next accepted bundle restarts it.
+    bundle_half_written: bool,
 }
 
 /// What a tick reads without touching WFP or NRPT. A change converges now.
@@ -118,6 +121,7 @@ impl<M: Machine> Service<M> {
             last_tick: None,
             recovery: None,
             conflict_scan: None,
+            bundle_half_written: false,
         }
     }
 
@@ -172,23 +176,37 @@ impl<M: Machine> Service<M> {
                 self.supervisor.pause();
             }
             Request::InstallBundle(body) => {
-                if let Err(refusal) = bundle::install(&self.paths, &body, unix_now()) {
-                    if refusal.code == RefusalCode::BundleWriteFailed {
-                        self.core
-                            .failures()
-                            .record(FailureStage::BundleInstall, FailureReason::IoFailed);
+                let installed = match bundle::install(&self.paths, &body, unix_now()) {
+                    Ok(installed) => installed,
+                    Err(refusal) => {
+                        if refusal.code == RefusalCode::BundleWriteFailed {
+                            self.bundle_half_written = true;
+                            self.core
+                                .failures()
+                                .record(FailureStage::BundleInstall, FailureReason::IoFailed);
+                        }
+                        diagnostics::event(&format!(
+                            "install_bundle refused: {}",
+                            refusal.code.as_str()
+                        ));
+                        return error_reply(refusal.code, &refusal.message);
                     }
-                    diagnostics::event(&format!(
-                        "install_bundle refused: {}",
-                        refusal.code.as_str()
-                    ));
-                    return error_reply(refusal.code, &refusal.message);
-                }
-                diagnostics::event("install_bundle accepted");
+                };
                 // Never a disarm: the layer stays and converges to the new
-                // list; the kernel restarts on the new files.
-                if self.core.intent().armed {
+                // list. A renewed ticket alone goes into the running kernel;
+                // anything else, or a kernel that does not take it, restarts
+                // it, which cuts every connection.
+                let live = installed == Installed::TicketOnly && !self.bundle_half_written;
+                self.bundle_half_written = false;
+                if !self.core.intent().armed {
+                    diagnostics::event("install_bundle accepted");
+                } else if live && self.supervisor.is_alive() && self.control.renew_ticket() {
+                    diagnostics::event("install_bundle accepted: ticket renewed in place");
+                } else {
+                    diagnostics::event("install_bundle accepted: kernel restarts");
                     self.supervisor.stop();
+                    // One that is down may be down for its old ticket.
+                    self.network_may_have_recovered();
                 }
             }
             Request::SelectExit(body) => {

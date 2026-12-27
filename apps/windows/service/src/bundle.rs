@@ -214,8 +214,17 @@ fn policy_ai_list(envelope: &[u8]) -> Option<AiLockList> {
         .ok()
 }
 
+/// What an accepted bundle changed on disk.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Installed {
+    /// At most the device ticket: a running kernel can take it as it runs.
+    TicketOnly,
+    /// The kernel config, the policy or the AI list: read only at a start.
+    KernelFiles,
+}
+
 /// Validates every part before writing any of them. `now` is unix seconds.
-pub fn install(paths: &Paths, request: &InstallBundle, now: u64) -> Result<(), Refusal> {
+pub fn install(paths: &Paths, request: &InstallBundle, now: u64) -> Result<Installed, Refusal> {
     let trust = load_trust(paths)?;
     let kernel = kernel_config(&request.kernel_config_json, &trust)?;
 
@@ -261,6 +270,15 @@ pub fn install(paths: &Paths, request: &InstallBundle, now: u64) -> Result<(), R
     }
 
     let config = paths.config_dir();
+    let holds = |path: &Path, text: &str| fs::read(path).is_ok_and(|b| b == text.as_bytes());
+    let installed = if holds(&config.join(POLICY_BUNDLE), &request.policy_bundle_json)
+        && holds(&paths.kernel_config(), &kernel)
+        && holds(&paths.ai_lock_extra(), &request.ai_lock_extra_text)
+    {
+        Installed::TicketOnly
+    } else {
+        Installed::KernelFiles
+    };
     let written = fs::create_dir_all(&config)
         .and_then(|()| write_atomic(&config.join(POLICY_BUNDLE), &request.policy_bundle_json))
         .and_then(|()| write_atomic(&config.join(DEVICE_TICKET), &request.device_ticket))
@@ -272,7 +290,7 @@ pub fn install(paths: &Paths, request: &InstallBundle, now: u64) -> Result<(), R
                 &format!("{} {}", policy.version, policy.digest),
             )
         });
-    written.map_err(|_| {
+    written.map(|()| installed).map_err(|_| {
         refuse(
             RefusalCode::BundleWriteFailed,
             "bundle files could not be written",
@@ -498,12 +516,24 @@ mod tests {
             request(&k).policy_bundle_json
         );
 
-        // The same bundle again is idempotent; a newer one is admitted; an
-        // older one, correctly signed, is a rollback.
-        install(&paths, &request(&k), NOW).unwrap();
+        // The same bundle again is idempotent; a renewed ticket leaves the
+        // kernel's files as they are; a newer policy is admitted; an older
+        // one, correctly signed, is a rollback.
+        let mut renewed = request(&k);
+        renewed.device_ticket = ticket(&k, NOW + 2 * DAY);
+        for same in [request(&k), renewed.clone()] {
+            assert_eq!(install(&paths, &same, NOW).unwrap(), Installed::TicketOnly);
+        }
+        assert_eq!(
+            fs::read_to_string(paths.config_dir().join(DEVICE_TICKET)).unwrap(),
+            renewed.device_ticket
+        );
         let mut newer = request(&k);
         newer.policy_bundle_json = policy(&k, 6, json!([]));
-        install(&paths, &newer, NOW).unwrap();
+        assert_eq!(
+            install(&paths, &newer, NOW).unwrap(),
+            Installed::KernelFiles
+        );
         let refusal = install(&paths, &request(&k), NOW).unwrap_err();
         assert_eq!(refusal.code, RefusalCode::BundlePolicyInvalid);
         assert!(refusal.message.contains("rollback"), "{}", refusal.message);

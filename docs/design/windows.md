@@ -256,6 +256,12 @@ address, policy keys and policy and ticket files itself. Before every spawn
 the service checks that `segue-kernel.exe` carries its own Authenticode
 publisher.
 
+While protection is on, the app renews the ticket in its last hour and sends
+the bundle again. When only the ticket changed, the service puts it into the
+running kernel (`POST /v1/ticket`) and nothing is cut. A changed kernel
+config, policy or AI list, or a kernel that does not take the ticket, still
+restarts it.
+
 The pipe envelopes and verbs are the Mac's, read in place from
 `apps/macos/Tests/SegueKitTests/Fixtures/helper-*.json`, so a protocol
 change shows up as a failing test on both platforms.

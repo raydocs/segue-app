@@ -320,6 +320,17 @@ stall for that long; that is why the wait grows. It starts over after 60 s of
 connection, a connect, a wake or a network change. Without a usable network
 the retry waits.
 
+While the kernel is reconnecting, the watchdog also asks it to connect on
+every tick, as the Windows service does. The AI layer keeps new AI traffic
+away from an unconnected kernel, so without that nothing may make it dial
+before the deadline.
+
+While protection is on, the app renews the device ticket in its last hour and
+sends the bundle again. When only the ticket changed, the helper puts it into
+the running kernel (`POST /v1/ticket`) and nothing is cut. A changed kernel
+config, policy or AI list, or a kernel that does not take the ticket, still
+restarts it. A Mac whose app is not running does not renew.
+
 A kernel that spent its restart budget (`kernel_failed`) is retried the same
 way, and a wake or a network change starts it at once. A Mac or PC that boots
 or wakes before its network is up gets there by itself: the kernel finds no

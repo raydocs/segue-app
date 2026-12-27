@@ -12,6 +12,9 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine as _;
+use segue_client::seal;
 use segue_helper::nrpt::{is_segue_key, GUARD_DNS, KERNEL_DNS};
 use segue_helper::wfp::{Lifetime, WfpPlan};
 use segue_helper::{Guid, KernelState, NrptRule, ObservedNrptRule};
@@ -23,7 +26,7 @@ use segue_service::paths::Paths;
 use segue_service::protocol::decode_request;
 use segue_service::release::{Restorer, ServiceControl};
 use segue_service::service::Service;
-use serde_json::Value;
+use serde_json::{json, Value};
 
 const LIST: &str =
     "suffix anthropic.com\nsuffix openai.com\ncidr 160.79.104.0/23\ncidr 2607:6bc0::/48\n";
@@ -44,6 +47,10 @@ struct KernelSim {
     connects: u32,
     /// `POST /v1/wake` requests the running child received.
     wakes: u32,
+    /// `POST /v1/ticket` requests the running child took, and whether it
+    /// answers them (an older kernel does not).
+    renewals: u32,
+    old_kernel: bool,
 }
 
 type Kernel = Arc<Mutex<KernelSim>>;
@@ -118,6 +125,12 @@ impl KernelControl for FakeControl {
         if sim.pid.is_some() {
             sim.wakes += 1;
         }
+    }
+    fn renew_ticket(&self) -> bool {
+        let mut sim = self.0.lock().unwrap();
+        let taken = sim.pid.is_some() && !sim.old_kernel;
+        sim.renewals += u32::from(taken);
+        taken
     }
 }
 
@@ -366,6 +379,60 @@ fn disarm(svc: &mut Service<FakeMachine>, generation: u64, reason: &str) -> Valu
 
 fn status(svc: &mut Service<FakeMachine>) -> Value {
     request(svc, r#"{"version":1,"kind":"status_read"}"#)["status"].clone()
+}
+
+/// Signed bundles for a rig's service, whose trust they set up.
+struct Bundles {
+    seed: [u8; 32],
+    now: u64,
+}
+
+impl Bundles {
+    fn new(rig: &Rig) -> Self {
+        let seed = seal::seed_from_label("segue-windows-scenario");
+        let key = json!([{"key_id": 1, "public_key": STANDARD.encode(seal::public_key(&seed))}]);
+        let cloud = json!({
+            "api_urls": ["https://cloud.example"],
+            "catalog_public_keys": key,
+            "policy_public_keys": key,
+            "ticket_public_keys": key,
+        });
+        std::fs::write(rig.paths.cloud_config(), cloud.to_string()).unwrap();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        Self { seed, now }
+    }
+
+    /// `install_bundle` with this policy version and the `serial`-th ticket.
+    fn install(&self, svc: &mut Service<FakeMachine>, policy: u64, serial: u64) -> Value {
+        let day = 86_400;
+        let policy = json!({"version": policy, "expires_at": self.now + day, "rules": []});
+        let ticket = json!({
+            "v": 1, "key_id": 1, "device_id": 2, "exit_classes": ["overseas", "ai"],
+            "not_before": self.now - 10, "not_after": self.now + day + serial,
+        });
+        let kernel = json!({
+            "dns": {"listen": "127.0.0.1:5353"},
+            "exits": [],
+            "policy": {"ai_route": "ai", "public_keys": []},
+            "segue": {"ai": {"exit_class": "ai", "role": "home"}},
+        });
+        let body = json!({
+            "schemaVersion": 1,
+            "kernel_config_json": kernel.to_string(),
+            "policy_bundle_json": String::from_utf8(seal::policy_document(&self.seed, 1, &policy)).unwrap(),
+            "device_ticket": String::from_utf8(seal::ticket(&self.seed, ticket.to_string().as_bytes())).unwrap(),
+            "ai_lock_extra_text": "",
+        });
+        let reply = request(
+            svc,
+            &json!({"version": 1, "kind": "install_bundle", "install_bundle": body}).to_string(),
+        );
+        assert_eq!(reply["kind"], "status", "{reply}");
+        reply
+    }
 }
 
 /// 2 loopback + 2 DHCP/NDP v6 + 1 DHCP v4 = 5 permits, 2 CIDR blocks, each
@@ -694,6 +761,54 @@ fn a_kernel_that_spent_its_restart_budget_starts_again() {
     svc.network_may_have_recovered();
     svc.tick(1_000_000);
     assert_eq!(launches(), n);
+}
+
+/// A renewed ticket reaches the running kernel without a restart, since a
+/// restart cuts every connection. New kernel files, or a kernel that does not
+/// take the ticket, still restart it.
+#[test]
+fn a_renewed_ticket_does_not_restart_the_kernel() {
+    let rig = Rig::new("renew");
+    let bundles = Bundles::new(&rig);
+    let mut svc = rig.start();
+    bundles.install(&mut svc, 1, 1);
+    arm(&mut svc, 1);
+    rig.connect();
+    svc.tick(1_000);
+    let launches = || rig.kernel.lock().unwrap().launches;
+    assert_eq!(launches(), 1);
+
+    let reply = bundles.install(&mut svc, 1, 2);
+    assert_eq!(reply["status"]["ai_layer"], "tunnel", "{reply}");
+    assert_eq!(launches(), 1, "only the ticket changed");
+    assert_eq!(rig.kernel.lock().unwrap().renewals, 1);
+
+    bundles.install(&mut svc, 2, 2);
+    assert_eq!(launches(), 2, "a new policy restarts it");
+    assert_eq!(rig.kernel.lock().unwrap().renewals, 1);
+
+    rig.kernel.lock().unwrap().old_kernel = true;
+    bundles.install(&mut svc, 2, 3);
+    assert_eq!(launches(), 3, "a kernel that refuses it restarts");
+}
+
+/// The ticket ran out, the relay refused the kernel and the watchdog stopped
+/// it: a renewed ticket starts it without waiting for the backoff.
+#[test]
+fn a_renewed_ticket_starts_a_kernel_the_watchdog_stopped() {
+    let rig = Rig::new("renewdown");
+    let bundles = Bundles::new(&rig);
+    let mut svc = rig.start();
+    bundles.install(&mut svc, 1, 1);
+    arm(&mut svc, 1);
+    rig.kernel.lock().unwrap().state = Some(KernelState::Reconnecting);
+    svc.tick(1_000);
+    svc.tick(13_000);
+    assert!(rig.kernel.lock().unwrap().pid.is_none());
+
+    bundles.install(&mut svc, 1, 2);
+    svc.tick(14_000);
+    assert_eq!(rig.kernel.lock().unwrap().launches, 2);
 }
 
 #[test]
