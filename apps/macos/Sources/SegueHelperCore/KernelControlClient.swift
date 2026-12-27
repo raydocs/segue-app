@@ -42,11 +42,16 @@ public protocol KernelControlClient: AnyObject {
     /// re-reads routes and replaces carriers now instead of noticing the
     /// clock jump on its next 10 s check.
     func wake()
+    /// `POST /v1/ticket`: the kernel reads `device.ticket` again and presents
+    /// it from now on, closing nothing. False when it does not answer,
+    /// refuses the file, or is too old to know the request.
+    func renewTicket() -> Bool
 }
 
 public extension KernelControlClient {
     func readStatusJSON() -> String? { nil }
     func selectExit(_: String) -> String? { nil }
+    func renewTicket() -> Bool { false }
 }
 
 /// TCP client for the loopback control API. One request per connection,
@@ -90,6 +95,10 @@ public final class LiveKernelControlClient: KernelControlClient {
 
     public func wake() {
         _ = callRaw(method: "POST", path: "/v1/wake")
+    }
+
+    public func renewTicket() -> Bool {
+        callRaw(method: "POST", path: "/v1/ticket") != nil
     }
 
     // MARK: - request

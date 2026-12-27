@@ -44,10 +44,29 @@ pub enum Kind {
     Error,
 }
 
+/// How an egress endpoint is dialled. A Hysteria 2 node needs UDP.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum EgressTransport {
+    #[default]
+    Tcp,
+    Udp,
+}
+
+impl EgressTransport {
+    fn is_tcp(&self) -> bool {
+        *self == Self::Tcp
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Egress {
     pub ip: String,
     pub port: u16,
+    /// Absent on the wire means TCP, and TCP is written as absent, so a TCP
+    /// entry has the bytes it had before this field existed.
+    #[serde(default, skip_serializing_if = "EgressTransport::is_tcp")]
+    pub transport: EgressTransport,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

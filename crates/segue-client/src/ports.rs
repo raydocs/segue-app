@@ -150,10 +150,29 @@ impl DisarmIntent {
     }
 }
 
+/// How an egress endpoint is dialled. A Hysteria 2 node needs UDP.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum EgressTransport {
+    #[default]
+    Tcp,
+    Udp,
+}
+
+impl EgressTransport {
+    fn is_tcp(&self) -> bool {
+        *self == Self::Tcp
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Egress {
     pub ip: String,
     pub port: u16,
+    /// Absent on the wire means TCP, and TCP is written as absent, so a TCP
+    /// entry has the bytes it had before this field existed.
+    #[serde(default, skip_serializing_if = "EgressTransport::is_tcp")]
+    pub transport: EgressTransport,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -302,10 +321,18 @@ mod tests {
             intent: ArmIntent::UserConnect,
             anchor_revision: 9,
             manifest_digest: "abc".to_owned(),
-            egress: vec![Egress {
-                ip: "203.0.113.10".to_owned(),
-                port: 443,
-            }],
+            egress: vec![
+                Egress {
+                    ip: "203.0.113.10".to_owned(),
+                    port: 443,
+                    transport: EgressTransport::Tcp,
+                },
+                Egress {
+                    ip: "203.0.113.11".to_owned(),
+                    port: 8443,
+                    transport: EgressTransport::Udp,
+                },
+            ],
             exit_ifaces: vec!["utun4".to_owned()],
             strict: false,
             evidence: ArmEvidence {
@@ -318,10 +345,16 @@ mod tests {
             json,
             concat!(
                 r#"{"schemaVersion":1,"generation":4,"intent":"user_connect","#,
-                r#""anchor_revision":9,"manifest_digest":"abc","egress":[{"ip":"203.0.113.10","port":443}],"#,
+                r#""anchor_revision":9,"manifest_digest":"abc","egress":[{"ip":"203.0.113.10","port":443},"#,
+                r#"{"ip":"203.0.113.11","port":8443,"transport":"udp"}],"#,
                 r#""exit_ifaces":["utun4"],"strict":false,"evidence":{"policy_version":7,"posture":"connecting"}}"#
             )
         );
+        assert_eq!(serde_json::from_str::<ArmRequest>(&json).unwrap(), arm);
+        assert!(serde_json::from_str::<Egress>(
+            r#"{"ip":"203.0.113.10","port":443,"transport":"icmp"}"#
+        )
+        .is_err());
 
         let disarm = DisarmRequest {
             schema_version: 1,

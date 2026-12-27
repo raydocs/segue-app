@@ -7,7 +7,7 @@ use std::process::{Command, Stdio};
 
 use windows_sys::Win32::Foundation::NO_ERROR;
 use windows_sys::Win32::NetworkManagement::IpHelper::{
-    ConvertInterfaceGuidToLuid, GetBestRoute2, MIB_IPFORWARD_ROW2,
+    ConvertInterfaceAliasToLuid, ConvertInterfaceGuidToLuid, GetBestRoute2, MIB_IPFORWARD_ROW2,
 };
 use windows_sys::Win32::NetworkManagement::Ndis::NET_LUID_LH;
 use windows_sys::Win32::Networking::WinSock::{
@@ -16,7 +16,7 @@ use windows_sys::Win32::Networking::WinSock::{
 use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
 use segue_helper::wfp::WfpPlan;
-use segue_helper::NrptRule;
+use segue_helper::{Guid, NrptRule};
 
 use segue_helper::Conflict;
 
@@ -25,18 +25,54 @@ use crate::guard_dns::{guard_addr, GuardRunner};
 use crate::machine::{Machine, NrptState, WfpState};
 use crate::paths::WINTUN_ADAPTER_GUID;
 
+/// How the tunnel adapter is found.
+enum Adapter {
+    Guid(Guid),
+    Alias(Vec<u16>),
+}
+
 pub struct WinMachine {
+    adapter: Adapter,
     wfp: Wfp,
     guard: GuardRunner,
 }
 
 impl WinMachine {
     pub fn open() -> io::Result<Self> {
+        Self::with_adapter(Adapter::Guid(WINTUN_ADAPTER_GUID))
+    }
+
+    /// For a core that names its adapter instead of fixing its GUID.
+    pub fn open_for_alias(alias: &str) -> io::Result<Self> {
+        Self::with_adapter(Adapter::Alias(super::wide(alias)))
+    }
+
+    fn with_adapter(adapter: Adapter) -> io::Result<Self> {
         Ok(Self {
+            adapter,
             wfp: Wfp::open()?,
             guard: GuardRunner::default(),
         })
     }
+}
+
+/// The LUID of the live adapter with this connection name.
+pub fn interface_luid(alias: &str) -> Option<u64> {
+    alias_luid(&super::wide(alias))
+}
+
+/// `alias` ends in NUL, as [`super::wide`] writes it.
+fn alias_luid(alias: &[u16]) -> Option<u64> {
+    let mut luid = NET_LUID_LH::default();
+    // SAFETY: `alias` is NUL-terminated and outlives the call.
+    let code = unsafe { ConvertInterfaceAliasToLuid(alias.as_ptr(), &mut luid) };
+    live(code, luid)
+}
+
+fn live(code: u32, luid: NET_LUID_LH) -> Option<u64> {
+    // SAFETY: every bit pattern is a valid `Value`.
+    let value = unsafe { luid.Value };
+    (code == 0 && value != 0).then_some(value)
 }
 
 impl Machine for WinMachine {
@@ -79,11 +115,14 @@ impl Machine for WinMachine {
     }
 
     fn tunnel_luid(&mut self) -> Option<u64> {
-        let adapter = guid(WINTUN_ADAPTER_GUID);
-        let mut luid = NET_LUID_LH { Value: 0 };
-        let code = unsafe { ConvertInterfaceGuidToLuid(&adapter, &mut luid) };
-        let value = unsafe { luid.Value };
-        (code == 0 && value != 0).then_some(value)
+        let guid = match &self.adapter {
+            Adapter::Guid(id) => guid(*id),
+            Adapter::Alias(alias) => return alias_luid(alias),
+        };
+        let mut luid = NET_LUID_LH::default();
+        // SAFETY: both pointers are valid for the call.
+        let code = unsafe { ConvertInterfaceGuidToLuid(&guid, &mut luid) };
+        live(code, luid)
     }
 
     fn conflicts(&mut self, own_luid: Option<u64>) -> Vec<Conflict> {

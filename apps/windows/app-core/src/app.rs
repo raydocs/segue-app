@@ -36,6 +36,11 @@ pub const EXPORT_DIAGNOSTICS_TIMEOUT: Duration = Duration::from_secs(20);
 /// How long one `status_wait` may hold when nothing changes. The local
 /// survey (proxy settings) is read at least this often.
 pub const STATUS_WAIT: Duration = Duration::from_secs(30);
+/// How often the ticket's age is looked at, and how often an expired one is
+/// tried again.
+const RENEW_CHECK: Duration = Duration::from_secs(60);
+/// The wait after a failed renewal while the old ticket still works.
+const RENEW_RETRY: Duration = Duration::from_secs(300);
 
 pub struct App {
     model: Mutex<Model>,
@@ -47,6 +52,24 @@ pub struct App {
     telemetry: Arc<Telemetry>,
     /// From the service's last `diagnostics_read`.
     service_build: Mutex<Option<String>>,
+    product: AppProduct,
+}
+
+/// How a product built on this app signs its diagnostics.
+#[derive(Debug, Clone, Copy)]
+pub struct AppProduct {
+    /// The zip is `<slug>-diagnostics-<time>.zip`.
+    pub slug: &'static str,
+    pub version: &'static str,
+}
+
+impl Default for AppProduct {
+    fn default() -> Self {
+        Self {
+            slug: "segue",
+            version: env!("CARGO_PKG_VERSION"),
+        }
+    }
 }
 
 /// What the window renders: the protection view, the account beside it,
@@ -80,7 +103,13 @@ impl App {
             updater: OnceLock::new(),
             telemetry: Arc::new(Telemetry::new(None)),
             service_build: Mutex::new(None),
+            product: AppProduct::default(),
         }
+    }
+
+    pub fn with_product(mut self, product: AppProduct) -> Self {
+        self.product = product;
+        self
     }
 
     pub fn with_telemetry(mut self, telemetry: Telemetry) -> Self {
@@ -455,17 +484,25 @@ impl App {
         let dir = default_export_dir(home.as_deref());
         let state_dir = default_state_dir();
         let _ = self
-            .export_diagnostics_with(&dir, Some(&state_dir), home.as_deref(), unix_now_secs())
+            .export_diagnostics_with(
+                &dir,
+                Some(&state_dir),
+                home.as_deref(),
+                unix_now_secs(),
+                &[],
+            )
             .await;
         self.view()
     }
 
+    /// `secrets` are cut out of every text, beside what is always redacted.
     pub async fn export_diagnostics_with(
         &self,
         directory: &Path,
         fallback_state_dir: Option<&Path>,
         home: Option<&str>,
         now_secs: u64,
+        secrets: &[&str],
     ) -> Option<PathBuf> {
         let snapshot = {
             let mut m = self.model();
@@ -500,13 +537,14 @@ impl App {
             };
 
         let written = write_diagnostics_zip(
+            self.product,
             directory,
             snapshot,
             payload,
             collection_note,
             now_secs,
             home,
-            &[],
+            secrets,
         );
 
         let mut m = self.model();
@@ -654,6 +692,24 @@ impl App {
         };
         self.account.end();
         installed
+    }
+
+    /// While protection is on, renew the device ticket before it runs out;
+    /// the service puts it into the running kernel. Quiet: a failure shows
+    /// nothing and is tried again. Returns how long to wait before the next
+    /// call.
+    pub async fn renew_ticket_if_due(&self) -> Duration {
+        if !self.model().armed() || !self.account.ticket_renewal_due() {
+            return RENEW_CHECK;
+        }
+        let before = self.account.notice();
+        let renewed = self.sync().await;
+        self.account.restore_notice(before);
+        if renewed || self.account.ticket_expired() {
+            RENEW_CHECK
+        } else {
+            RENEW_RETRY
+        }
     }
 
     /// Sign out through the cloud; disarm with `sign_out` only once the
@@ -1070,7 +1126,13 @@ mod tests {
             .to_string_lossy()
             .into_owned();
         let zip_path = failing
-            .export_diagnostics_with(&export_dir, None, Some(&home_str), 1_700_000_500)
+            .export_diagnostics_with(
+                &export_dir,
+                None,
+                Some(&home_str),
+                1_700_000_500,
+                &["203.0.113.77"],
+            )
             .await
             .unwrap();
         let after = failing.view();
@@ -1109,6 +1171,7 @@ mod tests {
                 Some(&fallback_state),
                 Some(&home_str),
                 1_700_000_600,
+                &[],
             )
             .await
             .unwrap();
@@ -1232,6 +1295,9 @@ mod tests {
             }
             fn connect(&self) {}
             fn wake(&self) {}
+            fn renew_ticket(&self) -> bool {
+                false
+            }
         }
 
         #[derive(Default)]
@@ -1581,6 +1647,55 @@ mod tests {
         assert_eq!(app.refresh().await.phase, Phase::Off, "cancel never armed");
         assert_eq!(app.connect().await.phase, Phase::Connecting);
         assert_eq!(fake.bundles(), 1, "a fresh ticket needs no second sync");
+    }
+
+    /// An armed PC left alone renews the ticket in its last hour. A failure
+    /// changes nothing the user sees and is tried again, sooner once the
+    /// ticket has run out.
+    #[tokio::test(start_paused = true)]
+    async fn an_armed_pc_renews_its_ticket_before_it_runs_out() {
+        use crate::account::test_cloud;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static CLOCK: AtomicU64 = AtomicU64::new(0);
+        let bootstrap: serde_json::Value = serde_json::from_str(test_cloud::BOOTSTRAP).unwrap();
+        CLOCK.store(bootstrap["server_time"].as_u64().unwrap(), Ordering::SeqCst);
+        let cloud = test_cloud::TestCloud::new();
+        let fake = Arc::new(FakeService::new("off"));
+        let account = Account::new(
+            Some(test_cloud::config()),
+            Some(Box::new(cloud.clone())),
+            Box::new(crate::account::MemoryCredentials::default()),
+            None,
+            || CLOCK.load(Ordering::SeqCst),
+            "Test-PC".into(),
+        );
+        let app = App::with_env(
+            Transport::Fake(Arc::clone(&fake)),
+            Arc::new(FakeUserEnv::from_scenario("off")),
+            account,
+        );
+        app.start_sign_in("user@example.com".into()).await;
+        app.verify_code("123456".into()).await;
+        CLOCK.fetch_add(app.account.ticket_left().unwrap() - 600, Ordering::SeqCst);
+        assert_eq!(app.renew_ticket_if_due().await, RENEW_CHECK);
+        assert_eq!(fake.bundles(), 1, "off: connect syncs when it has to");
+
+        app.connect().await;
+        assert_eq!(app.renew_ticket_if_due().await, RENEW_CHECK);
+        assert_eq!(fake.bundles(), 2, "ten minutes left");
+
+        let good = cloud.bootstrap.lock().unwrap().take();
+        app.account.note("earlier");
+        assert_eq!(app.renew_ticket_if_due().await, RENEW_RETRY);
+        CLOCK.fetch_add(600, Ordering::SeqCst);
+        assert_eq!(app.renew_ticket_if_due().await, RENEW_CHECK, "expired");
+        assert_eq!(fake.bundles(), 2);
+        assert_eq!(app.account.view().error.as_deref(), Some("earlier"));
+
+        *cloud.bootstrap.lock().unwrap() = good;
+        CLOCK.fetch_sub(1200, Ordering::SeqCst);
+        app.renew_ticket_if_due().await;
+        assert_eq!(fake.bundles(), 3);
     }
 
     #[tokio::test(start_paused = true)]

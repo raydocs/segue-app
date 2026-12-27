@@ -261,7 +261,8 @@ read.
 ```
 POST /v1/arm     {"schemaVersion":1, "generation":G, "intent":"user_connect",
                   "anchor_revision":R, "manifest_digest":"<hex>",
-                  "egress":[{"ip":"…","port":443}, …],
+                  "egress":[{"ip":"…","port":443},
+                            {"ip":"…","port":443,"transport":"udp"}, …],
                   "exit_ifaces":["utun4"], "strict":false,
                   "evidence":{"policy_version":V,"posture":"connecting"}}
 POST /v1/disarm  {"schemaVersion":1, "generation":G,
@@ -278,6 +279,9 @@ Semantics, all lifted from Tono's helper because each encodes a shipped failure:
   refuses unknown fields (`validateKillSwitchArmFields`,
   `tooling/scripts/core-helper/main.swift:72-76`) and refuses to arm a strict
   grant when the core is not running (`SocketServer.swift:960-963`).
+* **`transport` is `tcp` or `udp`; absent means `tcp`.** The endpoints come
+  from the plan being armed (`KernelPlan::egress`), plus any the shell
+  configured, so switching to a Hysteria 2 node asks for UDP.
 * **`disarm` is refused without an explicit intent**, and the only intents are
   `user_disconnect`, `sign_out` and `quit`. Tono's helper routes are
   `POST /killswitch/arm`, `/disarm`, `/release`, `/quit`

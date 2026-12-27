@@ -12,15 +12,28 @@ final class NetworkPathWatch {
     private let queue = DispatchQueue(label: "segue.network-path-watch", qos: .utility)
     private let onRecovery: () -> Void
     private var filter = PathRecoveryFilter()
+    private let lock = NSLock()
+    private var usable = true
 
     init(onRecovery: @escaping () -> Void) {
         self.onRecovery = onRecovery
     }
 
+    /// Whether the last path update was satisfied. True before the first.
+    var isUsable: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return usable
+    }
+
     func start() {
         monitor.pathUpdateHandler = { [weak self] path in
             guard let self else { return }
-            if self.filter.update(Self.signature(path)) {
+            let signature = Self.signature(path)
+            self.lock.lock()
+            self.usable = signature != nil
+            self.lock.unlock()
+            if self.filter.update(signature) {
                 self.onRecovery()
             }
         }

@@ -219,7 +219,9 @@ function Assert-AiHeld([string]$Context) {
     Assert ($tunnel -contains $t.Substring(5)) "$Context`: TCP to AI CIDR $AiIp left from $($t.Substring(5)), not the Segue tunnel ($($tunnel -join ','))"
     return
   }
-  Assert ($t -eq "refused:10013") "$Context`: TCP to AI CIDR $AiIp was $t, expected refused:10013 (WFP block) or the tunnel"
+  # With no default route left the stack answers before WFP is asked.
+  $noRoute = $t -eq "refused:10051" -and $null -eq (Get-NetRoute -DestinationPrefix "0.0.0.0/0" -PolicyStore ActiveStore -ErrorAction SilentlyContinue)
+  Assert ($noRoute -or $t -eq "refused:10013") "$Context`: TCP to AI CIDR $AiIp was $t, expected refused:10013 (WFP block) or the tunnel"
 }
 
 function Assert-Ordinary([string]$Context) {
@@ -263,6 +265,20 @@ function Intent-Hash { return (Get-FileHash -LiteralPath (Join-Path $StateDir "a
 # The shipped updater from the payload, as SegueSetup runs it, so pruning an
 # old bin\<build> never removes the running updater.
 function Updater { return (Join-Path $StageDir "payload\bin\segue-update.exe") }
+
+# The relay of -BundleDir (make-bundle.py) and the Home line behind it, which
+# answers in place of every AI address. Rows stop and start the relay.
+$Flow = (Resolve-Path (Join-Path $PSScriptRoot "..\..\..\..\scripts\e2e\flow.py")).Path
+$RelayExe = if ($BundleDir -ne "") { Join-Path $BundleDir "segue-relay.exe" } else { "" }
+function Start-Fixture-Relay {
+  if ($null -eq $script:HomeLine) {
+    $script:HomeLine = Start-Process python -ArgumentList "`"$Flow`" home 18081" -PassThru -WindowStyle Hidden
+  }
+  $n = Get-Random
+  $null = Start-Process $RelayExe -ArgumentList "run `"$(Join-Path $BundleDir 'relay.json')`"" -PassThru -WindowStyle Hidden `
+    -RedirectStandardOutput (Join-Path $WorkDir "relay-$n.out.log") -RedirectStandardError (Join-Path $WorkDir "relay-$n.err.log")
+}
+function Stop-Fixture-Relay { Get-Process segue-relay -ErrorAction SilentlyContinue | Stop-Process -Force }
 
 # ---- results -------------------------------------------------------------
 
@@ -412,6 +428,7 @@ Row "tunnel-connected" {
   if ($BundleDir -eq "") { Skip "needs -BundleDir with install-bundle.json and a reachable relay" }
   $r = Invoke-Pipe "segue-service" ([IO.File]::ReadAllText((Join-Path $BundleDir "install-bundle.json")))
   Assert ($r.kind -ne "error") "install_bundle: $($r.error.code) $($r.error.message)"
+  if (Test-Path -LiteralPath $RelayExe) { Start-Fixture-Relay }
   $ok = Wait-Until { (Get-Status).ai_layer -eq "tunnel" } 60
   Assert $ok ("no tunnel: " + (Status-Line (Get-Status)))
   Assert-Ordinary "tunnel"
@@ -429,6 +446,191 @@ Row "kill-kernel" {
   $ok = Wait-Until { $s = Get-Status; $s.ai_layer -eq "tunnel" -and (Get-Process segue-kernel -ErrorAction SilentlyContinue).Id -ne $k.Id } 30
   Assert $ok ("no recovery: " + (Status-Line (Get-Status)))
   "names failed fast and AI CIDR dropped while down; tunnel back"
+}
+
+# ---- outages ---------------------------------------------------------------
+# Each row takes something away for a while and gives it back. Nothing here
+# commands the service after that: the session has to come back by itself, and
+# AI traffic must not leave outside the tunnel in between.
+
+function Test-Flow { return (Invoke-Native "python" @($Flow, "watch", $AiIp, "80", "2") 15000).Code -eq 0 }
+
+function Kernel-Line($s) { return "kernel=$($s.kernel.state) pid=$($s.kernel.pid) exit=$($s.kernel.last_exit) layer=$($s.ai_layer)" }
+
+# Runs $Begin, waits $Away seconds, runs $End, and waits for a new AI flow.
+function Test-Outage([scriptblock]$Begin, [scriptblock]$End, [int]$Away, [int]$Limit) {
+  if ($RelayExe -eq "" -or -not (Test-Path -LiteralPath $RelayExe)) { Skip "needs -BundleDir with segue-relay.exe and relay.json" }
+  $ok = Wait-Until { Test-Flow } 60
+  Assert $ok ("no AI flow before the outage: " + (Kernel-Line (Get-Status)))
+  $before = Kernel-Line (Get-Status)
+  $watchOut = Join-Path $WorkDir "watch.txt"
+  $watch = Start-Process python -ArgumentList "`"$Flow`" watch $AiIp 80 $($Away + 30)" -RedirectStandardOutput $watchOut -PassThru -WindowStyle Hidden
+  Start-Sleep 3
+  $during = "?"
+  try {
+    & $Begin
+    $until = (Get-Date).AddSeconds($Away)
+    Start-Sleep 2
+    Assert-AiHeld "during the outage"
+    while ((Get-Date) -lt $until) { Start-Sleep -Milliseconds 200 }
+    $during = Kernel-Line (Get-Status)
+    Assert-AiHeld "at the end of the outage"
+  } finally { & $End }
+  $sw = [Diagnostics.Stopwatch]::StartNew()
+  $ok = Wait-Until { Test-Flow } $Limit
+  $took = [math]::Round($sw.Elapsed.TotalSeconds, 1)
+  $null = $watch.WaitForExit(($Away + 40) * 1000)
+  $line = "before $before; during $during; after $(Kernel-Line (Get-Status)); open connection: $((Get-Content $watchOut) -join ' ')"
+  Assert $ok "no AI flow $Limit s after it came back; $line"
+  Assert-AiHeld "after the outage"
+  Assert-Ordinary "after the outage"
+  "recovered in $took s; $line"
+}
+
+$DefaultRoutes = @()
+function Remove-DefaultRoutes {
+  $script:DefaultRoutes = @(Get-NetRoute -DestinationPrefix "0.0.0.0/0" -PolicyStore ActiveStore | Where-Object { $_.InterfaceAlias -ne "Segue" })
+  $script:DefaultRoutes | Remove-NetRoute -Confirm:$false
+}
+function Restore-DefaultRoutes {
+  foreach ($r in $script:DefaultRoutes) {
+    New-NetRoute -DestinationPrefix "0.0.0.0/0" -InterfaceIndex $r.InterfaceIndex -NextHop $r.NextHop -RouteMetric $r.RouteMetric -PolicyStore ActiveStore -ErrorAction SilentlyContinue | Out-Null
+  }
+}
+
+Row "outage-relay-5s" { Test-Outage { Stop-Fixture-Relay } { Start-Fixture-Relay } 5 15 }
+
+# Past the watchdog's 12 s: the service stops the kernel and retries after 30 s.
+Row "outage-relay-30s" { Test-Outage { Stop-Fixture-Relay } { Start-Fixture-Relay } 30 60 }
+
+Row "outage-network-25s" {
+  Test-Outage { Stop-Fixture-Relay; Remove-DefaultRoutes } { Restore-DefaultRoutes; Start-Fixture-Relay } 25 60
+}
+
+# What a boot or a crash before Wi-Fi is up looks like.
+Row "outage-start-without-network" {
+  Test-Outage {
+    Stop-Fixture-Relay; Remove-DefaultRoutes
+    Get-Process segue-kernel -ErrorAction SilentlyContinue | Stop-Process -Force
+  } { Restore-DefaultRoutes; Start-Fixture-Relay } 40 60
+}
+
+Row "idle-200s" {
+  if ($RelayExe -eq "" -or -not (Test-Path -LiteralPath $RelayExe)) { Skip "needs -BundleDir with segue-relay.exe and relay.json" }
+  Assert (Wait-Until { Test-Flow } 60) ("no AI flow: " + (Kernel-Line (Get-Status)))
+  $before = (Get-Status).kernel.pid
+  $r = Invoke-Native "python" @($Flow, "idle", $AiIp, "80", "200") 260000
+  $s = Get-Status
+  Assert ($r.Code -eq 0) "the idle connection did not answer: $($r.Out) $(Kernel-Line $s)"
+  Assert ($s.kernel.pid -eq $before) "the kernel was replaced: $before -> $(Kernel-Line $s)"
+  ($r.Out -split "`r?`n" | Where-Object { $_ }) -join "; "
+}
+
+# The relay goes away under an open AI stream for 8 s, and nothing on this
+# machine asks for a new AI flow: the service itself has to bring the session
+# back, before the 12 s watchdog. (A kernel with no session does not notice.)
+Row "outage-quiet-8s" {
+  if ($RelayExe -eq "" -or -not (Test-Path -LiteralPath $RelayExe)) { Skip "needs -BundleDir with segue-relay.exe and relay.json" }
+  Assert (Wait-Until { Test-Flow } 60) ("no AI flow: " + (Kernel-Line (Get-Status)))
+  $before = (Get-Status).kernel.pid
+  $null = Start-Process python -ArgumentList "`"$Flow`" watch $AiIp 80 9" -PassThru -WindowStyle Hidden
+  Start-Sleep 3
+  Stop-Fixture-Relay
+  Start-Sleep 8
+  $during = Kernel-Line (Get-Status)
+  $noticed = (Get-Status).ai_layer -ne "tunnel"
+  Start-Fixture-Relay
+  $sw = [Diagnostics.Stopwatch]::StartNew()
+  $ok = Wait-Until { (Get-Status).ai_layer -eq "tunnel" } 15
+  $took = [math]::Round($sw.Elapsed.TotalSeconds, 1)
+  $line = "pid before $before; during $during; after $(Kernel-Line (Get-Status))"
+  Assert $noticed "the kernel did not notice the outage; $line"
+  Assert $ok "not connected 15 s after the relay came back; $line"
+  Assert ((Get-Status).kernel.pid -eq $before) "the kernel was replaced; $line"
+  "connected again in $took s; $line"
+}
+
+# ---- device ticket ---------------------------------------------------------
+
+$DeviceTicket = Join-Path $StateDir "config\device.ticket"
+function New-Ticket([int]$Ttl) {
+  $r = Invoke-Native $RelayExe @("issue-ticket", "--key", (Join-Path $BundleDir "relay.key"), "--key-id", "1", "--device", "7", "--classes", "ai,overseas", "--ttl", "$Ttl")
+  Assert ($r.Code -eq 0) "issue-ticket: $($r.Err)"
+  return $r.Out.Trim()
+}
+
+# Installs a bundle with a new 24 h ticket and nothing else new.
+function Install-Bundle([string]$File) {
+  $bundle = [IO.File]::ReadAllText((Join-Path $BundleDir $File)) | ConvertFrom-Json
+  $bundle.install_bundle.device_ticket = New-Ticket 86400
+  $r = Invoke-Pipe "segue-service" ($bundle | ConvertTo-Json -Compress -Depth 8)
+  Assert ($r.kind -ne "error") "install_bundle: $($r.error.code) $($r.error.message)"
+}
+
+# A kernel that knows only a ticket of $Ttl seconds. The service refuses to
+# install one that short, so it goes into the file and the kernel starts anew.
+function Start-ShortTicket([int]$Ttl) {
+  $old = (Get-Process segue-kernel -ErrorAction Stop).Id
+  [IO.File]::WriteAllText($DeviceTicket, (New-Ticket $Ttl), $Utf8)
+  Stop-Process -Id $old -Force
+  $ok = Wait-Until { (Get-Process segue-kernel -ErrorAction SilentlyContinue).Id -notin @($null, $old) -and (Test-Flow) } 30
+  Assert $ok ("no AI flow with the short ticket: " + (Kernel-Line (Get-Status)))
+}
+
+Row "ticket-renewed-live" {
+  if ($RelayExe -eq "" -or -not (Test-Path -LiteralPath $RelayExe)) { Skip "needs -BundleDir with segue-relay.exe and relay.json" }
+  Assert (Wait-Until { Test-Flow } 60) ("no AI flow: " + (Kernel-Line (Get-Status)))
+  $ttl = 75
+  $expires = (Get-Date).AddSeconds($ttl)
+  Start-ShortTicket $ttl
+  $before = (Get-Status).kernel.pid
+  $aiOut = Join-Path $WorkDir "ticket-ai.txt"; $webOut = Join-Path $WorkDir "ticket-web.txt"
+  $ai = Start-Process python -ArgumentList "`"$Flow`" watch $AiIp 80 90" -RedirectStandardOutput $aiOut -PassThru -WindowStyle Hidden
+  $web = Start-Process python -ArgumentList "`"$Flow`" web example.com 80 30" -RedirectStandardOutput $webOut -PassThru -WindowStyle Hidden
+  $null = $ai.Handle, $web.Handle  # keeps ExitCode readable after they end
+  Start-Sleep 6
+  Install-Bundle "install-bundle.json"
+  Assert ((Get-Date) -lt $expires) "the old ticket ran out before the renewal"
+  Assert (Test-Flow) "no new AI flow right after the renewal"
+  $null = $ai.WaitForExit(120000); $null = $web.WaitForExit(60000)
+  $line = "AI stream: $((Get-Content $aiOut) -join ' '); ordinary: $((Get-Content $webOut) -join ' '); pid $before, $(Kernel-Line (Get-Status))"
+  Assert ((Get-Date) -gt $expires) "the old ticket is still valid"
+  Assert ((Get-Status).kernel.pid -eq $before) "the kernel was replaced; $line"
+  Assert ($ai.ExitCode -eq 0 -and $web.ExitCode -eq 0) "a connection was cut; $line"
+  Assert (Test-Flow) "no new AI flow after the old ticket ran out; $line"
+  # A new relay has no session of ours, so this one is opened with the ticket.
+  Stop-Fixture-Relay; Start-Sleep 2; Start-Fixture-Relay
+  Assert (Wait-Until { Test-Flow } 15) "the renewed ticket opened no new session; $(Kernel-Line (Get-Status))"
+  Assert ((Get-Status).kernel.pid -eq $before) "the kernel was replaced after the relay restart; $(Kernel-Line (Get-Status))"
+  $line
+}
+
+# The control for the row above: the relay does refuse an expired ticket, and
+# a renewal ends that too.
+Row "ticket-expired-then-renewed" {
+  if ($RelayExe -eq "" -or -not (Test-Path -LiteralPath $RelayExe)) { Skip "needs -BundleDir with segue-relay.exe and relay.json" }
+  Assert (Wait-Until { Test-Flow } 60) ("no AI flow: " + (Kernel-Line (Get-Status)))
+  $expires = (Get-Date).AddSeconds(40)
+  Start-ShortTicket 40
+  while ((Get-Date) -lt $expires.AddSeconds(2)) { Start-Sleep -Milliseconds 200 }
+  Stop-Fixture-Relay; Start-Sleep 1; Start-Fixture-Relay
+  Assert (-not (Wait-Until { Test-Flow } 8)) "an expired ticket opened a new session"
+  $during = Kernel-Line (Get-Status)
+  Assert-AiHeld "expired ticket"
+  Install-Bundle "install-bundle.json"
+  $sw = [Diagnostics.Stopwatch]::StartNew()
+  Assert (Wait-Until { Test-Flow } 30) "no AI flow after the renewal; expired: $during; now $(Kernel-Line (Get-Status))"
+  "refused while expired ($during); back $([math]::Round($sw.Elapsed.TotalSeconds, 1)) s after the renewal, $(Kernel-Line (Get-Status))"
+}
+
+Row "policy-change-restarts-kernel" {
+  if ($RelayExe -eq "" -or -not (Test-Path -LiteralPath $RelayExe)) { Skip "needs -BundleDir with segue-relay.exe and relay.json" }
+  Assert (Wait-Until { Test-Flow } 60) ("no AI flow: " + (Kernel-Line (Get-Status)))
+  $before = (Get-Status).kernel.pid
+  Install-Bundle "install-bundle-2.json"
+  $ok = Wait-Until { $k = (Get-Status).kernel.pid; $k -and $k -ne $before -and (Test-Flow) } 45
+  Assert $ok "still the old kernel, or no AI flow: pid before $before; $(Kernel-Line (Get-Status))"
+  "pid $before -> $(Kernel-Line (Get-Status))"
 }
 
 Row "kill-service" {

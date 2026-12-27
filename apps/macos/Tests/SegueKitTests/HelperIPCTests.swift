@@ -17,7 +17,12 @@ final class HelperIPCTests: XCTestCase {
         XCTAssertEqual(arm.intent, .userConnect)
         XCTAssertEqual(arm.anchorRevision, 3)
         XCTAssertEqual(arm.manifestDigest, "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff")
-        XCTAssertEqual(arm.egress, [EgressEndpoint(ip: "192.0.2.10", port: 443)])
+        XCTAssertEqual(arm.egress, [
+            EgressEndpoint(ip: "192.0.2.10", port: 443),
+            EgressEndpoint(ip: "192.0.2.11", port: 8443, transport: .udp),
+        ])
+        let tcp = try JSONEncoder().encode(arm.egress[0])
+        XCTAssertFalse(String(decoding: tcp, as: UTF8.self).contains("transport"))
         XCTAssertEqual(arm.exitIfaces, ["utun4"])
         XCTAssertFalse(arm.strict)
         XCTAssertEqual(arm.evidence.policyVersion, 7)

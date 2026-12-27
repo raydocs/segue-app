@@ -75,8 +75,11 @@ func app() -> (AXUIElement, pid_t)? {
     return (AXUIElementCreateApplication(running.processIdentifier), running.processIdentifier)
 }
 
+/// The pointer rests on the status item after a click, so the item's tooltip
+/// shows up as a window too.
 func windows(_ app: AXUIElement) -> [AXUIElement] {
-    (attribute(app, kAXWindowsAttribute) as? [AXUIElement]) ?? []
+    ((attribute(app, kAXWindowsAttribute) as? [AXUIElement]) ?? [])
+        .filter { text(attribute($0, kAXRoleAttribute)) != "AXHelpTag" }
 }
 
 func elements() -> [Element] {
@@ -134,7 +137,7 @@ func fail(_ message: String) -> Never {
 
 let args = Array(CommandLine.arguments.dropFirst())
 guard let command = args.first else {
-    FileHandle.standardError.write(Data("usage: segue_ui open|close|dump|texts|press <label>|has <text>\n".utf8))
+    FileHandle.standardError.write(Data("usage: segue_ui open|close|dump|texts|probe|press <label>|has <text>\n".utf8))
     exit(2)
 }
 guard AXIsProcessTrusted() else {
@@ -169,6 +172,19 @@ case "dump":
 case "texts":
     for element in elements() where !element.label.isEmpty {
         print(element.label)
+    }
+case "probe":
+    // Why the popover cannot be read: is the app there, does it have a
+    // status item on the screen, and has it any window?
+    for running in NSRunningApplication.runningApplications(withBundleIdentifier: bundleID) {
+        print("pid=\(running.processIdentifier) launched=\(running.isFinishedLaunching)")
+    }
+    guard let (application, _) = app() else { fail("Segue is not running") }
+    print("status_item=\(statusItemCenter(application).map { "\($0)" } ?? "none")")
+    for window in windows(application) {
+        var out: [Element] = []
+        walk(window, into: &out)
+        print("window role=\(text(attribute(window, kAXRoleAttribute))) elements=\(out.count)")
     }
 case "press":
     guard args.count == 2 else { exit(2) }

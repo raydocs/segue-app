@@ -179,13 +179,43 @@ public enum DisarmReason: String, Codable, Equatable, Sendable {
     case quit
 }
 
+public enum EgressTransport: String, Codable, Equatable, Sendable {
+    case tcp
+    case udp
+}
+
 public struct EgressEndpoint: Codable, Equatable, Sendable {
     public var ip: String
     public var port: UInt16
+    /// Absent on the wire means TCP, and TCP is written as absent.
+    public var transport: EgressTransport
 
-    public init(ip: String, port: UInt16) {
+    enum CodingKeys: String, CodingKey {
+        case ip
+        case port
+        case transport
+    }
+
+    public init(ip: String, port: UInt16, transport: EgressTransport = .tcp) {
         self.ip = ip
         self.port = port
+        self.transport = transport
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        ip = try container.decode(String.self, forKey: .ip)
+        port = try container.decode(UInt16.self, forKey: .port)
+        transport = try container.decodeIfPresent(EgressTransport.self, forKey: .transport) ?? .tcp
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(ip, forKey: .ip)
+        try container.encode(port, forKey: .port)
+        if transport != .tcp {
+            try container.encode(transport, forKey: .transport)
+        }
     }
 }
 

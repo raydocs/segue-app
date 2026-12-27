@@ -7,7 +7,7 @@
     "intent": "user_connect",
     "anchor_revision": 3,
     "manifest_digest": "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
-    "egress": [{"ip": "192.0.2.10", "port": 443}],
+    "egress": [{"ip": "192.0.2.10", "port": 443}, {"ip": "192.0.2.11", "port": 8443, "transport": "udp"}],
     "exit_ifaces": ["utun4"],
     "strict": false,
     "evidence": {"policy_version": 7, "posture": "connecting"}

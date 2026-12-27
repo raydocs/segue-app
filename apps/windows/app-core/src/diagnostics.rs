@@ -20,6 +20,7 @@ use serde::{Deserialize, Serialize};
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 
+use crate::app::AppProduct;
 use crate::protocol::{
     DiagnosticsDump, DiagnosticsFile, DiagnosticsPayload, HelperStatus, KernelStatus,
     PROTOCOL_VERSION,
@@ -201,7 +202,9 @@ fn read_bounded_utf8(path: &Path, max_bytes: usize) -> Option<String> {
     Some(String::from_utf8_lossy(slice).into_owned())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn write_diagnostics_zip(
+    product: AppProduct,
     directory: &Path,
     snapshot: SnapshotInput,
     payload: DiagnosticsPayload,
@@ -221,7 +224,7 @@ pub fn write_diagnostics_zip(
         schema_version: 1,
         exported_at: iso_timestamp(now_secs),
         versions: DiagnosticsVersions {
-            app_version: env!("CARGO_PKG_VERSION").to_owned(),
+            app_version: product.version.to_owned(),
             service_version: (!payload.service_version.is_empty())
                 .then_some(payload.service_version),
             installed_build: payload.installed_build,
@@ -307,10 +310,11 @@ pub fn write_diagnostics_zip(
     }
 
     let archive = ZipStore::archive(&redacted_files, now_secs);
-    let filename = format!("segue-diagnostics-{}.zip", file_stamp(now_secs));
+    let filename = format!("{}-diagnostics-{}.zip", product.slug, file_stamp(now_secs));
     let dest = directory.join(filename);
     let tmp = directory.join(format!(
-        ".segue-diagnostics-{}-{}.tmp",
+        ".{}-diagnostics-{}-{}.tmp",
+        product.slug,
         std::process::id(),
         now_secs
     ));
@@ -1131,6 +1135,7 @@ mod tests {
         };
 
         let path = write_diagnostics_zip(
+            AppProduct::default(),
             &dir,
             snapshot,
             payload,

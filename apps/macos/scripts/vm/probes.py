@@ -187,10 +187,27 @@ def cmd_serve(argv):
             client.close()
 
 
+def cmd_install_bundle(argv):
+    """Send the installed files back as an install_bundle, with this ticket and policy."""
+    path, support, ticket, policy = argv[:4]
+
+    def read(name):
+        with open(name, encoding="utf-8", newline="") as handle:
+            return handle.read()
+
+    return cmd_helper([path, json.dumps({"version": 1, "kind": "install_bundle", "install_bundle": {
+        "schemaVersion": 1,
+        "kernel_config_json": read(os.path.join(support, "kernel.json")),
+        "policy_bundle_json": read(policy),
+        "device_ticket": read(ticket).strip(),
+        "ai_lock_extra_text": read(os.path.join(support, "ai-lock.extra.txt")),
+    }}), 30.0])
+
+
 def cmd_helper(argv):
-    path, payload = argv
+    path, payload = argv[:2]
     sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    sock.settimeout(2.0)
+    sock.settimeout(argv[2] if len(argv) > 2 else 2.0)
     try:
         sock.connect(path)
         sock.sendall(payload.encode("utf-8") + b"\n")
@@ -839,6 +856,7 @@ def main(argv):
         "udp-echo": (2, cmd_udp_echo),
         "serve": (3, cmd_serve),
         "helper": (2, cmd_helper),
+        "install-bundle": (4, cmd_install_bundle),
         "forward": (4, cmd_forward),
         "kernel-status": (1, cmd_kernel_status),
         "relay-metrics": (1, cmd_relay_metrics),

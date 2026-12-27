@@ -12,6 +12,9 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine as _;
+use segue_client::seal;
 use segue_helper::nrpt::{is_segue_key, GUARD_DNS, KERNEL_DNS};
 use segue_helper::wfp::{Lifetime, WfpPlan};
 use segue_helper::{Guid, KernelState, NrptRule, ObservedNrptRule};
@@ -23,7 +26,7 @@ use segue_service::paths::Paths;
 use segue_service::protocol::decode_request;
 use segue_service::release::{Restorer, ServiceControl};
 use segue_service::service::Service;
-use serde_json::Value;
+use serde_json::{json, Value};
 
 const LIST: &str =
     "suffix anthropic.com\nsuffix openai.com\ncidr 160.79.104.0/23\ncidr 2607:6bc0::/48\n";
@@ -44,6 +47,10 @@ struct KernelSim {
     connects: u32,
     /// `POST /v1/wake` requests the running child received.
     wakes: u32,
+    /// `POST /v1/ticket` requests the running child took, and whether it
+    /// answers them (an older kernel does not).
+    renewals: u32,
+    old_kernel: bool,
 }
 
 type Kernel = Arc<Mutex<KernelSim>>;
@@ -118,6 +125,12 @@ impl KernelControl for FakeControl {
         if sim.pid.is_some() {
             sim.wakes += 1;
         }
+    }
+    fn renew_ticket(&self) -> bool {
+        let mut sim = self.0.lock().unwrap();
+        let taken = sim.pid.is_some() && !sim.old_kernel;
+        sim.renewals += u32::from(taken);
+        taken
     }
 }
 
@@ -368,6 +381,60 @@ fn status(svc: &mut Service<FakeMachine>) -> Value {
     request(svc, r#"{"version":1,"kind":"status_read"}"#)["status"].clone()
 }
 
+/// Signed bundles for a rig's service, whose trust they set up.
+struct Bundles {
+    seed: [u8; 32],
+    now: u64,
+}
+
+impl Bundles {
+    fn new(rig: &Rig) -> Self {
+        let seed = seal::seed_from_label("segue-windows-scenario");
+        let key = json!([{"key_id": 1, "public_key": STANDARD.encode(seal::public_key(&seed))}]);
+        let cloud = json!({
+            "api_urls": ["https://cloud.example"],
+            "catalog_public_keys": key,
+            "policy_public_keys": key,
+            "ticket_public_keys": key,
+        });
+        std::fs::write(rig.paths.cloud_config(), cloud.to_string()).unwrap();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        Self { seed, now }
+    }
+
+    /// `install_bundle` with this policy version and the `serial`-th ticket.
+    fn install(&self, svc: &mut Service<FakeMachine>, policy: u64, serial: u64) -> Value {
+        let day = 86_400;
+        let policy = json!({"version": policy, "expires_at": self.now + day, "rules": []});
+        let ticket = json!({
+            "v": 1, "key_id": 1, "device_id": 2, "exit_classes": ["overseas", "ai"],
+            "not_before": self.now - 10, "not_after": self.now + day + serial,
+        });
+        let kernel = json!({
+            "dns": {"listen": "127.0.0.1:5353"},
+            "exits": [],
+            "policy": {"ai_route": "ai", "public_keys": []},
+            "segue": {"ai": {"exit_class": "ai", "role": "home"}},
+        });
+        let body = json!({
+            "schemaVersion": 1,
+            "kernel_config_json": kernel.to_string(),
+            "policy_bundle_json": String::from_utf8(seal::policy_document(&self.seed, 1, &policy)).unwrap(),
+            "device_ticket": String::from_utf8(seal::ticket(&self.seed, ticket.to_string().as_bytes())).unwrap(),
+            "ai_lock_extra_text": "",
+        });
+        let reply = request(
+            svc,
+            &json!({"version": 1, "kind": "install_bundle", "install_bundle": body}).to_string(),
+        );
+        assert_eq!(reply["kind"], "status", "{reply}");
+        reply
+    }
+}
+
 /// 2 loopback + 2 DHCP/NDP v6 + 1 DHCP v4 = 5 permits, 2 CIDR blocks, each
 /// as a persistent and a boot-time object.
 const DURABLE: usize = 14;
@@ -524,7 +591,7 @@ fn the_watchdog_stops_a_kernel_reconnecting_for_12_s_and_keeps_intent() {
     );
     assert!(after.armed && after.held);
     assert_eq!(after.ai_layer, segue_helper::AiLayer::Guard);
-    // Stays stopped across ticks until the next arm or network recovery.
+    // Stays stopped through the backoff until the next arm or network recovery.
     svc.tick(20_000);
     assert_eq!(rig.kernel.lock().unwrap().launches, 1);
     let intent = rig.paths.intent_store().load().unwrap().unwrap();
@@ -566,6 +633,199 @@ fn the_watchdog_stops_a_kernel_reconnecting_for_12_s_and_keeps_intent() {
     svc.network_may_have_recovered();
     svc.tick(60_000);
     assert_eq!(rig.kernel.lock().unwrap().launches, 2);
+}
+
+/// The node failed and came back while this machine's network never changed:
+/// no wake, no route change, and nobody presses Connect.
+#[test]
+fn a_kernel_the_watchdog_stopped_is_retried_with_backoff() {
+    let rig = Rig::new("retry");
+    let mut svc = rig.start();
+    arm(&mut svc, 1);
+    rig.connect();
+    svc.tick(0);
+    let armed = rig.paths.intent_store().load().unwrap();
+    let launches = || rig.kernel.lock().unwrap().launches;
+    let set = |state| rig.kernel.lock().unwrap().state = Some(state);
+
+    // Each failed attempt gets the full 12 s window, then a longer wait.
+    set(KernelState::Reconnecting);
+    svc.tick(1_000);
+    let mut stopped = 13_000;
+    for (i, wait) in [30_000, 60_000, 120_000, 300_000, 300_000]
+        .into_iter()
+        .enumerate()
+    {
+        let n = i as u32 + 1;
+        let s = svc.tick(stopped);
+        assert!(s.kernel.pid.is_none(), "stop {n}");
+        assert_eq!(s.last_error.as_deref(), Some("kernel_reconnect_timeout"));
+        // The AI layer never lets go while the kernel is down.
+        assert!(s.armed && s.held, "stop {n}: {s:?}");
+        assert_eq!(s.ai_layer, segue_helper::AiLayer::Guard);
+        assert_eq!(rig.servers(), BTreeSet::from([GUARD_DNS.to_string()]));
+
+        svc.tick(stopped + wait - 1);
+        assert_eq!(launches(), n, "still waiting after stop {n}");
+        let s = svc.tick(stopped + wait);
+        assert_eq!(launches(), n + 1, "retry {n}");
+        assert!(s.armed && s.held, "retry {n}: {s:?}");
+        assert_eq!(s.ai_layer, segue_helper::AiLayer::Guard);
+        // The next tick is the first to see the new kernel reconnecting.
+        set(KernelState::Reconnecting);
+        svc.tick(stopped + wait + 1_000);
+        stopped += wait + 13_000;
+    }
+    assert_eq!(rig.paths.intent_store().load().unwrap(), armed);
+
+    // A short connection does not reset the backoff; a minute of it does.
+    let mut now = stopped - 1_000;
+    set(KernelState::Connected);
+    svc.tick(now);
+    set(KernelState::Reconnecting);
+    svc.tick(now + 1_000);
+    now += 13_000;
+    assert!(svc.tick(now).kernel.pid.is_none());
+    let n = launches();
+    svc.tick(now + 299_999);
+    assert_eq!(launches(), n, "a flapping path keeps the long wait");
+    now += 300_000;
+    svc.tick(now);
+    assert_eq!(launches(), n + 1);
+    set(KernelState::Connected);
+    svc.tick(now + 1_000);
+    svc.tick(now + 61_000);
+    set(KernelState::Reconnecting);
+    svc.tick(now + 62_000);
+    now += 74_000;
+    assert!(svc.tick(now).kernel.pid.is_none());
+
+    // No usable route: stay due, start once there is one.
+    rig.world.borrow_mut().route_unusable = true;
+    svc.tick(now + 30_000);
+    assert_eq!(launches(), n + 1, "no route, no start");
+    rig.world.borrow_mut().route_unusable = false;
+    svc.tick(now + 31_000);
+    assert_eq!(launches(), n + 2, "the wait started over at 30 s");
+}
+
+/// The machine starts, or wakes, before Wi-Fi is up: the kernel finds no
+/// physical route and exits until its restart budget is spent.
+#[test]
+fn a_kernel_that_spent_its_restart_budget_starts_again() {
+    let rig = Rig::new("budgetretry");
+    let mut svc = rig.start();
+    arm(&mut svc, 1);
+    let launches = || rig.kernel.lock().unwrap().launches;
+    let spend_budget = |svc: &mut Service<_>, at: u64| {
+        // The first crash after a recovery or a retry is free.
+        let mut s = svc.tick(at);
+        for _ in 0..12 {
+            if s.kernel.state != "kernel_failed" {
+                rig.kernel.lock().unwrap().crash = Some(4);
+                s = svc.tick(at);
+            }
+        }
+        assert_eq!(s.kernel.state, "kernel_failed");
+        // The wait starts at the next tick.
+        svc.tick(at);
+        assert!(s.armed && s.held, "{s:?}");
+        assert_eq!(s.ai_layer, segue_helper::AiLayer::Guard);
+    };
+
+    rig.world.borrow_mut().route_unusable = true;
+    spend_budget(&mut svc, 0);
+    let n = launches();
+    svc.tick(100_000);
+    assert_eq!(launches(), n, "no route, no start");
+
+    // Wi-Fi comes up.
+    rig.world.borrow_mut().route_unusable = false;
+    svc.network_may_have_recovered();
+    let s = svc.tick(101_000);
+    assert_eq!(launches(), n + 1, "the network is back: started");
+    assert_eq!(s.last_error, None);
+
+    // Crashes with a working network: retried after the backoff.
+    spend_budget(&mut svc, 102_000);
+    let n = launches();
+    svc.tick(131_999);
+    assert_eq!(launches(), n, "still waiting");
+    svc.tick(132_000);
+    assert_eq!(launches(), n + 1, "retried after 30 s");
+
+    // A disconnect cancels the retry.
+    spend_budget(&mut svc, 133_000);
+    let n = launches();
+    disarm(&mut svc, 2, "user_disconnect");
+    svc.network_may_have_recovered();
+    svc.tick(1_000_000);
+    assert_eq!(launches(), n);
+}
+
+/// A renewed ticket reaches the running kernel without a restart, since a
+/// restart cuts every connection. New kernel files, or a kernel that does not
+/// take the ticket, still restart it.
+#[test]
+fn a_renewed_ticket_does_not_restart_the_kernel() {
+    let rig = Rig::new("renew");
+    let bundles = Bundles::new(&rig);
+    let mut svc = rig.start();
+    bundles.install(&mut svc, 1, 1);
+    arm(&mut svc, 1);
+    rig.connect();
+    svc.tick(1_000);
+    let launches = || rig.kernel.lock().unwrap().launches;
+    assert_eq!(launches(), 1);
+
+    let reply = bundles.install(&mut svc, 1, 2);
+    assert_eq!(reply["status"]["ai_layer"], "tunnel", "{reply}");
+    assert_eq!(launches(), 1, "only the ticket changed");
+    assert_eq!(rig.kernel.lock().unwrap().renewals, 1);
+
+    bundles.install(&mut svc, 2, 2);
+    assert_eq!(launches(), 2, "a new policy restarts it");
+    assert_eq!(rig.kernel.lock().unwrap().renewals, 1);
+
+    rig.kernel.lock().unwrap().old_kernel = true;
+    bundles.install(&mut svc, 2, 3);
+    assert_eq!(launches(), 3, "a kernel that refuses it restarts");
+}
+
+/// The ticket ran out, the relay refused the kernel and the watchdog stopped
+/// it: a renewed ticket starts it without waiting for the backoff.
+#[test]
+fn a_renewed_ticket_starts_a_kernel_the_watchdog_stopped() {
+    let rig = Rig::new("renewdown");
+    let bundles = Bundles::new(&rig);
+    let mut svc = rig.start();
+    bundles.install(&mut svc, 1, 1);
+    arm(&mut svc, 1);
+    rig.kernel.lock().unwrap().state = Some(KernelState::Reconnecting);
+    svc.tick(1_000);
+    svc.tick(13_000);
+    assert!(rig.kernel.lock().unwrap().pid.is_none());
+
+    bundles.install(&mut svc, 1, 2);
+    svc.tick(14_000);
+    assert_eq!(rig.kernel.lock().unwrap().launches, 2);
+}
+
+#[test]
+fn a_disconnect_during_the_backoff_stays_disconnected() {
+    let rig = Rig::new("retrydisarm");
+    let mut svc = rig.start();
+    arm(&mut svc, 1);
+    rig.kernel.lock().unwrap().state = Some(KernelState::Reconnecting);
+    svc.tick(1_000);
+    assert!(svc.tick(13_000).kernel.pid.is_none());
+
+    disarm(&mut svc, 2, "user_disconnect");
+    for at in [43_000, 100_000, 1_000_000] {
+        let s = svc.tick(at);
+        assert!(!s.armed && s.kernel.pid.is_none(), "{at}: {s:?}");
+    }
+    assert_eq!(rig.kernel.lock().unwrap().launches, 1);
 }
 
 #[test]

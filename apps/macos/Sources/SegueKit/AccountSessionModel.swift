@@ -63,6 +63,8 @@ public final class AccountSessionModel: ObservableObject {
     /// when a refresh token is used twice, and telemetry refreshes too.
     private var refreshInFlight: Task<String, Error>?
 
+    private var ticketRenewal: Task<Void, Never>?
+
     /// Errors this model hits, for telemetry. Set by the app.
     public var telemetry: TelemetryReporter?
 
@@ -131,6 +133,38 @@ public final class AccountSessionModel: ObservableObject {
         cloudClient?.setTunnelProxy(socksEndpoint)
         guard isSignedIn, needsBackgroundRefresh(), !isWorking else { return }
         _ = await syncBootstrap()
+    }
+
+    /// How often the ticket's age is looked at, and how often an expired one
+    /// is tried again.
+    static let renewCheckSecs: TimeInterval = 60
+    /// The wait after a failed renewal while the old ticket still works.
+    static let renewRetrySecs: TimeInterval = 300
+
+    /// While protection is on, renew the device ticket before it runs out;
+    /// the helper puts it into the running kernel. Quiet: a failure shows
+    /// nothing and is tried again. Returns how long to wait before the next
+    /// call.
+    func renewTicketIfDue(armed: Bool) async -> TimeInterval {
+        guard armed, !isWorking, needsBackgroundRefresh() else { return Self.renewCheckSecs }
+        let before = (statusMessage, errorMessage)
+        let renewed = await syncBootstrap()
+        // A session that ended or a plan on hold keeps its own message.
+        if isSignedIn, entitlement == .active {
+            (statusMessage, errorMessage) = before
+        }
+        return renewed || mustSyncBeforeConnect() ? Self.renewCheckSecs : Self.renewRetrySecs
+    }
+
+    /// Call `renewTicketIfDue` for as long as the app runs.
+    public func startTicketRenewal(armed: @escaping @MainActor () -> Bool) {
+        ticketRenewal?.cancel()
+        ticketRenewal = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                guard let wait = await self?.renewTicketIfDue(armed: armed()) else { return }
+                try? await Task.sleep(nanoseconds: UInt64(wait * 1_000_000_000))
+            }
+        }
     }
 
     public func handleTunnelDisconnected() {

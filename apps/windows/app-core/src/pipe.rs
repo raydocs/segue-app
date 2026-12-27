@@ -21,7 +21,6 @@ pub enum PipeError {
     /// No pipe by that name: the service is not installed or not running.
     NotInstalled,
     /// The pipe DACL refused this user.
-    #[cfg_attr(not(windows), allow(dead_code))]
     AccessDenied,
     /// The peer closed before a full reply line.
     Closed,
@@ -35,6 +34,9 @@ type DuplexOpener = dyn Fn(&str) -> Result<tokio::io::DuplexStream, PipeError> +
 pub enum Transport {
     #[cfg(windows)]
     NamedPipe,
+    /// The same envelopes to a service with other endpoint names: a pipe on
+    /// Windows, a Unix socket path elsewhere.
+    Endpoints { service: String, release: String },
     /// The fixture-backed service in `fake.rs`, on an in-process pipe.
     Fake(Arc<FakeService>),
     #[cfg(test)]
@@ -71,6 +73,14 @@ impl Transport {
             match self {
                 #[cfg(windows)]
                 Transport::NamedPipe => exchange(named::open(pipe).await?, request).await,
+                Transport::Endpoints { service, release } => {
+                    let name = if pipe == RELEASE_PIPE {
+                        release
+                    } else {
+                        service
+                    };
+                    exchange(named::open(name).await?, request).await
+                }
                 Transport::Fake(service) => exchange(service.open(pipe)?, request).await,
                 #[cfg(test)]
                 Transport::Duplex(open) => exchange(open(pipe)?, request).await,
@@ -107,6 +117,23 @@ where
         Some(b'\n') => Ok(line),
         _ if line.len() as u64 >= MAX_REPLY_BYTES => Err(PipeError::Failed),
         _ => Err(PipeError::Closed),
+    }
+}
+
+#[cfg(unix)]
+mod named {
+    use std::io::ErrorKind;
+
+    use tokio::net::UnixStream;
+
+    use super::PipeError;
+
+    pub async fn open(path: &str) -> Result<UnixStream, PipeError> {
+        UnixStream::connect(path).await.map_err(|e| match e.kind() {
+            ErrorKind::NotFound | ErrorKind::ConnectionRefused => PipeError::NotInstalled,
+            ErrorKind::PermissionDenied => PipeError::AccessDenied,
+            _ => PipeError::Failed,
+        })
     }
 }
 
