@@ -526,20 +526,25 @@ Row "idle-200s" {
   ($r.Out -split "`r?`n" | Where-Object { $_ }) -join "; "
 }
 
-# The relay is away 8 s and nothing on this machine asks for an AI flow: the
-# service itself has to bring the session back, before the 12 s watchdog.
+# The relay goes away under an open AI stream for 8 s, and nothing on this
+# machine asks for a new AI flow: the service itself has to bring the session
+# back, before the 12 s watchdog. (A kernel with no session does not notice.)
 Row "outage-quiet-8s" {
   if ($RelayExe -eq "" -or -not (Test-Path -LiteralPath $RelayExe)) { Skip "needs -BundleDir with segue-relay.exe and relay.json" }
   Assert (Wait-Until { Test-Flow } 60) ("no AI flow: " + (Kernel-Line (Get-Status)))
   $before = (Get-Status).kernel.pid
+  $null = Start-Process python -ArgumentList "`"$Flow`" watch $AiIp 80 5" -PassThru -WindowStyle Hidden
+  Start-Sleep 3
   Stop-Fixture-Relay
   Start-Sleep 8
   $during = Kernel-Line (Get-Status)
+  $noticed = (Get-Status).ai_layer -ne "tunnel"
   Start-Fixture-Relay
   $sw = [Diagnostics.Stopwatch]::StartNew()
   $ok = Wait-Until { (Get-Status).ai_layer -eq "tunnel" } 15
   $took = [math]::Round($sw.Elapsed.TotalSeconds, 1)
   $line = "pid before $before; during $during; after $(Kernel-Line (Get-Status))"
+  Assert $noticed "the kernel did not notice the outage; $line"
   Assert $ok "not connected 15 s after the relay came back; $line"
   Assert ((Get-Status).kernel.pid -eq $before) "the kernel was replaced; $line"
   "connected again in $took s; $line"

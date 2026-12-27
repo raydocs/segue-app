@@ -2548,12 +2548,20 @@ bounce_relay() {
   start_relay
 }
 
-# The relay is away 8 s and nothing on this machine asks for an AI flow: the
+# Takes the relay away under one open AI stream. A kernel with no session does
+# not notice that its relay is gone, and has nothing to reconnect.
+cut_open_stream() {
+  /usr/bin/python3 "$FLOW" watch "$(outage_fake_ip)" "$FLOW_PORT" 5 >/dev/null 2>&1 &
+  sleep 3
+  kill_pidfile "${WORK}/state/relay.pid" segue-relay
+}
+
+# The relay is away 8 s and nothing on this machine asks for a new AI flow: the
 # helper itself has to bring the session back, before the 12 s watchdog.
 row_outage_quiet() {
-  local name=outage-quiet-8s before began took=never evidence
+  local name=outage-quiet-8s before began took=never evidence noticed=yes
   if dry; then
-    record "$name" DRY-RUN "relay away 8 s with no AI traffic at all. PASS when the kernel is connected within 15 s of its return and is the same process."
+    record "$name" DRY-RUN "relay away 8 s under an AI stream, with no new AI traffic after it. PASS when the kernel is connected within 15 s of its return and is the same process."
     return 0
   fi
   if ! outage_setup; then
@@ -2561,11 +2569,14 @@ row_outage_quiet() {
     return 0
   fi
   before=$(kernel_pid_now)
-  bounce_relay 8
+  cut_open_stream
+  sleep 8
+  kernel_posture_connected && noticed=no
+  start_relay
   began=$(date +%s)
   wait_until 15 kernel_posture_connected && took=$(($(date +%s) - began))
-  evidence="connected_after=${took}s kernel_pid ${before} -> $(kernel_pid_now)"
-  if [[ "$took" != never && "$(kernel_pid_now)" == "$before" ]]; then
+  evidence="noticed=${noticed} connected_after=${took}s kernel_pid ${before} -> $(kernel_pid_now)"
+  if [[ "$noticed" == yes && "$took" != never && "$(kernel_pid_now)" == "$before" ]]; then
     record "$name" PASS "$evidence"
   else
     record "$name" FAIL "$evidence
@@ -2731,7 +2742,7 @@ row_disconnect_reconnecting() {
     return 0
   fi
   gen=$(helper_kernel_status | sed -n 's/^generation=//p')
-  kill_pidfile "${WORK}/state/relay.pid" segue-relay
+  cut_open_stream
   sleep 4
   kernel_posture_connected && why="${why} the kernel did not notice the outage."
   during=$(helper_kernel_status | tr '\n' ' ')
